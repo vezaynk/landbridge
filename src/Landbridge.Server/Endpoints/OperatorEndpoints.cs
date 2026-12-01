@@ -26,7 +26,7 @@ public static class OperatorEndpoints
                 return Results.Unauthorized();
             }
 
-            await orchestrator.ResolveAttentionAsync(
+            var redirectUrl = await orchestrator.ResolveAttentionAsync(
                 id,
                 req.Decision,
                 req.OptionId,
@@ -34,7 +34,9 @@ public static class OperatorEndpoints
                 callerScopeId: null,
                 orchestrator.GetPublicServerUrl(http),
                 ct);
-            return Results.Ok();
+            return Results.Json(
+                new ResolveAttentionHttpResponse(true, redirectUrl),
+                LandbridgeJsonContext.Default.ResolveAttentionHttpResponse);
         });
 
         group.MapPost("/runners/{id:guid}/revoke", async (
@@ -199,8 +201,8 @@ public static class OperatorEndpoints
             MintLeadScopeRequest req,
             HttpContext http,
             CredentialService credentials,
+            OnboardingService onboarding,
             SessionOrchestratorService orchestrator,
-            IDbContextFactory<LandbridgeDbContext> dbFactory,
             CancellationToken ct) =>
         {
             if (await credentials.ValidateBearerAsync(http, "operator", ct) is null)
@@ -208,26 +210,7 @@ public static class OperatorEndpoints
                 return Results.Unauthorized();
             }
 
-            var label = string.IsNullOrWhiteSpace(req.Label) ? "lead-scope" : req.Label.Trim();
-            var scopeId = Guid.CreateVersion7();
-            await using (var db = await dbFactory.CreateDbContextAsync(ct))
-            {
-                db.Scopes.Add(new ScopeEntity
-                {
-                    Id = scopeId,
-                    Label = label,
-                    CreatedAt = DateTimeOffset.UtcNow,
-                });
-                await db.SaveChangesAsync(ct);
-            }
-
-            var (_, rawToken) = await credentials.MintCredentialAsync("lead", scopeId, label, ct: ct);
-            var pubUrl = orchestrator.GetPublicServerUrl(http);
-            var resp = new MintLeadScopeResponse(
-                scopeId,
-                rawToken,
-                $"{pubUrl}/mcp/lead",
-                $"{pubUrl}/mcp/lead/k/{rawToken}");
+            var resp = await onboarding.MintDirectLeadScopeAsync(req.Label, orchestrator.GetPublicServerUrl(http), ct);
             return Results.Json(resp, LandbridgeJsonContext.Default.MintLeadScopeResponse);
         });
 

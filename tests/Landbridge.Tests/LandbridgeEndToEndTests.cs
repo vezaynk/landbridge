@@ -362,19 +362,21 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         HttpClient? existingOpHttp = null)
     {
         using var startResp = await anonHttp.PostAsJsonAsync(
-            "/auth/device",
+            "/oauth/device",
             new DeviceAuthStartRequest(kind, label, "macos", "arm64"),
             LandbridgeJsonContext.Default.DeviceAuthStartRequest);
         startResp.EnsureSuccessStatusCode();
         var started = (await startResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartResponse))!;
 
-        // Before approval, polling returns 202 authorization_pending
+        // Before approval, RFC 8628 §3.5 returns 400 with error == "authorization_pending"
         using (var pendingResp = await anonHttp.PostAsJsonAsync(
-            "/auth/token",
-            new DeviceAuthPollRequest(started.DeviceCode),
+            "/oauth/token",
+            new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
             LandbridgeJsonContext.Default.DeviceAuthPollRequest))
         {
-            Assert.Equal(HttpStatusCode.Accepted, pendingResp.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, pendingResp.StatusCode);
+            var pendingBody = await pendingResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse);
+            Assert.Equal("authorization_pending", pendingBody?.Error);
         }
 
         // Find the open device_approval attention item and approve it via Operator API
@@ -403,16 +405,16 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         }
 
         using var tokenResp = await anonHttp.PostAsJsonAsync(
-            "/auth/token",
-            new DeviceAuthPollRequest(started.DeviceCode),
+            "/oauth/token",
+            new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
             LandbridgeJsonContext.Default.DeviceAuthPollRequest);
         tokenResp.EnsureSuccessStatusCode();
-        var issued = (await tokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthTokenResponse))!;
+        var issued = (await tokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
 
         // Replay of the consumed device code MUST fail!
         using var replayResp = await anonHttp.PostAsJsonAsync(
-            "/auth/token",
-            new DeviceAuthPollRequest(started.DeviceCode),
+            "/oauth/token",
+            new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
             LandbridgeJsonContext.Default.DeviceAuthPollRequest);
         Assert.Equal(HttpStatusCode.BadRequest, replayResp.StatusCode);
 
@@ -429,12 +431,15 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         {
             ["ConnectionStrings:landbridge"] = pg.ConnectionString,
             ["Landbridge:OperatorApiKey"] = OperatorKey,
+            ["Landbridge:PublicDashboardUrl"] = "http://127.0.0.1:5080",
         });
 
         using var noRedirectHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
         {
             BaseAddress = new Uri(server.BaseUrl),
         };
+        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
 
         // 1. Unauthenticated /mcp/lead returns 401 with RFC 9728 resource_metadata challenge
         using (var challenge = await noRedirectHttp.GetAsync("/mcp/lead"))
@@ -443,7 +448,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Contains("resource_metadata=", challenge.Headers.WwwAuthenticate.ToString());
         }
 
-        // 2. Dynamic Client Registration + PKCE S256 OAuth 2.1 flow (ChatGPT / Claude.ai path)
+        // 2. Dynamic Client Registration + PKCE S256 OAuth 2.1 flow routed through Dashboard Attention Queue!
         using var dcrResp = await noRedirectHttp.PostAsync(
             "/oauth/register",
             new StringContent("""{"client_name":"ChatGPT","redirect_uris":["https://chatgpt.com/connector/cb"]}""", Encoding.UTF8, "application/json"));
@@ -455,20 +460,35 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var challengeHash = System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(verifier));
         var codeChallenge = Convert.ToBase64String(challengeHash).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-        using var approveForm = new FormUrlEncodedContent(new Dictionary<string, string>
+        // GET /oauth/authorize creates an Attention Queue item and redirects browser to Dashboard /attention?code=...&oauth=1
+        using var authGetResp = await noRedirectHttp.GetAsync(
+            $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("https://chatgpt.com/connector/cb")}&state=xyz&code_challenge={Uri.EscapeDataString(codeChallenge)}&code_challenge_method=S256");
+        Assert.Equal(HttpStatusCode.Redirect, authGetResp.StatusCode);
+        var dashLocation = authGetResp.Headers.Location!;
+        Assert.StartsWith("http://127.0.0.1:5080/attention", dashLocation.ToString());
+        var oauthUserCode = System.Web.HttpUtility.ParseQueryString(dashLocation.Query)["code"]!;
+
+        Guid oauthAttId;
+        await using (var db = pg.CreateDbContext())
         {
-            ["client_id"] = clientId,
-            ["redirect_uri"] = "https://chatgpt.com/connector/cb",
-            ["state"] = "xyz",
-            ["code_challenge"] = codeChallenge,
-            ["scope_label"] = "chatgpt-scope",
-            ["decision"] = "approve",
-        });
-        using var authPostResp = await noRedirectHttp.PostAsync("/oauth/authorize", approveForm);
-        Assert.Equal(HttpStatusCode.Redirect, authPostResp.StatusCode);
-        var redirectLocation = authPostResp.Headers.Location!;
-        var queryParams = System.Web.HttpUtility.ParseQueryString(redirectLocation.Query);
-        var authCode = queryParams["code"]!;
+            oauthAttId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(oauthUserCode))).Id;
+        }
+
+        // Approving in Dashboard Attention Queue returns the OAuth redirect_url carrying the one-time authorization code!
+        string redirectUrl;
+        using (var r = await opHttp.PostAsJsonAsync(
+            $"/api/operator/attention/{oauthAttId}/resolve",
+            new ResolveAttentionHttpRequest("approve"),
+            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+        {
+            r.EnsureSuccessStatusCode();
+            var resolved = (await r.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!;
+            redirectUrl = resolved.RedirectUrl!;
+        }
+
+        var cbQuery = System.Web.HttpUtility.ParseQueryString(new Uri(redirectUrl).Query);
+        var authCode = cbQuery["code"]!;
+        Assert.Equal("xyz", cbQuery["state"]);
 
         using var tokenForm = new FormUrlEncodedContent(new Dictionary<string, string>
         {
@@ -479,14 +499,13 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         });
         using var oauthTokenResp = await noRedirectHttp.PostAsync("/oauth/token", tokenForm);
         oauthTokenResp.EnsureSuccessStatusCode();
-        using var oauthTokenDoc = JsonDocument.Parse(await oauthTokenResp.Content.ReadAsStringAsync());
-        var oauthLeadToken = oauthTokenDoc.RootElement.GetProperty("access_token").GetString()!;
+        var oauthTokenBody = (await oauthTokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
 
-        await using var chatgptLead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", oauthLeadToken);
+        await using var chatgptLead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", oauthTokenBody.AccessToken!);
         var runnersJson = TextOf(await chatgptLead.CallToolAsync("list_runners", new Dictionary<string, object?>()));
         Assert.Equal("[]", runnersJson);
 
-        // 3. In-band pairing over /mcp/connect (pure MCP, zero CLI, zero OAuth redirect!) + Capability URL (/mcp/lead/k/<token>)
+        // 3. In-band pairing over /mcp/connect (calls the exact same OnboardingService!) + Capability URL (/mcp/lead/k/<token>)
         var bootstrapTransport = new HttpClientTransport(
             new HttpClientTransportOptions
             {
@@ -509,8 +528,6 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             attId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(userCode))).Id;
         }
 
-        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
-        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
         using (var r = await opHttp.PostAsJsonAsync(
             $"/api/operator/attention/{attId}/resolve",
             new ResolveAttentionHttpRequest("approve"),

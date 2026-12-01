@@ -126,7 +126,7 @@ public static class DeviceAuthCli
             capabilities);
 
         using var startResp = await http.PostAsJsonAsync(
-            new Uri(baseUri, "auth/device"),
+            new Uri(baseUri, "oauth/device"),
             startReq,
             LandbridgeJsonContext.Default.DeviceAuthStartRequest,
             ct);
@@ -141,7 +141,7 @@ public static class DeviceAuthCli
         await output.FlushAsync(ct);
 
         var interval = TimeSpan.FromSeconds(Math.Max(1, started.IntervalSeconds));
-        var pollUri = new Uri(baseUri, "auth/token");
+        var pollUri = new Uri(baseUri, "oauth/token");
 
         while (!ct.IsCancellationRequested)
         {
@@ -149,33 +149,30 @@ public static class DeviceAuthCli
 
             using var pollResp = await http.PostAsJsonAsync(
                 pollUri,
-                new DeviceAuthPollRequest(started.DeviceCode),
+                new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
                 LandbridgeJsonContext.Default.DeviceAuthPollRequest,
                 ct);
 
-            if (pollResp.StatusCode == HttpStatusCode.Accepted)
-            {
-                continue;
-            }
-
             var tokenBody = await pollResp.Content.ReadFromJsonAsync(
-                LandbridgeJsonContext.Default.DeviceAuthTokenResponse, ct);
+                LandbridgeJsonContext.Default.OAuthTokenResponse, ct);
 
-            if (pollResp.IsSuccessStatusCode && tokenBody?.Status == "approved" &&
-                tokenBody.SubjectId is { } subId && !string.IsNullOrEmpty(tokenBody.AccessToken))
+            if (pollResp.IsSuccessStatusCode &&
+                tokenBody?.SubjectId is { } subId && !string.IsNullOrEmpty(tokenBody.AccessToken))
             {
                 return (subId, tokenBody.AccessToken, tokenBody.ServerUrl ?? serverUrl.TrimEnd('/'));
             }
 
-            if (tokenBody?.Status == "denied")
+            if (tokenBody?.Error == "authorization_pending")
+            {
+                continue;
+            }
+
+            if (tokenBody?.Error == "access_denied")
             {
                 throw new InvalidOperationException("Device authorization was denied by operator.");
             }
 
-            if (tokenBody?.Status == "expired" || pollResp.StatusCode == HttpStatusCode.BadRequest)
-            {
-                throw new TimeoutException("Device authorization code expired.");
-            }
+            throw new TimeoutException($"Device authorization failed ({tokenBody?.Error ?? pollResp.StatusCode.ToString()}).");
         }
 
         throw new OperationCanceledException(ct);

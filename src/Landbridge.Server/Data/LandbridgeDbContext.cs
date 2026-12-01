@@ -16,7 +16,6 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
     public DbSet<TunnelEntity> Tunnels => Set<TunnelEntity>();
     public DbSet<TelemetrySpanEntity> TelemetrySpans => Set<TelemetrySpanEntity>();
     public DbSet<SystemSettingEntity> SystemSettings => Set<SystemSettingEntity>();
-    public DbSet<OAuthAuthorizationCodeEntity> OAuthCodes => Set<OAuthAuthorizationCodeEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -32,7 +31,7 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
         {
             b.ToTable("device_authorizations");
             b.HasKey(x => x.Id);
-            b.HasIndex(x => x.DeviceCodeHash).IsUnique();
+            b.HasIndex(x => x.SecretHash).IsUnique();
             b.HasIndex(x => x.UserCode).IsUnique();
             b.Property(x => x.Metadata).HasColumnType("jsonb");
         });
@@ -116,13 +115,6 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
         {
             b.ToTable("system_settings");
             b.HasKey(x => x.Key);
-        });
-
-        modelBuilder.Entity<OAuthAuthorizationCodeEntity>(b =>
-        {
-            b.ToTable("oauth_codes");
-            b.HasKey(x => x.Id);
-            b.HasIndex(x => x.CodeHash).IsUnique();
         });
     }
 

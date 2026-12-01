@@ -127,13 +127,15 @@ chmod +x ./landbridged
     private string LeadAgentPrompt => $$$"""
         Please connect yourself as a Landbridge Lead to {{{Api.PublicServerUrl}}}. You do NOT need to download or install any binary.
 
-        Follow these steps:
+        If your MCP client supports OAuth 2.1 (e.g. Claude Code `claude mcp add --transport http landbridge {{{Api.PublicServerUrl}}}/mcp/lead`, Cursor, or ChatGPT), simply register `{{{Api.PublicServerUrl}}}/mcp/lead` and let me approve the browser prompt.
+
+        Otherwise, run the unified RFC 8628 OAuth Device Flow:
         1. Start a Device Authorization request:
-           curl -sS -X POST {{{Api.PublicServerUrl}}}/auth/device \
+           curl -sS -X POST {{{Api.PublicServerUrl}}}/oauth/device \
              -H "Content-Type: application/json" \
              -d '{"kind":"lead","label":"agent-lead"}'
         2. Present the `user_code` and `verification_uri_complete` URL from the JSON response to me and wait for me to click Approve in the Landbridge Attention Queue.
-        3. Poll `POST {{{Api.PublicServerUrl}}}/auth/token` with `{"device_code":"<device_code>"}` every 2 seconds until `status` is `"approved"`.
+        3. Poll `POST {{{Api.PublicServerUrl}}}/oauth/token` with `{"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":"<device_code>"}` every 2 seconds until HTTP 200 returns `access_token`.
         4. Register the HTTP MCP server in your MCP configuration:
            - URL: {{{Api.PublicServerUrl}}}/mcp/lead
            - Header: Authorization: Bearer <access_token>

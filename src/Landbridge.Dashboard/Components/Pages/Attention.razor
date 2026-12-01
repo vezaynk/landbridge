@@ -3,6 +3,7 @@
 @rendermode InteractiveServer
 @inject DashboardReactiveQueries Queries
 @inject ServerApiClient Api
+@inject NavigationManager Nav
 
 <h2>Attention Queue</h2>
 <p class="muted-text">Device approvals, pending ACP permission requests, worker questions, and session faults.</p>
@@ -46,8 +47,8 @@
                     <div class="row" style="justify-content: flex-start; margin-top: 0.6rem;">
                         @if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
                         {
-                            <button class="primary" @onclick='() => Api.ResolveAttentionAsync(item.Id, "approve")'>Approve</button>
-                            <button class="danger" @onclick='() => Api.ResolveAttentionAsync(item.Id, "deny")'>Deny</button>
+                            <button class="primary" @onclick='() => DecideAsync(item.Id, "approve", matchesCode)'>Approve</button>
+                            <button class="danger" @onclick='() => DecideAsync(item.Id, "deny", matchesCode)'>Deny</button>
                         }
                         else if (item.Kind == "worker_question")
                         {
@@ -60,7 +61,7 @@
                         }
                         else
                         {
-                            <button @onclick='() => Api.ResolveAttentionAsync(item.Id, "dismiss")'>Dismiss</button>
+                            <button @onclick='() => DecideAsync(item.Id, "dismiss", false)'>Dismiss</button>
                         }
                     </div>
                 </div>
@@ -73,9 +74,21 @@
     [SupplyParameterFromQuery(Name = "code")]
     public string? Code { get; set; }
 
+    [SupplyParameterFromQuery(Name = "oauth")]
+    public int? OAuth { get; set; }
+
     private readonly Dictionary<Guid, string> _draftAnswers = new();
 
     private string GetDraft(Guid id) => _draftAnswers.GetValueOrDefault(id, "");
+
+    private async Task DecideAsync(Guid id, string decision, bool matchesCode)
+    {
+        var resp = await Api.ResolveAttentionAsync(id, decision);
+        if (!string.IsNullOrEmpty(resp.RedirectUrl) && (OAuth == 1 || matchesCode))
+        {
+            Nav.NavigateTo(resp.RedirectUrl, forceLoad: true);
+        }
+    }
 
     private async Task SubmitAnswerAsync(Guid id)
     {

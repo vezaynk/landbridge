@@ -36,6 +36,7 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddHttpClient("ClassifierWebhook");
 
 builder.Services.AddSingleton<CredentialService>();
+builder.Services.AddSingleton<OnboardingService>();
 builder.Services.AddSingleton<RunnerBusService>();
 builder.Services.AddSingleton<IRemoteAcpDispatcher, RemoteAcpDispatcher>();
 builder.Services.AddSingleton<SessionOrchestratorService>();
@@ -110,8 +111,7 @@ app.MapDefaultEndpoints();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapDeviceAuthEndpoints();
-app.MapMcpOAuthEndpoints();
+app.MapOAuthEndpoints();
 app.MapRunnerTransportEndpoints();
 app.MapOperatorEndpoints();
 app.MapOtlpTraceEndpoints();

@@ -28,12 +28,14 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
         return req;
     }
 
-    public async Task ResolveAttentionAsync(Guid id, string decision, string? optionId = null, string? answer = null, CancellationToken ct = default)
+    public async Task<ResolveAttentionHttpResponse> ResolveAttentionAsync(Guid id, string decision, string? optionId = null, string? answer = null, CancellationToken ct = default)
     {
         var payload = new ResolveAttentionHttpRequest(decision, optionId, answer);
         using var req = CreateAuthorizedPost($"/api/operator/attention/{id}/resolve", payload, LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
         using var resp = await http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse, ct))
+            ?? new ResolveAttentionHttpResponse(true);
     }
 
     public async Task RevokeRunnerAsync(Guid runnerId, CancellationToken ct = default)

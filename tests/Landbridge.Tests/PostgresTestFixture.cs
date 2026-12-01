@@ -75,8 +75,7 @@ public sealed class PostgresTestFixture : IAsyncLifetime
                 previews,
                 tunnels,
                 telemetry_spans,
-                system_settings,
-                oauth_codes
+                system_settings
             RESTART IDENTITY CASCADE;
             """);
     }

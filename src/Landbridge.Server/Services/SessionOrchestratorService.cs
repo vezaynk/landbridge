@@ -328,7 +328,7 @@ public sealed class SessionOrchestratorService(
             r.ReadAt)).ToList();
     }
 
-    public async Task ResolveAttentionAsync(
+    public async Task<string?> ResolveAttentionAsync(
         Guid attentionId,
         string decision,
         string? optionId,
@@ -339,6 +339,7 @@ public sealed class SessionOrchestratorService(
     {
         var now = DateTimeOffset.UtcNow;
         AttentionItemEntity item;
+        string? redirectUrl = null;
 
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
@@ -352,7 +353,7 @@ public sealed class SessionOrchestratorService(
 
             if (item.Status != "open")
             {
-                return;
+                return null;
             }
 
             item.Status = "resolved";
@@ -368,7 +369,7 @@ public sealed class SessionOrchestratorService(
 
             if (item.Kind == "device_approval")
             {
-                await HandleDeviceApprovalInTransactionAsync(db, item, decision, now, ct);
+                redirectUrl = await OnboardingService.ApplyDecisionInTransactionAsync(db, item, decision, now, ct);
             }
             else if (item.Kind == "plan_approval" && item.SessionId is { } planSessId &&
                      (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase) ||
@@ -450,6 +451,8 @@ public sealed class SessionOrchestratorService(
                 publicServerUrl,
                 ct);
         }
+
+        return redirectUrl;
     }
 
     private static string? ExtractPayloadField(string? payloadJson, string field)
@@ -463,100 +466,6 @@ public sealed class SessionOrchestratorService(
         return doc.RootElement.TryGetProperty(field, out var prop) && prop.ValueKind == JsonValueKind.String
             ? prop.GetString()
             : null;
-    }
-
-    private static async Task HandleDeviceApprovalInTransactionAsync(
-        LandbridgeDbContext db,
-        AttentionItemEntity item,
-        string decision,
-        DateTimeOffset now,
-        CancellationToken ct)
-    {
-        if (item.Payload is null)
-        {
-            return;
-        }
-
-        using var doc = JsonDocument.Parse(item.Payload);
-        if (!doc.RootElement.TryGetProperty("device_auth_id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var devId))
-        {
-            return;
-        }
-
-        var dev = await db.DeviceAuthorizations.FirstOrDefaultAsync(d => d.Id == devId, ct);
-        if (dev is null || dev.Status != "pending")
-        {
-            return;
-        }
-
-        var approved = string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase);
-        if (!approved)
-        {
-            dev.Status = "denied";
-            return;
-        }
-
-        var subjectId = Guid.CreateVersion7();
-        var prefix = dev.Kind == "runner" ? "lbr_r" : "lbr_l";
-        var rawToken = CredentialService.GenerateRawToken(prefix);
-
-        db.Credentials.Add(new CredentialEntity
-        {
-            Id = Guid.CreateVersion7(),
-            Kind = dev.Kind,
-            TokenHash = CredentialService.HashToken(rawToken),
-            SubjectId = subjectId,
-            Label = dev.RequestedLabel,
-            CreatedAt = now,
-        });
-
-        if (dev.Kind == "runner")
-        {
-            string? os = null, arch = null, capsJson = null;
-            if (dev.Metadata is not null)
-            {
-                using var metaDoc = JsonDocument.Parse(dev.Metadata);
-                if (metaDoc.RootElement.TryGetProperty("os", out var osEl) && osEl.ValueKind == JsonValueKind.String)
-                {
-                    os = osEl.GetString();
-                }
-
-                if (metaDoc.RootElement.TryGetProperty("arch", out var archEl) && archEl.ValueKind == JsonValueKind.String)
-                {
-                    arch = archEl.GetString();
-                }
-
-                if (metaDoc.RootElement.TryGetProperty("capabilities", out var capEl) && capEl.ValueKind == JsonValueKind.Object)
-                {
-                    capsJson = capEl.GetRawText();
-                }
-            }
-
-            db.Runners.Add(new RunnerEntity
-            {
-                Id = subjectId,
-                Kind = "daemon",
-                Label = dev.RequestedLabel,
-                Os = os,
-                Arch = arch,
-                Capabilities = capsJson,
-                Connected = false,
-                CreatedAt = now,
-            });
-        }
-        else if (dev.Kind == "lead")
-        {
-            db.Scopes.Add(new ScopeEntity
-            {
-                Id = subjectId,
-                Label = dev.RequestedLabel,
-                CreatedAt = now,
-            });
-        }
-
-        dev.Status = "approved";
-        dev.IssuedSubjectId = subjectId;
-        dev.IssuedSecret = rawToken;
     }
 
     public async Task StopSessionAsync(Guid sessionId, Guid? callerScopeId, CancellationToken ct)
