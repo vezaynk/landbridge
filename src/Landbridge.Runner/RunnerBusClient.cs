@@ -1,0 +1,335 @@
+using System.Diagnostics;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.ServerSentEvents;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using Landbridge.Contracts;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Landbridge.Runner;
+
+public sealed class RunnerBusClient : IAsyncDisposable
+{
+    public static readonly ActivitySource ActivitySource = new("Landbridge.Runner");
+
+    private readonly HttpClient _http;
+    private readonly Guid _runnerId;
+    private readonly string _accessToken;
+    private readonly Dictionary<string, IRunnerModule> _modules;
+    private readonly ILogger<RunnerBusClient> _logger;
+    private readonly Channel<RunnerOutboundEvent> _outbound = Channel.CreateUnbounded<RunnerOutboundEvent>();
+    private long _ackedSeq;
+
+    public RunnerBusClient(
+        HttpClient http,
+        Guid runnerId,
+        string accessToken,
+        IEnumerable<IRunnerModule> modules,
+        ILogger<RunnerBusClient>? logger = null)
+    {
+        _http = http;
+        _runnerId = runnerId;
+        _accessToken = accessToken;
+        _modules = modules.ToDictionary(m => m.ModuleName, StringComparer.OrdinalIgnoreCase);
+        _logger = logger ?? NullLogger<RunnerBusClient>.Instance;
+    }
+
+    public Dictionary<string, JsonElement> CollectCapabilities()
+    {
+        var dict = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, mod) in _modules)
+        {
+            dict[name] = mod.GetCapabilities();
+        }
+
+        return dict;
+    }
+
+    public async Task RunAsync(CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = linked.Token;
+
+        // Immediately send initial capability heartbeat so Fleet UI shows capabilities right away.
+        await PostOutboxBatchAsync([], includeCapabilities: true, token);
+
+        var flushLoop = FlushOutboxLoopAsync(token);
+        var inboxLoop = ReadInboxLoopAsync(token);
+
+        await Task.WhenAny(flushLoop, inboxLoop);
+        await linked.CancelAsync();
+        try
+        {
+            await Task.WhenAll(flushLoop, inboxLoop);
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown
+        }
+    }
+
+    private async Task ReadInboxLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var cursor = Interlocked.Read(ref _ackedSeq);
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"runner/inbox?after_seq={cursor}");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+                req.Headers.Accept.ParseAdd("text/event-stream");
+
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                resp.EnsureSuccessStatusCode();
+
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                var parser = SseParser.Create(stream);
+
+                await foreach (var item in parser.EnumerateAsync(ct))
+                {
+                    if (string.IsNullOrWhiteSpace(item.Data))
+                    {
+                        continue;
+                    }
+
+                    var envelope = JsonSerializer.Deserialize(item.Data, LandbridgeJsonContext.Default.RunnerEnvelope);
+                    if (envelope is null)
+                    {
+                        continue;
+                    }
+
+                    await DispatchEnvelopeToModuleAsync(envelope, ct);
+                    Interlocked.Exchange(ref _ackedSeq, Math.Max(Interlocked.Read(ref _ackedSeq), envelope.Seq));
+
+                    // Trigger outbox ack promptly
+                    await PostOutboxBatchAsync([], includeCapabilities: false, ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Runner inbox stream disconnected; reconnecting in 1s");
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            }
+        }
+    }
+
+    private async Task DispatchEnvelopeToModuleAsync(RunnerEnvelope envelope, CancellationToken ct)
+    {
+        ActivityContext parentCtx = default;
+        if (!string.IsNullOrEmpty(envelope.Traceparent))
+        {
+            ActivityContext.TryParse(envelope.Traceparent, null, out parentCtx);
+        }
+
+        using var activity = ActivitySource.StartActivity(
+            $"runner.handle.{envelope.Type}",
+            ActivityKind.Consumer,
+            parentCtx);
+        activity?.SetTag("landbridge.runner_id", _runnerId.ToString());
+        activity?.SetTag("landbridge.source_node", "server");
+        activity?.SetTag("landbridge.target_node", $"runner:{_runnerId}");
+        if (envelope.Payload.ValueKind == JsonValueKind.Object &&
+            envelope.Payload.TryGetProperty("session_id", out var sidProp) &&
+            sidProp.ValueKind == JsonValueKind.String)
+        {
+            activity?.SetTag("landbridge.session_id", sidProp.GetString());
+        }
+
+        if (!_modules.TryGetValue(envelope.Module, out var module))
+        {
+            _logger.LogWarning("Runner {RunnerId} has no module '{Module}' for envelope {Seq}", _runnerId, envelope.Module, envelope.Seq);
+            return;
+        }
+
+        var ctx = new RunnerModuleContext(_runnerId, module.ModuleName, _outbound.Writer);
+        await module.HandleEnvelopeAsync(envelope, ctx, ct);
+
+        if (activity is not null)
+        {
+            activity.Stop();
+            _ = ShipSpanBestEffortAsync(activity);
+        }
+    }
+
+    private async Task FlushOutboxLoopAsync(CancellationToken ct)
+    {
+        var buffer = new List<RunnerOutboundEvent>(32);
+        using var heartbeatTimer = new PeriodicTimer(TimeSpan.FromSeconds(25));
+
+        var waitRead = _outbound.Reader.WaitToReadAsync(ct).AsTask();
+        var waitTick = heartbeatTimer.WaitForNextTickAsync(ct).AsTask();
+
+        while (!ct.IsCancellationRequested)
+        {
+            var finished = await Task.WhenAny(waitRead, waitTick);
+            bool includeCaps = finished == waitTick;
+
+            if (finished == waitTick)
+            {
+                waitTick = heartbeatTimer.WaitForNextTickAsync(ct).AsTask();
+            }
+
+            buffer.Clear();
+            while (buffer.Count < 32 && _outbound.Reader.TryRead(out var ev))
+            {
+                buffer.Add(ev);
+            }
+
+            if (finished == waitRead)
+            {
+                waitRead = _outbound.Reader.WaitToReadAsync(ct).AsTask();
+            }
+
+            if (buffer.Count > 0 || includeCaps)
+            {
+                try
+                {
+                    await PostOutboxBatchAsync(buffer, includeCaps, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Failed to flush outbox batch ({Count} events)", buffer.Count);
+                    foreach (var ev in buffer)
+                    {
+                        _outbound.Writer.TryWrite(ev);
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                }
+            }
+        }
+    }
+
+    private async Task PostOutboxBatchAsync(IReadOnlyList<RunnerOutboundEvent> events, bool includeCapabilities, CancellationToken ct)
+    {
+        var batch = new RunnerOutboxBatch(
+            AckUpToSeq: Interlocked.Read(ref _ackedSeq),
+            Os: includeCapabilities ? RunnerStateStore.CurrentOsString() : null,
+            Arch: includeCapabilities ? RunnerStateStore.CurrentArchString() : null,
+            Capabilities: includeCapabilities ? CollectCapabilities() : null,
+            Events: events);
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "runner/outbox")
+        {
+            Content = JsonContent.Create(batch, LandbridgeJsonContext.Default.RunnerOutboxBatch),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+        using var resp = await _http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+    }
+
+    private async Task ShipSpanBestEffortAsync(Activity activity)
+    {
+        try
+        {
+            long startNano = new DateTimeOffset(activity.StartTimeUtc, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
+            long endNano = startNano + (long)(activity.Duration.TotalMilliseconds * 1_000_000.0);
+
+            using var ms = new MemoryStream();
+            await using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                w.WritePropertyName("resourceSpans");
+                w.WriteStartArray();
+                w.WriteStartObject();
+                w.WritePropertyName("resource");
+                w.WriteStartObject();
+                w.WritePropertyName("attributes");
+                w.WriteStartArray();
+                WriteOtlpAttr(w, "service.name", "landbridged");
+                w.WriteEndArray();
+                w.WriteEndObject();
+
+                w.WritePropertyName("scopeSpans");
+                w.WriteStartArray();
+                w.WriteStartObject();
+                w.WritePropertyName("spans");
+                w.WriteStartArray();
+                w.WriteStartObject();
+                w.WriteString("traceId", activity.TraceId.ToHexString());
+                w.WriteString("spanId", activity.SpanId.ToHexString());
+                if (activity.ParentSpanId != default)
+                {
+                    w.WriteString("parentSpanId", activity.ParentSpanId.ToHexString());
+                }
+
+                w.WriteString("name", activity.DisplayName);
+                w.WriteString("kind", activity.Kind.ToString());
+                w.WriteNumber("startTimeUnixNano", startNano);
+                w.WriteNumber("endTimeUnixNano", endNano);
+                w.WritePropertyName("attributes");
+                w.WriteStartArray();
+                foreach (var (k, v) in activity.TagObjects)
+                {
+                    if (v is not null)
+                    {
+                        WriteOtlpAttr(w, k, v.ToString() ?? "");
+                    }
+                }
+
+                w.WriteEndArray();
+                w.WriteEndObject();
+                w.WriteEndArray();
+                w.WriteEndObject();
+                w.WriteEndArray();
+                w.WriteEndObject();
+                w.WriteEndArray();
+                w.WriteEndObject();
+            }
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "otlp/v1/traces")
+            {
+                Content = new ByteArrayContent(ms.ToArray()),
+            };
+            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+            using var _ = await _http.SendAsync(req);
+        }
+        catch
+        {
+            // Telemetry shipping never disrupts runner execution
+        }
+    }
+
+    private static void WriteOtlpAttr(Utf8JsonWriter w, string key, string value)
+    {
+        w.WriteStartObject();
+        w.WriteString("key", key);
+        w.WritePropertyName("value");
+        w.WriteStartObject();
+        w.WriteString("stringValue", value);
+        w.WriteEndObject();
+        w.WriteEndObject();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _outbound.Writer.TryComplete();
+        foreach (var (_, mod) in _modules)
+        {
+            await mod.DisposeAsync();
+        }
+    }
+
+    private sealed class RunnerModuleContext(
+        Guid runnerId,
+        string moduleName,
+        ChannelWriter<RunnerOutboundEvent> writer) : IModuleContext
+    {
+        public Guid RunnerId => runnerId;
+
+        public ValueTask EmitAsync(string type, JsonElement payload, string? traceparent = null, CancellationToken ct = default)
+        {
+            var ev = new RunnerOutboundEvent(Guid.CreateVersion7(), moduleName, type, payload.Clone(), traceparent);
+            writer.TryWrite(ev);
+            return ValueTask.CompletedTask;
+        }
+    }
+}

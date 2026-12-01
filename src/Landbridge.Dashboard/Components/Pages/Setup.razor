@@ -1,0 +1,175 @@
+@page "/setup"
+@rendermode InteractiveServer
+@inject ServerApiClient Api
+@inject IJSRuntime JS
+
+<h2>Setup &amp; Onboarding</h2>
+<p class="muted-text">Connect any AI environment as a Lead (with zero local binary required), or enroll worker machines with prebuilt binaries or an agent-guided prompt.</p>
+
+<div class="grid-2">
+    <div class="card">
+        <h3>1. Connect a Lead (ChatGPT, Claude, Cursor, CLI)</h3>
+        <p class="muted-text">
+            Leads do <strong>not</strong> need <code class="mono">landbridged</code> installed. Pick whichever auth style your client supports:
+        </p>
+
+        <div style="margin-bottom: 1rem;">
+            <strong>Option A — MCP OAuth 2.1 (ChatGPT Connectors, Claude.ai, Cursor)</strong>
+            <div class="muted-text" style="font-size: 12.5px; margin-bottom: 0.3rem;">
+                Paste this MCP URL directly; Landbridge handles Dynamic Client Registration + PKCE S256 and opens a browser approval screen:
+            </div>
+            <div class="row" style="flex-wrap: nowrap;">
+                <input type="text" readonly class="mono" value="@($"{Api.PublicServerUrl}/mcp/lead")" />
+                <button @onclick='() => CopyTextAsync($"{Api.PublicServerUrl}/mcp/lead", "OAuth MCP URL")'>Copy</button>
+            </div>
+        </div>
+
+        <div style="margin-bottom: 1rem; border-top: 1px solid var(--border); padding-top: 0.85rem;">
+            <strong>Option B — Instant Isolated Lead URL / Bearer Config</strong>
+            <div class="muted-text" style="font-size: 12.5px; margin-bottom: 0.35rem;">
+                Mint an isolated Scope immediately (includes a self-authenticating capability URL for "No Auth" MCP connectors and a Bearer JSON block):
+            </div>
+            <div class="row" style="flex-wrap: nowrap;">
+                <input type="text" @bind="_leadLabel" placeholder="Scope label (e.g. chatgpt-fleet)" />
+                <button class="primary" @onclick="MintLeadAsync">Mint Lead</button>
+            </div>
+
+            @if (_mintedLead is not null)
+            {
+                <div style="margin-top: 0.65rem;">
+                    <div class="muted-text" style="font-size: 12px;">Self-authenticating MCP URL (for headerless / No-Auth clients):</div>
+                    <pre>@_mintedLead.CapabilityMcpUrl</pre>
+                    <div class="muted-text" style="font-size: 12px;">Standard <code class="mono">mcpServers</code> JSON:</div>
+                    <pre>@FormatMcpJson(_mintedLead)</pre>
+                </div>
+            }
+        </div>
+
+        <div style="border-top: 1px solid var(--border); padding-top: 0.85rem;">
+            <strong>Option C — In-Band Pairing Over MCP (<code class="mono">/mcp/connect</code>)</strong>
+            <div class="muted-text" style="font-size: 12.5px;">
+                Any unauthenticated MCP client can also connect to <code class="mono">@($"{Api.PublicServerUrl}/mcp/connect")</code> and call
+                <code class="mono">start_lead_pairing</code> → approve in <a href="/attention">Attention</a> → <code class="mono">complete_lead_pairing</code>.
+            </div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h3>2. Paste-Into-Agent Setup Prompts</h3>
+        <p class="muted-text">
+            Copy one of these prompts and paste it directly into Claude Code, Codex, OpenCode, Goose, or Cursor to let the agent set itself (or its machine) up automatically.
+        </p>
+
+        <div class="row" style="justify-content: flex-start; margin-bottom: 0.65rem;">
+            <button class="@(_promptMode == "worker" ? "primary" : "")" @onclick='() => _promptMode = "worker"'>
+                Worker Machine Prompt
+            </button>
+            <button class="@(_promptMode == "lead" ? "primary" : "")" @onclick='() => _promptMode = "lead"'>
+                Lead Agent Prompt (No Binary)
+            </button>
+            <button @onclick='() => CopyTextAsync(CurrentPrompt, "Agent prompt")'>Copy Prompt</button>
+        </div>
+
+        <pre style="white-space: pre-wrap; max-height: 360px; overflow-y: auto;">@CurrentPrompt</pre>
+
+        @if (!string.IsNullOrEmpty(_copiedNotice))
+        {
+            <div style="color: var(--ok); font-size: 12.5px; margin-top: 0.4rem;">✓ @_copiedNotice</div>
+        }
+    </div>
+</div>
+
+<div class="card">
+    <h3>3. Manual Worker Binary Install (<code class="mono">landbridged</code>)</h3>
+    <p class="muted-text">
+        Prebuilt single-file binaries are published on <a href="https://github.com/vezaynk/landbridge/releases/latest" target="_blank">GitHub Releases</a>:
+    </p>
+    <div class="grid-2">
+        <div>
+            <div class="muted-text">macOS (Apple Silicon) / Linux:</div>
+            <pre># Pick asset: landbridged-osx-arm64 | landbridged-linux-x64 | landbridged-linux-arm64
+curl -fsSL https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-osx-arm64 -o landbridged
+chmod +x ./landbridged
+./landbridged up @Api.PublicServerUrl</pre>
+        </div>
+        <div>
+            <div class="muted-text">Windows (PowerShell x64):</div>
+            <pre>Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-win-x64.exe -OutFile landbridged.exe
+.\landbridged.exe up @Api.PublicServerUrl</pre>
+        </div>
+    </div>
+</div>
+
+@code {
+    private string _leadLabel = "chatgpt-lead";
+    private MintLeadScopeResponse? _mintedLead;
+    private string _promptMode = "worker";
+    private string? _copiedNotice;
+
+    private string CurrentPrompt => _promptMode == "worker" ? WorkerAgentPrompt : LeadAgentPrompt;
+
+    private string WorkerAgentPrompt => $$$"""
+        Please enroll and start this machine as a Landbridge Worker Runner connected to {{{Api.PublicServerUrl}}}.
+
+        Follow these exact steps:
+        1. Detect this machine's OS and CPU architecture and choose the matching release asset:
+           - macOS arm64: landbridged-osx-arm64
+           - Linux x86_64: landbridged-linux-x64
+           - Linux arm64: landbridged-linux-arm64
+           - Windows x64: landbridged-win-x64.exe
+        2. Download the binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> into ~/.local/bin/landbridged (or current directory) and chmod +x it.
+        3. Check which ACP coding harnesses are available on PATH (e.g., claude-agent-acp, codex-acp, opencode, goose). If you need custom command overrides, write ~/.landbridge/runner.json as {"harnesses":{"name":["binary","arg"]}}.
+        4. Start `landbridged up {{{Api.PublicServerUrl}}}` in the background and read its initial output.
+        5. Show me the printed 8-character approval code (e.g. ABCD-1234) and verification URL so I can click Approve in the Landbridge Attention Queue.
+        6. Wait until `landbridged` prints `landbridged online` and confirm the runner ID and detected harnesses.
+        """;
+
+    private string LeadAgentPrompt => $$$"""
+        Please connect yourself as a Landbridge Lead to {{{Api.PublicServerUrl}}}. You do NOT need to download or install any binary.
+
+        Follow these steps:
+        1. Start a Device Authorization request:
+           curl -sS -X POST {{{Api.PublicServerUrl}}}/auth/device \
+             -H "Content-Type: application/json" \
+             -d '{"kind":"lead","label":"agent-lead"}'
+        2. Present the `user_code` and `verification_uri_complete` URL from the JSON response to me and wait for me to click Approve in the Landbridge Attention Queue.
+        3. Poll `POST {{{Api.PublicServerUrl}}}/auth/token` with `{"device_code":"<device_code>"}` every 2 seconds until `status` is `"approved"`.
+        4. Register the HTTP MCP server in your MCP configuration:
+           - URL: {{{Api.PublicServerUrl}}}/mcp/lead
+           - Header: Authorization: Bearer <access_token>
+           (Or, if your environment does not support custom headers, use capability URL `{{{Api.PublicServerUrl}}}/mcp/lead/k/<access_token>`).
+        5. Once connected, call `list_runners` to verify you can see the fleet.
+        """;
+
+    private async Task MintLeadAsync()
+    {
+        _mintedLead = await Api.MintLeadScopeAsync(_leadLabel);
+    }
+
+    private async Task CopyTextAsync(string text, string label)
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("navigator.clipboard.writeText", text);
+            _copiedNotice = $"Copied {label} to clipboard.";
+        }
+        catch
+        {
+            _copiedNotice = $"Select and copy the {label} block directly.";
+        }
+    }
+
+    private static string FormatMcpJson(MintLeadScopeResponse m) => $$$"""
+        {
+          "mcpServers": {
+            "landbridge": {
+              "type": "http",
+              "url": "{{{m.McpUrl}}}",
+              "headers": {
+                "Authorization": "Bearer {{{m.AccessToken}}}"
+              }
+            }
+          }
+        }
+        """;
+}

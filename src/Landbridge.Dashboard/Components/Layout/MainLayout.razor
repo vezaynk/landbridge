@@ -1,0 +1,33 @@
+@inherits LayoutComponentBase
+@inject DashboardReactiveQueries Queries
+
+<div class="shell">
+    <header class="topbar">
+        <div class="brand">
+            <span class="brand-dot"></span>
+            <a href="/">Landbridge</a>
+            <span class="badge muted">v2</span>
+        </div>
+        <nav class="nav">
+            <NavLink href="/" Match="NavLinkMatch.All">Topology</NavLink>
+            <NavLink href="/runners">Fleet</NavLink>
+            <NavLink href="/attention">
+                Attention
+                <RxView Stream="@Queries.OpenAttention()" Context="items">
+                    <Loading></Loading>
+                    <ChildContent>
+                        @if (items.Count > 0)
+                        {
+                            <span class="badge warn">@items.Count</span>
+                        }
+                    </ChildContent>
+                </RxView>
+            </NavLink>
+            <NavLink href="/setup">Setup</NavLink>
+            <NavLink href="/settings">Settings</NavLink>
+        </nav>
+    </header>
+    <main class="main-content">
+        @Body
+    </main>
+</div>

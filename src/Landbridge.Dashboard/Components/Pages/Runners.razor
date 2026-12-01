@@ -1,0 +1,122 @@
+@page "/runners"
+@rendermode InteractiveServer
+@inject DashboardReactiveQueries Queries
+@inject ServerApiClient Api
+
+<div class="row" style="margin-bottom: 1rem;">
+    <div>
+        <h2 style="margin:0;">Fleet &amp; Capabilities</h2>
+        <div class="muted-text">Enroll a machine via <code class="mono">landbridged up @Api.PublicServerUrl</code> or register a direct WebSocket ACP agent below.</div>
+    </div>
+</div>
+
+<div class="card">
+    <h3>Register Remote WebSocket ACP Agent</h3>
+    <div class="row" style="align-items: flex-end;">
+        <div style="flex: 1; min-width: 180px;">
+            <label class="muted-text">Label</label>
+            <input type="text" @bind="_remoteLabel" placeholder="grok-bot-acp" />
+        </div>
+        <div style="flex: 2; min-width: 260px;">
+            <label class="muted-text">WebSocket Endpoint (ws:// or wss://)</label>
+            <input type="text" @bind="_remoteUrl" placeholder="wss://grok-bot.example.com/acp" />
+        </div>
+        <div style="flex: 1; min-width: 180px;">
+            <label class="muted-text">Optional Authorization Header</label>
+            <input type="password" @bind="_remoteAuth" placeholder="Bearer ..." />
+        </div>
+        <button class="primary" @onclick="AddRemoteAcpAsync">Add Remote ACP</button>
+    </div>
+    @if (!string.IsNullOrEmpty(_statusMessage))
+    {
+        <div class="muted-text" style="margin-top: 0.5rem;">@_statusMessage</div>
+    }
+</div>
+
+<RxView Stream="@Queries.ObserveFleet()" Context="cards">
+    <ChildContent>
+        @if (cards.Count == 0)
+        {
+            <div class="card">
+                <p class="muted-text">No runners enrolled yet.</p>
+            </div>
+        }
+        else
+        {
+            <div class="grid-cards">
+                @foreach (var card in cards)
+                {
+                    var r = card.Runner;
+                    <div class="card">
+                        <div class="row">
+                            <strong>@r.Label</strong>
+                            <span class="badge @(r.Connected ? "ok" : "muted")">@(r.Connected ? "online" : "offline")</span>
+                        </div>
+                        <div class="mono muted-text" style="margin: 0.35rem 0;">id: @r.Id</div>
+                        <div class="row" style="margin-bottom: 0.5rem;">
+                            <span class="badge muted">@r.Kind</span>
+                            @if (!string.IsNullOrEmpty(r.Os))
+                            {
+                                <span class="muted-text mono">@r.Os / @r.Arch</span>
+                            }
+                            else if (!string.IsNullOrEmpty(r.EndpointUrl))
+                            {
+                                <span class="muted-text mono">@r.EndpointUrl</span>
+                            }
+                        </div>
+                        <div style="margin-bottom: 0.6rem;">
+                            <div class="muted-text" style="font-size: 12px;">Harnesses &amp; Modules:</div>
+                            <div class="row" style="justify-content: flex-start; gap: 0.35rem; margin-top: 0.25rem;">
+                                @foreach (var h in card.Harnesses)
+                                {
+                                    <span class="badge ok">@h</span>
+                                }
+                                @if (card.SupportsTunnels)
+                                {
+                                    <span class="badge muted">tunnel</span>
+                                }
+                                @if (card.Harnesses.Count == 0 && !card.SupportsTunnels)
+                                {
+                                    <span class="muted-text">none reported</span>
+                                }
+                            </div>
+                        </div>
+                        <div class="row" style="border-top: 1px solid var(--border); padding-top: 0.6rem;">
+                            <span class="muted-text">Active sessions: <strong>@card.ActiveSessions.Count</strong></span>
+                            <button class="danger" @onclick="() => Api.RevokeRunnerAsync(r.Id)">Revoke</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </ChildContent>
+</RxView>
+
+@code {
+    private string _remoteLabel = "";
+    private string _remoteUrl = "";
+    private string _remoteAuth = "";
+    private string? _statusMessage;
+
+    private async Task AddRemoteAcpAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_remoteUrl))
+        {
+            _statusMessage = "Enter a ws:// or wss:// URL.";
+            return;
+        }
+
+        try
+        {
+            await Api.RegisterRemoteAcpAsync(_remoteLabel, _remoteUrl, string.IsNullOrWhiteSpace(_remoteAuth) ? null : _remoteAuth);
+            _remoteLabel = "";
+            _remoteUrl = "";
+            _remoteAuth = "";
+            _statusMessage = "Remote ACP runner added.";
+        }
+        catch (Exception ex)
+        {
+            _statusMessage = $"Failed: {ex.Message}";
+        }
+    }
+}

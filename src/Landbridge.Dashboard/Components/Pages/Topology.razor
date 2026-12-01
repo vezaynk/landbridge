@@ -1,0 +1,121 @@
+@page "/"
+@rendermode InteractiveServer
+@inject DashboardReactiveQueries Queries
+
+<h2>System Topology</h2>
+<p class="muted-text">Live communication graph across Lead scopes, control plane, runners, active sessions, and tunnels.</p>
+
+<RxView Stream="@Queries.ObserveTopology()" Context="topo">
+    <ChildContent>
+        <div class="grid-cards" style="margin-bottom: 1.25rem;">
+            <div class="card">
+                <div class="muted-text">Lead Scopes</div>
+                <div style="font-size: 24px; font-weight: 700;">@topo.Scopes.Count</div>
+            </div>
+            <div class="card">
+                <div class="muted-text">Online Runners</div>
+                <div style="font-size: 24px; font-weight: 700;">@topo.Runners.Count(r => r.Connected) <span class="muted-text" style="font-size:14px;">/ @topo.Runners.Count</span></div>
+            </div>
+            <div class="card">
+                <div class="muted-text">Active Sessions</div>
+                <div style="font-size: 24px; font-weight: 700;">@topo.Sessions.Count(s => s.DesiredState == "running")</div>
+            </div>
+            <div class="card">
+                <div class="muted-text">Open Attention</div>
+                <div style="font-size: 24px; font-weight: 700;">
+                    <a href="/attention">@topo.OpenAttentionCount</a>
+                </div>
+            </div>
+        </div>
+
+        <div class="grid-2">
+            <div class="card">
+                <h3>Delegation Tree (Scope → Runner → Session)</h3>
+                @if (topo.Scopes.Count == 0 && topo.Sessions.Count == 0)
+                {
+                    <p class="muted-text">No active Lead scopes yet. Connect a Lead via <code class="mono">landbridged connect</code>.</p>
+                }
+                else
+                {
+                    @foreach (var scope in topo.Scopes)
+                    {
+                        var scopeSessions = topo.Sessions.Where(s => s.ScopeId == scope.Id).ToList();
+                        <div style="border-left: 2px solid var(--accent); padding-left: 0.75rem; margin-bottom: 1rem;">
+                            <div class="row">
+                                <strong>Scope: @scope.Label</strong>
+                                <span class="mono muted-text">@scope.Id.ToString()[..8]</span>
+                            </div>
+                            @if (scopeSessions.Count == 0)
+                            {
+                                <div class="muted-text" style="font-size:12.5px;">No sessions delegated</div>
+                            }
+                            else
+                            {
+                                @foreach (var sess in scopeSessions)
+                                {
+                                    var runner = topo.Runners.FirstOrDefault(r => r.Id == sess.RunnerId);
+                                    <div class="row" style="margin-top: 0.45rem; background: var(--bg); padding: 0.45rem 0.65rem; border-radius: 6px;">
+                                        <span>
+                                            <span class="badge muted">@(runner?.Label ?? sess.RunnerId.ToString()[..8])</span>
+                                            → <a href="/sessions/@sess.Id"><strong>@(sess.Label ?? sess.Harness)</strong></a>
+                                        </span>
+                                        <span class="badge @StateBadge(sess.ObservedState)">@sess.ObservedState</span>
+                                    </div>
+                                }
+                            }
+                        </div>
+                    }
+                }
+            </div>
+
+            <div class="card">
+                <h3>Recent Communication Edges (OTel Spans · 15m)</h3>
+                @if (topo.ActiveEdges.Count == 0)
+                {
+                    <p class="muted-text">No recent span traffic recorded yet.</p>
+                }
+                else
+                {
+                    <div class="stack">
+                        @foreach (var edge in topo.ActiveEdges.OrderByDescending(e => e.LastSeenAt))
+                        {
+                            <div class="row" style="background: var(--bg); padding: 0.5rem 0.75rem; border-radius: 6px;">
+                                <span class="mono">@edge.SourceNode → @edge.TargetNode</span>
+                                <span class="badge ok">@edge.SpanCount spans</span>
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (topo.Previews.Count > 0 || topo.Tunnels.Count > 0)
+                {
+                    <h3 style="margin-top: 1.25rem;">Active Data-Plane Routes</h3>
+                    @foreach (var p in topo.Previews)
+                    {
+                        <div class="row mono" style="padding: 0.3rem 0;">
+                            <span>preview:@p.Slug → port @p.TargetPort</span>
+                            <span class="badge @(p.IsPublic ? "ok" : "muted")">@(p.IsPublic ? "public" : "gated")</span>
+                        </div>
+                    }
+                    @foreach (var t in topo.Tunnels)
+                    {
+                        <div class="row mono" style="padding: 0.3rem 0;">
+                            <span>tunnel:@t.Id.ToString()[..8] → port @t.TargetPort</span>
+                            <span class="badge ok">@t.Status</span>
+                        </div>
+                    }
+                }
+            </div>
+        </div>
+    </ChildContent>
+</RxView>
+
+@code {
+    private static string StateBadge(string state) => state switch
+    {
+        "idle" or "busy" => "ok",
+        "waiting_permission" or "starting" => "warn",
+        "faulted" => "err",
+        _ => "muted",
+    };
+}

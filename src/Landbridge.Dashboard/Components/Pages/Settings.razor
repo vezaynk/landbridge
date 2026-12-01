@@ -1,0 +1,56 @@
+@page "/settings"
+@rendermode InteractiveServer
+@inject DashboardReactiveQueries Queries
+@inject ServerApiClient Api
+
+<h2>Settings &amp; Onboarding</h2>
+
+<div class="grid-2">
+    <div class="card">
+        <h3>Permission Classifier Webhook</h3>
+        <p class="muted-text">
+            Optional HTTP webhook called on ACP <code class="mono">session/request_permission</code>.
+            Returning <code class="mono">{"approved": true}</code> waves the tool call through automatically;
+            returning <code class="mono">{"approved": false}</code> (DenyAll), unset, or error bubbles up as an <strong>Ask</strong> in the Attention Queue.
+        </p>
+
+        <RxView Stream="@Queries.Settings()" Context="settings">
+            <ChildContent>
+                @{
+                    var current = settings.TryGetValue("classifier_webhook_url", out var row) ? row.Value : null;
+                }
+                <div class="muted-text mono" style="margin-bottom: 0.5rem;">
+                    Current: @(string.IsNullOrEmpty(current) ? "(unset — always Ask)" : current)
+                </div>
+                <div class="row" style="flex-wrap: nowrap;">
+                    <input type="text" @bind="_webhookInput" placeholder="http://127.0.0.1:5310/classify" />
+                    <button class="primary" @onclick="SaveWebhookAsync">Save</button>
+                    <button @onclick="ClearWebhookAsync">Clear</button>
+                </div>
+            </ChildContent>
+        </RxView>
+    </div>
+
+    <div class="card">
+        <h3>Onboarding &amp; Setup</h3>
+        <p class="muted-text">
+            Looking to connect ChatGPT / Claude / Cursor as a Lead without installing a CLI, paste an automated setup prompt into an agent, or download <code class="mono">landbridged</code> worker binaries?
+        </p>
+        <a class="btn" href="/setup" style="display:inline-block;">Open Setup Guide →</a>
+    </div>
+</div>
+
+@code {
+    private string _webhookInput = "";
+
+    private async Task SaveWebhookAsync()
+    {
+        await Api.UpdateClassifierWebhookAsync(_webhookInput);
+    }
+
+    private async Task ClearWebhookAsync()
+    {
+        _webhookInput = "";
+        await Api.UpdateClassifierWebhookAsync(null);
+    }
+}

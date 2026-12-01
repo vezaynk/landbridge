@@ -1,0 +1,149 @@
+name: Release Binaries
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag to cut (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-runner:
+    name: landbridged (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            os: macos-latest
+            asset: landbridged-osx-arm64
+            ext: ''
+          - rid: linux-x64
+            os: ubuntu-latest
+            asset: landbridged-linux-x64
+            ext: ''
+          - rid: linux-arm64
+            os: ubuntu-latest
+            asset: landbridged-linux-arm64
+            ext: ''
+          - rid: win-x64
+            os: windows-latest
+            asset: landbridged-win-x64.exe
+            ext: '.exe'
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish self-contained single-file landbridged
+        shell: bash
+        run: |
+          dotnet publish src/Landbridge.Runner/Landbridge.Runner.csproj \
+            -c Release \
+            -r ${{ matrix.rid }} \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:DebugType=none \
+            -p:DebugSymbols=false \
+            -o out/runner
+          mkdir -p dist
+          cp "out/runner/landbridged${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.rid }}
+          path: dist/${{ matrix.asset }}
+
+  build-plane-bundles:
+    name: plane-bundle (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            os: ubuntu-latest
+          - rid: linux-arm64
+            os: ubuntu-latest
+          - rid: osx-arm64
+            os: macos-latest
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish control-plane & data-plane hosts
+        shell: bash
+        run: |
+          for proj in Server Dashboard Classifier Relay Preview; do
+            dotnet publish "src/Landbridge.${proj}/Landbridge.${proj}.csproj" \
+              -c Release \
+              -r ${{ matrix.rid }} \
+              --self-contained true \
+              -p:DebugType=none \
+              -p:DebugSymbols=false \
+              -o "out/plane/${proj}"
+          done
+          mkdir -p dist
+          tar -C out/plane -czf "dist/landbridge-plane-${{ matrix.rid }}.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plane-${{ matrix.rid }}
+          path: dist/landbridge-plane-${{ matrix.rid }}.tar.gz
+
+  publish-release:
+    needs: [build-runner, build-plane-bundles]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Cut GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Release tag '$TAG' must match vX.Y.Z"
+            exit 1
+          fi
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * \
+              --target "${GITHUB_SHA}" \
+              --title "Landbridge ${TAG}" \
+              --generate-notes
+          fi

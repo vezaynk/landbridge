@@ -1,0 +1,91 @@
+@page "/attention"
+@page "/activate"
+@rendermode InteractiveServer
+@inject DashboardReactiveQueries Queries
+@inject ServerApiClient Api
+
+<h2>Attention Queue</h2>
+<p class="muted-text">Device approvals, pending ACP permission requests, worker questions, and session faults.</p>
+
+<RxView Stream="@Queries.OpenAttention()" Context="items">
+    <ChildContent>
+        @if (items.Count == 0)
+        {
+            <div class="card">
+                <p class="muted-text">All clear — nothing waiting on human attention.</p>
+            </div>
+        }
+        else
+        {
+            @foreach (var item in items)
+            {
+                bool matchesCode = !string.IsNullOrEmpty(Code) &&
+                                   (item.Title.Contains(Code, StringComparison.OrdinalIgnoreCase) ||
+                                    (item.Payload?.GetRawText().Contains(Code, StringComparison.OrdinalIgnoreCase) ?? false));
+                <div class="card @(matchesCode ? "highlight" : "")">
+                    <div class="row">
+                        <div>
+                            <span class="badge warn">@item.Kind</span>
+                            <strong style="margin-left: 0.5rem;">@item.Title</strong>
+                        </div>
+                        <span class="mono muted-text">@item.CreatedAt.ToLocalTime().ToString("HH:mm:ss")</span>
+                    </div>
+
+                    @if (item.SessionId is { } sid)
+                    {
+                        <div style="margin-top: 0.35rem;">
+                            Session: <a class="mono" href="/sessions/@sid">@sid</a>
+                        </div>
+                    }
+
+                    @if (item.Payload is { } p)
+                    {
+                        <pre>@p.GetRawText()</pre>
+                    }
+
+                    <div class="row" style="justify-content: flex-start; margin-top: 0.6rem;">
+                        @if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
+                        {
+                            <button class="primary" @onclick='() => Api.ResolveAttentionAsync(item.Id, "approve")'>Approve</button>
+                            <button class="danger" @onclick='() => Api.ResolveAttentionAsync(item.Id, "deny")'>Deny</button>
+                        }
+                        else if (item.Kind == "worker_question")
+                        {
+                            <div style="display:flex; gap: 0.5rem; width: 100%;">
+                                <input type="text" placeholder="Type answer to worker…"
+                                       value="@GetDraft(item.Id)"
+                                       @onchange="e => _draftAnswers[item.Id] = e.Value?.ToString() ?? string.Empty" />
+                                <button class="primary" @onclick="() => SubmitAnswerAsync(item.Id)">Send Answer</button>
+                            </div>
+                        }
+                        else
+                        {
+                            <button @onclick='() => Api.ResolveAttentionAsync(item.Id, "dismiss")'>Dismiss</button>
+                        }
+                    </div>
+                </div>
+            }
+        }
+    </ChildContent>
+</RxView>
+
+@code {
+    [SupplyParameterFromQuery(Name = "code")]
+    public string? Code { get; set; }
+
+    private readonly Dictionary<Guid, string> _draftAnswers = new();
+
+    private string GetDraft(Guid id) => _draftAnswers.GetValueOrDefault(id, "");
+
+    private async Task SubmitAnswerAsync(Guid id)
+    {
+        var answer = GetDraft(id);
+        if (string.IsNullOrWhiteSpace(answer))
+        {
+            return;
+        }
+
+        await Api.ResolveAttentionAsync(id, "answer", answer: answer);
+        _draftAnswers.Remove(id);
+    }
+}

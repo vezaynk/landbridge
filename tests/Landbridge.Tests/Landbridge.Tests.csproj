@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Landbridge.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.13" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
+    <PackageReference Include="ModelContextProtocol" Version="2.3.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageReference Include="Xunit.SkippableFact" Version="1.5.85" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ElectricSql\ElectricSql.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Contracts\Landbridge.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Acp\Landbridge.Acp.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Runner.Tunnel\Landbridge.Runner.Tunnel.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Runner\Landbridge.Runner.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Server\Landbridge.Server.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Dashboard\Landbridge.Dashboard.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Classifier\Landbridge.Classifier.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Relay\Landbridge.Relay.csproj" />
+    <ProjectReference Include="..\..\src\Landbridge.Preview\Landbridge.Preview.csproj" />
+  </ItemGroup>
+</Project>

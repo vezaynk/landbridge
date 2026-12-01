@@ -1,0 +1,18 @@
+<Project Sdk="Aspire.AppHost.Sdk/13.6.5">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Landbridge.AppHost</RootNamespace>
+    <NoWarn>$(NoWarn);ASPIRE010</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting.PostgreSQL" Version="13.6.5" />
+    <PackageReference Include="MessagePack" Version="2.5.307" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Landbridge.Server\Landbridge.Server.csproj" IsAspireProjectResource="true" />
+    <ProjectReference Include="..\Landbridge.Dashboard\Landbridge.Dashboard.csproj" IsAspireProjectResource="true" />
+    <ProjectReference Include="..\Landbridge.Classifier\Landbridge.Classifier.csproj" IsAspireProjectResource="true" />
+    <ProjectReference Include="..\Landbridge.Relay\Landbridge.Relay.csproj" IsAspireProjectResource="true" />
+    <ProjectReference Include="..\Landbridge.Preview\Landbridge.Preview.csproj" IsAspireProjectResource="true" />
+  </ItemGroup>
+</Project>

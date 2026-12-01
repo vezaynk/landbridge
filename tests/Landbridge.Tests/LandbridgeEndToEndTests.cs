@@ -1,0 +1,686 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Landbridge.Contracts;
+using Landbridge.Preview;
+using Landbridge.Runner;
+using Landbridge.Runner.Tunnel;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
+
+namespace Landbridge.Tests;
+
+[Collection(PostgresTestCollection.Name)]
+public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
+{
+    private const string OperatorKey = "test-operator-secret";
+
+    [SkippableFact]
+    public async Task DeviceAuth_OnboardsRunnerAndMultiLeadScopes_WithStrictScopeIsolation()
+    {
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+        });
+
+        using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+
+        // 1. Onboard a runner via RFC 8628 Device Flow
+        var (runnerId, _) = await CompleteDeviceFlowAsync(http, "runner", "mac-studio");
+
+        // 2. Onboard two separate Leads via Device Flow -> two isolated scopes!
+        var (scopeA, leadTokenA) = await CompleteDeviceFlowAsync(http, "lead", "lead-alpha");
+        var (scopeB, leadTokenB) = await CompleteDeviceFlowAsync(http, "lead", "lead-beta");
+        Assert.NotEqual(scopeA, scopeB);
+
+        // Replay of an already-consumed device code is impossible (tested inside CompleteDeviceFlowAsync).
+        await using var leadA = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadTokenA);
+        await using var leadB = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadTokenB);
+
+        // Verify /mcp/lead exposes Lead tools and NOT Worker-only structure
+        var tools = await leadA.ListToolsAsync();
+        Assert.Contains(tools, t => t.Name == "list_runners");
+        Assert.Contains(tools, t => t.Name == "create_session");
+
+        // Lead A creates a session on runnerId
+        var createRes = await leadA.CallToolAsync("create_session", new Dictionary<string, object?>
+        {
+            ["runner_id"] = runnerId.ToString(),
+            ["initial_message"] = "Secret work for Lead A",
+            ["harness"] = "claude",
+            ["cwd"] = "/tmp",
+        });
+        using var createdDoc = JsonDocument.Parse(TextOf(createRes));
+        var sessionA = createdDoc.RootElement.GetProperty("session_id").GetGuid();
+
+        // Lead B cannot stop Lead A's session!
+        var stopAttempt = await leadB.CallToolAsync("stop_session", new Dictionary<string, object?>
+        {
+            ["session_id"] = sessionA.ToString(),
+        });
+        Assert.True(stopAttempt.IsError == true);
+    }
+
+    [SkippableFact]
+    public async Task RemoteAcp_PullIsReceipt_ClassifierDenyBubblesToAsk_AndApproveAllAutoAllows()
+    {
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        await using var remoteAcp = await FakeRemoteAcpServer.StartAsync();
+        remoteAcp.RequirePermissionOnPrompt = true;
+
+        await using var classifier = await StartRealHostAsync<ClassifierHost>(new Dictionary<string, string?>
+        {
+            ["Classifier:InitialMode"] = "DenyAll",
+        });
+
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+        });
+
+        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+
+        // Wire Classifier webhook URL in Server settings
+        using (var r = await opHttp.PostAsJsonAsync(
+            "/api/operator/settings/classifier",
+            new UpdateClassifierWebhookRequest($"{classifier.BaseUrl}/classify"),
+            LandbridgeJsonContext.Default.UpdateClassifierWebhookRequest))
+        {
+            r.EnsureSuccessStatusCode();
+        }
+
+        // Register Remote WebSocket ACP runner (zero landbridged machine!)
+        Guid remoteRunnerId;
+        using (var r = await opHttp.PostAsJsonAsync(
+            "/api/operator/runners/remote-acp",
+            new RegisterRemoteAcpRequest("grok-bot-acp", remoteAcp.EndpointWsUrl),
+            LandbridgeJsonContext.Default.RegisterRemoteAcpRequest))
+        {
+            r.EnsureSuccessStatusCode();
+            var dict = await r.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DictionaryStringString);
+            remoteRunnerId = Guid.Parse(dict!["runner_id"]);
+        }
+
+        using var anonHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        var (_, leadToken) = await CompleteDeviceFlowAsync(anonHttp, "lead", "lead-main", opHttp);
+        await using var lead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadToken);
+
+        // Turn 1: Ask worker to propose a plan first; approve the plan so session.ApprovedPlan is populated!
+        var created = await lead.CallToolAsync("create_session", new Dictionary<string, object?>
+        {
+            ["runner_id"] = remoteRunnerId.ToString(),
+            ["initial_message"] = "propose-plan:Step 1: run echo ok\nStep 2: report result",
+            ["cwd"] = "/workspace/demo",
+        });
+        var sessionId = JsonDocument.Parse(TextOf(created)).RootElement.GetProperty("session_id").GetGuid();
+
+        // Wait for plan_approval in attention_items and approve it -> automatically wakes worker to execute!
+        Guid planAttentionId = await WaitForAsync(async () =>
+        {
+            var attRes = await lead.CallToolAsync("list_attention", new Dictionary<string, object?>());
+            using var doc = JsonDocument.Parse(TextOf(attRes));
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                if (el.GetProperty("Kind").GetString() == "plan_approval")
+                {
+                    return el.GetProperty("attention_id").GetGuid();
+                }
+            }
+
+            return Guid.Empty;
+        }, g => g != Guid.Empty);
+
+        // Drain the worker's plan message from Lead inbox before approving
+        _ = await lead.CallToolAsync("pull_messages", new Dictionary<string, object?> { ["session_id"] = sessionId.ToString() });
+
+        await lead.CallToolAsync("resolve_attention", new Dictionary<string, object?>
+        {
+            ["attention_id"] = planAttentionId.ToString(),
+            ["decision"] = "approve",
+            ["answer"] = "task-one",
+        });
+
+        // Turn 2: Worker wakes up to execute; Classifier is in DenyAll -> permission request bubbles up as an Ask!
+        Guid attentionId = await WaitForAsync(async () =>
+        {
+            var attRes = await lead.CallToolAsync("list_attention", new Dictionary<string, object?>());
+            using var doc = JsonDocument.Parse(TextOf(attRes));
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                if (el.GetProperty("Kind").GetString() == "permission_request")
+                {
+                    return el.GetProperty("attention_id").GetGuid();
+                }
+            }
+
+            return Guid.Empty;
+        }, g => g != Guid.Empty);
+
+        // Verify the Classifier received raw JSON input + cwd + harness + tool_kind + latest_prompt + approved_plan!
+        using var clsHttp = new HttpClient { BaseAddress = new Uri(classifier.BaseUrl) };
+        var seenReq = await clsHttp.GetFromJsonAsync("/last-request", LandbridgeJsonContext.Default.ClassifyRequest);
+        Assert.NotNull(seenReq);
+        Assert.Equal(sessionId, seenReq!.SessionId);
+        Assert.Equal("/workspace/demo", seenReq.Cwd);
+        Assert.Equal("remote", seenReq.Harness);
+        Assert.Equal("run_check", seenReq.Tool);
+        Assert.Equal("execute", seenReq.ToolKind);
+        Assert.Equal(JsonValueKind.Object, seenReq.Input.ValueKind);
+        Assert.Equal("echo ok", seenReq.Input.GetProperty("cmd").GetString());
+        Assert.Equal("task-one", seenReq.LatestPrompt);
+        Assert.Equal("Step 1: run echo ok\nStep 2: report result", seenReq.ApprovedPlan);
+
+        // Lead approves the permission Ask -> worker finishes turn and sends report!
+        await lead.CallToolAsync("resolve_attention", new Dictionary<string, object?>
+        {
+            ["attention_id"] = attentionId.ToString(),
+            ["decision"] = "approve",
+        });
+
+        string report1 = await WaitForAsync(async () =>
+        {
+            var pulled = await lead.CallToolAsync("pull_messages", new Dictionary<string, object?>
+            {
+                ["session_id"] = sessionId.ToString(),
+            });
+            using var doc = JsonDocument.Parse(TextOf(pulled));
+            return doc.RootElement.GetArrayLength() > 0
+                ? doc.RootElement[0].GetProperty("body").GetString() ?? ""
+                : "";
+        }, s => s.Length > 0);
+
+        Assert.Equal("completed:task-one", report1);
+        Assert.Equal("allow_once", remoteAcp.LastPermissionOutcomeOptionId);
+
+        // Verify pull-is-receipt stamped read_at on prompts AND usage + OTel spans landed in Postgres!
+        await using (var db = pg.CreateDbContext())
+        {
+            var promptMsg = await db.SessionMessages.FirstAsync(m => m.SessionId == sessionId && m.Sender == "lead");
+            Assert.NotNull(promptMsg.ReadAt);
+
+            var sessionRow = await db.Sessions.FirstAsync(s => s.Id == sessionId);
+            Assert.Equal("Step 1: run echo ok\nStep 2: report result", sessionRow.ApprovedPlan);
+            Assert.Equal(120, sessionRow.InputTokens);
+            Assert.Equal(45, sessionRow.OutputTokens);
+
+            var spans = await db.TelemetrySpans.Where(sp => sp.SessionId == sessionId).ToListAsync();
+            Assert.Contains(spans, sp => sp.Name == "session.create");
+            Assert.Contains(spans, sp => sp.Name == "tool:run_check");
+        }
+
+        // Turn 3: Toggle Classifier to ApproveAll -> permission is auto-approved with ZERO open attention items!
+        using (var modeResp = await clsHttp.PostAsJsonAsync(
+            "/mode",
+            new ClassifierModeDto("ApproveAll"),
+            LandbridgeJsonContext.Default.ClassifierModeDto))
+        {
+            modeResp.EnsureSuccessStatusCode();
+        }
+
+        await lead.CallToolAsync("send_message", new Dictionary<string, object?>
+        {
+            ["session_id"] = sessionId.ToString(),
+            ["body"] = "task-two",
+        });
+
+        string report2 = await WaitForAsync(async () =>
+        {
+            var pulled = await lead.CallToolAsync("pull_messages", new Dictionary<string, object?>
+            {
+                ["session_id"] = sessionId.ToString(),
+            });
+            using var doc = JsonDocument.Parse(TextOf(pulled));
+            return doc.RootElement.GetArrayLength() > 0
+                ? doc.RootElement[0].GetProperty("body").GetString() ?? ""
+                : "";
+        }, s => s.Length > 0);
+
+        Assert.Equal("completed:task-two", report2);
+
+        await using (var db = pg.CreateDbContext())
+        {
+            var openAttention = await db.AttentionItems.CountAsync(a => a.SessionId == sessionId && a.Status == "open");
+            Assert.Equal(0, openAttention);
+        }
+    }
+
+    [SkippableFact]
+    public async Task DaemonRunner_TunnelModule_Relay_And_Preview_SpliceHttpEndToEnd()
+    {
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        var relayPort = PostgresTestFixture.FreePort();
+        var previewPort = PostgresTestFixture.FreePort();
+        var originPort = PostgresTestFixture.FreePort();
+
+        // 1. Start a local origin web server representing a worker's dev server on localhost
+        var originBuilder = WebApplication.CreateBuilder();
+        originBuilder.Logging.ClearProviders();
+        originBuilder.WebHost.UseUrls($"http://127.0.0.1:{originPort}");
+        await using var originApp = originBuilder.Build();
+        originApp.MapGet("/hello", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.Append("Set-Cookie", "app_sess=unchanged-123; Path=/");
+            return Results.Text("hello-through-preview-and-relay");
+        });
+        await originApp.StartAsync();
+
+        // 2. Start Server, Relay, and Preview
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+            ["Landbridge:RelayWsUrl"] = $"ws://127.0.0.1:{relayPort}/tunnel",
+        });
+
+        await using var relay = await StartRealHostAsync<RelayHost>(
+            new Dictionary<string, string?> { ["Landbridge:ServerUrl"] = server.BaseUrl },
+            fixedPort: relayPort);
+
+        await using var preview = await StartRealHostAsync<PreviewHost>(new Dictionary<string, string?>
+        {
+            ["Preview:ListenPort"] = previewPort.ToString(),
+            ["Preview:Domain"] = "preview.localhost",
+            ["Landbridge:ServerUrl"] = server.BaseUrl,
+            ["Landbridge:RelayWsUrl"] = $"ws://127.0.0.1:{relayPort}/tunnel",
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+        });
+
+        // 3. Enroll a daemon runner and start RunnerBusClient with TunnelRunnerModule!
+        using var anonHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl), Timeout = Timeout.InfiniteTimeSpan };
+        var (runnerId, runnerToken) = await CompleteDeviceFlowAsync(anonHttp, "runner", "linux-worker");
+
+        await using var tunnelModule = new TunnelRunnerModule();
+        await using var runnerBus = new RunnerBusClient(anonHttp, runnerId, runnerToken, [tunnelModule]);
+        using var runnerCts = new CancellationTokenSource();
+        var runnerLoop = runnerBus.RunAsync(runnerCts.Token);
+
+        // Wait until runner marks itself connected
+        await WaitForAsync(async () =>
+        {
+            await using var db = pg.CreateDbContext();
+            var r = await db.Runners.AsNoTracking().FirstOrDefaultAsync(x => x.Id == runnerId);
+            return r?.Connected == true;
+        }, connected => connected);
+
+        // 4. Lead opens a public HTTP Preview on that runner's originPort
+        var (_, leadToken) = await CompleteDeviceFlowAsync(anonHttp, "lead", "preview-lead");
+        await using var lead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadToken);
+
+        var prevRes = await lead.CallToolAsync("open_preview", new Dictionary<string, object?>
+        {
+            ["runner_id"] = runnerId.ToString(),
+            ["target_port"] = originPort,
+            ["is_public"] = true,
+        });
+        var slug = JsonDocument.Parse(TextOf(prevRes)).RootElement.GetProperty("slug").GetString()!;
+
+        // 5. Dial PreviewTcpGateway over a raw TCP socket with Host: <slug>.preview.localhost!
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync("127.0.0.1", previewPort);
+        await using var stream = tcp.GetStream();
+
+        var rawHttpReq = Encoding.ASCII.GetBytes(
+            $"GET /hello HTTP/1.1\r\nHost: {slug}.preview.localhost:{previewPort}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(rawHttpReq);
+        await stream.FlushAsync();
+
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var fullHttpResp = await reader.ReadToEndAsync();
+
+        Assert.Contains("200 OK", fullHttpResp);
+        Assert.Contains("Set-Cookie: app_sess=unchanged-123; Path=/", fullHttpResp);
+        Assert.Contains("hello-through-preview-and-relay", fullHttpResp);
+
+        await runnerCts.CancelAsync();
+        try { await runnerLoop; } catch { /* shutdown */ }
+    }
+
+    private async Task<(Guid SubjectId, string AccessToken)> CompleteDeviceFlowAsync(
+        HttpClient anonHttp,
+        string kind,
+        string label,
+        HttpClient? existingOpHttp = null)
+    {
+        using var startResp = await anonHttp.PostAsJsonAsync(
+            "/auth/device",
+            new DeviceAuthStartRequest(kind, label, "macos", "arm64"),
+            LandbridgeJsonContext.Default.DeviceAuthStartRequest);
+        startResp.EnsureSuccessStatusCode();
+        var started = (await startResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartResponse))!;
+
+        // Before approval, polling returns 202 authorization_pending
+        using (var pendingResp = await anonHttp.PostAsJsonAsync(
+            "/auth/token",
+            new DeviceAuthPollRequest(started.DeviceCode),
+            LandbridgeJsonContext.Default.DeviceAuthPollRequest))
+        {
+            Assert.Equal(HttpStatusCode.Accepted, pendingResp.StatusCode);
+        }
+
+        // Find the open device_approval attention item and approve it via Operator API
+        Guid attentionId;
+        await using (var db = pg.CreateDbContext())
+        {
+            var att = await db.AttentionItems
+                .AsNoTracking()
+                .FirstAsync(a => a.Kind == "device_approval" && a.Status == "open" && a.Title.Contains(started.UserCode));
+            attentionId = att.Id;
+        }
+
+        using var localOp = existingOpHttp is null ? new HttpClient { BaseAddress = anonHttp.BaseAddress } : null;
+        var opClient = existingOpHttp ?? localOp!;
+        if (localOp is not null)
+        {
+            localOp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+        }
+
+        using (var approveResp = await opClient.PostAsJsonAsync(
+            $"/api/operator/attention/{attentionId}/resolve",
+            new ResolveAttentionHttpRequest("approve"),
+            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+        {
+            approveResp.EnsureSuccessStatusCode();
+        }
+
+        using var tokenResp = await anonHttp.PostAsJsonAsync(
+            "/auth/token",
+            new DeviceAuthPollRequest(started.DeviceCode),
+            LandbridgeJsonContext.Default.DeviceAuthPollRequest);
+        tokenResp.EnsureSuccessStatusCode();
+        var issued = (await tokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthTokenResponse))!;
+
+        // Replay of the consumed device code MUST fail!
+        using var replayResp = await anonHttp.PostAsJsonAsync(
+            "/auth/token",
+            new DeviceAuthPollRequest(started.DeviceCode),
+            LandbridgeJsonContext.Default.DeviceAuthPollRequest);
+        Assert.Equal(HttpStatusCode.BadRequest, replayResp.StatusCode);
+
+        return (issued.SubjectId!.Value, issued.AccessToken!);
+    }
+
+    [SkippableFact]
+    public async Task ZeroCliLeadOnboarding_WorksViaMcpOAuthPkce_McpBootstrapPairing_AndCapabilityUrl()
+    {
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+        });
+
+        using var noRedirectHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+        {
+            BaseAddress = new Uri(server.BaseUrl),
+        };
+
+        // 1. Unauthenticated /mcp/lead returns 401 with RFC 9728 resource_metadata challenge
+        using (var challenge = await noRedirectHttp.GetAsync("/mcp/lead"))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, challenge.StatusCode);
+            Assert.Contains("resource_metadata=", challenge.Headers.WwwAuthenticate.ToString());
+        }
+
+        // 2. Dynamic Client Registration + PKCE S256 OAuth 2.1 flow (ChatGPT / Claude.ai path)
+        using var dcrResp = await noRedirectHttp.PostAsync(
+            "/oauth/register",
+            new StringContent("""{"client_name":"ChatGPT","redirect_uris":["https://chatgpt.com/connector/cb"]}""", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Created, dcrResp.StatusCode);
+        using var dcrDoc = JsonDocument.Parse(await dcrResp.Content.ReadAsStringAsync());
+        var clientId = dcrDoc.RootElement.GetProperty("client_id").GetString()!;
+
+        const string verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-testverifier12345";
+        var challengeHash = System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(verifier));
+        var codeChallenge = Convert.ToBase64String(challengeHash).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        using var approveForm = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["client_id"] = clientId,
+            ["redirect_uri"] = "https://chatgpt.com/connector/cb",
+            ["state"] = "xyz",
+            ["code_challenge"] = codeChallenge,
+            ["scope_label"] = "chatgpt-scope",
+            ["decision"] = "approve",
+        });
+        using var authPostResp = await noRedirectHttp.PostAsync("/oauth/authorize", approveForm);
+        Assert.Equal(HttpStatusCode.Redirect, authPostResp.StatusCode);
+        var redirectLocation = authPostResp.Headers.Location!;
+        var queryParams = System.Web.HttpUtility.ParseQueryString(redirectLocation.Query);
+        var authCode = queryParams["code"]!;
+
+        using var tokenForm = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = authCode,
+            ["code_verifier"] = verifier,
+            ["redirect_uri"] = "https://chatgpt.com/connector/cb",
+        });
+        using var oauthTokenResp = await noRedirectHttp.PostAsync("/oauth/token", tokenForm);
+        oauthTokenResp.EnsureSuccessStatusCode();
+        using var oauthTokenDoc = JsonDocument.Parse(await oauthTokenResp.Content.ReadAsStringAsync());
+        var oauthLeadToken = oauthTokenDoc.RootElement.GetProperty("access_token").GetString()!;
+
+        await using var chatgptLead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", oauthLeadToken);
+        var runnersJson = TextOf(await chatgptLead.CallToolAsync("list_runners", new Dictionary<string, object?>()));
+        Assert.Equal("[]", runnersJson);
+
+        // 3. In-band pairing over /mcp/connect (pure MCP, zero CLI, zero OAuth redirect!) + Capability URL (/mcp/lead/k/<token>)
+        var bootstrapTransport = new HttpClientTransport(
+            new HttpClientTransportOptions
+            {
+                Endpoint = new Uri($"{server.BaseUrl}/mcp/connect"),
+                TransportMode = HttpTransportMode.StreamableHttp,
+            });
+        await using var bootstrapClient = await McpClient.CreateAsync(bootstrapTransport);
+
+        var pairedStart = await bootstrapClient.CallToolAsync("start_lead_pairing", new Dictionary<string, object?>
+        {
+            ["label"] = "pure-mcp-agent",
+        });
+        using var startDoc = JsonDocument.Parse(TextOf(pairedStart));
+        var devCode = startDoc.RootElement.GetProperty("device_code").GetString()!;
+        var userCode = startDoc.RootElement.GetProperty("user_code").GetString()!;
+
+        Guid attId;
+        await using (var db = pg.CreateDbContext())
+        {
+            attId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(userCode))).Id;
+        }
+
+        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+        using (var r = await opHttp.PostAsJsonAsync(
+            $"/api/operator/attention/{attId}/resolve",
+            new ResolveAttentionHttpRequest("approve"),
+            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+        {
+            r.EnsureSuccessStatusCode();
+        }
+
+        var pairedDone = await bootstrapClient.CallToolAsync("complete_lead_pairing", new Dictionary<string, object?>
+        {
+            ["device_code"] = devCode,
+        });
+        using var doneDoc = JsonDocument.Parse(TextOf(pairedDone));
+        var capabilityUrl = doneDoc.RootElement.GetProperty("capability_mcp_url").GetString()!;
+
+        // Connect to capability_mcp_url with NO Authorization header at all!
+        var capTransport = new HttpClientTransport(
+            new HttpClientTransportOptions
+            {
+                Endpoint = new Uri(capabilityUrl),
+                TransportMode = HttpTransportMode.StreamableHttp,
+            });
+        await using var headerlessLead = await McpClient.CreateAsync(capTransport);
+        var capRunners = TextOf(await headerlessLead.CallToolAsync("list_runners", new Dictionary<string, object?>()));
+        Assert.Equal("[]", capRunners);
+    }
+
+    private static async Task<McpClient> ConnectMcpAsync(string endpointUrl, string bearerToken)
+    {
+        var http = new HttpClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+        var transport = new HttpClientTransport(
+            new HttpClientTransportOptions
+            {
+                Endpoint = new Uri(endpointUrl),
+                TransportMode = HttpTransportMode.StreamableHttp,
+            },
+            http,
+            ownsHttpClient: true);
+        return await McpClient.CreateAsync(transport);
+    }
+
+    private static string TextOf(CallToolResult result) =>
+        result.Content.OfType<TextContentBlock>().First().Text;
+
+    private static async Task<T> WaitForAsync<T>(Func<Task<T>> poll, Func<T, bool> predicate, int timeoutMs = 10000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        T last = default!;
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            last = await poll();
+            if (predicate(last))
+            {
+                return last;
+            }
+
+            await Task.Delay(75);
+        }
+
+        throw new TimeoutException($"Condition not met within {timeoutMs}ms (last value: {last}).");
+    }
+
+    private static async Task<RunningKestrelHost> StartRealHostAsync<TEntryPoint>(
+        Dictionary<string, string?> config,
+        int? fixedPort = null)
+        where TEntryPoint : class
+    {
+        var port = fixedPort ?? PostgresTestFixture.FreePort();
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var args = new List<string> { $"--urls={baseUrl}", "--environment=Development" };
+        foreach (var (k, v) in config)
+        {
+            if (v is not null)
+            {
+                args.Add($"--{k}={v}");
+            }
+        }
+
+        // Launch the real Program entry point in-process on an actual loopback Kestrel socket
+        // so WebSockets, SSE, and MCP HTTP transports behave identically to production!
+        var entryMethod = typeof(TEntryPoint).Assembly.EntryPoint
+            ?? throw new InvalidOperationException($"No entry point on {typeof(TEntryPoint).Assembly.FullName}");
+
+        var cts = new CancellationTokenSource();
+        var hostTask = LaunchWithGracefulStopAsync<TEntryPoint>(args.ToArray(), baseUrl, cts.Token);
+        await WaitForHealthAsync(baseUrl);
+        return new RunningKestrelHost(baseUrl, cts, hostTask);
+    }
+
+    private static async Task LaunchWithGracefulStopAsync<TEntryPoint>(string[] args, string baseUrl, CancellationToken stopToken)
+    {
+        // Host via dotnet process of the compiled assembly so static builders/ports never collide!
+        var dllPath = typeof(TEntryPoint).Assembly.Location;
+        var psi = new System.Diagnostics.ProcessStartInfo("dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(dllPath);
+        foreach (var a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        using var reg = stopToken.Register(() =>
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+        });
+
+        // Drain stdout/stderr so pipes never block
+        _ = proc.StandardOutput.ReadToEndAsync();
+        _ = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync(CancellationToken.None);
+    }
+
+    private static async Task WaitForHealthAsync(string baseUrl)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
+        for (int i = 0; i < 80; i++)
+        {
+            try
+            {
+                using var resp = await http.GetAsync($"{baseUrl}/alive");
+                if (resp.IsSuccessStatusCode)
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                // Booting
+            }
+
+            await Task.Delay(100);
+        }
+
+        throw new TimeoutException($"Host at {baseUrl} did not pass /alive within 8s.");
+    }
+
+    private sealed class RunningKestrelHost(string baseUrl, CancellationTokenSource cts, Task hostTask) : IAsyncDisposable
+    {
+        public string BaseUrl => baseUrl;
+
+        public async ValueTask DisposeAsync()
+        {
+            await cts.CancelAsync();
+            try
+            {
+                await hostTask;
+            }
+            catch
+            {
+                // Ignore
+            }
+
+            cts.Dispose();
+        }
+    }
+}

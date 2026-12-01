@@ -1,0 +1,17 @@
+bin/
+obj/
+out/
+*.user
+.vs/
+.idea/
+.DS_Store
+.env
+node_modules/
+dist/
+
+.agents/
+.aspire/
+.claude/
+.vscode/
+.mcp.json
+opencode.jsonc

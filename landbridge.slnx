@@ -1,0 +1,21 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ElectricSql/ElectricSql.csproj" />
+    <Project Path="src/ElectricSql.Blazor/ElectricSql.Blazor.csproj" />
+    <Project Path="src/Landbridge.Contracts/Landbridge.Contracts.csproj" />
+    <Project Path="src/Landbridge.Acp/Landbridge.Acp.csproj" />
+    <Project Path="src/Landbridge.Runner.Tunnel/Landbridge.Runner.Tunnel.csproj" />
+    <Project Path="src/Landbridge.Runner/Landbridge.Runner.csproj" />
+    <Project Path="src/Landbridge.ServiceDefaults/Landbridge.ServiceDefaults.csproj" />
+    <Project Path="src/Landbridge.Server/Landbridge.Server.csproj" />
+    <Project Path="src/Landbridge.Dashboard/Landbridge.Dashboard.csproj" />
+    <Project Path="src/Landbridge.Classifier/Landbridge.Classifier.csproj" />
+    <Project Path="src/Landbridge.Relay/Landbridge.Relay.csproj" />
+    <Project Path="src/Landbridge.Preview/Landbridge.Preview.csproj" />
+    <Project Path="src/Landbridge.AppHost/Landbridge.AppHost.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ElectricSql.Tests/ElectricSql.Tests.csproj" />
+    <Project Path="tests/Landbridge.Tests/Landbridge.Tests.csproj" />
+  </Folder>
+</Solution>

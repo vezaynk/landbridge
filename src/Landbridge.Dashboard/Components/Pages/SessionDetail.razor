@@ -1,0 +1,138 @@
+@page "/sessions/{Id:guid}"
+@rendermode InteractiveServer
+@inject DashboardReactiveQueries Queries
+@inject ServerApiClient Api
+
+<RxView Stream="@Queries.ObserveSessionDetail(Id)" Context="detail">
+    <ChildContent>
+        @if (detail.Session is null)
+        {
+            <div class="card">
+                <h3>Session not found</h3>
+                <a href="/">Back to Topology</a>
+            </div>
+        }
+        else
+        {
+            var s = detail.Session;
+            <div class="card">
+                <div class="row">
+                    <div>
+                        <h2 style="margin:0;">@(s.Label ?? s.Harness)</h2>
+                        <div class="mono muted-text">
+                            session: @s.Id · runner: @(detail.Runner?.Label ?? s.RunnerId.ToString()[..8]) · cwd: @s.Cwd
+                        </div>
+                    </div>
+                    <div class="row">
+                        <span class="badge @(s.ObservedState == "faulted" ? "err" : "ok")">@s.ObservedState</span>
+                        <span class="mono muted-text">in: @s.InputTokens · out: @s.OutputTokens @(s.CostUsd is { } c ? $"· ${c:F4}" : "")</span>
+                        @if (s.DesiredState == "running")
+                        {
+                            <button class="danger" @onclick="() => Api.StopSessionAsync(s.Id)">Stop Session</button>
+                        }
+                    </div>
+                </div>
+                @if (!string.IsNullOrEmpty(s.ErrorDetail))
+                {
+                    <pre style="border-color: var(--err); color: var(--err);">@s.ErrorDetail</pre>
+                }
+                @if (!string.IsNullOrEmpty(s.ApprovedPlan))
+                {
+                    <div style="margin-top: 0.6rem;">
+                        <span class="badge ok">Approved Plan</span>
+                        <pre>@s.ApprovedPlan</pre>
+                    </div>
+                }
+            </div>
+
+            <div class="grid-2">
+                <div class="card">
+                    <h3>Messages &amp; Read Receipts</h3>
+                    <div class="stack" style="max-height: 520px; overflow-y: auto; margin-bottom: 0.75rem;">
+                        @foreach (var m in detail.Messages)
+                        {
+                            <div style="background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.6rem 0.8rem;">
+                                <div class="row">
+                                    <span>
+                                        <span class="badge muted">@m.Sender</span>
+                                        <span class="mono muted-text" style="margin-left:0.35rem;">@m.Kind</span>
+                                    </span>
+                                    <span class="mono muted-text" style="font-size: 11px;">
+                                        @if (m.ReadAt is { } readAt)
+                                        {
+                                            <span style="color: var(--ok);">✓ read @readAt.ToLocalTime().ToString("HH:mm:ss")</span>
+                                        }
+                                        else
+                                        {
+                                            <span>queued</span>
+                                        }
+                                    </span>
+                                </div>
+                                <div style="white-space: pre-wrap; margin-top: 0.4rem;">@m.Body</div>
+                            </div>
+                        }
+                    </div>
+                    <div class="row" style="flex-wrap: nowrap;">
+                        <input type="text" @bind="_operatorMessage" placeholder="Send operator message to session…" />
+                        <button class="primary" @onclick="SendAsync">Send</button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>OpenTelemetry Timeline (@detail.Spans.Count spans)</h3>
+                    @if (detail.Spans.Count == 0)
+                    {
+                        <p class="muted-text">No OTel spans captured for this session yet.</p>
+                    }
+                    else
+                    {
+                        var minStart = detail.Spans.Min(x => x.StartTime);
+                        var maxEnd = detail.Spans.Max(x => x.StartTime.AddMilliseconds(Math.Max(1, x.DurationMs)));
+                        var totalMs = Math.Max(1.0, (maxEnd - minStart).TotalMilliseconds);
+
+                        <div style="max-height: 560px; overflow-y: auto;">
+                            @foreach (var sp in detail.Spans)
+                            {
+                                var leftPct = Math.Clamp((sp.StartTime - minStart).TotalMilliseconds / totalMs * 100.0, 0, 98);
+                                var widthPct = Math.Clamp(Math.Max(1.0, sp.DurationMs) / totalMs * 100.0, 1.5, 100 - leftPct);
+                                bool isErr = string.Equals(sp.Status, "Error", StringComparison.OrdinalIgnoreCase) ||
+                                             string.Equals(sp.Status, "failed", StringComparison.OrdinalIgnoreCase);
+
+                                <div class="waterfall-row">
+                                    <div class="mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="@sp.Name">
+                                        @sp.Name
+                                    </div>
+                                    <div class="waterfall-track">
+                                        <div class="waterfall-bar @(isErr ? "err" : "")"
+                                             style="left: @(leftPct.ToString("F1", System.Globalization.CultureInfo.InvariantCulture))%; width: @(widthPct.ToString("F1", System.Globalization.CultureInfo.InvariantCulture))%;">
+                                        </div>
+                                    </div>
+                                    <div class="mono muted-text" style="text-align: right;">@($"{sp.DurationMs:F0}ms")</div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            </div>
+        }
+    </ChildContent>
+</RxView>
+
+@code {
+    [Parameter]
+    public Guid Id { get; set; }
+
+    private string _operatorMessage = "";
+
+    private async Task SendAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_operatorMessage))
+        {
+            return;
+        }
+
+        var msg = _operatorMessage;
+        _operatorMessage = "";
+        await Api.SendSessionMessageAsync(Id, msg);
+    }
+}
