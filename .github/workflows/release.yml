@@ -27,19 +27,19 @@ jobs:
       matrix:
         include:
           - rid: osx-arm64
-            os: macos-latest
+            os: blacksmith-6vcpu-macos-latest
             asset: landbridged-osx-arm64
             ext: ''
           - rid: linux-x64
-            os: ubuntu-latest
+            os: blacksmith-2vcpu-ubuntu-2404
             asset: landbridged-linux-x64
             ext: ''
           - rid: linux-arm64
-            os: ubuntu-latest
+            os: blacksmith-2vcpu-ubuntu-2404
             asset: landbridged-linux-arm64
             ext: ''
           - rid: win-x64
-            os: windows-latest
+            os: blacksmith-2vcpu-windows-2025
             asset: landbridged-win-x64.exe
             ext: '.exe'
     env:
@@ -81,11 +81,11 @@ jobs:
       matrix:
         include:
           - rid: linux-x64
-            os: ubuntu-latest
+            os: blacksmith-2vcpu-ubuntu-2404
           - rid: linux-arm64
-            os: ubuntu-latest
+            os: blacksmith-2vcpu-ubuntu-2404
           - rid: osx-arm64
-            os: macos-latest
+            os: blacksmith-6vcpu-macos-latest
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_NOLOGO: 1
@@ -118,7 +118,7 @@ jobs:
 
   publish-release:
     needs: [build-runner, build-plane-bundles]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v7
 
