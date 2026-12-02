@@ -21,7 +21,7 @@ public sealed class BootstrapMcpTools(
     SessionOrchestratorService orchestrator,
     IHttpContextAccessor httpContextAccessor)
 {
-    [McpServerTool(Name = "start_lead_pairing"), Description("Start an RFC 8628 Device Flow pairing request to obtain an isolated Landbridge Lead MCP token. Show the returned verification_uri_complete and user_code to the human operator, then call complete_lead_pairing.")]
+    [McpServerTool(Name = "landbridge_start_lead_pairing"), Description("Start an RFC 8628 Device Flow pairing request to obtain an isolated Landbridge Lead MCP token. Show the returned verification_uri_complete and user_code to the human operator, then call landbridge_complete_lead_pairing.")]
     public async Task<string> StartLeadPairingAsync(
         [Description("Display label for this Lead client (e.g. 'chatgpt', 'claude-web', 'ssh-agent').")] string label = "mcp-lead",
         CancellationToken ct = default)
@@ -54,9 +54,9 @@ public sealed class BootstrapMcpTools(
         return JsonSerializer.Serialize(started, LandbridgeJsonContext.Default.DeviceAuthStartResponse);
     }
 
-    [McpServerTool(Name = "complete_lead_pairing"), Description("Exchange an approved device_code from start_lead_pairing for the Lead MCP URL and token.")]
+    [McpServerTool(Name = "landbridge_complete_lead_pairing"), Description("Exchange an approved device_code from landbridge_start_lead_pairing for the Lead MCP URL and token.")]
     public async Task<string> CompleteLeadPairingAsync(
-        [Description("The device_code returned by start_lead_pairing.")] string device_code,
+        [Description("The device_code returned by landbridge_start_lead_pairing.")] string device_code,
         CancellationToken ct = default)
     {
         var loopbackOrigin = ResolveLoopbackOrigin();

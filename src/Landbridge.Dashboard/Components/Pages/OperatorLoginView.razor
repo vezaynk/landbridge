@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <title>Landbridge Login</title>
+    <link rel="stylesheet" href="/app.css" />
+</head>
+<body style="display:flex;align-items:center;justify-content:center;min-height:100vh;">
+    <form method="post" action="/login" class="card" style="width:340px;">
+        <h3>Operator Passphrase</h3>
+        @if (ShowError)
+        {
+            <div style="color:var(--err);font-size:13px;margin-bottom:0.5rem;">Invalid passphrase.</div>
+        }
+        <input type="password" name="passphrase" autofocus required style="margin-bottom:0.75rem;" />
+        <button type="submit" class="primary" style="width:100%;">Sign In</button>
+    </form>
+</body>
+</html>
+
+@code {
+    [Parameter]
+    public bool ShowError { get; set; }
+}

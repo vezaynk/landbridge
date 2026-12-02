@@ -1,0 +1,70 @@
+@if (DoneStatus is "approved" or "denied")
+{
+    <OAuthShell Title="Device Verification">
+        <h2>Device @(DoneStatus == "approved" ? "Approved" : "Denied")</h2>
+        <p class="note">You can return to your terminal or agent session.</p>
+    </OAuthShell>
+}
+else if (IsPendingCodeValid)
+{
+    <OAuthShell Title="Verify Device Code">
+        <h2>Confirm Device Pairing</h2>
+        <div class="dest-box">
+            <div><strong>Terminal Verification Code:</strong> <code class="dest">@SuppliedCode</code></div>
+            <div class="meta">Requested role: <code>@Kind</code></div>
+            <div class="meta">Unverified caller label: <code>@Label</code></div>
+            <div class="note">Only approve if this exact code is displayed on your own terminal or agent session.</div>
+        </div>
+        <form method="post" action="/oauth/verify">
+            <input type="hidden" name="@CsrfFieldName" value="@CsrfToken" />
+            <input type="hidden" name="user_code" value="@SuppliedCode" />
+            <div class="actions">
+                <button type="submit" name="decision" value="approve" class="primary">Approve Code @SuppliedCode</button>
+                <button type="submit" name="decision" value="deny" class="danger">Deny</button>
+            </div>
+        </form>
+    </OAuthShell>
+}
+else
+{
+    <OAuthShell Title="Verify Device Code">
+        <h2>Enter Device Verification Code</h2>
+        @if (ShowInvalidError)
+        {
+            <p class="err">Invalid or expired verification code.</p>
+        }
+        <form method="get" action="/oauth/verify">
+            <label>User Code from Terminal</label>
+            <input type="text" name="user_code" placeholder="XXXX-XXXX-XXXX" autofocus required />
+            <div class="actions">
+                <button type="submit" class="primary">Continue</button>
+            </div>
+        </form>
+    </OAuthShell>
+}
+
+@code {
+    [Parameter]
+    public string? DoneStatus { get; set; }
+
+    [Parameter]
+    public bool IsPendingCodeValid { get; set; }
+
+    [Parameter]
+    public string? SuppliedCode { get; set; }
+
+    [Parameter]
+    public string? Kind { get; set; }
+
+    [Parameter]
+    public string? Label { get; set; }
+
+    [Parameter]
+    public string? CsrfFieldName { get; set; }
+
+    [Parameter]
+    public string? CsrfToken { get; set; }
+
+    [Parameter]
+    public bool ShowInvalidError { get; set; }
+}

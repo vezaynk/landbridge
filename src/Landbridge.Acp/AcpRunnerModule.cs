@@ -13,8 +13,12 @@ namespace Landbridge.Acp;
 
 public sealed class AcpRunnerModule : IRunnerModule
 {
-    private const string DoorbellPrompt =
-        "You have unread message(s) waiting in Landbridge. Call `pull_messages` now to read them, carry out the work, and call `send_message` to report results, plans, or questions.";
+    public static string BuildDoorbellPrompt(Guid isolationKey) =>
+        "You have unread message(s) waiting in Landbridge. Call `landbridge_pull_messages` now to read them. " +
+        "Plan for a best-effort isolation for your work (for example a dedicated git worktree, branch, temp directory, or port namespace), " +
+        "and include your isolation strategy in the plan so the Lead is aware. " +
+        $"Use this uuid {isolationKey:D} as an isolation key from which you can derive unique naming that will not conflict with other workers. " +
+        "Carry out the work and call `landbridge_send_message` to report results, plans, or questions.";
 
     private readonly IAcpTransport _transport;
     private readonly IReadOnlyList<string> _advertisedHarnesses;
@@ -330,7 +334,7 @@ public sealed class AcpRunnerModule : IRunnerModule
                     var promptReq = new PromptRequest
                     {
                         SessionId = new SessionId(_acpSessionId),
-                        Prompt = [new ContentBlockText { Value = new TextContent { Text = DoorbellPrompt } }],
+                        Prompt = [new ContentBlockText { Value = new TextContent { Text = BuildDoorbellPrompt(_sessionId) } }],
                     };
                     var payload = AcpPayload.Serialize(promptReq, AcpJsonContext.Default.PromptRequest);
                     using var promptResult = await connection.Peer.SendRawRequestAsync(AcpMethods.SessionPrompt, payload, ct);

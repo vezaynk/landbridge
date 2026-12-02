@@ -59,13 +59,15 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         await using var leadA = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadTokenA);
         await using var leadB = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadTokenB);
 
-        // Verify /mcp/lead exposes Lead tools and NOT Worker-only structure
+        // Verify /mcp/lead exposes landbridge_-prefixed Lead tools and NOT Worker-only structure
         var tools = await leadA.ListToolsAsync();
-        Assert.Contains(tools, t => t.Name == "list_runners");
-        Assert.Contains(tools, t => t.Name == "create_session");
+        Assert.NotEmpty(tools);
+        Assert.All(tools, t => Assert.StartsWith("landbridge_", t.Name));
+        Assert.Contains(tools, t => t.Name == "landbridge_list_runners");
+        Assert.Contains(tools, t => t.Name == "landbridge_create_session");
 
         // Lead A creates a session on runnerId
-        var createRes = await leadA.CallToolAsync("create_session", new Dictionary<string, object?>
+        var createRes = await leadA.CallToolAsync("landbridge_create_session", new Dictionary<string, object?>
         {
             ["runner_id"] = runnerId.ToString(),
             ["initial_message"] = "Secret work for Lead A",
@@ -76,7 +78,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var sessionA = createdDoc.RootElement.GetProperty("session_id").GetGuid();
 
         // Lead B cannot stop Lead A's session!
-        var stopAttempt = await leadB.CallToolAsync("stop_session", new Dictionary<string, object?>
+        var stopAttempt = await leadB.CallToolAsync("landbridge_stop_session", new Dictionary<string, object?>
         {
             ["session_id"] = sessionA.ToString(),
         });
@@ -132,7 +134,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         await using var lead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadToken);
 
         // Turn 1: Ask worker to propose a plan first; approve the plan so session.ApprovedPlan is populated!
-        var created = await lead.CallToolAsync("create_session", new Dictionary<string, object?>
+        var created = await lead.CallToolAsync("landbridge_create_session", new Dictionary<string, object?>
         {
             ["runner_id"] = remoteRunnerId.ToString(),
             ["initial_message"] = "propose-plan:Step 1: run echo ok\nStep 2: report result",
@@ -143,7 +145,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         // Wait for plan_approval in attention_items and approve it -> automatically wakes worker to execute!
         Guid planAttentionId = await WaitForAsync(async () =>
         {
-            var attRes = await lead.CallToolAsync("list_attention", new Dictionary<string, object?>());
+            var attRes = await lead.CallToolAsync("landbridge_list_attention", new Dictionary<string, object?>());
             using var doc = JsonDocument.Parse(TextOf(attRes));
             foreach (var el in doc.RootElement.EnumerateArray())
             {
@@ -157,9 +159,9 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         }, g => g != Guid.Empty);
 
         // Drain the worker's plan message from Lead inbox before approving
-        _ = await lead.CallToolAsync("pull_messages", new Dictionary<string, object?> { ["session_id"] = sessionId.ToString() });
+        _ = await lead.CallToolAsync("landbridge_pull_messages", new Dictionary<string, object?> { ["session_id"] = sessionId.ToString() });
 
-        await lead.CallToolAsync("resolve_attention", new Dictionary<string, object?>
+        await lead.CallToolAsync("landbridge_resolve_attention", new Dictionary<string, object?>
         {
             ["attention_id"] = planAttentionId.ToString(),
             ["decision"] = "approve",
@@ -169,7 +171,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         // Turn 2: Worker wakes up to execute; Classifier is in DenyAll -> permission request bubbles up as an Ask!
         Guid attentionId = await WaitForAsync(async () =>
         {
-            var attRes = await lead.CallToolAsync("list_attention", new Dictionary<string, object?>());
+            var attRes = await lead.CallToolAsync("landbridge_list_attention", new Dictionary<string, object?>());
             using var doc = JsonDocument.Parse(TextOf(attRes));
             foreach (var el in doc.RootElement.EnumerateArray())
             {
@@ -197,7 +199,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         Assert.Equal("Step 1: run echo ok\nStep 2: report result", seenReq.ApprovedPlan);
 
         // Lead approves the permission Ask -> worker finishes turn and sends report!
-        await lead.CallToolAsync("resolve_attention", new Dictionary<string, object?>
+        await lead.CallToolAsync("landbridge_resolve_attention", new Dictionary<string, object?>
         {
             ["attention_id"] = attentionId.ToString(),
             ["decision"] = "approve",
@@ -205,7 +207,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         string report1 = await WaitForAsync(async () =>
         {
-            var pulled = await lead.CallToolAsync("pull_messages", new Dictionary<string, object?>
+            var pulled = await lead.CallToolAsync("landbridge_pull_messages", new Dictionary<string, object?>
             {
                 ["session_id"] = sessionId.ToString(),
             });
@@ -243,7 +245,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             modeResp.EnsureSuccessStatusCode();
         }
 
-        await lead.CallToolAsync("send_message", new Dictionary<string, object?>
+        await lead.CallToolAsync("landbridge_send_message", new Dictionary<string, object?>
         {
             ["session_id"] = sessionId.ToString(),
             ["body"] = "task-two",
@@ -251,7 +253,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         string report2 = await WaitForAsync(async () =>
         {
-            var pulled = await lead.CallToolAsync("pull_messages", new Dictionary<string, object?>
+            var pulled = await lead.CallToolAsync("landbridge_pull_messages", new Dictionary<string, object?>
             {
                 ["session_id"] = sessionId.ToString(),
             });
@@ -334,7 +336,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var (_, leadToken) = await CompleteDeviceFlowAsync(anonHttp, "lead", "preview-lead");
         await using var lead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadToken);
 
-        var prevRes = await lead.CallToolAsync("open_preview", new Dictionary<string, object?>
+        var prevRes = await lead.CallToolAsync("landbridge_open_preview", new Dictionary<string, object?>
         {
             ["runner_id"] = runnerId.ToString(),
             ["target_port"] = originPort,
@@ -533,7 +535,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var oauthTokenBody = (await oauthTokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
 
         await using var chatgptLead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", oauthTokenBody.AccessToken!);
-        var runnersJson = TextOf(await chatgptLead.CallToolAsync("list_runners", new Dictionary<string, object?>()));
+        var runnersJson = TextOf(await chatgptLead.CallToolAsync("landbridge_list_runners", new Dictionary<string, object?>()));
         Assert.Equal("[]", runnersJson);
 
         // 3. In-band pairing over /mcp/connect (backed by OpenIddict /oauth/device + /oauth/token) + Capability URL (/mcp/lead/k/<token>)
@@ -544,8 +546,11 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 TransportMode = HttpTransportMode.StreamableHttp,
             });
         await using var bootstrapClient = await McpClient.CreateAsync(bootstrapTransport);
+        var bootstrapTools = await bootstrapClient.ListToolsAsync();
+        Assert.NotEmpty(bootstrapTools);
+        Assert.All(bootstrapTools, t => Assert.StartsWith("landbridge_", t.Name));
 
-        var pairedStart = await bootstrapClient.CallToolAsync("start_lead_pairing", new Dictionary<string, object?>
+        var pairedStart = await bootstrapClient.CallToolAsync("landbridge_start_lead_pairing", new Dictionary<string, object?>
         {
             ["label"] = "pure-mcp-agent",
         });
@@ -562,7 +567,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.True((int)r.StatusCode is >= 200 and < 400);
         }
 
-        var pairedDone = await bootstrapClient.CallToolAsync("complete_lead_pairing", new Dictionary<string, object?>
+        var pairedDone = await bootstrapClient.CallToolAsync("landbridge_complete_lead_pairing", new Dictionary<string, object?>
         {
             ["device_code"] = devCode,
         });
@@ -577,7 +582,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 TransportMode = HttpTransportMode.StreamableHttp,
             });
         await using var headerlessLead = await McpClient.CreateAsync(capTransport);
-        var capRunners = TextOf(await headerlessLead.CallToolAsync("list_runners", new Dictionary<string, object?>()));
+        var capRunners = TextOf(await headerlessLead.CallToolAsync("landbridge_list_runners", new Dictionary<string, object?>()));
         Assert.Equal("[]", capRunners);
     }
 
@@ -601,6 +606,97 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         Assert.Same(queries.OpenAttention(), queries.OpenAttention());
         Assert.Same(queries.ObserveFleet(), queries.ObserveFleet());
         Assert.Same(queries.ObserveTopology(), queries.ObserveTopology());
+    }
+
+    [SkippableFact]
+    public async Task DefaultClassifierApproveAll_WorkerIsolationUuidPrompt_DatabaseUrl_AndPrefixedWorkerTools()
+    {
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        await using var remoteAcp = await FakeRemoteAcpServer.StartAsync();
+        remoteAcp.RequirePermissionOnPrompt = true;
+
+        // Start ClassifierHost with zero explicit mode config -> must default to ApproveAll!
+        await using var classifier = await StartRealHostAsync<ClassifierHost>(new Dictionary<string, string?>());
+        using var clsHttp = new HttpClient { BaseAddress = new Uri(classifier.BaseUrl) };
+        var defaultMode = await clsHttp.GetFromJsonAsync("/mode", LandbridgeJsonContext.Default.ClassifierModeDto);
+        Assert.Equal("ApproveAll", defaultMode?.Mode);
+
+        // Convert pg.ConnectionString into Dokku-style DATABASE_URL (postgres://...) and pass Landbridge:ClassifierWebhookUrl!
+        var csb = new Npgsql.NpgsqlConnectionStringBuilder(pg.ConnectionString);
+        var userInfo = string.IsNullOrEmpty(csb.Password)
+            ? Uri.EscapeDataString(csb.Username ?? "postgres")
+            : $"{Uri.EscapeDataString(csb.Username ?? "postgres")}:{Uri.EscapeDataString(csb.Password)}";
+        var databaseUrl = $"postgres://{userInfo}@{csb.Host}:{csb.Port}/{Uri.EscapeDataString(csb.Database ?? "postgres")}?sslmode=disable";
+
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["DATABASE_URL"] = databaseUrl,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+            ["Landbridge:ClassifierWebhookUrl"] = $"{classifier.BaseUrl}/classify",
+        });
+
+        await using (var db = pg.CreateDbContext())
+        {
+            var seeded = await db.SystemSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "classifier_webhook_url");
+            Assert.NotNull(seeded);
+            Assert.Equal($"{classifier.BaseUrl}/classify", seeded!.Value);
+        }
+
+        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+
+        Guid remoteRunnerId;
+        using (var r = await opHttp.PostAsJsonAsync(
+            "/api/operator/runners/remote-acp",
+            new RegisterRemoteAcpRequest("grok-bot-acp", remoteAcp.EndpointWsUrl),
+            LandbridgeJsonContext.Default.RegisterRemoteAcpRequest))
+        {
+            r.EnsureSuccessStatusCode();
+            var dict = await r.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DictionaryStringString);
+            remoteRunnerId = Guid.Parse(dict!["runner_id"]);
+        }
+
+        using var anonHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        var (_, leadToken) = await CompleteDeviceFlowAsync(anonHttp, "lead", "dogfood-lead", opHttp);
+        await using var lead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadToken);
+
+        var created = await lead.CallToolAsync("landbridge_create_session", new Dictionary<string, object?>
+        {
+            ["runner_id"] = remoteRunnerId.ToString(),
+            ["initial_message"] = "dogfood-auto-approve",
+            ["cwd"] = "/workspace/dogfood",
+        });
+        var sessionId = JsonDocument.Parse(TextOf(created)).RootElement.GetProperty("session_id").GetGuid();
+
+        // Permission request is auto-approved out of the box via the ApproveAll webhooked Classifier!
+        string report = await WaitForAsync(async () =>
+        {
+            var pulled = await lead.CallToolAsync("landbridge_pull_messages", new Dictionary<string, object?>
+            {
+                ["session_id"] = sessionId.ToString(),
+            });
+            using var doc = JsonDocument.Parse(TextOf(pulled));
+            return doc.RootElement.GetArrayLength() > 0
+                ? doc.RootElement[0].GetProperty("body").GetString() ?? ""
+                : "";
+        }, s => s.Length > 0);
+
+        Assert.Equal("completed:dogfood-auto-approve", report);
+        Assert.Equal("allow_once", remoteAcp.LastPermissionOutcomeOptionId);
+
+        // Verify Worker MCP tools all carry landbridge_ prefix
+        Assert.NotEmpty(remoteAcp.LastWorkerToolNames);
+        Assert.All(remoteAcp.LastWorkerToolNames, name => Assert.StartsWith("landbridge_", name));
+
+        // Verify Doorbell prompt includes session UUID as isolation key, isolation strategy guidance, and landbridge_* tool names
+        Assert.NotNull(remoteAcp.LastDoorbellPrompt);
+        Assert.Contains(sessionId.ToString("D"), remoteAcp.LastDoorbellPrompt!);
+        Assert.Contains("best-effort isolation", remoteAcp.LastDoorbellPrompt!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("isolation strategy in the plan", remoteAcp.LastDoorbellPrompt!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("landbridge_pull_messages", remoteAcp.LastDoorbellPrompt!);
+        Assert.Contains("landbridge_send_message", remoteAcp.LastDoorbellPrompt!);
     }
 
     [SkippableFact]
@@ -1089,7 +1185,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 forgedHostHttp,
                 ownsHttpClient: false);
             await using var forgedMcp = await McpClient.CreateAsync(forgedTransport);
-            var forgedPairing = await forgedMcp.CallToolAsync("start_lead_pairing", new Dictionary<string, object?>
+            var forgedPairing = await forgedMcp.CallToolAsync("landbridge_start_lead_pairing", new Dictionary<string, object?>
             {
                 ["label"] = "host-header-probe",
             });

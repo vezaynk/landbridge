@@ -30,10 +30,10 @@ public sealed class LeadMcpTools(
             return tokenScopeId;
         }
 
-        throw new InvalidOperationException("No scope_id bound to token; call bind_scope first or pass scope_id.");
+        throw new InvalidOperationException("No scope_id bound to token; call landbridge_bind_scope first or pass scope_id.");
     }
 
-    [McpServerTool(Name = "bind_scope"), Description("Create a new isolated Lead scope or inspect an existing scope_id.")]
+    [McpServerTool(Name = "landbridge_bind_scope"), Description("Create a new isolated Lead scope or inspect an existing scope_id.")]
     public async Task<string> BindScopeAsync(
         [Description("Optional existing scope_id to attach to; omit to create a new scope.")] Guid? scope_id = null,
         [Description("Optional human-readable label for a new scope.")] string? label = null,
@@ -43,7 +43,7 @@ public sealed class LeadMcpTools(
         return JsonSerializer.Serialize(new { scope_id = scope.Id, label = scope.Label });
     }
 
-    [McpServerTool(Name = "list_runners"), Description("List all enrolled fleet runners, their online status, kind (daemon or remote_acp), and capabilities.")]
+    [McpServerTool(Name = "landbridge_list_runners"), Description("List all enrolled fleet runners, their online status, kind (daemon or remote_acp), and capabilities.")]
     public async Task<string> ListRunnersAsync(CancellationToken ct = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(ct);
@@ -61,9 +61,9 @@ public sealed class LeadMcpTools(
         }));
     }
 
-    [McpServerTool(Name = "create_session"), Description("Start a new worker ACP session on a specific runner_id and queue its initial message.")]
+    [McpServerTool(Name = "landbridge_create_session"), Description("Start a new worker ACP session on a specific runner_id and queue its initial message.")]
     public async Task<string> CreateSessionAsync(
-        [Description("Target runner_id from list_runners.")] Guid runner_id,
+        [Description("Target runner_id from landbridge_list_runners.")] Guid runner_id,
         [Description("Initial assignment message for the worker.")] string initial_message,
         [Description("Harness name (e.g. claude, codex, opencode, or remote).")] string? harness = null,
         [Description("Working directory on the runner (defaults to '/' for remote_acp).")] string? cwd = null,
@@ -85,7 +85,7 @@ public sealed class LeadMcpTools(
         });
     }
 
-    [McpServerTool(Name = "send_message"), Description("Send a message to an existing worker session and ring its ACP doorbell.")]
+    [McpServerTool(Name = "landbridge_send_message"), Description("Send a message to an existing worker session and ring its ACP doorbell.")]
     public async Task<string> SendMessageAsync(
         [Description("Target session_id.")] Guid session_id,
         [Description("Message body.")] string body,
@@ -97,7 +97,7 @@ public sealed class LeadMcpTools(
         return JsonSerializer.Serialize(new { message_id = msg.Id, seq = msg.Seq });
     }
 
-    [McpServerTool(Name = "pull_messages"), Description("Pull unread worker reports, plans, or questions (stamping read receipts).")]
+    [McpServerTool(Name = "landbridge_pull_messages"), Description("Pull unread worker reports, plans, or questions (stamping read receipts).")]
     public async Task<string> PullMessagesAsync(
         [Description("Optional session_id filter.")] Guid? session_id = null,
         [Description("Optional scope_id override.")] Guid? scope_id = null,
@@ -108,7 +108,7 @@ public sealed class LeadMcpTools(
         return JsonSerializer.Serialize(msgs, new JsonSerializerOptions { WriteIndented = false });
     }
 
-    [McpServerTool(Name = "list_attention"), Description("List open attention items (permission requests, worker questions, faults) in this scope.")]
+    [McpServerTool(Name = "landbridge_list_attention"), Description("List open attention items (permission requests, worker questions, faults) in this scope.")]
     public async Task<string> ListAttentionAsync(
         [Description("Optional scope_id override.")] Guid? scope_id = null,
         CancellationToken ct = default)
@@ -133,7 +133,7 @@ public sealed class LeadMcpTools(
         }));
     }
 
-    [McpServerTool(Name = "watch_attention"), Description("Wait reactively until an open attention item or unread worker message arrives in this scope.")]
+    [McpServerTool(Name = "landbridge_watch_attention"), Description("Wait reactively until an open attention item or unread worker message arrives in this scope.")]
     public async Task<string> WatchAttentionAsync(
         [Description("Maximum seconds to wait (1-60).")] int timeout_sec = 15,
         [Description("Optional scope_id override.")] Guid? scope_id = null,
@@ -194,7 +194,7 @@ public sealed class LeadMcpTools(
         }
     }
 
-    [McpServerTool(Name = "resolve_attention"), Description("Approve/deny a permission request or answer a worker question.")]
+    [McpServerTool(Name = "landbridge_resolve_attention"), Description("Approve/deny a permission request or answer a worker question.")]
     public async Task<string> ResolveAttentionAsync(
         [Description("Target attention_id.")] Guid attention_id,
         [Description("Decision: approve | deny | answer | dismiss.")] string decision,
@@ -209,7 +209,7 @@ public sealed class LeadMcpTools(
         return resolved ? """{"resolved":true}""" : """{"resolved":false}""";
     }
 
-    [McpServerTool(Name = "stop_session"), Description("Stop a worker session, cancel any in-flight ACP turn, and close its tunnels/previews.")]
+    [McpServerTool(Name = "landbridge_stop_session"), Description("Stop a worker session, cancel any in-flight ACP turn, and close its tunnels/previews.")]
     public async Task<string> StopSessionAsync(
         [Description("Target session_id.")] Guid session_id,
         [Description("Optional scope_id override.")] Guid? scope_id = null,
@@ -220,7 +220,7 @@ public sealed class LeadMcpTools(
         return """{"stopped":true}""";
     }
 
-    [McpServerTool(Name = "open_tunnel"), Description("Open an authenticated TCP byte-splice tunnel to a runner port via Landbridge.Relay.")]
+    [McpServerTool(Name = "landbridge_open_tunnel"), Description("Open an authenticated TCP byte-splice tunnel to a runner port via Landbridge.Relay.")]
     public async Task<string> OpenTunnelAsync(
         [Description("Target runner_id.")] Guid runner_id,
         [Description("Target localhost TCP port on that runner.")] int target_port,
@@ -233,7 +233,7 @@ public sealed class LeadMcpTools(
         return JsonSerializer.Serialize(new { tunnel_id = tunnel.Id, grant_token = grant, relay_ws_url = relayUrl });
     }
 
-    [McpServerTool(Name = "open_preview"), Description("Create a shareable HTTP preview route for a runner's HTTP port.")]
+    [McpServerTool(Name = "landbridge_open_preview"), Description("Create a shareable HTTP preview route for a runner's HTTP port.")]
     public async Task<string> OpenPreviewAsync(
         [Description("Target runner_id.")] Guid runner_id,
         [Description("Target HTTP port on that runner.")] int target_port,
@@ -247,7 +247,7 @@ public sealed class LeadMcpTools(
         return JsonSerializer.Serialize(new { preview_id = preview.Id, slug = preview.Slug, is_public = preview.IsPublic });
     }
 
-    [McpServerTool(Name = "close_tunnel"), Description("Close an open tunnel.")]
+    [McpServerTool(Name = "landbridge_close_tunnel"), Description("Close an open tunnel.")]
     public async Task<string> CloseTunnelAsync(
         [Description("Target tunnel_id.")] Guid tunnel_id,
         [Description("Optional scope_id override.")] Guid? scope_id = null,

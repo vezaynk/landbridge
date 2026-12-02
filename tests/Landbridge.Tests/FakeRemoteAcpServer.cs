@@ -23,6 +23,8 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
 
     public bool RequirePermissionOnPrompt { get; set; }
     public string? LastPermissionOutcomeOptionId { get; private set; }
+    public string? LastDoorbellPrompt { get; private set; }
+    public IReadOnlyList<string> LastWorkerToolNames { get; private set; } = [];
     public string EndpointWsUrl { get; private set; } = "";
 
     public static async Task<FakeRemoteAcpServer> StartAsync()
@@ -173,6 +175,14 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                     break;
 
                 case "session/prompt":
+                    if (@params.TryGetProperty("prompt", out var promptArr) &&
+                        promptArr.ValueKind == JsonValueKind.Array &&
+                        promptArr.GetArrayLength() > 0 &&
+                        promptArr[0].TryGetProperty("text", out var promptTextEl))
+                    {
+                        LastDoorbellPrompt = promptTextEl.GetString();
+                    }
+
                     // Run prompt handling concurrently so socket read loop can receive session/request_permission replies!
                     _ = Task.Run(async () =>
                     {
@@ -195,8 +205,10 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                                     },
                                     http);
                                 workerMcp = await McpClient.CreateAsync(transport, cancellationToken: ct);
+                                var workerTools = await workerMcp.ListToolsAsync(cancellationToken: ct);
+                                LastWorkerToolNames = workerTools.Select(t => t.Name).ToArray();
 
-                                var pulled = await workerMcp.CallToolAsync("pull_messages", new Dictionary<string, object?>(), cancellationToken: ct);
+                                var pulled = await workerMcp.CallToolAsync("landbridge_pull_messages", new Dictionary<string, object?>(), cancellationToken: ct);
                                 var pulledJson = pulled.Content.OfType<TextContentBlock>().First().Text;
                                 using var msgDoc = JsonDocument.Parse(pulledJson);
                                 bodies = msgDoc.RootElement.EnumerateArray()
@@ -211,7 +223,7 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                                 {
                                     var planText = bodies.First(b => b.StartsWith("propose-plan:", StringComparison.Ordinal))["propose-plan:".Length..];
                                     await workerMcp.CallToolAsync(
-                                        "send_message",
+                                        "landbridge_send_message",
                                         new Dictionary<string, object?>
                                         {
                                             ["kind"] = "plan",
@@ -305,7 +317,7 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                                 if (workerMcp is not null)
                                 {
                                     await workerMcp.CallToolAsync(
-                                        "send_message",
+                                        "landbridge_send_message",
                                         new Dictionary<string, object?>
                                         {
                                             ["kind"] = "report",

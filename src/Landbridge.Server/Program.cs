@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.RateLimiting;
 using ElectricSql;
 using Landbridge.Server.Auth;
@@ -9,9 +11,12 @@ using Landbridge.Server.Services;
 using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using ModelContextProtocol.AspNetCore;
+using Npgsql;
 using OpenIddict.Abstractions;
 using OpenIddict.Server;
 using OpenIddict.Validation.AspNetCore;
@@ -20,10 +25,12 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 
-var connectionString = builder.Configuration.GetConnectionString("landbridge")
+var rawConnectionString = builder.Configuration.GetConnectionString("landbridge")
     ?? builder.Configuration.GetConnectionString("postgres")
     ?? builder.Configuration["Landbridge:ConnectionString"]
+    ?? builder.Configuration["DATABASE_URL"]
     ?? "Host=127.0.0.1;Port=5432;Username=postgres;Password=postgres;Database=landbridge";
+var connectionString = NormalizePostgresConnectionString(rawConnectionString);
 
 builder.Services.AddDbContextFactory<LandbridgeDbContext>(opts =>
     opts.UseNpgsql(connectionString)
@@ -43,13 +50,31 @@ if (!string.IsNullOrWhiteSpace(electricUrl))
     });
 }
 
-builder.Services.AddDataProtection();
+var dpBuilder = builder.Services.AddDataProtection()
+    .SetApplicationName("Landbridge.Server");
+if (builder.Configuration["Landbridge:DataProtectionKeysDir"] is { Length: > 0 } serverKeysDir)
+{
+    Directory.CreateDirectory(serverKeysDir);
+    dpBuilder.PersistKeysToFileSystem(new DirectoryInfo(serverKeysDir));
+}
+
+var trustForwardedHeaders = builder.Configuration.GetValue("Landbridge:TrustForwardedHeaders", false);
+if (trustForwardedHeaders)
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(opts =>
+    {
+        opts.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        opts.KnownIPNetworks.Clear();
+        opts.KnownProxies.Clear();
+    });
+}
 builder.Services.AddAntiforgery(opts =>
 {
     opts.Cookie.Name = "landbridge_oauth_csrf";
     opts.Cookie.SameSite = SameSiteMode.Strict;
 });
 builder.Services.AddHttpContextAccessor();
+builder.Services.AddRazorComponents();
 builder.Services.AddHttpClient("ClassifierWebhook");
 builder.Services.AddHttpClient("LoopbackOAuth")
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
@@ -128,8 +153,17 @@ builder.Services.AddOpenIddict()
             .SetAccessTokenLifetime(TimeSpan.FromDays(90));
 
         opts.UseReferenceAccessTokens();
-        opts.AddEphemeralEncryptionKey()
-            .AddEphemeralSigningKey();
+        if (builder.Configuration["Landbridge:DataProtectionKeysDir"] is { Length: > 0 } oidcKeysDir)
+        {
+            Directory.CreateDirectory(oidcKeysDir);
+            opts.AddEncryptionCertificate(LoadOrCreateCertificate(Path.Combine(oidcKeysDir, "openiddict-encryption.pfx"), "CN=Landbridge OpenIddict Encryption", X509KeyUsageFlags.KeyEncipherment))
+                .AddSigningCertificate(LoadOrCreateCertificate(Path.Combine(oidcKeysDir, "openiddict-signing.pfx"), "CN=Landbridge OpenIddict Signing", X509KeyUsageFlags.DigitalSignature));
+        }
+        else
+        {
+            opts.AddEphemeralEncryptionKey()
+                .AddEphemeralSigningKey();
+        }
 
         opts.UseAspNetCore()
             .DisableTransportSecurityRequirement()
@@ -321,6 +355,24 @@ if (app.Configuration.GetValue("Landbridge:InitializeSchemaOnStartup", true))
     await using var db = await dbFactory.CreateDbContextAsync();
     await LandbridgeDbContext.InitializeSchemaAsync(db);
     await OnboardingService.EnsureBuiltInApplicationsAsync(app.Services);
+
+    if (app.Configuration["Landbridge:ClassifierWebhookUrl"] is { Length: > 0 } defaultWebhookUrl &&
+        !string.IsNullOrWhiteSpace(defaultWebhookUrl) &&
+        !await db.SystemSettings.AnyAsync(s => s.Key == "classifier_webhook_url"))
+    {
+        db.SystemSettings.Add(new SystemSettingEntity
+        {
+            Key = "classifier_webhook_url",
+            Value = defaultWebhookUrl.Trim(),
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+    }
+}
+
+if (trustForwardedHeaders)
+{
+    app.UseForwardedHeaders();
 }
 
 // Capability URL support (/mcp/lead/k/<token>) for remote MCP clients that cannot set custom headers or OAuth.
@@ -361,5 +413,68 @@ app.MapMcp("/mcp/lead").RequireAuthorization(p => p.RequireRole("lead"));
 app.MapMcp("/mcp/worker").RequireAuthorization(p => p.RequireRole("worker"));
 
 app.Run();
+
+static string NormalizePostgresConnectionString(string raw)
+{
+    if (!raw.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
+        !raw.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+    {
+        return raw;
+    }
+
+    var uri = new Uri(raw);
+    var csb = new NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.Port > 0 ? uri.Port : 5432,
+        Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+    };
+
+    if (!string.IsNullOrEmpty(uri.UserInfo))
+    {
+        var colon = uri.UserInfo.IndexOf(':');
+        if (colon >= 0)
+        {
+            csb.Username = Uri.UnescapeDataString(uri.UserInfo[..colon]);
+            csb.Password = Uri.UnescapeDataString(uri.UserInfo[(colon + 1)..]);
+        }
+        else
+        {
+            csb.Username = Uri.UnescapeDataString(uri.UserInfo);
+        }
+    }
+
+    var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
+    if (query["sslmode"] is { Length: > 0 } ssl && Enum.TryParse<SslMode>(ssl, ignoreCase: true, out var parsedSsl))
+    {
+        csb.SslMode = parsedSsl;
+    }
+
+    return csb.ConnectionString;
+}
+
+static X509Certificate2 LoadOrCreateCertificate(string pfxPath, string subjectName, X509KeyUsageFlags usage)
+{
+    var keyFlags = OperatingSystem.IsLinux() ? X509KeyStorageFlags.EphemeralKeySet : X509KeyStorageFlags.DefaultKeySet;
+    if (File.Exists(pfxPath))
+    {
+        return X509CertificateLoader.LoadPkcs12FromFile(pfxPath, password: null, keyFlags);
+    }
+
+    using var rsa = RSA.Create(2048);
+    var req = new CertificateRequest(subjectName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+    req.CertificateExtensions.Add(new X509KeyUsageExtension(usage, critical: true));
+    using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(10));
+    var pfxBytes = cert.Export(X509ContentType.Pfx);
+    var tmpPath = $"{pfxPath}.{Guid.NewGuid():N}.tmp";
+    File.WriteAllBytes(tmpPath, pfxBytes);
+    if (!OperatingSystem.IsWindows())
+    {
+        File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    File.Move(tmpPath, pfxPath, overwrite: true);
+    return X509CertificateLoader.LoadPkcs12(pfxBytes, password: null, keyFlags);
+}
 
 public sealed class ServerHost;

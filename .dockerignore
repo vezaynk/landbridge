@@ -1,0 +1,10 @@
+**/.git
+**/.vs
+**/.idea
+**/.vscode
+**/bin
+**/obj
+.env
+.env.*
+artifacts/
+tests/
