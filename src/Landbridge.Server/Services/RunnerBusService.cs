@@ -19,6 +19,7 @@ public sealed class RunnerBusService(
     CredentialService credentials,
     IHttpClientFactory httpClientFactory,
     IServiceProvider services,
+    IConfiguration configuration,
     ILogger<RunnerBusService> logger)
 {
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, TaskCompletionSource>> _waiters = new();
@@ -399,11 +400,12 @@ public sealed class RunnerBusService(
             webhookUrl = scope?.ClassifierWebhookUrl;
             if (string.IsNullOrWhiteSpace(webhookUrl))
             {
-                webhookUrl = await db.SystemSettings
+                var setting = await db.SystemSettings
                     .AsNoTracking()
-                    .Where(s => s.Key == "classifier_webhook_url")
-                    .Select(s => s.Value)
-                    .FirstOrDefaultAsync(ct);
+                    .FirstOrDefaultAsync(s => s.Key == "classifier_webhook_url", ct);
+                webhookUrl = setting is not null
+                    ? setting.Value
+                    : configuration["Landbridge:ClassifierWebhookUrl"];
             }
         }
 

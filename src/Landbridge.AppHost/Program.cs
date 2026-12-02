@@ -18,6 +18,7 @@ string relayWsUrl = $"ws://127.0.0.1:{relayPort}/tunnel";
 string relayListenUrl = $"http://+:{relayPort}";
 string previewHealthListenUrl = $"http://127.0.0.1:{previewHealthPort}";
 string classifierListenUrl = $"http://+:{classifierPort}";
+string classifierWebhookUrl = $"http://127.0.0.1:{classifierPort}/classify";
 string electricUrl = $"http://127.0.0.1:{electricPort}";
 
 var operatorApiKey = builder.Configuration["Landbridge:OperatorApiKey"]
@@ -46,12 +47,13 @@ var classifier = builder.AddProject<Projects.Landbridge_Classifier>("classifier"
     .WithHttpEndpoint(port: classifierPort, targetPort: classifierPort, isProxied: false)
     .WithEnvironment("ASPNETCORE_URLS", classifierListenUrl)
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
-    .WithEnvironment("Classifier__InitialMode", "DenyAll");
+    .WithEnvironment("Classifier__InitialMode", "ApproveAll");
 
 var server = builder.AddProject<Projects.Landbridge_Server>("server", o => o.ExcludeLaunchProfile = true)
     .WithReference(landbridgeDb)
     .WaitFor(landbridgeDb)
     .WaitFor(electric)
+    .WaitFor(classifier)
     .WithHttpEndpoint(port: serverPort, targetPort: serverPort, isProxied: false)
     .WithEnvironment("ASPNETCORE_URLS", serverListenUrl)
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
@@ -59,7 +61,8 @@ var server = builder.AddProject<Projects.Landbridge_Server>("server", o => o.Exc
     .WithEnvironment("Landbridge__OperatorApiKey", operatorApiKey)
     .WithEnvironment("Landbridge__PublicServerUrl", serverUrl)
     .WithEnvironment("Landbridge__PublicDashboardUrl", dashboardUrl)
-    .WithEnvironment("Landbridge__RelayWsUrl", relayWsUrl);
+    .WithEnvironment("Landbridge__RelayWsUrl", relayWsUrl)
+    .WithEnvironment("Landbridge__ClassifierWebhookUrl", classifierWebhookUrl);
 
 var relay = builder.AddProject<Projects.Landbridge_Relay>("relay", o => o.ExcludeLaunchProfile = true)
     .WaitFor(server)
