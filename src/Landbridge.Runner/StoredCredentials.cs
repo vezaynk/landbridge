@@ -141,40 +141,88 @@ public static class DeviceAuthCli
         await output.FlushAsync(ct);
 
         var interval = TimeSpan.FromSeconds(Math.Max(1, started.IntervalSeconds));
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Max(5, started.ExpiresInSeconds));
         var pollUri = new Uri(baseUri, "oauth/token");
 
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested && DateTimeOffset.UtcNow < deadline)
         {
             await Task.Delay(interval, ct);
 
-            using var pollResp = await http.PostAsJsonAsync(
-                pollUri,
-                new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
-                LandbridgeJsonContext.Default.DeviceAuthPollRequest,
-                ct);
-
-            var tokenBody = await pollResp.Content.ReadFromJsonAsync(
-                LandbridgeJsonContext.Default.OAuthTokenResponse, ct);
-
-            if (pollResp.IsSuccessStatusCode &&
-                tokenBody?.SubjectId is { } subId && !string.IsNullOrEmpty(tokenBody.AccessToken))
+            HttpResponseMessage pollResp;
+            try
             {
-                return (subId, tokenBody.AccessToken, tokenBody.ServerUrl ?? serverUrl.TrimEnd('/'));
+                pollResp = await http.PostAsJsonAsync(
+                    pollUri,
+                    new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
+                    LandbridgeJsonContext.Default.DeviceAuthPollRequest,
+                    ct);
             }
-
-            if (tokenBody?.Error == "authorization_pending")
+            catch (HttpRequestException ex)
             {
+                await output.WriteLineAsync($"[poll] transient network error ({ex.Message}); retrying…");
+                continue;
+            }
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+            {
+                await output.WriteLineAsync("[poll] request timed out; retrying…");
                 continue;
             }
 
-            if (tokenBody?.Error == "access_denied")
+            using (pollResp)
             {
-                throw new InvalidOperationException("Device authorization was denied by operator.");
-            }
+                if (pollResp.StatusCode == HttpStatusCode.Accepted)
+                {
+                    continue;
+                }
 
-            throw new TimeoutException($"Device authorization failed ({tokenBody?.Error ?? pollResp.StatusCode.ToString()}).");
+                OAuthTokenResponse? tokenBody = null;
+                try
+                {
+                    var raw = await pollResp.Content.ReadAsStringAsync(ct);
+                    if (!string.IsNullOrWhiteSpace(raw))
+                    {
+                        tokenBody = JsonSerializer.Deserialize(raw, LandbridgeJsonContext.Default.OAuthTokenResponse);
+                    }
+                }
+                catch (JsonException)
+                {
+                    await output.WriteLineAsync($"[poll] non-JSON response ({(int)pollResp.StatusCode}); retrying…");
+                    continue;
+                }
+
+                if (pollResp.IsSuccessStatusCode &&
+                    tokenBody?.SubjectId is { } subId &&
+                    !string.IsNullOrEmpty(tokenBody.AccessToken))
+                {
+                    return (subId, tokenBody.AccessToken, tokenBody.ServerUrl ?? serverUrl.TrimEnd('/'));
+                }
+
+                if (tokenBody?.Error == "authorization_pending")
+                {
+                    continue;
+                }
+
+                if (tokenBody?.Error == "slow_down")
+                {
+                    interval += TimeSpan.FromSeconds(5);
+                    continue;
+                }
+
+                if (tokenBody?.Error == "access_denied")
+                {
+                    throw new InvalidOperationException("Device authorization was denied by operator.");
+                }
+
+                if (tokenBody?.Error == "expired_token")
+                {
+                    throw new TimeoutException("Device authorization code expired.");
+                }
+
+                await output.WriteLineAsync($"[poll] transient response ({tokenBody?.Error ?? ((int)pollResp.StatusCode).ToString()}); retrying…");
+            }
         }
 
-        throw new OperationCanceledException(ct);
+        ct.ThrowIfCancellationRequested();
+        throw new TimeoutException("Device authorization code expired before approval.");
     }
 }

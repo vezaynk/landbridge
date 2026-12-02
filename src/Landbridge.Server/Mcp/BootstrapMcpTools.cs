@@ -21,10 +21,15 @@ public sealed class BootstrapMcpTools(
         [Description("Display label for this Lead client (e.g. 'chatgpt', 'claude-web', 'ssh-agent').")] string label = "mcp-lead",
         CancellationToken ct = default)
     {
-        var resp = await onboarding.StartDeviceFlowAsync(
+        var (_, resp, error) = await onboarding.StartDeviceFlowAsync(
             new DeviceAuthStartRequest("lead", label),
-            onboarding.GetPublicDashboardUrl(httpContextAccessor.HttpContext),
+            onboarding.GetPublicDashboardUrl(),
             ct);
+        if (resp is null)
+        {
+            return JsonSerializer.Serialize(new { error = error ?? "slow_down" });
+        }
+
         return JsonSerializer.Serialize(resp, LandbridgeJsonContext.Default.DeviceAuthStartResponse);
     }
 

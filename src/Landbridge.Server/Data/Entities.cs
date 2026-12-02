@@ -176,3 +176,11 @@ public sealed class SystemSettingEntity
     public DateTimeOffset UpdatedAt { get; set; }
 }
 
+public sealed class OAuthClientEntity
+{
+    public required string ClientId { get; set; }
+    public required string ClientName { get; set; }
+    public required string RedirectUris { get; set; } // jsonb array of strings
+    public DateTimeOffset CreatedAt { get; set; }
+}
+

@@ -328,7 +328,7 @@ public sealed class SessionOrchestratorService(
             r.ReadAt)).ToList();
     }
 
-    public async Task<string?> ResolveAttentionAsync(
+    public async Task<(bool Resolved, string? RedirectUrl)> ResolveAttentionAsync(
         Guid attentionId,
         string decision,
         string? optionId,
@@ -340,6 +340,7 @@ public sealed class SessionOrchestratorService(
         var now = DateTimeOffset.UtcNow;
         AttentionItemEntity item;
         string? redirectUrl = null;
+        var applied = true;
 
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
@@ -353,7 +354,7 @@ public sealed class SessionOrchestratorService(
 
             if (item.Status != "open")
             {
-                return null;
+                return (false, null);
             }
 
             item.Status = "resolved";
@@ -369,7 +370,7 @@ public sealed class SessionOrchestratorService(
 
             if (item.Kind == "device_approval")
             {
-                redirectUrl = await OnboardingService.ApplyDecisionInTransactionAsync(db, item, decision, now, ct);
+                (applied, redirectUrl) = await OnboardingService.ApplyDecisionInTransactionAsync(db, item, decision, now, ct);
             }
             else if (item.Kind == "plan_approval" && item.SessionId is { } planSessId &&
                      (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase) ||
@@ -389,6 +390,11 @@ public sealed class SessionOrchestratorService(
             }
 
             await db.SaveChangesAsync(ct);
+        }
+
+        if (!applied)
+        {
+            return (false, null);
         }
 
         if (item.Kind == "permission_request" && item.RunnerId is { } runnerId && item.SessionId is { } sessionId)
@@ -452,7 +458,7 @@ public sealed class SessionOrchestratorService(
                 ct);
         }
 
-        return redirectUrl;
+        return (true, redirectUrl);
     }
 
     private static string? ExtractPayloadField(string? payloadJson, string field)

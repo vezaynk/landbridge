@@ -26,7 +26,7 @@ public static class OperatorEndpoints
                 return Results.Unauthorized();
             }
 
-            var redirectUrl = await orchestrator.ResolveAttentionAsync(
+            var (resolved, redirectUrl) = await orchestrator.ResolveAttentionAsync(
                 id,
                 req.Decision,
                 req.OptionId,
@@ -35,8 +35,9 @@ public static class OperatorEndpoints
                 orchestrator.GetPublicServerUrl(http),
                 ct);
             return Results.Json(
-                new ResolveAttentionHttpResponse(true, redirectUrl),
-                LandbridgeJsonContext.Default.ResolveAttentionHttpResponse);
+                new ResolveAttentionHttpResponse(resolved, redirectUrl),
+                LandbridgeJsonContext.Default.ResolveAttentionHttpResponse,
+                statusCode: resolved ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
         });
 
         group.MapPost("/runners/{id:guid}/revoke", async (

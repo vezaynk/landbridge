@@ -33,6 +33,11 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
         var payload = new ResolveAttentionHttpRequest(decision, optionId, answer);
         using var req = CreateAuthorizedPost($"/api/operator/attention/{id}/resolve", payload, LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
         using var resp = await http.SendAsync(req, ct);
+        if (resp.StatusCode == System.Net.HttpStatusCode.Conflict)
+        {
+            return new ResolveAttentionHttpResponse(false);
+        }
+
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse, ct))
             ?? new ResolveAttentionHttpResponse(true);

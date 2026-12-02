@@ -1,6 +1,7 @@
 @page "/attention"
 @page "/activate"
 @rendermode InteractiveServer
+@using System.Text.Json
 @inject DashboardReactiveQueries Queries
 @inject ServerApiClient Api
 @inject NavigationManager Nav
@@ -20,9 +21,13 @@
         {
             @foreach (var item in items)
             {
-                bool matchesCode = !string.IsNullOrEmpty(Code) &&
-                                   (item.Title.Contains(Code, StringComparison.OrdinalIgnoreCase) ||
-                                    (item.Payload?.GetRawText().Contains(Code, StringComparison.OrdinalIgnoreCase) ?? false));
+                bool matchesCode = UserCodeMatches(item.Payload, Code);
+                var itemUserCode = ExtractPayloadString(item.Payload, "user_code");
+                var grantFlow = ExtractPayloadString(item.Payload, "grant_flow");
+                bool isOtherOAuthRedirectCard = !string.IsNullOrWhiteSpace(Code) &&
+                                                !matchesCode &&
+                                                string.Equals(grantFlow, "authorization_code", StringComparison.Ordinal);
+
                 <div class="card @(matchesCode ? "highlight" : "")">
                     <div class="row">
                         <div>
@@ -45,10 +50,14 @@
                     }
 
                     <div class="row" style="justify-content: flex-start; margin-top: 0.6rem;">
-                        @if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
+                        @if (isOtherOAuthRedirectCard && !string.IsNullOrEmpty(itemUserCode))
                         {
-                            <button class="primary" @onclick='() => DecideAsync(item.Id, "approve", matchesCode)'>Approve</button>
-                            <button class="danger" @onclick='() => DecideAsync(item.Id, "deny", matchesCode)'>Deny</button>
+                            <a class="btn" href="/attention?code=@Uri.EscapeDataString(itemUserCode)">Open OAuth Request</a>
+                        }
+                        else if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
+                        {
+                            <button class="primary" @onclick='() => DecideAsync(item, "approve")'>Approve</button>
+                            <button class="danger" @onclick='() => DecideAsync(item, "deny")'>Deny</button>
                         }
                         else if (item.Kind == "worker_question")
                         {
@@ -61,7 +70,7 @@
                         }
                         else
                         {
-                            <button @onclick='() => DecideAsync(item.Id, "dismiss", false)'>Dismiss</button>
+                            <button @onclick='() => DecideAsync(item, "dismiss")'>Dismiss</button>
                         }
                     </div>
                 </div>
@@ -74,19 +83,16 @@
     [SupplyParameterFromQuery(Name = "code")]
     public string? Code { get; set; }
 
-    [SupplyParameterFromQuery(Name = "oauth")]
-    public int? OAuth { get; set; }
-
     private readonly Dictionary<Guid, string> _draftAnswers = new();
 
     private string GetDraft(Guid id) => _draftAnswers.GetValueOrDefault(id, "");
 
-    private async Task DecideAsync(Guid id, string decision, bool matchesCode)
+    private async Task DecideAsync(AttentionItemShapeRow item, string decision)
     {
-        var resp = await Api.ResolveAttentionAsync(id, decision);
-        if (!string.IsNullOrEmpty(resp.RedirectUrl) && (OAuth == 1 || matchesCode))
+        var resp = await Api.ResolveAttentionAsync(item.Id, decision);
+        if (ShouldFollowRedirect(item.Payload, Code, resp.RedirectUrl))
         {
-            Nav.NavigateTo(resp.RedirectUrl, forceLoad: true);
+            Nav.NavigateTo(resp.RedirectUrl!, forceLoad: true);
         }
     }
 
@@ -100,5 +106,66 @@
 
         await Api.ResolveAttentionAsync(id, "answer", answer: answer);
         _draftAnswers.Remove(id);
+    }
+
+    public static bool UserCodeMatches(JsonElement? payload, string? queryCode)
+    {
+        if (string.IsNullOrWhiteSpace(queryCode))
+        {
+            return false;
+        }
+
+        var itemCode = ExtractPayloadString(payload, "user_code");
+        return !string.IsNullOrEmpty(itemCode) &&
+               string.Equals(itemCode, queryCode.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool ShouldFollowRedirect(JsonElement? payload, string? queryCode, string? redirectUrl)
+    {
+        if (string.IsNullOrEmpty(redirectUrl))
+        {
+            return false;
+        }
+
+        var grantFlow = ExtractPayloadString(payload, "grant_flow");
+        if (!string.Equals(grantFlow, "authorization_code", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Follow redirect when deciding from the unfiltered /attention queue OR when deciding the exact user_code opened.
+        return string.IsNullOrWhiteSpace(queryCode) || UserCodeMatches(payload, queryCode);
+    }
+
+    public static string? ExtractPayloadString(JsonElement? payload, string propertyName)
+    {
+        if (payload is not { } root)
+        {
+            return null;
+        }
+
+        if (root.ValueKind == JsonValueKind.String && root.GetString() is { } json)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                return doc.RootElement.TryGetProperty(propertyName, out var inner) && inner.ValueKind == JsonValueKind.String
+                    ? inner.GetString()
+                    : null;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty(propertyName, out var prop) &&
+            prop.ValueKind == JsonValueKind.String)
+        {
+            return prop.GetString();
+        }
+
+        return null;
     }
 }

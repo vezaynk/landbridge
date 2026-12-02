@@ -16,6 +16,7 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
     public DbSet<TunnelEntity> Tunnels => Set<TunnelEntity>();
     public DbSet<TelemetrySpanEntity> TelemetrySpans => Set<TelemetrySpanEntity>();
     public DbSet<SystemSettingEntity> SystemSettings => Set<SystemSettingEntity>();
+    public DbSet<OAuthClientEntity> OAuthClients => Set<OAuthClientEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -116,14 +117,59 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
             b.ToTable("system_settings");
             b.HasKey(x => x.Key);
         });
+
+        modelBuilder.Entity<OAuthClientEntity>(b =>
+        {
+            b.ToTable("oauth_clients");
+            b.HasKey(x => x.ClientId);
+            b.Property(x => x.RedirectUris).HasColumnType("jsonb");
+        });
     }
 
     public static async Task InitializeSchemaAsync(LandbridgeDbContext db, CancellationToken ct = default)
     {
         await db.Database.EnsureCreatedAsync(ct);
 
-        // Ensure mutable tables replicated via ElectricSQL emit full rows on UPDATE/DELETE.
+        // Idempotent schema migration for existing databases created prior to unified OAuth onboarding,
+        // plus REPLICA IDENTITY FULL for tables streamed through ElectricSQL.
         const string sql = """
+            CREATE TABLE IF NOT EXISTS oauth_clients (
+                client_id text PRIMARY KEY,
+                client_name text NOT NULL,
+                redirect_uris jsonb NOT NULL,
+                created_at timestamp with time zone NOT NULL
+            );
+
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'device_authorizations' AND column_name = 'device_code_hash'
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'device_authorizations' AND column_name = 'secret_hash'
+                ) THEN
+                    ALTER TABLE device_authorizations RENAME COLUMN device_code_hash TO secret_hash;
+                END IF;
+
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'device_authorizations' AND column_name = 'grant_flow'
+                ) THEN
+                    ALTER TABLE device_authorizations ADD COLUMN grant_flow text;
+                    UPDATE device_authorizations SET grant_flow = 'device_code' WHERE grant_flow IS NULL;
+                    ALTER TABLE device_authorizations ALTER COLUMN grant_flow SET NOT NULL;
+                END IF;
+            END $$;
+
+            ALTER TABLE device_authorizations ADD COLUMN IF NOT EXISTS client_id text;
+            ALTER TABLE device_authorizations ADD COLUMN IF NOT EXISTS redirect_uri text;
+            ALTER TABLE device_authorizations ADD COLUMN IF NOT EXISTS state text;
+            ALTER TABLE device_authorizations ADD COLUMN IF NOT EXISTS code_challenge text;
+            DROP INDEX IF EXISTS ix_device_authorizations_device_code_hash;
+            CREATE UNIQUE INDEX IF NOT EXISTS ix_device_authorizations_secret_hash ON device_authorizations (secret_hash);
+            DROP TABLE IF EXISTS oauth_codes;
+
             ALTER TABLE runners REPLICA IDENTITY FULL;
             ALTER TABLE scopes REPLICA IDENTITY FULL;
             ALTER TABLE sessions REPLICA IDENTITY FULL;

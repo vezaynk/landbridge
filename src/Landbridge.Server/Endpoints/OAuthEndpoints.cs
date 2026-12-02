@@ -38,13 +38,16 @@ public static class OAuthEndpoints
         });
 
         // RFC 7591 Dynamic Client Registration (ChatGPT, Claude.ai, Claude Code, Cursor)
-        app.MapPost("/oauth/register", async (HttpContext http, CancellationToken ct) =>
+        app.MapPost("/oauth/register", async (
+            HttpContext http,
+            OnboardingService onboarding,
+            CancellationToken ct) =>
         {
             using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
             var root = doc.RootElement;
             var clientName = root.TryGetProperty("client_name", out var cn) && cn.ValueKind == JsonValueKind.String
-                ? cn.GetString() ?? "mcp-client"
-                : "mcp-client";
+                ? cn.GetString()
+                : null;
 
             var redirectUris = new List<string>();
             if (root.TryGetProperty("redirect_uris", out var uris) && uris.ValueKind == JsonValueKind.Array)
@@ -58,24 +61,25 @@ public static class OAuthEndpoints
                 }
             }
 
-            if (redirectUris.Count == 0)
+            var (statusCode, clientId, savedName, savedUris, error) =
+                await onboarding.RegisterClientAsync(clientName, redirectUris, ct);
+            if (error is not null || clientId is null)
             {
-                return Results.BadRequest(new { error = "invalid_redirect_uri" });
+                return Results.Json(new { error = error ?? "invalid_client_metadata" }, statusCode: statusCode);
             }
 
-            var clientId = $"{Slugify(clientName)}-{Guid.CreateVersion7():N}"[..Math.Min(28, clientName.Length + 12)];
             return Results.Json(new
             {
                 client_id = clientId,
-                client_name = clientName,
-                redirect_uris = redirectUris,
+                client_name = savedName,
+                redirect_uris = savedUris,
                 grant_types = new[] { "authorization_code" },
                 response_types = new[] { "code" },
                 token_endpoint_auth_method = "none",
             }, statusCode: StatusCodes.Status201Created);
         });
 
-        // OAuth 2.1 Authorization Endpoint -> creates Attention Queue item & redirects straight to Landbridge.Dashboard!
+        // OAuth 2.1 Authorization Endpoint -> validates registered client & redirect_uri, then redirects to Landbridge.Dashboard
         app.MapGet("/oauth/authorize", async (
             HttpContext http,
             OnboardingService onboarding,
@@ -89,25 +93,29 @@ public static class OAuthEndpoints
 
             if (string.IsNullOrWhiteSpace(clientId) ||
                 string.IsNullOrWhiteSpace(redirectUri) ||
-                !Uri.TryCreate(redirectUri, UriKind.Absolute, out _) ||
                 string.IsNullOrWhiteSpace(codeChallenge) ||
                 (!string.IsNullOrEmpty(method) && !string.Equals(method, "S256", StringComparison.OrdinalIgnoreCase)))
             {
                 return Results.BadRequest("Missing or invalid OAuth 2.1 PKCE (S256) parameters.");
             }
 
-            var (_, _, dashboardRedirectUrl) = await onboarding.StartAuthorizationCodeFlowAsync(
+            var started = await onboarding.StartAuthorizationCodeFlowAsync(
                 clientId,
                 redirectUri,
                 string.IsNullOrEmpty(state) ? null : state,
                 codeChallenge,
-                onboarding.GetPublicDashboardUrl(http),
+                onboarding.GetPublicDashboardUrl(),
                 ct);
 
-            return Results.Redirect(dashboardRedirectUrl);
+            if (started.DashboardRedirectUrl is null)
+            {
+                return Results.Json(new { error = started.Error ?? "invalid_request" }, statusCode: started.StatusCode);
+            }
+
+            return Results.Redirect(started.DashboardRedirectUrl);
         });
 
-        // RFC 8628 Device Authorization Endpoint (accepts JSON or form-urlencoded)
+        // RFC 8628 Device Authorization Endpoint (accepts JSON or form-urlencoded; both default to runner unless lead is requested)
         app.MapPost("/oauth/device", async (
             HttpContext http,
             OnboardingService onboarding,
@@ -117,17 +125,53 @@ public static class OAuthEndpoints
             if (http.Request.HasFormContentType)
             {
                 var form = await http.Request.ReadFormAsync(ct);
-                var kind = form["scope"].ToString() == "runner" || form["kind"].ToString() == "runner" ? "runner" : "lead";
+                var explicitKind = form["kind"].FirstOrDefault();
+                var scopes = (form["scope"].FirstOrDefault() ?? "")
+                    .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+                var kind = string.Equals(explicitKind, "lead", StringComparison.OrdinalIgnoreCase) ||
+                           (string.IsNullOrEmpty(explicitKind) && scopes.Contains("lead", StringComparer.OrdinalIgnoreCase))
+                    ? "lead"
+                    : "runner";
+
                 var label = form["label"].FirstOrDefault() ?? form["client_id"].FirstOrDefault() ?? $"{kind}-client";
-                req = new DeviceAuthStartRequest(kind, label);
+                var os = form["os"].FirstOrDefault();
+                var arch = form["arch"].FirstOrDefault();
+
+                JsonElement? capabilities = null;
+                var capsRaw = form["capabilities"].FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(capsRaw))
+                {
+                    try
+                    {
+                        using var parsed = JsonDocument.Parse(capsRaw);
+                        if (parsed.RootElement.ValueKind != JsonValueKind.Object)
+                        {
+                            return Results.BadRequest(new { error = "invalid_request" });
+                        }
+
+                        capabilities = parsed.RootElement.Clone();
+                    }
+                    catch (JsonException)
+                    {
+                        return Results.BadRequest(new { error = "invalid_request" });
+                    }
+                }
+
+                req = new DeviceAuthStartRequest(kind, label, os, arch, capabilities);
             }
             else
             {
                 req = await http.Request.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartRequest, ct)
-                    ?? new DeviceAuthStartRequest("lead", "lead-client");
+                    ?? new DeviceAuthStartRequest("runner", "runner-client");
             }
 
-            var resp = await onboarding.StartDeviceFlowAsync(req, onboarding.GetPublicDashboardUrl(http), ct);
+            var (statusCode, resp, error) = await onboarding.StartDeviceFlowAsync(req, onboarding.GetPublicDashboardUrl(), ct);
+            if (resp is null)
+            {
+                return Results.Json(new { error = error ?? "slow_down" }, statusCode: statusCode);
+            }
+
             return Results.Json(resp, LandbridgeJsonContext.Default.DeviceAuthStartResponse);
         });
 
@@ -179,10 +223,4 @@ public static class OAuthEndpoints
             authorization_servers = new[] { baseUrl },
             bearer_methods_supported = new[] { "header" },
         });
-
-    private static string Slugify(string input)
-    {
-        var chars = input.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray();
-        return chars.Length > 0 ? new string(chars) : "client";
-    }
 }

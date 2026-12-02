@@ -37,6 +37,7 @@ builder.Services.AddHttpClient("ClassifierWebhook");
 
 builder.Services.AddSingleton<CredentialService>();
 builder.Services.AddSingleton<OnboardingService>();
+builder.Services.AddHostedService<OnboardingExpirySweeper>();
 builder.Services.AddSingleton<RunnerBusService>();
 builder.Services.AddSingleton<IRemoteAcpDispatcher, RemoteAcpDispatcher>();
 builder.Services.AddSingleton<SessionOrchestratorService>();
