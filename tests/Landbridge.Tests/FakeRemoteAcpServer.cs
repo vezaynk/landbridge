@@ -23,6 +23,7 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
 
     public bool RequirePermissionOnPrompt { get; set; }
     public string? LastPermissionOutcomeOptionId { get; private set; }
+    public string? LastDoorbellPrompt { get; private set; }
     public IReadOnlyList<string> LastWorkerToolNames { get; private set; } = [];
     public string EndpointWsUrl { get; private set; } = "";
 
@@ -174,6 +175,14 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                     break;
 
                 case "session/prompt":
+                    if (@params.TryGetProperty("prompt", out var promptArr) &&
+                        promptArr.ValueKind == JsonValueKind.Array &&
+                        promptArr.GetArrayLength() > 0 &&
+                        promptArr[0].TryGetProperty("text", out var promptTextEl))
+                    {
+                        LastDoorbellPrompt = promptTextEl.GetString();
+                    }
+
                     // Run prompt handling concurrently so socket read loop can receive session/request_permission replies!
                     _ = Task.Run(async () =>
                     {
