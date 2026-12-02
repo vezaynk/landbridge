@@ -13,17 +13,22 @@ namespace Landbridge.Acp;
 
 public sealed class AcpRunnerModule : IRunnerModule
 {
-    public static string BuildDoorbellPrompt(Guid isolationKey) =>
-        "You have unread message(s) waiting in Landbridge. Call `landbridge_pull_messages` now to read them. " +
-        "Plan for a best-effort isolation for your work (for example a dedicated git worktree, branch, temp directory, or port namespace), " +
-        "and include your isolation strategy in the plan so the Lead is aware. " +
-        $"Use this uuid {isolationKey:D} as an isolation key from which you can derive unique naming that will not conflict with other workers. " +
-        "Carry out the work and call `landbridge_send_message` to report results, plans, or questions.";
+    public static string BuildDoorbellPrompt(Guid isolationKey, bool isInitialWake = true) =>
+        isInitialWake
+            ? "You have unread message(s) waiting in Landbridge. Call `landbridge_pull_messages` now to read them. " +
+              "Plan for a best-effort isolation for your work (for example a dedicated git worktree path, temp directory, or port range derived from your isolation key while leaving any shared checkout untouched), " +
+              "establish that isolation once and reuse it on later turns, and include your isolation strategy when you first propose a plan so the Lead is aware. " +
+              $"Use this uuid {isolationKey:D} as an isolation key from which you can derive unique naming that will not conflict with other workers. " +
+              "Carry out the work and call `landbridge_send_message` to report results, plans, or questions."
+            : "You have unread message(s) waiting in Landbridge. Call `landbridge_pull_messages` now to read them. " +
+              $"Reuse any isolation already in place for isolation key {isolationKey:D} (or derive a dedicated git worktree path, temp directory, or port range from {isolationKey:D} if needed while leaving any shared checkout untouched). " +
+              "Carry out the work without re-submitting an already-approved plan unless asked, and call `landbridge_send_message` to report results or questions.";
 
     private readonly IAcpTransport _transport;
     private readonly IReadOnlyList<string> _advertisedHarnesses;
     private readonly ILogger<AcpRunnerModule> _logger;
     private readonly ConcurrentDictionary<Guid, ManagedSession> _sessions = new();
+    private readonly ConcurrentDictionary<Guid, byte> _initializedDoorbellSessions = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<AcpPermissionVerdictPayload>> _permissionWaiters = new();
 
     public AcpRunnerModule(
@@ -117,10 +122,14 @@ public sealed class AcpRunnerModule : IRunnerModule
             case "acp.stop":
                 {
                     var stop = JsonSerializer.Deserialize(envelope.Payload, LandbridgeJsonContext.Default.AcpStopPayload);
-                    if (stop is not null && _sessions.TryRemove(stop.SessionId, out var session))
+                    if (stop is not null)
                     {
-                        await session.StopAndDisposeAsync();
-                        await EmitStateAsync(context, stop.SessionId, "stopped", null, null, envelope.Traceparent);
+                        _initializedDoorbellSessions.TryRemove(stop.SessionId, out _);
+                        if (_sessions.TryRemove(stop.SessionId, out var session))
+                        {
+                            await session.StopAndDisposeAsync();
+                            await EmitStateAsync(context, stop.SessionId, "stopped", null, null, envelope.Traceparent);
+                        }
                     }
                     break;
                 }
@@ -325,16 +334,23 @@ public sealed class AcpRunnerModule : IRunnerModule
                     _acpSessionId = created.SessionId.Value;
                 }
 
+                if (!string.IsNullOrEmpty(_resumeRef))
+                {
+                    _owner._initializedDoorbellSessions.TryAdd(_sessionId, 0);
+                }
+
                 await EmitStateAsync(_context, _sessionId, "idle", _acpSessionId, null, _initialTraceparent);
 
                 await foreach (var wakeTraceparent in _wakeQueue.Reader.ReadAllAsync(ct))
                 {
                     await EmitStateAsync(_context, _sessionId, "busy", _acpSessionId, null, wakeTraceparent);
 
+                    bool isInitialWake = _owner._initializedDoorbellSessions.TryAdd(_sessionId, 0);
+                    var doorbellText = BuildDoorbellPrompt(_sessionId, isInitialWake);
                     var promptReq = new PromptRequest
                     {
                         SessionId = new SessionId(_acpSessionId),
-                        Prompt = [new ContentBlockText { Value = new TextContent { Text = BuildDoorbellPrompt(_sessionId) } }],
+                        Prompt = [new ContentBlockText { Value = new TextContent { Text = doorbellText } }],
                     };
                     var payload = AcpPayload.Serialize(promptReq, AcpJsonContext.Default.PromptRequest);
                     using var promptResult = await connection.Peer.SendRawRequestAsync(AcpMethods.SessionPrompt, payload, ct);
