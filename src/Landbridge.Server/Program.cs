@@ -321,6 +321,19 @@ if (app.Configuration.GetValue("Landbridge:InitializeSchemaOnStartup", true))
     await using var db = await dbFactory.CreateDbContextAsync();
     await LandbridgeDbContext.InitializeSchemaAsync(db);
     await OnboardingService.EnsureBuiltInApplicationsAsync(app.Services);
+
+    if (app.Configuration["Landbridge:ClassifierWebhookUrl"] is { Length: > 0 } defaultWebhookUrl &&
+        !string.IsNullOrWhiteSpace(defaultWebhookUrl) &&
+        !await db.SystemSettings.AnyAsync(s => s.Key == "classifier_webhook_url"))
+    {
+        db.SystemSettings.Add(new SystemSettingEntity
+        {
+            Key = "classifier_webhook_url",
+            Value = defaultWebhookUrl.Trim(),
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+    }
 }
 
 // Capability URL support (/mcp/lead/k/<token>) for remote MCP clients that cannot set custom headers or OAuth.

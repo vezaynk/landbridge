@@ -8,7 +8,7 @@ app.MapDefaultEndpoints();
 
 // Toggleable between "ApproveAll" and "DenyAll".
 // Remember: in Landbridge, DenyAll (approved = false) bubbles up as an Ask!
-string currentMode = app.Configuration["Classifier:InitialMode"] ?? "DenyAll";
+string currentMode = app.Configuration["Classifier:InitialMode"] ?? "ApproveAll";
 ClassifyRequest? lastRequest = null;
 
 app.MapGet("/mode", () =>
