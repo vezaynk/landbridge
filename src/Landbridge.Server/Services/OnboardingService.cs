@@ -24,40 +24,15 @@ public sealed class OnboardingService(
     public const int MaxPendingPerClient = 5;
     public const int MaxPendingDeviceGlobal = 25;
     public const int MaxPendingAuthorizeGlobal = 25;
+    public const int MaxRegisteredClients = 500;
     private const long OnboardingQueueAdvisoryLockKey = 7_826_319_001L;
 
-    private static readonly HashSet<string> DisallowedRedirectSchemes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "javascript",
-        "data",
-        "vbscript",
-        "blob",
-        "file",
-        "about",
-        "view-source",
-        "chrome",
-        "chrome-extension",
-        "moz-extension",
-        "edge",
-        "ms-browser-extension",
-        "safari-web-extension",
-        "mailto",
-        "tel",
-        "sms",
-        "ftp",
-        "ftps",
-        "ws",
-        "wss",
-        "ssh",
-        "sftp",
-        "telnet",
-        "gopher",
-        "ldap",
-        "ldaps",
-        "jar",
-        "res",
-        "wyciwyg",
-    };
+    public static readonly IReadOnlySet<string> DefaultAllowedNativeRedirectSchemes =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "cursor",
+            "claude",
+        };
 
     /// <summary>
     /// Locked strictly to configured origin (never reads untrusted Request.Host headers).
@@ -75,20 +50,41 @@ public sealed class OnboardingService(
         return "http://127.0.0.1:5080";
     }
 
+    public IReadOnlySet<string> GetAllowedNativeRedirectSchemes()
+    {
+        var extra = configuration["Landbridge:AllowedNativeRedirectSchemes"];
+        if (string.IsNullOrWhiteSpace(extra))
+        {
+            return DefaultAllowedNativeRedirectSchemes;
+        }
+
+        var merged = new HashSet<string>(DefaultAllowedNativeRedirectSchemes, StringComparer.OrdinalIgnoreCase);
+        foreach (var part in extra.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part.Length >= 2 && char.IsAsciiLetter(part[0]) &&
+                part.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '+' or '-' or '.'))
+            {
+                merged.Add(part);
+            }
+        }
+
+        return merged;
+    }
+
     /// <summary>
-    /// Validates OAuth 2.1 / RFC 8252 §7.1 &amp; §8.3 redirect URIs:
-    /// - <c>https://&lt;host&gt;...</c>
+    /// Validates OAuth 2.1 / RFC 8252 redirect URIs using an explicit scheme allowlist:
+    /// - <c>https://&lt;host&gt;...</c> (with valid ASCII/IDN Punycode host)
     /// - Loopback <c>http://localhost|127.0.0.1|[::1]...</c>
-    /// - Private-use native app URI schemes (e.g. <c>cursor://anysphere.cursor-mcp/oauth/callback</c>),
-    ///   while strictly rejecting executable/browser/internal schemes (<c>javascript:</c>, <c>data:</c>, <c>file:</c>, etc.),
-    ///   fragments, and userinfo.
+    /// - Explicitly allowlisted native MCP app schemes (<see cref="DefaultAllowedNativeRedirectSchemes"/> or
+    ///   <c>Landbridge:AllowedNativeRedirectSchemes</c>), rejecting arbitrary OS/protocol handlers (<c>ms-msdt:</c>,
+    ///   <c>search-ms:</c>, <c>slack:</c>, <c>vscode:</c>, <c>javascript:</c>, etc.), fragments, and userinfo.
     /// </summary>
-    public static bool IsValidRedirectUri(string? raw)
+    public static bool IsValidRedirectUri(string? raw, IReadOnlySet<string>? allowedNativeSchemes = null)
     {
         if (string.IsNullOrWhiteSpace(raw) ||
             raw.Length > 2048 ||
             raw.Contains('#', StringComparison.Ordinal) ||
-            raw.Any(char.IsControl) ||
+            !raw.All(ch => char.IsAscii(ch) && !char.IsControl(ch)) ||
             !Uri.TryCreate(raw, UriKind.Absolute, out var uri))
         {
             return false;
@@ -99,39 +95,47 @@ public sealed class OnboardingService(
             return false;
         }
 
-        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        string idnHost;
+        try
         {
-            return !string.IsNullOrWhiteSpace(uri.Host);
+            idnHost = uri.IdnHost;
         }
-
-        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
-        {
-            return !string.IsNullOrWhiteSpace(uri.Host) &&
-                   (uri.IsLoopback || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase));
-        }
-
-        // RFC 8252 §7.1 private-use native app URI schemes (RFC 3986 §3.1 syntax).
-        if (uri.Scheme.Length < 2 ||
-            !char.IsAsciiLetter(uri.Scheme[0]) ||
-            DisallowedRedirectSchemes.Contains(uri.Scheme))
+        catch (ArgumentException)
         {
             return false;
         }
 
-        for (int i = 1; i < uri.Scheme.Length; i++)
+        if (!idnHost.All(char.IsAscii))
         {
-            var ch = uri.Scheme[i];
-            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('+' or '-' or '.'))
-            {
-                return false;
-            }
+            return false;
         }
 
-        var hasAuthority = !string.IsNullOrWhiteSpace(uri.Host);
+        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(idnHost);
+        }
+
+        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(idnHost) &&
+                   (uri.IsLoopback || string.Equals(idnHost, "localhost", StringComparison.OrdinalIgnoreCase));
+        }
+
+        var allowlist = allowedNativeSchemes ?? DefaultAllowedNativeRedirectSchemes;
+        if (!allowlist.Contains(uri.Scheme))
+        {
+            return false;
+        }
+
+        var hasAuthority = !string.IsNullOrWhiteSpace(idnHost);
         var hasNonRootPath = !string.IsNullOrWhiteSpace(uri.AbsolutePath) && uri.AbsolutePath != "/";
         return hasAuthority || hasNonRootPath;
     }
 
+    /// <summary>
+    /// Formats the callback target using ASCII Punycode (<see cref="Uri.IdnHost"/>) so IDN homograph hosts
+    /// (e.g. Cyrillic <c>сursor.com</c>) always appear as <c>xn--...</c> on consent titles and cards.
+    /// </summary>
     public static string DescribeRedirectTarget(string redirectUri)
     {
         if (!Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri))
@@ -139,9 +143,15 @@ public sealed class OnboardingService(
             return redirectUri;
         }
 
-        return !string.IsNullOrEmpty(uri.Authority)
-            ? $"{uri.Scheme}://{uri.Authority}"
-            : $"{uri.Scheme}:{uri.AbsolutePath}";
+        var scheme = uri.Scheme.ToLowerInvariant();
+        if (!string.IsNullOrEmpty(uri.Host))
+        {
+            var asciiHost = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.IdnHost}]" : uri.IdnHost.ToLowerInvariant();
+            var portPart = !uri.IsDefaultPort && uri.Port > 0 ? $":{uri.Port}" : "";
+            return $"{scheme}://{asciiHost}{portPart}";
+        }
+
+        return $"{scheme}:{uri.AbsolutePath}";
     }
 
     public async Task<(int StatusCode, string? ClientId, string? ClientName, List<string>? RedirectUris, string? Error)> RegisterClientAsync(
@@ -154,10 +164,11 @@ public sealed class OnboardingService(
             return (StatusCodes.Status400BadRequest, null, null, null, "invalid_redirect_uri");
         }
 
+        var allowedSchemes = GetAllowedNativeRedirectSchemes();
         var normalizedUris = new List<string>(redirectUris.Count);
         foreach (var uri in redirectUris)
         {
-            if (!IsValidRedirectUri(uri))
+            if (!IsValidRedirectUri(uri, allowedSchemes))
             {
                 return (StatusCodes.Status400BadRequest, null, null, null, "invalid_redirect_uri");
             }
@@ -182,17 +193,46 @@ public sealed class OnboardingService(
 
         // Always keep the full 128-bit UUID suffix so long client names never lose entropy or collide.
         var clientId = $"{slug}-{Guid.CreateVersion7():N}";
+        var now = DateTimeOffset.UtcNow;
         var entity = new OAuthClientEntity
         {
             ClientId = clientId,
             ClientName = clientName,
             RedirectUris = JsonSerializer.Serialize(normalizedUris, LandbridgeJsonContext.Default.ListString),
-            CreatedAt = DateTimeOffset.UtcNow,
+            CreatedAt = now,
         };
 
         await using var db = await dbFactory.CreateDbContextAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({OnboardingQueueAdvisoryLockKey});", ct);
+
+        var totalClients = await db.OAuthClients.CountAsync(ct);
+        if (totalClients >= MaxRegisteredClients)
+        {
+            var activeClientIds = db.DeviceAuthorizations
+                .Where(d => d.ClientId != null && (d.Status == "pending" || d.Status == "approved") && d.ExpiresAt > now)
+                .Select(d => d.ClientId!);
+
+            var excess = totalClients - MaxRegisteredClients + 1;
+            var evictableIds = await db.OAuthClients
+                .Where(c => !activeClientIds.Contains(c.ClientId))
+                .OrderBy(c => c.CreatedAt)
+                .Select(c => c.ClientId)
+                .Take(excess)
+                .ToListAsync(ct);
+
+            if (evictableIds.Count < excess)
+            {
+                await tx.CommitAsync(ct);
+                return (StatusCodes.Status429TooManyRequests, null, null, null, "temporarily_unavailable");
+            }
+
+            await db.OAuthClients.Where(c => evictableIds.Contains(c.ClientId)).ExecuteDeleteAsync(ct);
+        }
+
         db.OAuthClients.Add(entity);
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         return (StatusCodes.Status201Created, clientId, clientName, normalizedUris, null);
     }
@@ -278,7 +318,7 @@ public sealed class OnboardingService(
             Id = Guid.CreateVersion7(),
             Kind = "device_approval",
             Status = "open",
-            Title = $"Approve {kind} '{label}' ({userCode})",
+            Title = $"Approve {kind} ({userCode}, unverified label: '{label}')",
             Payload = attentionPayload,
             CreatedAt = now,
         };
@@ -308,7 +348,7 @@ public sealed class OnboardingService(
         string dashboardBaseUrl,
         CancellationToken ct)
     {
-        if (!IsValidRedirectUri(redirectUri))
+        if (!IsValidRedirectUri(redirectUri, GetAllowedNativeRedirectSchemes()))
         {
             return new AuthorizationStartResult(StatusCodes.Status400BadRequest, Error: "invalid_redirect_uri");
         }

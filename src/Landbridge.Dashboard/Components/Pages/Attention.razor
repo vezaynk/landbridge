@@ -5,6 +5,7 @@
 @inject DashboardReactiveQueries Queries
 @inject ServerApiClient Api
 @inject NavigationManager Nav
+@inject IConfiguration Config
 
 <h2>Attention Queue</h2>
 <p class="muted-text">Device approvals, pending ACP permission requests, worker questions, and session faults.</p>
@@ -44,14 +45,20 @@
 
                     @if (isOAuthAuthorizeCard && !string.IsNullOrEmpty(redirectUri))
                     {
+                        var asciiUri = FormatAsciiRedirectUri(redirectUri);
+                        var isPunycode = IsPunycodeRedirect(redirectUri);
                         <div style="margin-top: 0.55rem; padding: 0.65rem 0.8rem; border: 1px solid #d97706; border-radius: 6px; background: rgba(217, 119, 6, 0.08);">
                             <div>
                                 <strong>Callback destination (receives authorization code):</strong>
-                                <span class="mono" style="margin-left: 0.35rem; font-weight: 700;">@(redirectTarget ?? redirectUri)</span>
+                                <span class="mono" style="margin-left: 0.35rem; font-weight: 700;">@(redirectTarget ?? asciiUri)</span>
+                                @if (isPunycode)
+                                {
+                                    <span class="badge warn" style="margin-left: 0.4rem;">IDN / Punycode domain</span>
+                                }
                             </div>
                             <div style="margin-top: 0.25rem;">
                                 <span class="muted-text">Full redirect URI:</span>
-                                <code class="mono">@redirectUri</code>
+                                <code class="mono">@asciiUri</code>
                             </div>
                             <div style="margin-top: 0.25rem;">
                                 <span class="muted-text">Self-asserted client name (unverified registration):</span>
@@ -62,7 +69,7 @@
                                 }
                             </div>
                             <div class="muted-text" style="margin-top: 0.3rem; font-size: 0.88em;">
-                                Client names come from open registration and can be chosen by anyone. Only approve if you recognize and trust <strong>@(redirectTarget ?? redirectUri)</strong>.
+                                Client names come from open registration and can be chosen by anyone. Only approve if you recognize and trust <strong>@(redirectTarget ?? asciiUri)</strong>.
                             </div>
                         </div>
                     }
@@ -121,10 +128,33 @@
 
     private string GetDraft(Guid id) => _draftAnswers.GetValueOrDefault(id, "");
 
+    private static readonly HashSet<string> DefaultAllowedNativeSchemes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cursor",
+        "claude",
+    };
+
+    private IReadOnlySet<string> GetAllowedNativeSchemes()
+    {
+        var extra = Config["Landbridge:AllowedNativeRedirectSchemes"];
+        if (string.IsNullOrWhiteSpace(extra))
+        {
+            return DefaultAllowedNativeSchemes;
+        }
+
+        var merged = new HashSet<string>(DefaultAllowedNativeSchemes, StringComparer.OrdinalIgnoreCase);
+        foreach (var part in extra.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            merged.Add(part);
+        }
+
+        return merged;
+    }
+
     private async Task DecideAsync(AttentionItemShapeRow item, string decision)
     {
         var resp = await Api.ResolveAttentionAsync(item.Id, decision);
-        if (ShouldFollowRedirect(item.Payload, Code, resp.RedirectUrl))
+        if (ShouldFollowRedirect(item.Payload, Code, resp.RedirectUrl, GetAllowedNativeSchemes()))
         {
             Nav.NavigateTo(resp.RedirectUrl!, forceLoad: true);
         }
@@ -154,9 +184,13 @@
                string.Equals(itemCode, queryCode.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool ShouldFollowRedirect(JsonElement? payload, string? queryCode, string? redirectUrl)
+    public static bool ShouldFollowRedirect(
+        JsonElement? payload,
+        string? queryCode,
+        string? redirectUrl,
+        IReadOnlySet<string>? allowedNativeSchemes = null)
     {
-        if (string.IsNullOrEmpty(redirectUrl) || !IsSafeBrowserNavigationUri(redirectUrl))
+        if (string.IsNullOrEmpty(redirectUrl) || !IsSafeBrowserNavigationUri(redirectUrl, allowedNativeSchemes))
         {
             return false;
         }
@@ -173,36 +207,79 @@
 
     public static string? ExtractRedirectDestination(JsonElement? payload)
     {
-        var explicitTarget = ExtractPayloadString(payload, "redirect_target");
-        if (!string.IsNullOrEmpty(explicitTarget))
+        var redirectUri = ExtractPayloadString(payload, "redirect_uri");
+        if (!string.IsNullOrEmpty(redirectUri) && Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri))
         {
-            return explicitTarget;
+            var scheme = uri.Scheme.ToLowerInvariant();
+            if (!string.IsNullOrEmpty(uri.Host))
+            {
+                var asciiHost = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.IdnHost}]" : uri.IdnHost.ToLowerInvariant();
+                var portPart = !uri.IsDefaultPort && uri.Port > 0 ? $":{uri.Port}" : "";
+                return $"{scheme}://{asciiHost}{portPart}";
+            }
+
+            return $"{scheme}:{uri.AbsolutePath}";
         }
 
-        var redirectUri = ExtractPayloadString(payload, "redirect_uri");
-        if (string.IsNullOrEmpty(redirectUri) || !Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri))
+        return ExtractPayloadString(payload, "redirect_target") ?? redirectUri;
+    }
+
+    public static string FormatAsciiRedirectUri(string redirectUri)
+    {
+        if (!Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
         {
             return redirectUri;
         }
 
-        return !string.IsNullOrEmpty(uri.Authority)
-            ? $"{uri.Scheme}://{uri.Authority}"
-            : $"{uri.Scheme}:{uri.AbsolutePath}";
+        var scheme = uri.Scheme.ToLowerInvariant();
+        var asciiHost = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.IdnHost}]" : uri.IdnHost.ToLowerInvariant();
+        var portPart = !uri.IsDefaultPort && uri.Port > 0 ? $":{uri.Port}" : "";
+        return $"{scheme}://{asciiHost}{portPart}{uri.PathAndQuery}";
     }
 
-    public static bool IsSafeBrowserNavigationUri(string? raw)
+    public static bool IsPunycodeRedirect(string redirectUri) =>
+        Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri) &&
+        !string.IsNullOrEmpty(uri.Host) &&
+        (uri.IdnHost.Contains("xn--", StringComparison.OrdinalIgnoreCase) ||
+         !string.Equals(uri.Host, uri.IdnHost, StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsSafeBrowserNavigationUri(string? raw, IReadOnlySet<string>? allowedNativeSchemes = null)
     {
         if (string.IsNullOrWhiteSpace(raw) ||
             raw.Contains('#', StringComparison.Ordinal) ||
-            raw.Any(char.IsControl) ||
-            !Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+            !raw.All(ch => char.IsAscii(ch) && !char.IsControl(ch)) ||
+            !Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+            !string.IsNullOrEmpty(uri.Fragment) ||
+            !string.IsNullOrEmpty(uri.UserInfo))
         {
             return false;
         }
 
-        return uri.Scheme.ToLowerInvariant() is not (
-            "javascript" or "data" or "vbscript" or "blob" or "file" or "about" or
-            "view-source" or "chrome" or "chrome-extension" or "moz-extension" or "edge");
+        string idnHost;
+        try
+        {
+            idnHost = uri.IdnHost;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+
+        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(idnHost);
+        }
+
+        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(idnHost) &&
+                   (uri.IsLoopback || string.Equals(idnHost, "localhost", StringComparison.OrdinalIgnoreCase));
+        }
+
+        var allowlist = allowedNativeSchemes ?? DefaultAllowedNativeSchemes;
+        return allowlist.Contains(uri.Scheme) &&
+               (!string.IsNullOrWhiteSpace(idnHost) ||
+                (!string.IsNullOrWhiteSpace(uri.AbsolutePath) && uri.AbsolutePath != "/"));
     }
 
     public static string? ExtractPayloadString(JsonElement? payload, string propertyName)

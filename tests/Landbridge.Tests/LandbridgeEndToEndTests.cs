@@ -576,12 +576,17 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
         opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
 
-        // 1. Reject dangerous/plaintext-remote schemes, userinfo, and fragments on /oauth/register
+        // 1. Reject dangerous/unallowlisted schemes, Unicode IDN homographs, plaintext-remote HTTP, userinfo, and fragments on /oauth/register
         foreach (var badUri in new[]
         {
             "javascript:alert(1)",
             "data:text/html,<script>alert(1)</script>",
             "file:///etc/passwd",
+            "ms-msdt://id=PCWDiagnostic",
+            "search-ms://query=secret",
+            "slack://open",
+            "vscode://extension/callback",
+            "https://\u0441ursor.com/cb",
             "http://remote-plaintext.example/cb",
             "https://chatgpt.com@evil.example/cb",
             "https://chatgpt.com/cb#frag",
@@ -591,7 +596,13 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 "/oauth/register",
                 new StringContent($$$"""{"client_name":"bad","redirect_uris":["{{{badUri}}}"]}""", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+            Assert.False(Landbridge.Dashboard.Components.Pages.Attention.IsSafeBrowserNavigationUri(badUri));
         }
+
+        // Punycode IDN host (xn--...) always displays as ASCII Punycode (never decoded to Cyrillic lookalike) and triggers Punycode flag
+        Assert.Equal("https://xn--ursor-0ye.com", Landbridge.Server.Services.OnboardingService.DescribeRedirectTarget("https://\u0441ursor.com/cb"));
+        Assert.Equal("https://xn--ursor-0ye.com", Landbridge.Server.Services.OnboardingService.DescribeRedirectTarget("https://xn--ursor-0ye.com/cb"));
+        Assert.True(Landbridge.Dashboard.Components.Pages.Attention.IsPunycodeRedirect("https://xn--ursor-0ye.com/cb"));
 
         // 1b. Accept Cursor's mixed native-scheme + HTTPS + loopback HTTP redirect_uris array (RFC 8252 §7.1)
         string cursorClientId;
