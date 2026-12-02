@@ -49,7 +49,7 @@
             <strong>Option C — In-Band Pairing Over MCP (<code class="mono">/mcp/connect</code>)</strong>
             <div class="muted-text" style="font-size: 12.5px;">
                 Any unauthenticated MCP client can also connect to <code class="mono">@($"{Api.PublicServerUrl}/mcp/connect")</code> and call
-                <code class="mono">start_lead_pairing</code> → confirm the code at <a href="@($"{Api.PublicServerUrl}/oauth/verify")">/oauth/verify</a> → <code class="mono">complete_lead_pairing</code>.
+                <code class="mono">landbridge_start_lead_pairing</code> → confirm the code at <a href="@($"{Api.PublicServerUrl}/oauth/verify")">/oauth/verify</a> → <code class="mono">landbridge_complete_lead_pairing</code>.
             </div>
         </div>
     </div>
@@ -140,7 +140,7 @@ chmod +x ./landbridged
            - URL: {{{Api.PublicServerUrl}}}/mcp/lead
            - Header: Authorization: Bearer <access_token>
            (Or, if your environment does not support custom headers, use capability URL `{{{Api.PublicServerUrl}}}/mcp/lead/k/<access_token>`).
-        5. Once connected, call `list_runners` to verify you can see the fleet.
+        5. Once connected, call `landbridge_list_runners` to verify you can see the fleet.
         """;
 
     private async Task MintLeadAsync()
