@@ -35,6 +35,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     private const int MaxShortSseConnections = 3;
     private static readonly TimeSpan MinSseConnectionDuration = TimeSpan.FromSeconds(1);
     private static readonly HttpRequestOptionsKey<bool> BrowserStreamingKey = new("WebAssemblyEnableStreamingResponse");
+    private static readonly IReadOnlyDictionary<string, ColumnInfo> EmptySchema = new Dictionary<string, ColumnInfo>();
 
     private static readonly HashSet<string> ReservedParams = new(StringComparer.Ordinal)
     {
@@ -173,7 +174,16 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     public ShapeStreamOptions Options { get; }
 
     /// <summary>The current shape handle, once the server has assigned one.</summary>
-    public string? ShapeHandle => _handle;
+    public string? ShapeHandle
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _handle;
+            }
+        }
+    }
 
     internal bool IsDisposed
     {
@@ -187,7 +197,16 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     }
 
     /// <summary>The offset of the last processed position in the log. Persist it with <see cref="ShapeHandle"/> to resume.</summary>
-    public Offset LastOffset => _offset;
+    public Offset LastOffset
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _offset;
+            }
+        }
+    }
 
     /// <summary>True once the stream has caught up with the log, until the shape is rotated or suspended for idle.</summary>
     public bool IsUpToDate => _phase == SyncPhase.Live;
@@ -367,6 +386,80 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
     }
 
+    /// <summary>
+    /// Called under <c>ElectricClient._gate</c> before attaching a new <see cref="Shape{TRow}"/> to a cached stream.
+    /// Returns <see langword="true"/> when the running stream must replay from <see cref="Offset.Initial"/>; restarts a
+    /// completed non-live stream directly from <see cref="Offset.Initial"/>.
+    /// </summary>
+    internal bool PrepareForNewShapeSubscriber()
+    {
+        lock (_gate)
+        {
+            switch (_lifecycle)
+            {
+                case StreamLifecycle.Running:
+                    return true;
+                case StreamLifecycle.Completed:
+                    _offset = Offset.Initial;
+                    _cursor = null;
+                    _phase = SyncPhase.Initial;
+                    _snapshots.Clear();
+                    _txIds.ResetAll();
+                    _prefetcher.Abort();
+                    _lifecycle = StreamLifecycle.Running;
+                    _loop = Task.Run(RunAsync);
+                    return false;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    internal void TriggerReplayFromStart()
+    {
+        lock (_gate)
+        {
+            _requestCts?.Cancel();
+        }
+
+        _ = ReplayFromStartAsync();
+    }
+
+    private async Task ReplayFromStartAsync()
+    {
+        try
+        {
+            await _processLock.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            string? currentHandle;
+            lock (_gate)
+            {
+                currentHandle = _handle;
+            }
+
+            Reset(currentHandle);
+            await PublishAsync([ControlMessage.Create(ControlMessage.MustRefetch)], _lifetime.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _requestCts?.Cancel();
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _processLock.Release();
+        }
+    }
+
     /// <inheritdoc />
     public IDisposable Subscribe(IObserver<IReadOnlyList<ShapeMessage>> observer)
     {
@@ -475,14 +568,20 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
                 _txIds.CommitBatch();
 
-                if (responseHandle is not null)
+                if (responseHandle is not null || responseOffset is not null)
                 {
-                    _handle = responseHandle;
-                }
+                    lock (_gate)
+                    {
+                        if (responseHandle is not null)
+                        {
+                            _handle = responseHandle;
+                        }
 
-                if (responseOffset is { } offset)
-                {
-                    _offset = offset;
+                        if (responseOffset is { } offset)
+                        {
+                            _offset = offset;
+                        }
+                    }
                 }
             }
             finally
@@ -930,8 +1029,9 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             CheckRequiredHeaders(response, url, live);
         }
 
-        var schema = _schema ?? ReadSchema(response) ?? new Dictionary<string, ColumnInfo>();
-        var messages = _parser.ParseBatch(body, schema, QueryString.Redact(url));
+        var responseSchema = ReadSchema(response);
+        var parseSchema = _schema ?? responseSchema ?? EmptySchema;
+        var messages = _parser.ParseBatch(body, parseSchema, QueryString.Redact(url));
         if (response.StatusCode == HttpStatusCode.NoContent && messages.Count == 0)
         {
             // Older Electric versions (and some proxies) answer "nothing new" with 204: the client is caught up.
@@ -941,8 +1041,8 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         await _processLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ApplyResponseMetadata(response, request.ShapeKey, schema);
-            await OnMessagesAsync(messages, isSse: false, ct).ConfigureAwait(false);
+            ApplyResponseMetadata(response, request.ShapeKey, responseSchema, advanceOffset: true);
+            await OnMessagesAsync(messages, isSse: false, sseHeaderOffset: null, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -972,12 +1072,16 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
 
         CheckRequiredHeaders(response, url, live: true);
-        var schema = _schema ?? ReadSchema(response) ?? new Dictionary<string, ColumnInfo>();
+        var responseSchema = ReadSchema(response);
+        var parseSchema = _schema ?? responseSchema ?? EmptySchema;
+        var sseHeaderOffset = GetHeader(response, "electric-offset") is { Length: > 0 } ho ? new Offset(ho) : (Offset?)null;
 
         await _processLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ApplyResponseMetadata(response, request.ShapeKey, schema);
+            // Do NOT advance _offset when SSE headers arrive: if the stream drops mid-transaction before up-to-date,
+            // the buffered ops are discarded and the next request must resume from the previously committed offset.
+            ApplyResponseMetadata(response, request.ShapeKey, responseSchema, advanceOffset: false);
         }
         finally
         {
@@ -999,7 +1103,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             var buffer = new List<ShapeMessage>();
             await foreach (var item in SseParser.Create(stream).EnumerateAsync(requestCts.Token).ConfigureAwait(false))
             {
-                if (string.IsNullOrWhiteSpace(item.Data) || _parser.ParseMessage(item.Data, schema) is not { } parsed)
+                if (string.IsNullOrWhiteSpace(item.Data) || _parser.ParseMessage(item.Data, parseSchema) is not { } parsed)
                 {
                     continue;
                 }
@@ -1011,7 +1115,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
                     await _processLock.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
-                        restart = await OnMessagesAsync(buffer, isSse: true, ct).ConfigureAwait(false);
+                        restart = await OnMessagesAsync(buffer, isSse: true, sseHeaderOffset, ct).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -1082,7 +1186,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     }
 
     /// <summary>Applies a batch. Returns true when the batch rotated the shape and the current request must stop.</summary>
-    private async Task<bool> OnMessagesAsync(List<ShapeMessage> batch, bool isSse, CancellationToken ct)
+    private async Task<bool> OnMessagesAsync(List<ShapeMessage> batch, bool isSse, Offset? sseHeaderOffset, CancellationToken ct)
     {
         if (batch.Count == 0)
         {
@@ -1105,9 +1209,12 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         {
             _phase = SyncPhase.Live;
             Interlocked.Exchange(ref _lastSyncedAtTicks, _time.GetUtcNow().UtcTicks);
-            if (isSse && upToDate.GlobalLastSeenLsn is { } lsn)
+            if (isSse)
             {
-                _offset = Offset.FromLsn(lsn);
+                lock (_gate)
+                {
+                    _offset = Offset.AdvanceSse(_offset, sseHeaderOffset, upToDate.GlobalLastSeenLsn);
+                }
             }
         }
 
@@ -1270,8 +1377,12 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
     private void Reset(string? handle)
     {
-        _offset = Offset.Initial;
-        _handle = handle;
+        lock (_gate)
+        {
+            _offset = Offset.Initial;
+            _handle = handle;
+        }
+
         _cursor = null;
         _schema = null;
         _phase = SyncPhase.Initial;
@@ -1338,7 +1449,11 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         return true;
     }
 
-    private void ApplyResponseMetadata(HttpResponseMessage response, string shapeKey, IReadOnlyDictionary<string, ColumnInfo> schema)
+    private void ApplyResponseMetadata(
+        HttpResponseMessage response,
+        string shapeKey,
+        IReadOnlyDictionary<string, ColumnInfo>? responseSchema,
+        bool advanceOffset)
     {
         _connected = true;
         if (_phase == SyncPhase.Initial)
@@ -1347,14 +1462,25 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
 
         var handle = GetHeader(response, "electric-handle");
-        if (handle is not null && handle != _expired.GetExpiredHandle(shapeKey))
-        {
-            _handle = handle;
-        }
+        var validHandle = handle is not null && handle != _expired.GetExpiredHandle(shapeKey) ? handle : null;
+        var parsedOffset = advanceOffset && GetHeader(response, "electric-offset") is { Length: > 0 } offset
+            ? new Offset(offset)
+            : (Offset?)null;
 
-        if (GetHeader(response, "electric-offset") is { Length: > 0 } offset)
+        if (validHandle is not null || parsedOffset is not null)
         {
-            _offset = new Offset(offset);
+            lock (_gate)
+            {
+                if (validHandle is not null)
+                {
+                    _handle = validHandle;
+                }
+
+                if (parsedOffset is { } nextOffset)
+                {
+                    _offset = nextOffset;
+                }
+            }
         }
 
         if (GetHeader(response, "electric-cursor") is { } cursor)
@@ -1362,7 +1488,10 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             _cursor = cursor;
         }
 
-        _schema ??= schema;
+        if (responseSchema is not null)
+        {
+            _schema = responseSchema;
+        }
 
         if (response.StatusCode == HttpStatusCode.NoContent)
         {
@@ -1451,7 +1580,15 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     /// </summary>
     private async Task<(SnapshotResult Result, Offset? Offset, string? Handle, string? RotatedHandle)> FetchSnapshotCoreAsync(SubsetParams subset, CancellationToken ct)
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        string? snapshotBaseHandle;
+        Offset snapshotBaseOffset;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_lifecycle == StreamLifecycle.Disposed, this);
+            snapshotBaseHandle = _handle;
+            snapshotBaseOffset = _offset;
+        }
+
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
         var token = linked.Token;
         var method = subset.Method ?? Options.SubsetMethod;
@@ -1459,7 +1596,13 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
         for (var attempt = 0; ; attempt++)
         {
-            var request = await BuildRequestAsync(canLongPoll: false, method == SubsetMethod.Get ? subset : null, isSnapshot: true, token, rotated).ConfigureAwait(false);
+            var request = await BuildRequestAsync(
+                canLongPoll: false,
+                method == SubsetMethod.Get ? subset : null,
+                isSnapshot: true,
+                token,
+                rotated,
+                explicitPosition: (snapshotBaseHandle, snapshotBaseOffset)).ConfigureAwait(false);
             var url = request.Url;
             if (attempt > 0)
             {
@@ -1480,7 +1623,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
                         $"Snapshot request stuck in a 409 retry loop after {MaxSnapshotRetries} attempts. Check the proxy/CDN cache key.");
                 }
 
-                if ((rotated ?? _handle) is { } expired)
+                if ((rotated ?? snapshotBaseHandle) is { } expired)
                 {
                     _expired.MarkExpired(request.ShapeKey, expired);
                 }
@@ -1517,7 +1660,13 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
     }
 
-    private async Task<BuiltRequest> BuildRequestAsync(bool canLongPoll, SubsetParams? subset, bool isSnapshot, CancellationToken ct, string? handleOverride = null)
+    private async Task<BuiltRequest> BuildRequestAsync(
+        bool canLongPoll,
+        SubsetParams? subset,
+        bool isSnapshot,
+        CancellationToken ct,
+        string? handleOverride = null,
+        (string? Handle, Offset Offset)? explicitPosition = null)
     {
         var query = new SortedDictionary<string, string>(StringComparer.Ordinal);
         var baseUrl = Options.Url!;
@@ -1557,10 +1706,13 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
         KeyValuePair<string, RequestValue>[] parameters;
         KeyValuePair<string, RequestValue>[] headers;
+        string? positionHandle;
+        Offset positionOffset;
         lock (_gate)
         {
             parameters = [.. _params];
             headers = [.. _headers];
+            (positionHandle, positionOffset) = explicitPosition ?? (_handle, _offset);
         }
 
         foreach (var (key, value) in parameters)
@@ -1632,8 +1784,8 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
         var shapeKey = CanonicalShapeKey(baseUrl, query);
 
-        query["offset"] = handleOverride is not null ? Offset.Initial.Value : _offset.Value;
-        if ((handleOverride ?? _handle) is { } handle)
+        query["offset"] = handleOverride is not null ? Offset.Initial.Value : positionOffset.Value;
+        if ((handleOverride ?? positionHandle) is { } handle)
         {
             query["handle"] = handle;
         }

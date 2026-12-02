@@ -39,6 +39,7 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     private bool _isUpToDate;
     private bool _pendingReset;
     private bool _reexecuteSnapshotsPending;
+    private bool _awaitingInitialReplay;
     private Exception? _error;
 
     /// <summary>Materializes <paramref name="stream"/>. Subscribing starts the stream.</summary>
@@ -46,12 +47,18 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     /// <param name="typeInfo">The row contract.</param>
     /// <param name="logger">Receives warnings about rows that could not be deserialized (they are skipped).</param>
     public Shape(ShapeStream stream, JsonTypeInfo<TRow> typeInfo, ILogger? logger = null)
+        : this(stream, typeInfo, logger, awaitingInitialReplay: false)
+    {
+    }
+
+    internal Shape(ShapeStream stream, JsonTypeInfo<TRow> typeInfo, ILogger? logger, bool awaitingInitialReplay)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(typeInfo);
         Stream = stream;
         _typeInfo = typeInfo;
         _logger = logger ?? NullLogger.Instance;
+        _awaitingInitialReplay = awaitingInitialReplay;
         _current = CreateState(0, [], isReset: false);
         _subscription = stream.Subscribe(ProcessAsync, OnStreamError, OnStreamCompleted, isInternal: true);
     }
@@ -278,6 +285,16 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
 
             foreach (var message in messages)
             {
+                if (_awaitingInitialReplay)
+                {
+                    if (message is ControlMessage { Control: ControlMessage.MustRefetch })
+                    {
+                        _awaitingInitialReplay = false;
+                    }
+
+                    continue;
+                }
+
                 switch (message)
                 {
                     case ChangeMessage change:

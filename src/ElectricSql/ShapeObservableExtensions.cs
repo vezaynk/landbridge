@@ -63,6 +63,7 @@ public static class ShapeObservableExtensions
         {
             private readonly ImmutableDictionary<TKey, TRow>.Builder _rows = ImmutableDictionary.CreateBuilder<TKey, TRow>(comparer);
             private readonly Dictionary<string, TKey> _keys = new(StringComparer.Ordinal);
+            private readonly Dictionary<TKey, HashSet<string>> _electricKeysByDomainKey = new(comparer);
             private long _version = -1;
             private IDisposable? _upstream;
             private bool _stopped;
@@ -121,7 +122,7 @@ public static class ShapeObservableExtensions
                     {
                         foreach (var change in state.Changes)
                         {
-                            Apply(change);
+                            Apply(change, state);
                         }
                     }
 
@@ -143,27 +144,61 @@ public static class ShapeObservableExtensions
             {
                 _rows.Clear();
                 _keys.Clear();
+                _electricKeysByDomainKey.Clear();
                 foreach (var (electricKey, row) in state.Value)
                 {
                     var key = keySelector(row);
                     _keys[electricKey] = key;
+                    GetOrCreateBucket(key).Add(electricKey);
                     _rows[key] = row;
                 }
             }
 
-            private void Apply(ShapeChange<TRow> change)
+            private void Apply(ShapeChange<TRow> change, ShapeState<TRow> state)
             {
                 if (_keys.Remove(change.Key, out var oldKey))
                 {
-                    _rows.Remove(oldKey);
+                    if (_electricKeysByDomainKey.TryGetValue(oldKey, out var bucket))
+                    {
+                        bucket.Remove(change.Key);
+                        if (bucket.Count == 0)
+                        {
+                            _electricKeysByDomainKey.Remove(oldKey);
+                            _rows.Remove(oldKey);
+                        }
+                        else if (state.Value.TryGetValue(bucket.First(), out var survivingRow))
+                        {
+                            _rows[oldKey] = survivingRow;
+                        }
+                        else
+                        {
+                            _rows.Remove(oldKey);
+                        }
+                    }
+                    else
+                    {
+                        _rows.Remove(oldKey);
+                    }
                 }
 
                 if (change.Operation != ChangeOperation.Delete && change.Row is { } row)
                 {
                     var key = keySelector(row);
                     _keys[change.Key] = key;
+                    GetOrCreateBucket(key).Add(change.Key);
                     _rows[key] = row;
                 }
+            }
+
+            private HashSet<string> GetOrCreateBucket(TKey key)
+            {
+                if (!_electricKeysByDomainKey.TryGetValue(key, out var bucket))
+                {
+                    bucket = new HashSet<string>(StringComparer.Ordinal);
+                    _electricKeysByDomainKey[key] = bucket;
+                }
+
+                return bucket;
             }
         }
     }

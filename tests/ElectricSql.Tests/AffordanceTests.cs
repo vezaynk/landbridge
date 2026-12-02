@@ -394,15 +394,31 @@ public sealed class AffordanceTests
         await sawRawUpToDate.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         var firstShape = client.GetShape(opts, TestElectricJsonContext.Default.FakeRunnerRow);
+        Assert.Same(rawStream, firstShape.Stream);
         var firstRows = await firstShape.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("initial-row", Assert.Single(firstRows).Label);
 
-        // Case B: A second Shape on the exact same options with a different JsonTypeInfo contract also gets all initial rows!
+        // Case B: A second Shape on the exact same options with a different JsonTypeInfo contract shares the stream and gets all initial rows!
         var secondContext = new TestElectricJsonContext(new System.Text.Json.JsonSerializerOptions());
         var secondShape = client.GetShape(opts, secondContext.FakeRunnerRow);
         Assert.NotSame(firstShape, secondShape);
+        Assert.Same(rawStream, secondShape.Stream);
+        Assert.Same(client.GetShapeStream(opts), secondShape.Stream);
         var secondRows = await secondShape.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("initial-row", Assert.Single(secondRows).Label);
+
+        // Case C: A completed non-live cached stream also shares the same ShapeStream and restarts cleanly for a new Shape contract!
+        var nonLiveOpts = new ShapeStreamOptions { Table = "runners", Live = false };
+        var firstNonLive = client.GetShape(nonLiveOpts, TestElectricJsonContext.Default.FakeRunnerRow);
+        var firstNonLiveRows = await firstNonLive.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("initial-row", Assert.Single(firstNonLiveRows).Label);
+        await firstNonLive.Stream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var secondNonLive = client.GetShape(nonLiveOpts, secondContext.FakeRunnerRow);
+        Assert.Same(firstNonLive.Stream, secondNonLive.Stream);
+        Assert.Same(client.GetShapeStream(nonLiveOpts), secondNonLive.Stream);
+        var secondNonLiveRows = await secondNonLive.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("initial-row", Assert.Single(secondNonLiveRows).Label);
     }
 
     [Fact]
@@ -723,6 +739,263 @@ public sealed class AffordanceTests
         var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
         await shape.GetRowsAsync();
         Assert.True(post409SuccessHadCacheBuster);
+    }
+
+    [Fact]
+    public async Task SseOffset_CommitsOnlyAfterUpToDate_AndNeverRewindsSubTransactionOpOffset()
+    {
+        var r1 = Guid.NewGuid();
+        var r2 = Guid.NewGuid();
+        var r3 = Guid.NewGuid();
+        var step = 0;
+        var reconnectOffset = string.Empty;
+        var allowSecondSseBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            var currentStep = Interlocked.Increment(ref step);
+            if (currentStep == 1)
+            {
+                await FakeElectric.WriteJsonAsync(
+                    ctx,
+                    $"[{FakeElectric.Insert("r1", r1, "first")},{FakeElectric.UpToDate}]",
+                    handle: "h1",
+                    offset: "10_0",
+                    cursor: "c1");
+                return;
+            }
+
+            if (currentStep == 2)
+            {
+                // SSE #1: header says 11_2, sends partial insert without up-to-date, then drops!
+                ctx.Response.Headers["electric-handle"] = "h1";
+                ctx.Response.Headers["electric-offset"] = "11_2";
+                ctx.Response.Headers["electric-cursor"] = "c2";
+                ctx.Response.ContentType = "text/event-stream";
+                await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
+                    ctx.Response,
+                    $"data: {FakeElectric.Insert("r2", r2, "second")}\n\n");
+                await ctx.Response.Body.FlushAsync();
+                return;
+            }
+
+            if (currentStep == 3)
+            {
+                reconnectOffset = ctx.Request.Query["offset"].ToString();
+                ctx.Response.Headers["electric-handle"] = "h1";
+                ctx.Response.Headers["electric-offset"] = "11_2";
+                ctx.Response.Headers["electric-cursor"] = "c3";
+                ctx.Response.ContentType = "text/event-stream";
+
+                // Batch 1: multi-op transaction at LSN 11 whose header offset is 11_2; global_last_seen_lsn=11 must NOT rewind to 11_0!
+                await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
+                    ctx.Response,
+                    $"data: {FakeElectric.Insert("r2", r2, "second")}\n\n" +
+                    "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"11\"}}\n\n");
+                await ctx.Response.Body.FlushAsync();
+
+                await allowSecondSseBatch.Task.WaitAsync(ctx.RequestAborted);
+
+                // Batch 2 on the same open SSE connection advances LSN to 15 -> 15_0 IS strictly ahead of 11_2!
+                await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
+                    ctx.Response,
+                    $"data: {FakeElectric.Insert("r3", r3, "third")}\n\n" +
+                    "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"15\"}}\n\n");
+                await ctx.Response.Body.FlushAsync();
+
+                await FakeElectric.HangAsync(ctx);
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeStreamOptions { Table = "runners", LiveSse = true }, TestElectricJsonContext.Default.FakeRunnerRow);
+
+        await shape.NextStateAsync(s => s.IsUpToDate && s.Rows.Any(r => r.Label == "second"));
+        Assert.Equal("10_0", reconnectOffset);
+        Assert.Equal(new Offset("11_2"), shape.Stream.LastOffset);
+
+        allowSecondSseBatch.TrySetResult();
+        await shape.NextStateAsync(s => s.IsUpToDate && s.Rows.Any(r => r.Label == "third"));
+        Assert.Equal(new Offset("15_0"), shape.Stream.LastOffset);
+    }
+
+    [Fact]
+    public async Task Initial204NoContent_DoesNotFreezeEmptySchema_BeforeFirstSchemaHeaderArrives()
+    {
+        var r1 = Guid.NewGuid();
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            if (i == 0)
+            {
+                ctx.Response.StatusCode = 204;
+                ctx.Response.Headers["electric-handle"] = "h1";
+                ctx.Response.Headers["electric-offset"] = "0_0";
+                ctx.Response.Headers["electric-up-to-date"] = "";
+                return;
+            }
+
+            if (i == 1)
+            {
+                await FakeElectric.WriteJsonAsync(
+                    ctx,
+                    $"[{FakeElectric.Insert("r1", r1, "typed-after-204", active: 42)},{FakeElectric.UpToDate}]",
+                    handle: "h1",
+                    offset: "0_1",
+                    cursor: "c1",
+                    schema: FakeElectric.RunnerSchema);
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+
+        var state = await shape.NextStateAsync(s => s.IsUpToDate && s.Rows.Count == 1);
+        Assert.Equal(42, state.Rows[0].ActiveCount);
+    }
+
+    [Fact]
+    public async Task IndexBy_PreservesSurvivingRow_WhenDuplicateDomainKeysUpdateOrDelete()
+    {
+        var id1 = Guid.NewGuid();
+        var id2 = Guid.NewGuid();
+        var id3 = Guid.NewGuid();
+        var stepGate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stepGate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stepGate3 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            switch (i)
+            {
+                case 0:
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $"[{FakeElectric.Insert("e1", id1, "runner-one", status: "idle")},{FakeElectric.Insert("e2", id2, "runner-two", status: "idle")},{FakeElectric.UpToDate}]",
+                        offset: "0_1",
+                        cursor: "c1");
+                    break;
+                case 1:
+                    await stepGate1.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"e2","headers":{"operation":"update"},"value":{"id":"{{{id2}}}","status":"busy"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_2",
+                        cursor: "c2",
+                        schema: null);
+                    break;
+                case 2:
+                    await stepGate2.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{{{FakeElectric.Insert("e3", id3, "runner-three", status: "busy")}}},{"key":"e3","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_3",
+                        cursor: "c3",
+                        schema: null);
+                    break;
+                case 3:
+                    await stepGate3.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"e1","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_4",
+                        cursor: "c4",
+                        schema: null);
+                    break;
+                default:
+                    await FakeElectric.HangAsync(ctx);
+                    break;
+            }
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+        var emissions = new List<System.Collections.Immutable.ImmutableDictionary<string, FakeRunnerRow>>();
+        using var sub = shape.IndexBy(r => r.Status).Subscribe(new RecordingObserver<System.Collections.Immutable.ImmutableDictionary<string, FakeRunnerRow>>(emissions));
+
+        await TestExtensions.WaitUntilAsync(() => { lock (emissions) return emissions.Count >= 1; });
+        lock (emissions)
+        {
+            Assert.Single(emissions[^1]);
+            Assert.True(emissions[^1].ContainsKey("idle"));
+        }
+
+        // e2 moves from "idle" to "busy" -> "idle" must fall back to surviving e1 ("runner-one")!
+        stepGate1.SetResult();
+        await TestExtensions.WaitUntilAsync(() => { lock (emissions) return emissions.Count >= 2; });
+        lock (emissions)
+        {
+            var dict = emissions[^1];
+            Assert.Equal("runner-one", dict["idle"].Label);
+            Assert.Equal("runner-two", dict["busy"].Label);
+        }
+
+        // e3 inserts with "busy" and deletes in same batch -> "busy" must retain surviving e2 ("runner-two")!
+        stepGate2.SetResult();
+        await TestExtensions.WaitUntilAsync(() => shape.LastOffset == new Offset("0_3"));
+        lock (emissions)
+        {
+            var dict = emissions[^1];
+            Assert.Equal("runner-one", dict["idle"].Label);
+            Assert.Equal("runner-two", dict["busy"].Label);
+        }
+
+        // e1 (the last "idle" row) deletes -> "idle" is now removed cleanly!
+        stepGate3.SetResult();
+        await TestExtensions.WaitUntilAsync(() => { lock (emissions) return emissions[^1].Count == 1 && !emissions[^1].ContainsKey("idle"); });
+        lock (emissions)
+        {
+            var dict = emissions[^1];
+            Assert.False(dict.ContainsKey("idle"));
+            Assert.Equal("runner-two", dict["busy"].Label);
+        }
+    }
+
+    [Fact]
+    public async Task FetchSnapshotAsync_UsesConsistentHandleAndOffsetSnapshot()
+    {
+        var r1 = Guid.NewGuid();
+        string? snapshotHandle = null;
+        string? snapshotOffset = null;
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query.ContainsKey("subset__where"))
+            {
+                snapshotHandle = ctx.Request.Query["handle"];
+                snapshotOffset = ctx.Request.Query["offset"];
+                ctx.Response.Headers["electric-handle"] = "h-snap";
+                ctx.Response.Headers["electric-offset"] = "0_5";
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                ctx.Response.ContentType = "application/json";
+                await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
+                    ctx.Response,
+                    $$$"""{"metadata":{"xmin":"1","xmax":"2","xip_list":[]},"data":[{{{FakeElectric.Insert("r1", r1, "snap-row")}}}]}""");
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-snap", offset: "0_5", cursor: "c1");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeStreamOptions { Table = "runners", Log = LogMode.ChangesOnly }, TestElectricJsonContext.Default.FakeRunnerRow);
+        await shape.GetRowsAsync();
+
+        var snap = await shape.Stream.FetchSnapshotAsync(new SubsetParams { Where = "status = 'idle'" });
+        Assert.Equal("h-snap", snapshotHandle);
+        Assert.Equal("0_5", snapshotOffset);
+        Assert.Single(snap.Data);
     }
 
     private sealed class RecordingObserver<T>(List<T> sink) : IObserver<T>

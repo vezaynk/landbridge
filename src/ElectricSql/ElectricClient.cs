@@ -55,7 +55,7 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
     private readonly TimeProvider _time;
     private readonly ShapeCacheOptions? _cache;
     private readonly object _gate = new();
-    private readonly Dictionary<ShapeStreamOptions, List<CacheEntry>> _entries = [];
+    private readonly Dictionary<ShapeStreamOptions, CacheEntry> _entries = [];
     private readonly Internal.ExpiredShapesCache _expiredShapes = new();
     private readonly ITimer? _sweeper;
     private JsonSerializerOptions? _serializerOptions;
@@ -172,21 +172,42 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
     {
         ArgumentNullException.ThrowIfNull(options);
         var resolvedTypeInfo = ResolveTypeInfo(typeInfo);
+        var replayNeeded = false;
+        ShapeStream? streamToReplay = null;
+        Shape<TRow> result;
+
         lock (_gate)
         {
-            var entry = GetOrCreateShapeEntry(options, resolvedTypeInfo);
+            var entry = GetOrCreateStreamEntry(options);
             if (entry.Shapes.TryGetValue(resolvedTypeInfo, out var cached))
             {
                 return (Shape<TRow>)cached.Shape;
             }
 
-            // Attached to an unstarted stream, so it is guaranteed to observe the log from offset -1. Owned by the
-            // cache: a caller's Dispose() can't break it for the other components sharing it.
-            var created = new Shape<TRow>(entry.Stream, resolvedTypeInfo, _loggerFactory.CreateLogger("ElectricSql.Shape")) { OwnedByCache = true };
+            // Share the single cached stream for these options (so GetShapeStream(options) == shape.Stream).
+            // If that stream already started consuming past offset -1, replay from -1 so the newly attached
+            // shape materializes the full initial snapshot alongside any existing shapes.
+            replayNeeded = entry.Stream.PrepareForNewShapeSubscriber();
+            var created = new Shape<TRow>(
+                entry.Stream,
+                resolvedTypeInfo,
+                _loggerFactory.CreateLogger("ElectricSql.Shape"),
+                awaitingInitialReplay: replayNeeded)
+            {
+                OwnedByCache = true,
+            };
             created.UsageChanged += () => OnUsageChanged(entry);
             entry.Shapes[resolvedTypeInfo] = new CachedShape(created, () => created.SubscriberCount, created.DisposeCore);
-            return created;
+            streamToReplay = entry.Stream;
+            result = created;
         }
+
+        if (replayNeeded)
+        {
+            streamToReplay!.TriggerReplayFromStart();
+        }
+
+        return result;
     }
 
     /// <inheritdoc />
@@ -201,20 +222,16 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
     public async ValueTask<bool> EvictAsync(ShapeStreamOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        List<CacheEntry>? bucket;
+        CacheEntry? entry;
         lock (_gate)
         {
-            if (!_entries.Remove(options, out bucket) || bucket.Count == 0)
+            if (!_entries.Remove(options, out entry))
             {
                 return false;
             }
         }
 
-        foreach (var entry in bucket)
-        {
-            await DisposeEntryAsync(entry).ConfigureAwait(false);
-        }
-
+        await DisposeEntryAsync(entry).ConfigureAwait(false);
         return true;
     }
 
@@ -267,32 +284,29 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
 
             var now = _time.GetUtcNow();
             var idle = new List<CacheEntry>();
-            foreach (var bucket in _entries.Values)
+            foreach (var entry in _entries.Values)
             {
-                foreach (var entry in bucket)
+                if (IsInUse(entry))
                 {
-                    if (IsInUse(entry))
-                    {
-                        entry.IdleSince = null;
-                        continue;
-                    }
-
-                    var idleFor = now - (entry.IdleSince ??= now);
-                    var stoppedWithError = entry.Stream.Completion.IsCompleted && entry.Stream.Error is not null;
-                    if (stoppedWithError || (_cache.EvictAfter is { } evictAfter && idleFor >= evictAfter))
-                    {
-                        // Errored streams go at once, so the next use retries instead of getting a dead stream.
-                        evicted.Add(entry);
-                        continue;
-                    }
-
-                    if (_cache.DisconnectAfter is { } disconnectAfter && idleFor >= disconnectAfter && entry.Stream.HasStarted)
-                    {
-                        entry.Stream.SuspendForIdle();
-                    }
-
-                    idle.Add(entry);
+                    entry.IdleSince = null;
+                    continue;
                 }
+
+                var idleFor = now - (entry.IdleSince ??= now);
+                var stoppedWithError = entry.Stream.Completion.IsCompleted && entry.Stream.Error is not null;
+                if (stoppedWithError || (_cache.EvictAfter is { } evictAfter && idleFor >= evictAfter))
+                {
+                    // Errored streams go at once, so the next use retries instead of getting a dead stream.
+                    evicted.Add(entry);
+                    continue;
+                }
+
+                if (_cache.DisconnectAfter is { } disconnectAfter && idleFor >= disconnectAfter && entry.Stream.HasStarted)
+                {
+                    entry.Stream.SuspendForIdle();
+                }
+
+                idle.Add(entry);
             }
 
             if (_cache.MaxIdleStreams is { } max && idle.Count > max)
@@ -307,7 +321,7 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
 
             foreach (var entry in evicted)
             {
-                RemoveEntryFromBucket(entry);
+                _entries.Remove(entry.Options);
             }
         }
 
@@ -321,73 +335,24 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var now = _time.GetUtcNow();
-        var bucket = PruneAndGetBucket(options);
-        if (bucket.Count > 0)
+        if (_entries.TryGetValue(options, out var existing))
         {
-            Touch(bucket[0], now);
-            return bucket[0];
-        }
-
-        return CreateAndRegisterEntry(options, bucket, now);
-    }
-
-    private CacheEntry GetOrCreateShapeEntry(ShapeStreamOptions options, object typeInfoKey)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        var now = _time.GetUtcNow();
-        var bucket = PruneAndGetBucket(options);
-
-        foreach (var existing in bucket)
-        {
-            if (existing.Shapes.ContainsKey(typeInfoKey))
+            var stream = existing.Stream;
+            var disposedOutside = stream.IsDisposed;
+            var deadAndIdle = stream.Completion.IsCompleted && stream.Error is not null && !IsInUse(existing);
+            if (!disposedOutside && !deadAndIdle)
             {
                 Touch(existing, now);
                 return existing;
             }
+
+            _entries.Remove(options);
+            DisposeEntry(existing);
         }
 
-        foreach (var unstarted in bucket)
-        {
-            if (!unstarted.Stream.HasStarted)
-            {
-                Touch(unstarted, now);
-                return unstarted;
-            }
-        }
-
-        return CreateAndRegisterEntry(options, bucket, now);
-    }
-
-    private List<CacheEntry> PruneAndGetBucket(ShapeStreamOptions options)
-    {
-        if (!_entries.TryGetValue(options, out var bucket))
-        {
-            bucket = [];
-            _entries[options] = bucket;
-            return bucket;
-        }
-
-        for (var i = bucket.Count - 1; i >= 0; i--)
-        {
-            var candidate = bucket[i];
-            var stream = candidate.Stream;
-            var disposedOutside = stream.IsDisposed;
-            var deadAndIdle = stream.Completion.IsCompleted && stream.Error is not null && !IsInUse(candidate);
-            if (disposedOutside || deadAndIdle)
-            {
-                bucket.RemoveAt(i);
-                DisposeEntry(candidate);
-            }
-        }
-
-        return bucket;
-    }
-
-    private CacheEntry CreateAndRegisterEntry(ShapeStreamOptions options, List<CacheEntry> bucket, DateTimeOffset now)
-    {
         var created = new CacheEntry(options, CreateShapeStream(options)) { IdleSince = now, LastTouched = now };
         created.Stream.UsageChanged += () => OnUsageChanged(created);
-        bucket.Add(created);
+        _entries[options] = created;
         return created;
     }
 
@@ -398,18 +363,6 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
         if (entry.IdleSince is not null)
         {
             entry.IdleSince = now;
-        }
-    }
-
-    private void RemoveEntryFromBucket(CacheEntry entry)
-    {
-        if (_entries.TryGetValue(entry.Options, out var bucket))
-        {
-            bucket.Remove(entry);
-            if (bucket.Count == 0)
-            {
-                _entries.Remove(entry.Options);
-            }
         }
     }
 
@@ -445,7 +398,7 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
 
             _disposed = true;
             _sweeper?.Dispose();
-            var all = _entries.Values.SelectMany(b => b).ToList();
+            var all = _entries.Values.ToList();
             _entries.Clear();
             return all;
         }

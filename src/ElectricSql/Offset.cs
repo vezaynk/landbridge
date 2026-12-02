@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace ElectricSql;
 
 /// <summary>
@@ -32,6 +34,78 @@ public readonly struct Offset : IEquatable<Offset>
 
     /// <summary>Builds the offset that follows an up-to-date message carrying <c>global_last_seen_lsn</c>.</summary>
     internal static Offset FromLsn(string lsn) => new($"{lsn}_0");
+
+    /// <summary>
+    /// Advances an SSE stream's offset at a completed <c>up-to-date</c> batch without rewinding past the response's
+    /// <c>electric-offset</c> header when a transaction produced multiple ops at the same LSN (electric#4806).
+    /// </summary>
+    internal static Offset AdvanceSse(Offset current, Offset? headerOffset, string? globalLastSeenLsn)
+    {
+        var best = current;
+        if (headerOffset is { } header && (best.IsInitial || best == Now || IsStrictlyAhead(header, best)))
+        {
+            best = header;
+        }
+
+        if (!string.IsNullOrEmpty(globalLastSeenLsn))
+        {
+            var lsnOffset = FromLsn(globalLastSeenLsn);
+            if (best.IsInitial || best == Now || IsStrictlyAhead(lsnOffset, best))
+            {
+                best = lsnOffset;
+            }
+        }
+
+        return best;
+    }
+
+    internal static bool IsStrictlyAhead(Offset candidate, Offset baseline)
+    {
+        if (!TryParsePosition(candidate.Value, out var cLsn, out var cInf, out var cOp) ||
+            !TryParsePosition(baseline.Value, out var bLsn, out var bInf, out var bOp))
+        {
+            return false;
+        }
+
+        if (cLsn != bLsn)
+        {
+            return cLsn > bLsn;
+        }
+
+        if (cInf != bInf)
+        {
+            return cInf;
+        }
+
+        return cOp > bOp;
+    }
+
+    private static bool TryParsePosition(string raw, out ulong lsn, out bool opIsInfinity, out ulong op)
+    {
+        lsn = 0;
+        opIsInfinity = false;
+        op = 0;
+
+        var sep = raw.IndexOf('_');
+        if (sep <= 0 || sep == raw.Length - 1)
+        {
+            return false;
+        }
+
+        if (!ulong.TryParse(raw.AsSpan(0, sep), NumberStyles.None, CultureInfo.InvariantCulture, out lsn))
+        {
+            return false;
+        }
+
+        var opSpan = raw.AsSpan(sep + 1);
+        if (opSpan.Equals("inf", StringComparison.OrdinalIgnoreCase))
+        {
+            opIsInfinity = true;
+            return true;
+        }
+
+        return ulong.TryParse(opSpan, NumberStyles.None, CultureInfo.InvariantCulture, out op);
+    }
 
     /// <inheritdoc />
     public bool Equals(Offset other) => string.Equals(Value, other.Value, StringComparison.Ordinal);

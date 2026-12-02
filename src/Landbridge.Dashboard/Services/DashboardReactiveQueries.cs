@@ -51,6 +51,10 @@ public sealed class DashboardReactiveQueries
     private static readonly ShapeDefinition<TelemetrySpanShapeRow> SpansShape = new("telemetry_spans");
 
     private readonly IElectricClient _electric;
+    private readonly IObservable<ImmutableDictionary<Guid, RunnerShapeRow>> _runners;
+    private readonly IObservable<ImmutableDictionary<Guid, ScopeShapeRow>> _scopes;
+    private readonly IObservable<ImmutableDictionary<Guid, SessionShapeRow>> _sessions;
+    private readonly IObservable<ImmutableDictionary<string, SystemSettingShapeRow>> _settings;
     private readonly IObservable<IReadOnlyList<AttentionItemShapeRow>> _openAttention;
     private readonly IObservable<IReadOnlyList<RunnerFleetCard>> _fleet;
     private readonly IObservable<TopologySnapshot> _topology;
@@ -61,12 +65,17 @@ public sealed class DashboardReactiveQueries
 
         // Built once so components that render them keep a single subscription across re-renders. ObserveShape (not
         // GetShape) because these outlive idle eviction: each subscription looks up the current cached shape.
+        _runners = electric.ObserveShape(RunnersShape).IndexBy(r => r.Id);
+        _scopes = electric.ObserveShape(ScopesShape).IndexBy(s => s.Id);
+        _sessions = electric.ObserveShape(SessionsShape).IndexBy(s => s.Id);
+        _settings = electric.ObserveShape(SettingsShape).IndexBy(s => s.Key);
+
         _openAttention = electric.ObserveShape(OpenAttentionShape)
             .Rows()
             .Select(rows => (IReadOnlyList<AttentionItemShapeRow>)rows.OrderByDescending(a => a.CreatedAt).ToList());
 
-        _fleet = Runners().CombineLatest(
-            Sessions(),
+        _fleet = _runners.CombineLatest(
+            _sessions,
             (runners, sessions) => (IReadOnlyList<RunnerFleetCard>)runners.Values
                 .OrderBy(r => r.Label)
                 .Select(r =>
@@ -81,9 +90,9 @@ public sealed class DashboardReactiveQueries
                 .ToList());
 
         _topology = Observable.CombineLatest(
-            Scopes(),
-            Runners(),
-            Sessions(),
+            _scopes,
+            _runners,
+            _sessions,
             electric.ObserveShape(OpenPreviewsShape).Rows(),
             electric.ObserveShape(OpenTunnelsShape).Rows(),
             electric.ObserveShape(SpansShape).Rows(),
@@ -108,19 +117,15 @@ public sealed class DashboardReactiveQueries
             });
     }
 
-    public IObservable<ImmutableDictionary<Guid, RunnerShapeRow>> Runners() =>
-        _electric.ObserveShape(RunnersShape).IndexBy(r => r.Id);
+    public IObservable<ImmutableDictionary<Guid, RunnerShapeRow>> Runners() => _runners;
 
-    public IObservable<ImmutableDictionary<Guid, ScopeShapeRow>> Scopes() =>
-        _electric.ObserveShape(ScopesShape).IndexBy(s => s.Id);
+    public IObservable<ImmutableDictionary<Guid, ScopeShapeRow>> Scopes() => _scopes;
 
-    public IObservable<ImmutableDictionary<Guid, SessionShapeRow>> Sessions() =>
-        _electric.ObserveShape(SessionsShape).IndexBy(s => s.Id);
+    public IObservable<ImmutableDictionary<Guid, SessionShapeRow>> Sessions() => _sessions;
 
     public IObservable<IReadOnlyList<AttentionItemShapeRow>> OpenAttention() => _openAttention;
 
-    public IObservable<ImmutableDictionary<string, SystemSettingShapeRow>> Settings() =>
-        _electric.ObserveShape(SettingsShape).IndexBy(s => s.Key);
+    public IObservable<ImmutableDictionary<string, SystemSettingShapeRow>> Settings() => _settings;
 
     public IObservable<IReadOnlyList<RunnerFleetCard>> ObserveFleet() => _fleet;
 
