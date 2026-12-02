@@ -266,6 +266,16 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         Assert.Equal("completed:task-two", report2);
         Assert.NotEmpty(remoteAcp.LastWorkerToolNames);
         Assert.All(remoteAcp.LastWorkerToolNames, name => Assert.StartsWith("landbridge_", name));
+        Assert.True(remoteAcp.DoorbellPrompts.Count >= 2);
+        var firstDoorbell = remoteAcp.DoorbellPrompts[0];
+        Assert.Contains(sessionId.ToString("D"), firstDoorbell);
+        Assert.Contains("best-effort isolation", firstDoorbell, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("isolation strategy when you first propose a plan", firstDoorbell, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("branch", firstDoorbell, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(remoteAcp.LastDoorbellPrompt);
+        Assert.Contains(sessionId.ToString("D"), remoteAcp.LastDoorbellPrompt!);
+        Assert.Contains("reuse any isolation", remoteAcp.LastDoorbellPrompt!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("isolation strategy", remoteAcp.LastDoorbellPrompt!, StringComparison.OrdinalIgnoreCase);
 
         await using (var db = pg.CreateDbContext())
         {

@@ -19,10 +19,13 @@ namespace Landbridge.Tests;
 /// </summary>
 public sealed class FakeRemoteAcpServer : IAsyncDisposable
 {
+    private readonly ConcurrentQueue<string> _doorbellPrompts = new();
     private WebApplication? _app;
 
     public bool RequirePermissionOnPrompt { get; set; }
     public string? LastPermissionOutcomeOptionId { get; private set; }
+    public string? LastDoorbellPrompt { get; private set; }
+    public IReadOnlyList<string> DoorbellPrompts => _doorbellPrompts.ToArray();
     public IReadOnlyList<string> LastWorkerToolNames { get; private set; } = [];
     public string EndpointWsUrl { get; private set; } = "";
 
@@ -174,6 +177,19 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                     break;
 
                 case "session/prompt":
+                    if (@params.TryGetProperty("prompt", out var promptArr) &&
+                        promptArr.ValueKind == JsonValueKind.Array &&
+                        promptArr.GetArrayLength() > 0 &&
+                        promptArr[0].TryGetProperty("text", out var promptTextEl))
+                    {
+                        var text = promptTextEl.GetString();
+                        LastDoorbellPrompt = text;
+                        if (text is not null)
+                        {
+                            _doorbellPrompts.Enqueue(text);
+                        }
+                    }
+
                     // Run prompt handling concurrently so socket read loop can receive session/request_permission replies!
                     _ = Task.Run(async () =>
                     {
