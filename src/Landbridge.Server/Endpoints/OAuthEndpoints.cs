@@ -43,40 +43,59 @@ public static class OAuthEndpoints
             OnboardingService onboarding,
             CancellationToken ct) =>
         {
-            using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
-            var root = doc.RootElement;
-            var clientName = root.TryGetProperty("client_name", out var cn) && cn.ValueKind == JsonValueKind.String
-                ? cn.GetString()
-                : null;
-
-            var redirectUris = new List<string>();
-            if (root.TryGetProperty("redirect_uris", out var uris) && uris.ValueKind == JsonValueKind.Array)
+            JsonDocument doc;
+            try
             {
+                doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { error = "invalid_client_metadata" }, statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            using (doc)
+            {
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return Results.Json(new { error = "invalid_client_metadata" }, statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var clientName = ReadOptionalString(root, "client_name");
+
+                if (!root.TryGetProperty("redirect_uris", out var uris) || uris.ValueKind != JsonValueKind.Array)
+                {
+                    return Results.Json(new { error = "invalid_redirect_uri" }, statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var redirectUris = new List<string>();
                 foreach (var u in uris.EnumerateArray())
                 {
-                    if (u.ValueKind == JsonValueKind.String && u.GetString() is { Length: > 0 } str)
+                    if (u.ValueKind != JsonValueKind.String || u.GetString() is not { Length: > 0 } str)
                     {
-                        redirectUris.Add(str);
+                        return Results.Json(new { error = "invalid_redirect_uri" }, statusCode: StatusCodes.Status400BadRequest);
                     }
+
+                    redirectUris.Add(str);
                 }
-            }
 
-            var (statusCode, clientId, savedName, savedUris, error) =
-                await onboarding.RegisterClientAsync(clientName, redirectUris, ct);
-            if (error is not null || clientId is null)
-            {
-                return Results.Json(new { error = error ?? "invalid_client_metadata" }, statusCode: statusCode);
-            }
+                var (statusCode, clientId, savedName, savedUris, error) =
+                    await onboarding.RegisterClientAsync(clientName, redirectUris, ct);
+                if (error is not null || clientId is null)
+                {
+                    return Results.Json(new { error = error ?? "invalid_client_metadata" }, statusCode: statusCode);
+                }
 
-            return Results.Json(new
-            {
-                client_id = clientId,
-                client_name = savedName,
-                redirect_uris = savedUris,
-                grant_types = new[] { "authorization_code" },
-                response_types = new[] { "code" },
-                token_endpoint_auth_method = "none",
-            }, statusCode: StatusCodes.Status201Created);
+                return Results.Json(new
+                {
+                    client_id = clientId,
+                    client_name = savedName,
+                    redirect_uris = savedUris,
+                    grant_types = new[] { "authorization_code" },
+                    response_types = new[] { "code" },
+                    token_endpoint_auth_method = "none",
+                }, statusCode: StatusCodes.Status201Created);
+            }
         });
 
         // OAuth 2.1 Authorization Endpoint -> validates registered client & redirect_uri, then redirects to Landbridge.Dashboard
@@ -162,8 +181,15 @@ public static class OAuthEndpoints
             }
             else
             {
-                req = await http.Request.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartRequest, ct)
-                    ?? new DeviceAuthStartRequest("runner", "runner-client");
+                try
+                {
+                    req = await http.Request.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartRequest, ct)
+                        ?? new DeviceAuthStartRequest("runner", "runner-client");
+                }
+                catch (JsonException)
+                {
+                    return Results.BadRequest(new { error = "invalid_request" });
+                }
             }
 
             var (statusCode, resp, error) = await onboarding.StartDeviceFlowAsync(req, onboarding.GetPublicDashboardUrl(), ct);
@@ -194,13 +220,36 @@ public static class OAuthEndpoints
             }
             else
             {
-                using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
-                var r = doc.RootElement;
-                grantType = r.TryGetProperty("grant_type", out var gt) ? gt.GetString() : null;
-                code = r.TryGetProperty("code", out var c) ? c.GetString() : null;
-                codeVerifier = r.TryGetProperty("code_verifier", out var cv) ? cv.GetString() : null;
-                redirectUri = r.TryGetProperty("redirect_uri", out var ru) ? ru.GetString() : null;
-                deviceCode = r.TryGetProperty("device_code", out var dc) ? dc.GetString() : null;
+                JsonDocument doc;
+                try
+                {
+                    doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
+                }
+                catch (JsonException)
+                {
+                    return Results.Json(
+                        new OAuthTokenResponse(Error: "invalid_request"),
+                        LandbridgeJsonContext.Default.OAuthTokenResponse,
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                using (doc)
+                {
+                    var r = doc.RootElement;
+                    if (r.ValueKind != JsonValueKind.Object)
+                    {
+                        return Results.Json(
+                            new OAuthTokenResponse(Error: "invalid_request"),
+                            LandbridgeJsonContext.Default.OAuthTokenResponse,
+                            statusCode: StatusCodes.Status400BadRequest);
+                    }
+
+                    grantType = ReadOptionalString(r, "grant_type");
+                    code = ReadOptionalString(r, "code");
+                    codeVerifier = ReadOptionalString(r, "code_verifier");
+                    redirectUri = ReadOptionalString(r, "redirect_uri");
+                    deviceCode = ReadOptionalString(r, "device_code");
+                }
             }
 
             var (statusCode, body) = await onboarding.ExchangeTokenAsync(
@@ -215,6 +264,11 @@ public static class OAuthEndpoints
             return Results.Json(body, LandbridgeJsonContext.Default.OAuthTokenResponse, statusCode: statusCode);
         });
     }
+
+    private static string? ReadOptionalString(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
 
     private static IResult BuildProtectedResourceMetadata(string baseUrl) =>
         Results.Json(new

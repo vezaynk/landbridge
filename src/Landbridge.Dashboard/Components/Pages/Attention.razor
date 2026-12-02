@@ -24,9 +24,14 @@
                 bool matchesCode = UserCodeMatches(item.Payload, Code);
                 var itemUserCode = ExtractPayloadString(item.Payload, "user_code");
                 var grantFlow = ExtractPayloadString(item.Payload, "grant_flow");
+                var isOAuthAuthorizeCard = string.Equals(grantFlow, "authorization_code", StringComparison.Ordinal);
+                var redirectUri = isOAuthAuthorizeCard ? ExtractPayloadString(item.Payload, "redirect_uri") : null;
+                var redirectTarget = isOAuthAuthorizeCard ? ExtractRedirectDestination(item.Payload) : null;
+                var claimedClientName = isOAuthAuthorizeCard ? ExtractPayloadString(item.Payload, "label") : null;
+                var oauthClientId = isOAuthAuthorizeCard ? ExtractPayloadString(item.Payload, "client_id") : null;
                 bool isOtherOAuthRedirectCard = !string.IsNullOrWhiteSpace(Code) &&
                                                 !matchesCode &&
-                                                string.Equals(grantFlow, "authorization_code", StringComparison.Ordinal);
+                                                isOAuthAuthorizeCard;
 
                 <div class="card @(matchesCode ? "highlight" : "")">
                     <div class="row">
@@ -36,6 +41,31 @@
                         </div>
                         <span class="mono muted-text">@item.CreatedAt.ToLocalTime().ToString("HH:mm:ss")</span>
                     </div>
+
+                    @if (isOAuthAuthorizeCard && !string.IsNullOrEmpty(redirectUri))
+                    {
+                        <div style="margin-top: 0.55rem; padding: 0.65rem 0.8rem; border: 1px solid #d97706; border-radius: 6px; background: rgba(217, 119, 6, 0.08);">
+                            <div>
+                                <strong>Callback destination (receives authorization code):</strong>
+                                <span class="mono" style="margin-left: 0.35rem; font-weight: 700;">@(redirectTarget ?? redirectUri)</span>
+                            </div>
+                            <div style="margin-top: 0.25rem;">
+                                <span class="muted-text">Full redirect URI:</span>
+                                <code class="mono">@redirectUri</code>
+                            </div>
+                            <div style="margin-top: 0.25rem;">
+                                <span class="muted-text">Self-asserted client name (unverified registration):</span>
+                                <span class="mono">@(claimedClientName ?? "unknown")</span>
+                                @if (!string.IsNullOrEmpty(oauthClientId))
+                                {
+                                    <span class="mono muted-text">(@oauthClientId)</span>
+                                }
+                            </div>
+                            <div class="muted-text" style="margin-top: 0.3rem; font-size: 0.88em;">
+                                Client names come from open registration and can be chosen by anyone. Only approve if you recognize and trust <strong>@(redirectTarget ?? redirectUri)</strong>.
+                            </div>
+                        </div>
+                    }
 
                     @if (item.SessionId is { } sid)
                     {
@@ -56,7 +86,11 @@
                         }
                         else if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
                         {
-                            <button class="primary" @onclick='() => DecideAsync(item, "approve")'>Approve</button>
+                            <button class="primary" @onclick='() => DecideAsync(item, "approve")'>
+                                @(isOAuthAuthorizeCard && !string.IsNullOrEmpty(redirectTarget ?? redirectUri)
+                                    ? $"Approve → {redirectTarget ?? redirectUri}"
+                                    : "Approve")
+                            </button>
                             <button class="danger" @onclick='() => DecideAsync(item, "deny")'>Deny</button>
                         }
                         else if (item.Kind == "worker_question")
@@ -122,7 +156,7 @@
 
     public static bool ShouldFollowRedirect(JsonElement? payload, string? queryCode, string? redirectUrl)
     {
-        if (string.IsNullOrEmpty(redirectUrl))
+        if (string.IsNullOrEmpty(redirectUrl) || !IsSafeBrowserNavigationUri(redirectUrl))
         {
             return false;
         }
@@ -135,6 +169,40 @@
 
         // Follow redirect when deciding from the unfiltered /attention queue OR when deciding the exact user_code opened.
         return string.IsNullOrWhiteSpace(queryCode) || UserCodeMatches(payload, queryCode);
+    }
+
+    public static string? ExtractRedirectDestination(JsonElement? payload)
+    {
+        var explicitTarget = ExtractPayloadString(payload, "redirect_target");
+        if (!string.IsNullOrEmpty(explicitTarget))
+        {
+            return explicitTarget;
+        }
+
+        var redirectUri = ExtractPayloadString(payload, "redirect_uri");
+        if (string.IsNullOrEmpty(redirectUri) || !Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri))
+        {
+            return redirectUri;
+        }
+
+        return !string.IsNullOrEmpty(uri.Authority)
+            ? $"{uri.Scheme}://{uri.Authority}"
+            : $"{uri.Scheme}:{uri.AbsolutePath}";
+    }
+
+    public static bool IsSafeBrowserNavigationUri(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) ||
+            raw.Contains('#', StringComparison.Ordinal) ||
+            raw.Any(char.IsControl) ||
+            !Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        return uri.Scheme.ToLowerInvariant() is not (
+            "javascript" or "data" or "vbscript" or "blob" or "file" or "about" or
+            "view-source" or "chrome" or "chrome-extension" or "moz-extension" or "edge");
     }
 
     public static string? ExtractPayloadString(JsonElement? payload, string propertyName)

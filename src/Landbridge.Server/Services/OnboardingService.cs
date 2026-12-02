@@ -21,8 +21,43 @@ public sealed class OnboardingService(
     IConfiguration configuration)
 {
     public const string DeviceCodeGrantType = "urn:ietf:params:oauth:grant-type:device_code";
-    private const int MaxPendingPerClient = 5;
-    private const int MaxPendingGlobal = 25;
+    public const int MaxPendingPerClient = 5;
+    public const int MaxPendingDeviceGlobal = 25;
+    public const int MaxPendingAuthorizeGlobal = 25;
+    private const long OnboardingQueueAdvisoryLockKey = 7_826_319_001L;
+
+    private static readonly HashSet<string> DisallowedRedirectSchemes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "javascript",
+        "data",
+        "vbscript",
+        "blob",
+        "file",
+        "about",
+        "view-source",
+        "chrome",
+        "chrome-extension",
+        "moz-extension",
+        "edge",
+        "ms-browser-extension",
+        "safari-web-extension",
+        "mailto",
+        "tel",
+        "sms",
+        "ftp",
+        "ftps",
+        "ws",
+        "wss",
+        "ssh",
+        "sftp",
+        "telnet",
+        "gopher",
+        "ldap",
+        "ldaps",
+        "jar",
+        "res",
+        "wyciwyg",
+    };
 
     /// <summary>
     /// Locked strictly to configured origin (never reads untrusted Request.Host headers).
@@ -40,19 +75,73 @@ public sealed class OnboardingService(
         return "http://127.0.0.1:5080";
     }
 
+    /// <summary>
+    /// Validates OAuth 2.1 / RFC 8252 §7.1 &amp; §8.3 redirect URIs:
+    /// - <c>https://&lt;host&gt;...</c>
+    /// - Loopback <c>http://localhost|127.0.0.1|[::1]...</c>
+    /// - Private-use native app URI schemes (e.g. <c>cursor://anysphere.cursor-mcp/oauth/callback</c>),
+    ///   while strictly rejecting executable/browser/internal schemes (<c>javascript:</c>, <c>data:</c>, <c>file:</c>, etc.),
+    ///   fragments, and userinfo.
+    /// </summary>
     public static bool IsValidRedirectUri(string? raw)
     {
-        if (string.IsNullOrWhiteSpace(raw) || !Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+        if (string.IsNullOrWhiteSpace(raw) ||
+            raw.Length > 2048 ||
+            raw.Contains('#', StringComparison.Ordinal) ||
+            raw.Any(char.IsControl) ||
+            !Uri.TryCreate(raw, UriKind.Absolute, out var uri))
         {
             return false;
         }
 
-        if (uri.Scheme is not ("https" or "http"))
+        if (!string.IsNullOrEmpty(uri.Fragment) || !string.IsNullOrEmpty(uri.UserInfo))
         {
             return false;
         }
 
-        return string.IsNullOrEmpty(uri.Fragment);
+        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(uri.Host);
+        }
+
+        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(uri.Host) &&
+                   (uri.IsLoopback || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // RFC 8252 §7.1 private-use native app URI schemes (RFC 3986 §3.1 syntax).
+        if (uri.Scheme.Length < 2 ||
+            !char.IsAsciiLetter(uri.Scheme[0]) ||
+            DisallowedRedirectSchemes.Contains(uri.Scheme))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < uri.Scheme.Length; i++)
+        {
+            var ch = uri.Scheme[i];
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('+' or '-' or '.'))
+            {
+                return false;
+            }
+        }
+
+        var hasAuthority = !string.IsNullOrWhiteSpace(uri.Host);
+        var hasNonRootPath = !string.IsNullOrWhiteSpace(uri.AbsolutePath) && uri.AbsolutePath != "/";
+        return hasAuthority || hasNonRootPath;
+    }
+
+    public static string DescribeRedirectTarget(string redirectUri)
+    {
+        if (!Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri))
+        {
+            return redirectUri;
+        }
+
+        return !string.IsNullOrEmpty(uri.Authority)
+            ? $"{uri.Scheme}://{uri.Authority}"
+            : $"{uri.Scheme}:{uri.AbsolutePath}";
     }
 
     public async Task<(int StatusCode, string? ClientId, string? ClientName, List<string>? RedirectUris, string? Error)> RegisterClientAsync(
@@ -120,22 +209,6 @@ public sealed class OnboardingService(
             label = label[..80];
         }
 
-        var now = DateTimeOffset.UtcNow;
-
-        await using var db = await dbFactory.CreateDbContextAsync(ct);
-        await SweepExpiredAsync(db, now, ct);
-
-        var totalPending = await db.DeviceAuthorizations.CountAsync(d => d.Status == "pending" && d.ExpiresAt > now, ct);
-        if (totalPending >= MaxPendingGlobal)
-        {
-            return (StatusCodes.Status429TooManyRequests, null, "slow_down");
-        }
-
-        var rawDeviceCode = CredentialService.GenerateRawToken("lbr_dc");
-        var userCode = CredentialService.GenerateUserCode();
-        var devId = Guid.CreateVersion7();
-        var expiresAt = now.AddMinutes(15);
-
         using var metaStream = new MemoryStream();
         await using (var writer = new Utf8JsonWriter(metaStream))
         {
@@ -150,6 +223,28 @@ public sealed class OnboardingService(
             writer.WriteEndObject();
         }
 
+        var metadataJson = Encoding.UTF8.GetString(metaStream.ToArray());
+
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({OnboardingQueueAdvisoryLockKey});", ct);
+
+        var now = DateTimeOffset.UtcNow;
+        await SweepExpiredAsync(db, now, ct);
+
+        var devicePending = await db.DeviceAuthorizations
+            .CountAsync(d => d.GrantFlow == "device_code" && d.Status == "pending" && d.ExpiresAt > now, ct);
+        if (devicePending >= MaxPendingDeviceGlobal)
+        {
+            await tx.CommitAsync(ct);
+            return (StatusCodes.Status429TooManyRequests, null, "slow_down");
+        }
+
+        var rawDeviceCode = CredentialService.GenerateRawToken("lbr_dc");
+        var userCode = CredentialService.GenerateUserCode();
+        var devId = Guid.CreateVersion7();
+        var expiresAt = now.AddMinutes(15);
+
         var devEntity = new DeviceAuthorizationEntity
         {
             Id = devId,
@@ -158,7 +253,7 @@ public sealed class OnboardingService(
             GrantFlow = "device_code",
             Kind = kind,
             RequestedLabel = label,
-            Metadata = Encoding.UTF8.GetString(metaStream.ToArray()),
+            Metadata = metadataJson,
             Status = "pending",
             ExpiresAt = expiresAt,
             CreatedAt = now,
@@ -191,6 +286,7 @@ public sealed class OnboardingService(
         db.DeviceAuthorizations.Add(devEntity);
         db.AttentionItems.Add(attention);
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         var dash = dashboardBaseUrl.TrimEnd('/');
         var resp = new DeviceAuthStartResponse(
@@ -217,10 +313,7 @@ public sealed class OnboardingService(
             return new AuthorizationStartResult(StatusCodes.Status400BadRequest, Error: "invalid_redirect_uri");
         }
 
-        var now = DateTimeOffset.UtcNow;
         await using var db = await dbFactory.CreateDbContextAsync(ct);
-        await SweepExpiredAsync(db, now, ct);
-
         var client = await db.OAuthClients.AsNoTracking().FirstOrDefaultAsync(c => c.ClientId == clientId, ct);
         if (client is null)
         {
@@ -233,12 +326,19 @@ public sealed class OnboardingService(
             return new AuthorizationStartResult(StatusCodes.Status400BadRequest, Error: "invalid_redirect_uri");
         }
 
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({OnboardingQueueAdvisoryLockKey});", ct);
+
+        var now = DateTimeOffset.UtcNow;
+        await SweepExpiredAsync(db, now, ct);
+
         var clientPending = await db.DeviceAuthorizations
             .CountAsync(d => d.ClientId == clientId && d.Status == "pending" && d.ExpiresAt > now, ct);
-        var totalPending = await db.DeviceAuthorizations
-            .CountAsync(d => d.Status == "pending" && d.ExpiresAt > now, ct);
-        if (clientPending >= MaxPendingPerClient || totalPending >= MaxPendingGlobal)
+        var authPending = await db.DeviceAuthorizations
+            .CountAsync(d => d.GrantFlow == "authorization_code" && d.Status == "pending" && d.ExpiresAt > now, ct);
+        if (clientPending >= MaxPendingPerClient || authPending >= MaxPendingAuthorizeGlobal)
         {
+            await tx.CommitAsync(ct);
             return new AuthorizationStartResult(StatusCodes.Status429TooManyRequests, Error: "temporarily_unavailable");
         }
 
@@ -246,6 +346,7 @@ public sealed class OnboardingService(
         var devId = Guid.CreateVersion7();
         var attentionId = Guid.CreateVersion7();
         var expiresAt = now.AddMinutes(10);
+        var redirectTarget = DescribeRedirectTarget(redirectUri);
 
         var devEntity = new DeviceAuthorizationEntity
         {
@@ -254,7 +355,7 @@ public sealed class OnboardingService(
             UserCode = userCode,
             GrantFlow = "authorization_code",
             Kind = "lead",
-            RequestedLabel = client.ClientName,
+            RequestedLabel = $"{client.ClientName} ({redirectTarget})",
             ClientId = clientId,
             RedirectUri = redirectUri,
             State = state,
@@ -275,6 +376,7 @@ public sealed class OnboardingService(
                 ["label"] = client.ClientName,
                 ["client_id"] = clientId,
                 ["redirect_uri"] = redirectUri,
+                ["redirect_target"] = redirectTarget,
                 ["expires_at"] = expiresAt.ToString("O"),
             },
             LandbridgeJsonContext.Default.DictionaryStringString);
@@ -284,7 +386,7 @@ public sealed class OnboardingService(
             Id = attentionId,
             Kind = "device_approval",
             Status = "open",
-            Title = $"Authorize OAuth Lead '{client.ClientName}' ({userCode})",
+            Title = $"Authorize OAuth Lead → {redirectTarget} (unverified client_name: '{client.ClientName}', {userCode})",
             Payload = attentionPayload,
             CreatedAt = now,
         };
@@ -292,6 +394,7 @@ public sealed class OnboardingService(
         db.DeviceAuthorizations.Add(devEntity);
         db.AttentionItems.Add(attention);
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         var dashUrl = $"{dashboardBaseUrl.TrimEnd('/')}/attention?code={Uri.EscapeDataString(userCode)}";
         return new AuthorizationStartResult(StatusCodes.Status302Found, dashUrl, userCode, attentionId);

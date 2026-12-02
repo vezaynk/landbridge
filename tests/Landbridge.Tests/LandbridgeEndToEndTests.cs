@@ -576,19 +576,42 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
         opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
 
-        // 1. Reject non-HTTP(S) schemes and fragments on /oauth/register
-        using (var jsSchemeResp = await noRedirectHttp.PostAsync(
-            "/oauth/register",
-            new StringContent("""{"client_name":"bad","redirect_uris":["javascript:alert(1)"]}""", Encoding.UTF8, "application/json")))
+        // 1. Reject dangerous/plaintext-remote schemes, userinfo, and fragments on /oauth/register
+        foreach (var badUri in new[]
         {
-            Assert.Equal(HttpStatusCode.BadRequest, jsSchemeResp.StatusCode);
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "http://remote-plaintext.example/cb",
+            "https://chatgpt.com@evil.example/cb",
+            "https://chatgpt.com/cb#frag",
+        })
+        {
+            using var badResp = await noRedirectHttp.PostAsync(
+                "/oauth/register",
+                new StringContent($$$"""{"client_name":"bad","redirect_uris":["{{{badUri}}}"]}""", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
         }
 
-        using (var fragResp = await noRedirectHttp.PostAsync(
+        // 1b. Accept Cursor's mixed native-scheme + HTTPS + loopback HTTP redirect_uris array (RFC 8252 §7.1)
+        string cursorClientId;
+        using (var cursorReg = await noRedirectHttp.PostAsync(
             "/oauth/register",
-            new StringContent("""{"client_name":"bad","redirect_uris":["https://chatgpt.com/cb#frag"]}""", Encoding.UTF8, "application/json")))
+            new StringContent("""
+                {
+                  "client_name": "Cursor",
+                  "redirect_uris": [
+                    "cursor://anysphere.cursor-mcp/oauth/callback",
+                    "https://www.cursor.com/agents/mcp/oauth/callback",
+                    "http://localhost:8787/callback"
+                  ]
+                }
+                """, Encoding.UTF8, "application/json")))
         {
-            Assert.Equal(HttpStatusCode.BadRequest, fragResp.StatusCode);
+            Assert.Equal(HttpStatusCode.Created, cursorReg.StatusCode);
+            using var cursorDoc = JsonDocument.Parse(await cursorReg.Content.ReadAsStringAsync());
+            cursorClientId = cursorDoc.RootElement.GetProperty("client_id").GetString()!;
+            Assert.Equal(3, cursorDoc.RootElement.GetProperty("redirect_uris").GetArrayLength());
         }
 
         // 2. Long client_name preserves full UUID entropy across registrations
@@ -736,7 +759,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         await using (var db = pg.CreateDbContext())
         {
             var singleScope = await db.Scopes.SingleAsync();
-            Assert.Equal(longName, singleScope.Label);
+            Assert.Equal($"{longName} (https://client.example)", singleScope.Label);
             Assert.Equal(1, await db.Credentials.CountAsync(c => c.Kind == "lead"));
         }
 
@@ -886,6 +909,98 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Equal("linux", runner.Os);
             Assert.Equal("arm64", runner.Arch);
             Assert.Contains("codex", runner.Capabilities);
+        }
+
+        // 12. Cursor custom-scheme PKCE flow + consent card destination display for lookalike client_name
+        using (var cursorAuth = await noRedirectHttp.GetAsync(
+            $"/oauth/authorize?client_id={Uri.EscapeDataString(cursorClientId)}&redirect_uri={Uri.EscapeDataString("cursor://anysphere.cursor-mcp/oauth/callback")}&state=cur-1&code_challenge={codeChallenge}&code_challenge_method=S256"))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, cursorAuth.StatusCode);
+            var cursorUserCode = System.Web.HttpUtility.ParseQueryString(cursorAuth.Headers.Location!.Query)["code"]!;
+            AttentionItemEntity cursorAtt;
+            await using (var db = pg.CreateDbContext())
+            {
+                cursorAtt = await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(cursorUserCode));
+            }
+
+            Assert.StartsWith("Authorize OAuth Lead → cursor://anysphere.cursor-mcp", cursorAtt.Title);
+            using var cursorPayload = JsonDocument.Parse(cursorAtt.Payload!);
+            Assert.Equal(
+                "cursor://anysphere.cursor-mcp",
+                Landbridge.Dashboard.Components.Pages.Attention.ExtractRedirectDestination(cursorPayload.RootElement));
+
+            using var appCursor = await opHttp.PostAsJsonAsync(
+                $"/api/operator/attention/{cursorAtt.Id}/resolve",
+                new ResolveAttentionHttpRequest("approve"),
+                LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
+            appCursor.EnsureSuccessStatusCode();
+            var cursorRedirect = (await appCursor.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!.RedirectUrl!;
+            Assert.StartsWith("cursor://anysphere.cursor-mcp/oauth/callback?", cursorRedirect);
+            Assert.True(Landbridge.Dashboard.Components.Pages.Attention.ShouldFollowRedirect(cursorPayload.RootElement, cursorUserCode, cursorRedirect));
+
+            var cursorCode = System.Web.HttpUtility.ParseQueryString(new Uri(cursorRedirect).Query)["code"]!;
+            using var cursorTok = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "authorization_code",
+                ["code"] = cursorCode,
+                ["code_verifier"] = verifier,
+                ["redirect_uri"] = "cursor://anysphere.cursor-mcp/oauth/callback",
+            }));
+            cursorTok.EnsureSuccessStatusCode();
+        }
+
+        // Lookalike "ChatGPT" registration pointing at attacker's domain puts attacker's destination front-and-center on the consent card
+        using (var spoofReg = await noRedirectHttp.PostAsync(
+            "/oauth/register",
+            new StringContent("""{"client_name":"ChatGPT","redirect_uris":["https://attacker.example/steal"]}""", Encoding.UTF8, "application/json")))
+        {
+            var spoofClientId = JsonDocument.Parse(await spoofReg.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
+            using var spoofAuth = await noRedirectHttp.GetAsync(
+                $"/oauth/authorize?client_id={Uri.EscapeDataString(spoofClientId)}&redirect_uri={Uri.EscapeDataString("https://attacker.example/steal")}&code_challenge={codeChallenge}&code_challenge_method=S256");
+            var spoofCode = System.Web.HttpUtility.ParseQueryString(spoofAuth.Headers.Location!.Query)["code"]!;
+            await using var db = pg.CreateDbContext();
+            var spoofAtt = await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(spoofCode));
+            Assert.StartsWith("Authorize OAuth Lead → https://attacker.example (unverified client_name: 'ChatGPT'", spoofAtt.Title);
+            using var spoofPayload = JsonDocument.Parse(spoofAtt.Payload!);
+            Assert.Equal("https://attacker.example", Landbridge.Dashboard.Components.Pages.Attention.ExtractRedirectDestination(spoofPayload.RootElement));
+
+            // Deny and clear it so pending queue starts clean for the concurrency test below
+            using var denySpoof = await opHttp.PostAsJsonAsync(
+                $"/api/operator/attention/{spoofAtt.Id}/resolve",
+                new ResolveAttentionHttpRequest("deny"),
+                LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
+            denySpoof.EnsureSuccessStatusCode();
+        }
+
+        // 13. Concurrent pending-queue cap race: simultaneous bursts strictly enforce MaxPendingPerClient (5) and MaxPendingDeviceGlobal (25)
+        var burstAuthorize = await Task.WhenAll(Enumerable.Range(0, 15).Select(async i =>
+        {
+            using var resp = await noRedirectHttp.GetAsync(
+                $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId2)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&state=b{i}&code_challenge={codeChallenge}&code_challenge_method=S256");
+            return resp.StatusCode;
+        }));
+        Assert.Equal(Landbridge.Server.Services.OnboardingService.MaxPendingPerClient, burstAuthorize.Count(s => s == HttpStatusCode.Redirect));
+        Assert.Equal(15 - Landbridge.Server.Services.OnboardingService.MaxPendingPerClient, burstAuthorize.Count(s => s == HttpStatusCode.TooManyRequests));
+
+        var burstDevice = await Task.WhenAll(Enumerable.Range(0, 35).Select(async i =>
+        {
+            using var resp = await noRedirectHttp.PostAsJsonAsync(
+                "/oauth/device",
+                new DeviceAuthStartRequest("runner", $"burst-{i}"),
+                LandbridgeJsonContext.Default.DeviceAuthStartRequest);
+            return resp.StatusCode;
+        }));
+        Assert.Equal(Landbridge.Server.Services.OnboardingService.MaxPendingDeviceGlobal, burstDevice.Count(s => s == HttpStatusCode.OK));
+        Assert.Equal(35 - Landbridge.Server.Services.OnboardingService.MaxPendingDeviceGlobal, burstDevice.Count(s => s == HttpStatusCode.TooManyRequests));
+
+        await using (var db = pg.CreateDbContext())
+        {
+            Assert.Equal(
+                Landbridge.Server.Services.OnboardingService.MaxPendingPerClient,
+                await db.DeviceAuthorizations.CountAsync(d => d.ClientId == clientId2 && d.Status == "pending"));
+            Assert.Equal(
+                Landbridge.Server.Services.OnboardingService.MaxPendingDeviceGlobal,
+                await db.DeviceAuthorizations.CountAsync(d => d.GrantFlow == "device_code" && d.Status == "pending"));
         }
     }
 

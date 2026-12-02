@@ -344,6 +344,8 @@ public sealed class SessionOrchestratorService(
 
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+
             item = await db.AttentionItems.FirstOrDefaultAsync(a => a.Id == attentionId, ct)
                 ?? throw new InvalidOperationException($"Attention item {attentionId} not found.");
 
@@ -352,14 +354,7 @@ public sealed class SessionOrchestratorService(
                 throw new UnauthorizedAccessException("Attention item does not belong to caller scope.");
             }
 
-            if (item.Status != "open")
-            {
-                return (false, null);
-            }
-
-            item.Status = "resolved";
-            item.ResolvedAt = now;
-            item.Resolution = JsonSerializer.Serialize(
+            var resolutionJson = JsonSerializer.Serialize(
                 new Dictionary<string, string>
                 {
                     ["decision"] = decision,
@@ -367,6 +362,23 @@ public sealed class SessionOrchestratorService(
                     ["answer"] = answer ?? "",
                 },
                 LandbridgeJsonContext.Default.DictionaryStringString);
+
+            var claimed = await db.AttentionItems
+                .Where(a => a.Id == attentionId && a.Status == "open")
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(a => a.Status, "resolved")
+                    .SetProperty(a => a.ResolvedAt, now)
+                    .SetProperty(a => a.Resolution, resolutionJson), ct);
+
+            if (claimed == 0)
+            {
+                await tx.RollbackAsync(ct);
+                return (false, null);
+            }
+
+            item.Status = "resolved";
+            item.ResolvedAt = now;
+            item.Resolution = resolutionJson;
 
             if (item.Kind == "device_approval")
             {
@@ -390,6 +402,7 @@ public sealed class SessionOrchestratorService(
             }
 
             await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
         }
 
         if (!applied)
