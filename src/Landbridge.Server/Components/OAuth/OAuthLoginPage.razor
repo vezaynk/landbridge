@@ -1,0 +1,30 @@
+<OAuthShell Title="Landbridge Operator Sign-In">
+    <h2>Landbridge Operator Sign-In</h2>
+    @if (ShowError)
+    {
+        <p class="err">Invalid operator passphrase or API key.</p>
+    }
+    <form method="post" action="/oauth/login">
+        <input type="hidden" name="@CsrfFieldName" value="@CsrfToken" />
+        <input type="hidden" name="returnUrl" value="@ReturnUrl" />
+        <label>Operator Passphrase</label>
+        <input type="password" name="secret" autofocus required />
+        <div class="actions">
+            <button type="submit" class="primary">Sign In</button>
+        </div>
+    </form>
+</OAuthShell>
+
+@code {
+    [Parameter, EditorRequired]
+    public required string CsrfFieldName { get; set; }
+
+    [Parameter, EditorRequired]
+    public required string CsrfToken { get; set; }
+
+    [Parameter, EditorRequired]
+    public required string ReturnUrl { get; set; }
+
+    [Parameter]
+    public bool ShowError { get; set; }
+}
