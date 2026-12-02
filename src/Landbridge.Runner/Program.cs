@@ -31,7 +31,6 @@ if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
 return args[0] switch
 {
     "up" => await RunUpAsync(args[1..], cts.Token),
-    "connect" => await RunConnectAsync(args[1..], cts.Token),
     "forward" => await RunForwardAsync(args[1..], cts.Token),
     _ => UnknownCommand(args[0]),
 };
@@ -39,14 +38,11 @@ return args[0] switch
 static void PrintHelp()
 {
     Console.WriteLine("""
-        landbridged — Landbridge v2 modular runner & CLI
+        landbridged — Landbridge v2 modular worker runner & TCP forwarder
 
         Commands:
           landbridged up [server-url] [--name <label>] [--state-dir <dir>]
-              Enroll via Device Auth (if needed) and start the modular runner daemon.
-
-          landbridged connect <server-url> [--name <label>]
-              Authorize an isolated Lead scope via Device Auth and print MCP config JSON.
+              Enroll via OAuth Device Flow (if needed) and start the modular runner daemon.
 
           landbridged forward --relay <ws-url> --tunnel <uuid> --grant <token> [--listen <port>]
               Connect a local TCP port to an open Landbridge tunnel via Relay.
@@ -132,52 +128,6 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
 
     Console.WriteLine($"landbridged online: id={stored.RunnerId} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
     await busClient.RunAsync(ct);
-    return 0;
-}
-
-static async Task<int> RunConnectAsync(string[] args, CancellationToken ct)
-{
-    string? serverUrl = null;
-    string? name = null;
-
-    for (int i = 0; i < args.Length; i++)
-    {
-        if (args[i] == "--name" && i + 1 < args.Length)
-        {
-            name = args[++i];
-        }
-        else if (!args[i].StartsWith('-'))
-        {
-            serverUrl = args[i];
-        }
-    }
-
-    if (string.IsNullOrWhiteSpace(serverUrl))
-    {
-        Console.Error.WriteLine("Usage: landbridged connect <server-url> [--name <scope-label>]");
-        return 2;
-    }
-
-    var label = string.IsNullOrWhiteSpace(name) ? $"{Environment.UserName}@{Environment.MachineName}" : name;
-    using var http = new HttpClient();
-    var (scopeId, token, resolvedUrl) = await DeviceAuthCli.AuthorizeInteractiveAsync(
-        http, serverUrl, "lead", label, capabilities: null, Console.Error, ct);
-
-    var mcpUrl = $"{resolvedUrl.TrimEnd('/')}/mcp/lead";
-    Console.Error.WriteLine($"\nApproved Lead scope {scopeId}. Add this MCP server configuration:");
-    Console.WriteLine($$$"""
-        {
-          "mcpServers": {
-            "landbridge": {
-              "type": "http",
-              "url": "{{{mcpUrl}}}",
-              "headers": {
-                "Authorization": "Bearer {{{token}}}"
-              }
-            }
-          }
-        }
-        """);
     return 0;
 }
 

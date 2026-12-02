@@ -4,6 +4,7 @@ using Landbridge.Server.Auth;
 using Landbridge.Server.Data;
 using Landbridge.Server.Services;
 using Microsoft.EntityFrameworkCore;
+using OpenIddict.Abstractions;
 
 namespace Landbridge.Server.Endpoints;
 
@@ -26,7 +27,7 @@ public static class OperatorEndpoints
                 return Results.Unauthorized();
             }
 
-            await orchestrator.ResolveAttentionAsync(
+            var (resolved, redirectUrl) = await orchestrator.ResolveAttentionAsync(
                 id,
                 req.Decision,
                 req.OptionId,
@@ -34,13 +35,18 @@ public static class OperatorEndpoints
                 callerScopeId: null,
                 orchestrator.GetPublicServerUrl(http),
                 ct);
-            return Results.Ok();
+            return Results.Json(
+                new ResolveAttentionHttpResponse(resolved, redirectUrl),
+                LandbridgeJsonContext.Default.ResolveAttentionHttpResponse,
+                statusCode: resolved ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
         });
 
         group.MapPost("/runners/{id:guid}/revoke", async (
             Guid id,
             HttpContext http,
             CredentialService credentials,
+            IOpenIddictTokenManager tokenManager,
+            IOpenIddictAuthorizationManager authorizationManager,
             IDbContextFactory<LandbridgeDbContext> dbFactory,
             CancellationToken ct) =>
         {
@@ -50,10 +56,53 @@ public static class OperatorEndpoints
             }
 
             await credentials.RevokeSubjectCredentialsAsync(id, ct);
+            await foreach (var token in tokenManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await tokenManager.TryRevokeAsync(token, ct);
+            }
+
+            await foreach (var auth in authorizationManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await authorizationManager.TryRevokeAsync(auth, ct);
+            }
+
             await using var db = await dbFactory.CreateDbContextAsync(ct);
             await db.Runners
                 .Where(r => r.Id == id)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.Connected, false), ct);
+            return Results.Ok();
+        });
+
+        group.MapPost("/scopes/{id:guid}/revoke", async (
+            Guid id,
+            HttpContext http,
+            CredentialService credentials,
+            IOpenIddictTokenManager tokenManager,
+            IOpenIddictAuthorizationManager authorizationManager,
+            IDbContextFactory<LandbridgeDbContext> dbFactory,
+            CancellationToken ct) =>
+        {
+            if (await credentials.ValidateBearerAsync(http, "operator", ct) is null)
+            {
+                return Results.Unauthorized();
+            }
+
+            await credentials.RevokeSubjectCredentialsAsync(id, ct);
+            await foreach (var token in tokenManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await tokenManager.TryRevokeAsync(token, ct);
+            }
+
+            await foreach (var auth in authorizationManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await authorizationManager.TryRevokeAsync(auth, ct);
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            await using var db = await dbFactory.CreateDbContextAsync(ct);
+            await db.Scopes
+                .Where(s => s.Id == id && s.ArchivedAt == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ArchivedAt, now), ct);
             return Results.Ok();
         });
 
@@ -199,8 +248,8 @@ public static class OperatorEndpoints
             MintLeadScopeRequest req,
             HttpContext http,
             CredentialService credentials,
+            OnboardingService onboarding,
             SessionOrchestratorService orchestrator,
-            IDbContextFactory<LandbridgeDbContext> dbFactory,
             CancellationToken ct) =>
         {
             if (await credentials.ValidateBearerAsync(http, "operator", ct) is null)
@@ -208,26 +257,7 @@ public static class OperatorEndpoints
                 return Results.Unauthorized();
             }
 
-            var label = string.IsNullOrWhiteSpace(req.Label) ? "lead-scope" : req.Label.Trim();
-            var scopeId = Guid.CreateVersion7();
-            await using (var db = await dbFactory.CreateDbContextAsync(ct))
-            {
-                db.Scopes.Add(new ScopeEntity
-                {
-                    Id = scopeId,
-                    Label = label,
-                    CreatedAt = DateTimeOffset.UtcNow,
-                });
-                await db.SaveChangesAsync(ct);
-            }
-
-            var (_, rawToken) = await credentials.MintCredentialAsync("lead", scopeId, label, ct: ct);
-            var pubUrl = orchestrator.GetPublicServerUrl(http);
-            var resp = new MintLeadScopeResponse(
-                scopeId,
-                rawToken,
-                $"{pubUrl}/mcp/lead",
-                $"{pubUrl}/mcp/lead/k/{rawToken}");
+            var resp = await onboarding.MintDirectLeadScopeAsync(req.Label, orchestrator.GetPublicServerUrl(http), ct);
             return Results.Json(resp, LandbridgeJsonContext.Default.MintLeadScopeResponse);
         });
 

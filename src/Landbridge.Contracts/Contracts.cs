@@ -143,13 +143,20 @@ public sealed record DeviceAuthStartResponse(
     [property: JsonPropertyName("interval")] int IntervalSeconds);
 
 public sealed record DeviceAuthPollRequest(
+    [property: JsonPropertyName("grant_type")] string GrantType,
     [property: JsonPropertyName("device_code")] string DeviceCode);
 
-public sealed record DeviceAuthTokenResponse(
-    [property: JsonPropertyName("status")] string Status,
-    [property: JsonPropertyName("subject_id")] Guid? SubjectId = null,
+public sealed record OAuthTokenResponse(
     [property: JsonPropertyName("access_token")] string? AccessToken = null,
-    [property: JsonPropertyName("server_url")] string? ServerUrl = null);
+    [property: JsonPropertyName("token_type")] string? TokenType = null,
+    [property: JsonPropertyName("scope")] string? Scope = null,
+    [property: JsonPropertyName("subject_id")] Guid? SubjectId = null,
+    [property: JsonPropertyName("server_url")] string? ServerUrl = null,
+    [property: JsonPropertyName("error")] string? Error = null);
+
+public sealed record ResolveAttentionHttpResponse(
+    [property: JsonPropertyName("resolved")] bool Resolved,
+    [property: JsonPropertyName("redirect_url")] string? RedirectUrl = null);
 
 // --- Classifier Webhook Contract ---
 

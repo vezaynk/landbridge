@@ -185,8 +185,8 @@ public sealed class LeadMcpTools(
     {
         var sid = ResolveScopeId(scope_id);
         var pubUrl = orchestrator.GetPublicServerUrl(httpContextAccessor.HttpContext);
-        await orchestrator.ResolveAttentionAsync(attention_id, decision, option_id, answer, sid, pubUrl, ct);
-        return """{"resolved":true}""";
+        var (resolved, _) = await orchestrator.ResolveAttentionAsync(attention_id, decision, option_id, answer, sid, pubUrl, ct);
+        return resolved ? """{"resolved":true}""" : """{"resolved":false}""";
     }
 
     [McpServerTool(Name = "stop_session"), Description("Stop a worker session, cancel any in-flight ACP turn, and close its tunnels/previews.")]
