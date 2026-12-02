@@ -3,7 +3,7 @@
 @inject DashboardReactiveQueries Queries
 @inject ServerApiClient Api
 
-<RxView Stream="@Queries.ObserveSessionDetail(Id)" Context="detail">
+<ObservableView @key="Id" Stream="@Queries.ObserveSessionDetail(Id)" Dependencies="@Id" Context="detail">
     <ChildContent>
         @if (detail.Session is null)
         {
@@ -116,7 +116,7 @@
             </div>
         }
     </ChildContent>
-</RxView>
+</ObservableView>
 
 @code {
     [Parameter]

@@ -1,8 +1,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Reactive.Linq;
-using System.Reactive.Threading.Tasks;
 using Npgsql;
 
 namespace ElectricSql.Tests;
@@ -47,7 +45,13 @@ public sealed class ElectricLiveDockerTests
                         status text NOT NULL,
                         active_count int NOT NULL
                     );
-                    ALTER TABLE runners REPLICA IDENTITY FULL;
+                    CREATE TABLE typed_rows (
+                        id int8 PRIMARY KEY,
+                        enabled bool NOT NULL,
+                        seen_at timestamptz NOT NULL,
+                        meta jsonb NOT NULL,
+                        scores int4[] NOT NULL
+                    );
                     """, conn);
                 await cmd.ExecuteNonQueryAsync();
             }
@@ -64,33 +68,55 @@ public sealed class ElectricLiveDockerTests
             using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             await WaitForElectricAsync(http, electricPort);
 
-            using var client = new ElectricClient(
-                http,
-                new ElectricOptions { BaseUri = new Uri($"http://127.0.0.1:{electricPort}"), IdleLinger = TimeSpan.Zero });
-
-            var shape = client.Shape(
-                new ShapeDefinition("runners"),
-                r => r.Id,
-                TestElectricJsonContext.Default.FakeRunnerRow);
-
-            var initial = await shape.FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.Empty(initial);
-
-            var id = Guid.CreateVersion7();
-            var insertedTask = shape.Where(d => d.ContainsKey(id)).FirstAsync().ToTask();
-
-            await using (var conn = new NpgsqlConnection(connStr))
+            foreach (var liveSse in new[] { false, true })
             {
-                await conn.OpenAsync();
-                await using var cmd = new NpgsqlCommand(
-                    "INSERT INTO runners (id, label, status, active_count) VALUES (@id, 'live-box', 'ready', 2)", conn);
-                cmd.Parameters.AddWithValue("id", id);
-                await cmd.ExecuteNonQueryAsync();
-            }
+                await using var client = new ElectricClient(
+                    http,
+                    new ElectricClientOptions { BaseUri = new Uri($"http://127.0.0.1:{electricPort}") });
 
-            var updated = await insertedTask.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.Equal("live-box", updated[id].Label);
-            Assert.Equal(2, updated[id].ActiveCount);
+                var shape = client.GetShape(
+                    new ShapeStreamOptions { Table = "runners", LiveSse = liveSse },
+                    TestElectricJsonContext.Default.FakeRunnerRow);
+                var typed = client.GetShape(
+                    new ShapeStreamOptions { Table = "typed_rows", LiveSse = liveSse },
+                    TestElectricJsonContext.Default.TypedRow);
+
+                var initial = await shape.GetValueAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await typed.GetValueAsync().WaitAsync(TimeSpan.FromSeconds(15));
+
+                var id = Guid.NewGuid();
+                var typedId = Random.Shared.NextInt64(1, long.MaxValue);
+                await ExecAsync(connStr, $"INSERT INTO runners (id, label, status, active_count) VALUES ('{id}', 'live-box', 'ready', 2)");
+                var inserted = await shape.NextStateAsync(s => s.Rows.Any(r => r.Id == id), 15000);
+                Assert.Equal(2, inserted.Rows.Single(r => r.Id == id).ActiveCount);
+
+                await ExecAsync(connStr, $"UPDATE runners SET status = 'busy' WHERE id = '{id}'");
+                var updated = await shape.NextStateAsync(s => s.Rows.Any(r => r.Id == id && r.Status == "busy"), 15000);
+                var row = updated.Rows.Single(r => r.Id == id);
+                Assert.Equal("live-box", row.Label); // merged from a partial update
+                Assert.Equal(2, row.ActiveCount);
+
+                await ExecAsync(connStr, $"DELETE FROM runners WHERE id = '{id}'");
+                await shape.NextStateAsync(s => s.Rows.All(r => r.Id != id), 15000);
+
+                await ExecAsync(connStr, $$"""
+                    INSERT INTO typed_rows (id, enabled, seen_at, meta, scores)
+                    VALUES ({{typedId}}, true, '2024-05-01 10:11:12.5+02', '{"a": 1}', '{1,NULL,3}')
+                    """);
+                var typedState = await typed.NextStateAsync(s => s.Rows.Any(r => r.Id == typedId), 15000);
+                var t = typedState.Rows.Single(r => r.Id == typedId);
+                Assert.True(t.Enabled);
+                Assert.Equal(new DateTimeOffset(2024, 5, 1, 8, 11, 12, 500, TimeSpan.Zero), t.SeenAt.ToUniversalTime());
+                Assert.Equal(1, t.Meta["a"]);
+                Assert.Equal(new int?[] { 1, null, 3 }, t.Scores);
+
+                if (liveSse)
+                {
+                    Assert.False(shape.Stream.FellBackToLongPolling);
+                    Assert.False(typed.Stream.FellBackToLongPolling);
+                    Assert.Null(shape.Error);
+                }
+            }
         }
         finally
         {
@@ -98,6 +124,14 @@ public sealed class ElectricLiveDockerTests
             await TryRunDockerAsync("rm", "-f", pgContainer);
             await TryRunDockerAsync("network", "rm", networkName);
         }
+    }
+
+    private static async Task ExecAsync(string connStr, string sql)
+    {
+        await using var conn = new NpgsqlConnection(connStr);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
     }
 
     private static int FreePort()

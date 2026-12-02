@@ -6,7 +6,7 @@
 <h2>System Topology</h2>
 <p class="muted-text">Live communication graph across Lead scopes, control plane, runners, active sessions, and tunnels.</p>
 
-<RxView Stream="@Queries.ObserveTopology()" Context="topo">
+<ObservableView Stream="@Queries.ObserveTopology()" Context="topo">
     <ChildContent>
         <div class="grid-cards" style="margin-bottom: 1.25rem;">
             <div class="card">
@@ -112,7 +112,7 @@
             </div>
         </div>
     </ChildContent>
-</RxView>
+</ObservableView>
 
 @code {
     private static string StateBadge(string state) => state switch

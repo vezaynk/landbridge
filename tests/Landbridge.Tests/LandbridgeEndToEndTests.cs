@@ -581,6 +581,28 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         Assert.Equal("[]", capRunners);
     }
 
+    [Fact]
+    public async Task DashboardReactiveQueries_CachesSingletonObservables_AcrossRepeatedCalls()
+    {
+        using var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:1") };
+        await using var electric = new ElectricSql.ElectricClient(
+            http,
+            new ElectricSql.ElectricClientOptions
+            {
+                BaseUri = new Uri("http://127.0.0.1:1"),
+                TypeInfoResolver = LandbridgeJsonContext.Default,
+            });
+
+        var queries = new Landbridge.Dashboard.Services.DashboardReactiveQueries(electric);
+        Assert.Same(queries.Runners(), queries.Runners());
+        Assert.Same(queries.Scopes(), queries.Scopes());
+        Assert.Same(queries.Sessions(), queries.Sessions());
+        Assert.Same(queries.Settings(), queries.Settings());
+        Assert.Same(queries.OpenAttention(), queries.OpenAttention());
+        Assert.Same(queries.ObserveFleet(), queries.ObserveFleet());
+        Assert.Same(queries.ObserveTopology(), queries.ObserveTopology());
+    }
+
     [SkippableFact]
     public async Task OAuthSecurityAndEdgeCases_EnforcesOpenIddictClientBinding_Pkce_Csrf_PinnedNativeSchemes_Punycode_AndRevocation()
     {

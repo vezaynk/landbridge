@@ -13,21 +13,28 @@
             <NavLink href="/runners">Fleet</NavLink>
             <NavLink href="/attention">
                 Attention
-                <RxView Stream="@Queries.OpenAttention()" Context="items">
-                    <Loading></Loading>
-                    <ChildContent>
-                        @if (items.Count > 0)
-                        {
-                            <span class="badge warn">@items.Count</span>
-                        }
-                    </ChildContent>
-                </RxView>
+                <ObservableView Stream="@Queries.OpenAttention()" Context="items">
+                    @if (items.Count > 0)
+                    {
+                        <span class="badge warn">@items.Count</span>
+                    }
+                </ObservableView>
             </NavLink>
             <NavLink href="/setup">Setup</NavLink>
             <NavLink href="/settings">Settings</NavLink>
         </nav>
     </header>
     <main class="main-content">
-        @Body
+        <ElectricDefaults>
+            <Loading>
+                <div class="muted-text">Syncing…</div>
+            </Loading>
+            <ErrorContent Context="ex">
+                <div class="card" style="border-color: var(--err); color: var(--err);">Stream error: @ex.Message</div>
+            </ErrorContent>
+            <ChildContent>
+                @Body
+            </ChildContent>
+        </ElectricDefaults>
     </main>
 </div>

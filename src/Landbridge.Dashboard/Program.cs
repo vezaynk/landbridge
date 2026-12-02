@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using ElectricSql;
+using Landbridge.Contracts;
 using Landbridge.Dashboard.Components;
 using Landbridge.Dashboard.Services;
 using Microsoft.AspNetCore.Authentication;
@@ -11,12 +12,14 @@ builder.AddServiceDefaults();
 
 var electricUrl = builder.Configuration["Electric:Url"]
     ?? builder.Configuration["services:electric:http:0"]
-    ?? "http://127.0.0.1:3000";
+    ?? throw new InvalidOperationException(
+        "The Electric URL is not configured. Set Electric:Url, or run the dashboard through the Aspire AppHost.");
 
 builder.Services.AddElectricSql(opts =>
 {
     opts.BaseUri = new Uri(electricUrl);
     opts.Secret = builder.Configuration["Electric:Secret"];
+    opts.TypeInfoResolver = LandbridgeJsonContext.Default;
 });
 
 var serverUrl = builder.Configuration["Landbridge:ServerUrl"]

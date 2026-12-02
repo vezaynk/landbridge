@@ -6,7 +6,7 @@
 <h2>Attention Queue</h2>
 <p class="muted-text">Pending ACP permission requests, plan approvals, worker questions, and session faults.</p>
 
-<RxView Stream="@Queries.OpenAttention()" Context="items">
+<ObservableView Stream="@Queries.OpenAttention()" Context="items">
     <ChildContent>
         @if (items.Count == 0)
         {
@@ -63,7 +63,7 @@
             }
         }
     </ChildContent>
-</RxView>
+</ObservableView>
 
 @code {
     private readonly Dictionary<Guid, string> _draftAnswers = new();

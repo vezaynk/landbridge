@@ -1,0 +1,43 @@
+@typeparam TRow
+@inherits ElectricComponentBase
+
+@*
+    Makes a shape's state available to every descendant:
+    [CascadingParameter(Name = "Runners")] public ShapeState<Runner>? Runners { get; set; }
+    The value is null until the first state arrives.
+*@
+
+@{
+    var options = Shape?.Options ?? Options
+        ?? throw new InvalidOperationException($"{nameof(CascadingShape<TRow>)} requires either {nameof(Shape)} or {nameof(Options)}.");
+    var typeInfo = TypeInfo ?? Shape?.TypeInfo;
+}
+
+<CascadingValue TValue="ShapeState<TRow>" Value="@UseShape(options, typeInfo)" Name="@Name" IsFixed="false">
+    @ChildContent
+</CascadingValue>
+
+@code {
+    /// <summary>Typed shape definition. Alternative to <see cref="Options"/> that lets Razor infer <typeparamref name="TRow"/>.</summary>
+    [Parameter]
+    public ShapeDefinition<TRow>? Shape { get; set; }
+
+    /// <summary>The shape to provide when not passing <see cref="Shape"/>. Compared by value.</summary>
+    [Parameter]
+    public ShapeStreamOptions? Options { get; set; }
+
+    /// <summary>
+    /// The row contract, or <see langword="null"/> to use <see cref="ShapeDefinition{TRow}.TypeInfo"/> or
+    /// <see cref="ElectricClientOptions.TypeInfoResolver"/>.
+    /// </summary>
+    [Parameter]
+    public JsonTypeInfo<TRow>? TypeInfo { get; set; }
+
+    /// <summary>Optional cascading value name, to provide several shapes of the same row type.</summary>
+    [Parameter]
+    public string? Name { get; set; }
+
+    /// <summary>The subtree that receives the shape.</summary>
+    [Parameter]
+    public RenderFragment? ChildContent { get; set; }
+}

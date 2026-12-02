@@ -1,6 +1,4 @@
 using System.ComponentModel;
-using System.Reactive.Linq;
-using System.Reactive.Threading.Tasks;
 using System.Text.Json;
 using ElectricSql;
 using Landbridge.Contracts;
@@ -150,16 +148,17 @@ public sealed class LeadMcpTools(
         {
             try
             {
-                var found = await electric
-                    .Shape(
-                        new ShapeDefinition("attention_items", Where: $"scope_id = '{sid}' AND status = 'open'"),
-                        a => a.Id,
-                        LandbridgeJsonContext.Default.AttentionItemShapeRow)
-                    .Where(dict => dict.Count > 0)
-                    .FirstAsync()
-                    .ToTask(cts.Token);
+                var shape = electric.GetShape(
+                    new ShapeStreamOptions
+                    {
+                        Table = "attention_items",
+                        Where = "scope_id = $1 AND status = 'open'",
+                        WhereParams = [sid.ToString()],
+                    },
+                    LandbridgeJsonContext.Default.AttentionItemShapeRow);
 
-                return JsonSerializer.Serialize(found.Values.OrderBy(x => x.CreatedAt).ToList());
+                var found = await WaitForFirstRowsAsync(shape, cts.Token);
+                return JsonSerializer.Serialize(found.OrderBy(x => x.CreatedAt).ToList());
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -172,6 +171,27 @@ public sealed class LeadMcpTools(
         }
 
         return await ListAttentionAsync(sid, ct);
+    }
+
+    private static async Task<IReadOnlyList<TRow>> WaitForFirstRowsAsync<TRow>(Shape<TRow> shape, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<IReadOnlyList<TRow>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = shape.Rows().Subscribe(new NonEmptyObserver<TRow>(tcs));
+        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    private sealed class NonEmptyObserver<TRow>(TaskCompletionSource<IReadOnlyList<TRow>> tcs) : IObserver<IReadOnlyList<TRow>>
+    {
+        public void OnCompleted() => tcs.TrySetResult([]);
+        public void OnError(Exception error) => tcs.TrySetException(error);
+        public void OnNext(IReadOnlyList<TRow> value)
+        {
+            if (value.Count > 0)
+            {
+                tcs.TrySetResult(value);
+            }
+        }
     }
 
     [McpServerTool(Name = "resolve_attention"), Description("Approve/deny a permission request or answer a worker question.")]
