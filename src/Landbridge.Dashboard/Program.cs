@@ -4,13 +4,28 @@ using Landbridge.Contracts;
 using Landbridge.Dashboard.Components;
 using Landbridge.Dashboard.Components.Pages;
 using Landbridge.Dashboard.Services;
+using Landbridge.ServiceDefaults;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.HttpResults;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
+
+var dpBuilder = builder.Services.AddDataProtection()
+    .SetApplicationName("Landbridge.Dashboard");
+if (builder.Configuration["Landbridge:DataProtectionKeysDir"] is { Length: > 0 } dashKeysDir)
+{
+    var dir = Directory.CreateDirectory(dashKeysDir);
+    if (!OperatingSystem.IsWindows())
+    {
+        File.SetUnixFileMode(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    dpBuilder.PersistKeysToFileSystem(dir);
+}
 
 var electricUrl = builder.Configuration["Electric:Url"]
     ?? builder.Configuration["services:electric:http:0"]
@@ -49,6 +64,8 @@ builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
 
 var app = builder.Build();
+
+app.UseHardenedForwardedHeaders();
 
 app.MapDefaultEndpoints();
 app.UseStaticFiles();

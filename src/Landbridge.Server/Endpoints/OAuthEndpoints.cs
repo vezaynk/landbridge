@@ -557,7 +557,8 @@ public static class OAuthEndpoints
         }
 
         if (!string.IsNullOrEmpty(config["Landbridge:OperatorPassphrase"]) ||
-            !string.IsNullOrEmpty(config["Landbridge:OperatorApiKey"]))
+            !string.IsNullOrEmpty(config["Landbridge:OperatorApiKey"]) ||
+            Landbridge.ServiceDefaults.ForwardedHeadersSecurity.IsForwardedHeadersEnabled(config))
         {
             return false;
         }
@@ -567,13 +568,16 @@ public static class OAuthEndpoints
             return false;
         }
 
-        // Localhost tunnels / reverse proxies (cloudflared, ngrok, caddy) connect from 127.0.0.1
-        // with a non-loopback Host or forwarding headers — never treat proxied traffic as local operator!
+        // Localhost tunnels / reverse proxies (cloudflared, ngrok, caddy, UseForwardedHeaders) connect from 127.0.0.1
+        // with a non-loopback Host or forwarding / X-Original-* headers — never treat proxied traffic as local operator!
         var headers = http.Request.Headers;
         if (headers.ContainsKey("Forwarded") ||
             headers.ContainsKey("X-Forwarded-For") ||
             headers.ContainsKey("X-Forwarded-Host") ||
             headers.ContainsKey("X-Forwarded-Proto") ||
+            headers.ContainsKey("X-Original-For") ||
+            headers.ContainsKey("X-Original-Host") ||
+            headers.ContainsKey("X-Original-Proto") ||
             headers.ContainsKey("X-Real-IP") ||
             headers.ContainsKey("CF-Connecting-IP"))
         {

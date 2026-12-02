@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.RateLimiting;
 using ElectricSql;
 using Landbridge.Server.Auth;
@@ -6,12 +8,15 @@ using Landbridge.Server.Data;
 using Landbridge.Server.Endpoints;
 using Landbridge.Server.Mcp;
 using Landbridge.Server.Services;
+using Landbridge.ServiceDefaults;
 using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using ModelContextProtocol.AspNetCore;
+using Npgsql;
 using OpenIddict.Abstractions;
 using OpenIddict.Server;
 using OpenIddict.Validation.AspNetCore;
@@ -20,10 +25,12 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 
-var connectionString = builder.Configuration.GetConnectionString("landbridge")
+var rawConnectionString = builder.Configuration.GetConnectionString("landbridge")
     ?? builder.Configuration.GetConnectionString("postgres")
     ?? builder.Configuration["Landbridge:ConnectionString"]
+    ?? builder.Configuration["DATABASE_URL"]
     ?? "Host=127.0.0.1;Port=5432;Username=postgres;Password=postgres;Database=landbridge";
+var connectionString = PostgresConnectionString.Normalize(rawConnectionString);
 
 builder.Services.AddDbContextFactory<LandbridgeDbContext>(opts =>
     opts.UseNpgsql(connectionString)
@@ -43,7 +50,13 @@ if (!string.IsNullOrWhiteSpace(electricUrl))
     });
 }
 
-builder.Services.AddDataProtection();
+var dpBuilder = builder.Services.AddDataProtection()
+    .SetApplicationName("Landbridge.Server");
+if (builder.Configuration["Landbridge:DataProtectionKeysDir"] is { Length: > 0 } serverKeysDir)
+{
+    dpBuilder.PersistKeysToFileSystem(EnsurePrivateDirectory(serverKeysDir));
+}
+
 builder.Services.AddAntiforgery(opts =>
 {
     opts.Cookie.Name = "landbridge_oauth_csrf";
@@ -129,8 +142,17 @@ builder.Services.AddOpenIddict()
             .SetAccessTokenLifetime(TimeSpan.FromDays(90));
 
         opts.UseReferenceAccessTokens();
-        opts.AddEphemeralEncryptionKey()
-            .AddEphemeralSigningKey();
+        if (builder.Configuration["Landbridge:DataProtectionKeysDir"] is { Length: > 0 } oidcKeysDir)
+        {
+            EnsurePrivateDirectory(oidcKeysDir);
+            opts.AddEncryptionCertificate(LoadOrCreateCertificate(Path.Combine(oidcKeysDir, "openiddict-encryption.pfx"), "CN=Landbridge OpenIddict Encryption", X509KeyUsageFlags.KeyEncipherment))
+                .AddSigningCertificate(LoadOrCreateCertificate(Path.Combine(oidcKeysDir, "openiddict-signing.pfx"), "CN=Landbridge OpenIddict Signing", X509KeyUsageFlags.DigitalSignature));
+        }
+        else
+        {
+            opts.AddEphemeralEncryptionKey()
+                .AddEphemeralSigningKey();
+        }
 
         opts.UseAspNetCore()
             .DisableTransportSecurityRequirement()
@@ -337,6 +359,8 @@ if (app.Configuration.GetValue("Landbridge:InitializeSchemaOnStartup", true))
     }
 }
 
+app.UseHardenedForwardedHeaders();
+
 // Capability URL support (/mcp/lead/k/<token>) for remote MCP clients that cannot set custom headers or OAuth.
 app.Use(async (ctx, next) =>
 {
@@ -375,5 +399,99 @@ app.MapMcp("/mcp/lead").RequireAuthorization(p => p.RequireRole("lead"));
 app.MapMcp("/mcp/worker").RequireAuthorization(p => p.RequireRole("worker"));
 
 app.Run();
+
+static DirectoryInfo EnsurePrivateDirectory(string path)
+{
+    var dir = Directory.CreateDirectory(path);
+    if (!OperatingSystem.IsWindows())
+    {
+        File.SetUnixFileMode(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    return dir;
+}
+
+static X509Certificate2 LoadOrCreateCertificate(string pfxPath, string subjectName, X509KeyUsageFlags usage)
+{
+    var keyFlags = OperatingSystem.IsLinux()
+        ? X509KeyStorageFlags.EphemeralKeySet
+        : OperatingSystem.IsMacOS()
+            ? X509KeyStorageFlags.Exportable
+            : X509KeyStorageFlags.DefaultKeySet;
+
+    if (File.Exists(pfxPath))
+    {
+        return X509CertificateLoader.LoadPkcs12FromFile(pfxPath, password: null, keyFlags);
+    }
+
+    using var rsa = RSA.Create(2048);
+    var req = new CertificateRequest(subjectName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+    req.CertificateExtensions.Add(new X509KeyUsageExtension(usage, critical: true));
+    using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(10));
+    var pfxBytes = cert.Export(X509ContentType.Pfx);
+    var tmpPath = $"{pfxPath}.{Guid.NewGuid():N}.tmp";
+    File.WriteAllBytes(tmpPath, pfxBytes);
+    if (!OperatingSystem.IsWindows())
+    {
+        File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    File.Move(tmpPath, pfxPath, overwrite: true);
+    return X509CertificateLoader.LoadPkcs12(pfxBytes, password: null, keyFlags);
+}
+
+public static class PostgresConnectionString
+{
+    public static string Normalize(string raw)
+    {
+        if (!raw.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
+            !raw.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+        {
+            return raw;
+        }
+
+        var uri = new Uri(raw);
+        var csb = new NpgsqlConnectionStringBuilder
+        {
+            Host = uri.Host,
+            Port = uri.Port > 0 ? uri.Port : 5432,
+            Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+        };
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            var colon = uri.UserInfo.IndexOf(':');
+            if (colon >= 0)
+            {
+                csb.Username = Uri.UnescapeDataString(uri.UserInfo[..colon]);
+                csb.Password = Uri.UnescapeDataString(uri.UserInfo[(colon + 1)..]);
+            }
+            else
+            {
+                csb.Username = Uri.UnescapeDataString(uri.UserInfo);
+            }
+        }
+
+        var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
+        var sslValues = query.GetValues("sslmode");
+        if (sslValues is { Length: > 0 })
+        {
+            var sslRaw = sslValues[^1];
+            csb.SslMode = sslRaw.Trim().ToLowerInvariant() switch
+            {
+                "disable" => SslMode.Disable,
+                "allow" => SslMode.Allow,
+                "prefer" => SslMode.Prefer,
+                "require" => SslMode.Require,
+                "verify-ca" or "verifyca" => SslMode.VerifyCA,
+                "verify-full" or "verifyfull" => SslMode.VerifyFull,
+                _ => throw new InvalidOperationException(
+                    $"Unsupported PostgreSQL sslmode '{sslRaw}' in DATABASE_URL. Expected disable, allow, prefer, require, verify-ca, or verify-full."),
+            };
+        }
+
+        return csb.ConnectionString;
+    }
+}
 
 public sealed class ServerHost;
