@@ -2,9 +2,11 @@ using System.Security.Claims;
 using ElectricSql;
 using Landbridge.Contracts;
 using Landbridge.Dashboard.Components;
+using Landbridge.Dashboard.Components.Pages;
 using Landbridge.Dashboard.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Http.HttpResults;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -74,17 +76,8 @@ if (!string.IsNullOrEmpty(requiredPassphrase))
         ctx.Response.Redirect("/login");
     });
 
-    app.MapGet("/login", () => Results.Content("""
-        <!DOCTYPE html>
-        <html><head><meta charset="utf-8"><title>Landbridge Login</title><link rel="stylesheet" href="/app.css"></head>
-        <body style="display:flex;align-items:center;justify-content:center;min-height:100vh;">
-          <form method="post" action="/login" class="card" style="width:340px;">
-            <h3>Operator Passphrase</h3>
-            <input type="password" name="passphrase" autofocus required style="margin-bottom:0.75rem;" />
-            <button type="submit" class="primary" style="width:100%;">Sign In</button>
-          </form>
-        </body></html>
-        """, "text/html"));
+    app.MapGet("/login", (HttpContext ctx) =>
+        new RazorComponentResult<OperatorLoginView>(new { ShowError = ctx.Request.Query.ContainsKey("error") }));
 
     app.MapPost("/login", async (HttpContext ctx) =>
     {

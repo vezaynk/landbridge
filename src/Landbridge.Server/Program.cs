@@ -50,6 +50,7 @@ builder.Services.AddAntiforgery(opts =>
     opts.Cookie.SameSite = SameSiteMode.Strict;
 });
 builder.Services.AddHttpContextAccessor();
+builder.Services.AddRazorComponents();
 builder.Services.AddHttpClient("ClassifierWebhook");
 builder.Services.AddHttpClient("LoopbackOAuth")
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
