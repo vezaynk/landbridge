@@ -5,7 +5,6 @@ namespace Landbridge.Server.Data;
 public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> options) : DbContext(options)
 {
     public DbSet<CredentialEntity> Credentials => Set<CredentialEntity>();
-    public DbSet<DeviceAuthorizationEntity> DeviceAuthorizations => Set<DeviceAuthorizationEntity>();
     public DbSet<RunnerEntity> Runners => Set<RunnerEntity>();
     public DbSet<ScopeEntity> Scopes => Set<ScopeEntity>();
     public DbSet<RunnerEnvelopeEntity> RunnerEnvelopes => Set<RunnerEnvelopeEntity>();
@@ -16,25 +15,17 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
     public DbSet<TunnelEntity> Tunnels => Set<TunnelEntity>();
     public DbSet<TelemetrySpanEntity> TelemetrySpans => Set<TelemetrySpanEntity>();
     public DbSet<SystemSettingEntity> SystemSettings => Set<SystemSettingEntity>();
-    public DbSet<OAuthAuthorizationCodeEntity> OAuthCodes => Set<OAuthAuthorizationCodeEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.UseOpenIddict();
+
         modelBuilder.Entity<CredentialEntity>(b =>
         {
             b.ToTable("credentials");
             b.HasKey(x => x.Id);
             b.HasIndex(x => x.TokenHash).IsUnique();
             b.HasIndex(x => new { x.Kind, x.SubjectId });
-        });
-
-        modelBuilder.Entity<DeviceAuthorizationEntity>(b =>
-        {
-            b.ToTable("device_authorizations");
-            b.HasKey(x => x.Id);
-            b.HasIndex(x => x.DeviceCodeHash).IsUnique();
-            b.HasIndex(x => x.UserCode).IsUnique();
-            b.Property(x => x.Metadata).HasColumnType("jsonb");
         });
 
         modelBuilder.Entity<RunnerEntity>(b =>
@@ -117,21 +108,50 @@ public sealed class LandbridgeDbContext(DbContextOptions<LandbridgeDbContext> op
             b.ToTable("system_settings");
             b.HasKey(x => x.Key);
         });
-
-        modelBuilder.Entity<OAuthAuthorizationCodeEntity>(b =>
-        {
-            b.ToTable("oauth_codes");
-            b.HasKey(x => x.Id);
-            b.HasIndex(x => x.CodeHash).IsUnique();
-        });
     }
 
     public static async Task InitializeSchemaAsync(LandbridgeDbContext db, CancellationToken ct = default)
     {
-        await db.Database.EnsureCreatedAsync(ct);
+        var createdFresh = await db.Database.EnsureCreatedAsync(ct);
+        if (!createdFresh)
+        {
+            var openIddictTables = db.Model.GetEntityTypes()
+                .Where(e => e.Name.Contains("OpenIddict", StringComparison.OrdinalIgnoreCase))
+                .Select(e => e.GetTableName())
+                .Where(t => !string.IsNullOrEmpty(t))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
 
-        // Ensure mutable tables replicated via ElectricSQL emit full rows on UPDATE/DELETE.
+            var missingAny = false;
+            foreach (var table in openIddictTables)
+            {
+                var regclassArg = $"public.\"{table}\"";
+                var exists = await db.Database
+                    .SqlQuery<bool>($"SELECT to_regclass({regclassArg}) IS NOT NULL AS \"Value\"")
+                    .SingleAsync(ct);
+                if (!exists)
+                {
+                    missingAny = true;
+                    break;
+                }
+            }
+
+            if (missingAny)
+            {
+                // Upgrade pre-existing databases (where EnsureCreatedAsync is a no-op) with OpenIddict's EF Core tables.
+                var script = db.Database.GenerateCreateScript()
+                    .Replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", StringComparison.Ordinal)
+                    .Replace("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ", StringComparison.Ordinal)
+                    .Replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", StringComparison.Ordinal);
+                await db.Database.ExecuteSqlRawAsync(script, ct);
+            }
+        }
+
         const string sql = """
+            DROP TABLE IF EXISTS oauth_clients;
+            DROP TABLE IF EXISTS device_authorizations;
+            DROP TABLE IF EXISTS oauth_codes;
+
             ALTER TABLE runners REPLICA IDENTITY FULL;
             ALTER TABLE scopes REPLICA IDENTITY FULL;
             ALTER TABLE sessions REPLICA IDENTITY FULL;

@@ -49,7 +49,7 @@
             <strong>Option C — In-Band Pairing Over MCP (<code class="mono">/mcp/connect</code>)</strong>
             <div class="muted-text" style="font-size: 12.5px;">
                 Any unauthenticated MCP client can also connect to <code class="mono">@($"{Api.PublicServerUrl}/mcp/connect")</code> and call
-                <code class="mono">start_lead_pairing</code> → approve in <a href="/attention">Attention</a> → <code class="mono">complete_lead_pairing</code>.
+                <code class="mono">start_lead_pairing</code> → confirm the code at <a href="@($"{Api.PublicServerUrl}/oauth/verify")">/oauth/verify</a> → <code class="mono">complete_lead_pairing</code>.
             </div>
         </div>
     </div>
@@ -120,20 +120,22 @@ chmod +x ./landbridged
         2. Download the binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> into ~/.local/bin/landbridged (or current directory) and chmod +x it.
         3. Check which ACP coding harnesses are available on PATH (e.g., claude-agent-acp, codex-acp, opencode, goose). If you need custom command overrides, write ~/.landbridge/runner.json as {"harnesses":{"name":["binary","arg"]}}.
         4. Start `landbridged up {{{Api.PublicServerUrl}}}` in the background and read its initial output.
-        5. Show me the printed 8-character approval code (e.g. ABCD-1234) and verification URL so I can click Approve in the Landbridge Attention Queue.
+        5. Show me the printed verification code and `verification_uri_complete` URL so I can approve it in my browser.
         6. Wait until `landbridged` prints `landbridged online` and confirm the runner ID and detected harnesses.
         """;
 
     private string LeadAgentPrompt => $$$"""
         Please connect yourself as a Landbridge Lead to {{{Api.PublicServerUrl}}}. You do NOT need to download or install any binary.
 
-        Follow these steps:
+        If your MCP client supports OAuth 2.1 (e.g. Claude Code `claude mcp add --transport http landbridge {{{Api.PublicServerUrl}}}/mcp/lead`, Cursor, or ChatGPT), simply register `{{{Api.PublicServerUrl}}}/mcp/lead` and let me approve the browser prompt.
+
+        Otherwise, run the unified RFC 8628 OAuth Device Flow:
         1. Start a Device Authorization request:
-           curl -sS -X POST {{{Api.PublicServerUrl}}}/auth/device \
+           curl -sS -X POST {{{Api.PublicServerUrl}}}/oauth/device \
              -H "Content-Type: application/json" \
              -d '{"kind":"lead","label":"agent-lead"}'
-        2. Present the `user_code` and `verification_uri_complete` URL from the JSON response to me and wait for me to click Approve in the Landbridge Attention Queue.
-        3. Poll `POST {{{Api.PublicServerUrl}}}/auth/token` with `{"device_code":"<device_code>"}` every 2 seconds until `status` is `"approved"`.
+        2. Present the `user_code` and `verification_uri_complete` URL from the JSON response to me and wait for me to approve it at `/oauth/verify`.
+        3. Poll `POST {{{Api.PublicServerUrl}}}/oauth/token` with `{"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":"<device_code>"}` every 2 seconds until HTTP 200 returns `access_token`.
         4. Register the HTTP MCP server in your MCP configuration:
            - URL: {{{Api.PublicServerUrl}}}/mcp/lead
            - Header: Authorization: Bearer <access_token>

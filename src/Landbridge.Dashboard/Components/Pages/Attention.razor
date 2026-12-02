@@ -1,11 +1,10 @@
 @page "/attention"
-@page "/activate"
 @rendermode InteractiveServer
 @inject DashboardReactiveQueries Queries
 @inject ServerApiClient Api
 
 <h2>Attention Queue</h2>
-<p class="muted-text">Device approvals, pending ACP permission requests, worker questions, and session faults.</p>
+<p class="muted-text">Pending ACP permission requests, plan approvals, worker questions, and session faults.</p>
 
 <ObservableView Stream="@Queries.OpenAttention()" Context="items">
     <ChildContent>
@@ -19,10 +18,7 @@
         {
             @foreach (var item in items)
             {
-                bool matchesCode = !string.IsNullOrEmpty(Code) &&
-                                   (item.Title.Contains(Code, StringComparison.OrdinalIgnoreCase) ||
-                                    (item.Payload?.GetRawText().Contains(Code, StringComparison.OrdinalIgnoreCase) ?? false));
-                <div class="card @(matchesCode ? "highlight" : "")">
+                <div class="card">
                     <div class="row">
                         <div>
                             <span class="badge warn">@item.Kind</span>
@@ -44,10 +40,10 @@
                     }
 
                     <div class="row" style="justify-content: flex-start; margin-top: 0.6rem;">
-                        @if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
+                        @if (item.Kind is "permission_request" or "plan_approval")
                         {
-                            <button class="primary" @onclick='() => Api.ResolveAttentionAsync(item.Id, "approve")'>Approve</button>
-                            <button class="danger" @onclick='() => Api.ResolveAttentionAsync(item.Id, "deny")'>Deny</button>
+                            <button class="primary" @onclick='() => DecideAsync(item.Id, "approve")'>Approve</button>
+                            <button class="danger" @onclick='() => DecideAsync(item.Id, "deny")'>Deny</button>
                         }
                         else if (item.Kind == "worker_question")
                         {
@@ -60,7 +56,7 @@
                         }
                         else
                         {
-                            <button @onclick='() => Api.ResolveAttentionAsync(item.Id, "dismiss")'>Dismiss</button>
+                            <button @onclick='() => DecideAsync(item.Id, "dismiss")'>Dismiss</button>
                         }
                     </div>
                 </div>
@@ -70,12 +66,14 @@
 </ObservableView>
 
 @code {
-    [SupplyParameterFromQuery(Name = "code")]
-    public string? Code { get; set; }
-
     private readonly Dictionary<Guid, string> _draftAnswers = new();
 
     private string GetDraft(Guid id) => _draftAnswers.GetValueOrDefault(id, "");
+
+    private async Task DecideAsync(Guid id, string decision)
+    {
+        await Api.ResolveAttentionAsync(id, decision);
+    }
 
     private async Task SubmitAnswerAsync(Guid id)
     {

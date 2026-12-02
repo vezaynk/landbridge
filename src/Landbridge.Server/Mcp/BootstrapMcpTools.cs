@@ -1,127 +1,127 @@
 using System.ComponentModel;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Landbridge.Contracts;
-using Landbridge.Server.Auth;
-using Landbridge.Server.Data;
 using Landbridge.Server.Services;
-using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using ModelContextProtocol.Server;
+using OpenIddict.Abstractions;
 
 namespace Landbridge.Server.Mcp;
 
 /// <summary>
-/// Anonymous MCP onboarding tools mounted at /mcp/connect so any MCP client or agent
-/// can request and receive Lead access directly over MCP without installing landbridged.
+/// Thin MCP wrapper mounted at /mcp/connect that calls the OpenIddict RFC 8628 Device Flow
+/// endpoints (/oauth/device and /oauth/token) on this process's own Kestrel listener.
 /// </summary>
 [McpServerToolType]
 public sealed class BootstrapMcpTools(
-    IDbContextFactory<LandbridgeDbContext> dbFactory,
+    IHttpClientFactory httpClientFactory,
+    IServer server,
     SessionOrchestratorService orchestrator,
-    IHttpContextAccessor httpContextAccessor,
-    IConfiguration configuration)
+    IHttpContextAccessor httpContextAccessor)
 {
-    [McpServerTool(Name = "start_lead_pairing"), Description("Start a Device Flow pairing request to obtain an isolated Landbridge Lead MCP token without needing the landbridged CLI. Present the returned approval_url and user_code to the human operator, then call complete_lead_pairing.")]
+    [McpServerTool(Name = "start_lead_pairing"), Description("Start an RFC 8628 Device Flow pairing request to obtain an isolated Landbridge Lead MCP token. Show the returned verification_uri_complete and user_code to the human operator, then call complete_lead_pairing.")]
     public async Task<string> StartLeadPairingAsync(
-        [Description("Display label for this Lead client (e.g. 'chatgpt', 'claude-web', 'cursor').")] string label = "mcp-lead",
+        [Description("Display label for this Lead client (e.g. 'chatgpt', 'claude-web', 'ssh-agent').")] string label = "mcp-lead",
         CancellationToken ct = default)
     {
-        var cleanLabel = string.IsNullOrWhiteSpace(label) ? "mcp-lead" : label.Trim();
-        var rawDeviceCode = CredentialService.GenerateRawToken("lbr_dc");
-        var userCode = CredentialService.GenerateUserCode();
-        var now = DateTimeOffset.UtcNow;
-        var devId = Guid.CreateVersion7();
-
-        var devEntity = new DeviceAuthorizationEntity
+        var loopbackOrigin = ResolveLoopbackOrigin();
+        using var client = httpClientFactory.CreateClient("LoopbackOAuth");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{loopbackOrigin}/oauth/device")
         {
-            Id = devId,
-            DeviceCodeHash = CredentialService.HashToken(rawDeviceCode),
-            UserCode = userCode,
-            Kind = "lead",
-            RequestedLabel = cleanLabel,
-            Metadata = "{}",
-            Status = "pending",
-            ExpiresAt = now.AddMinutes(15),
-            CreatedAt = now,
-        };
-
-        var attentionPayload = JsonSerializer.Serialize(
-            new Dictionary<string, string>
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
             {
-                ["device_auth_id"] = devId.ToString(),
-                ["user_code"] = userCode,
+                ["client_id"] = OnboardingService.BuiltInDeviceClientId,
+                ["scope"] = "lead",
                 ["kind"] = "lead",
-                ["label"] = cleanLabel,
-            },
-            LandbridgeJsonContext.Default.DictionaryStringString);
-
-        var attention = new AttentionItemEntity
-        {
-            Id = Guid.CreateVersion7(),
-            Kind = "device_approval",
-            Status = "open",
-            Title = $"Approve lead '{cleanLabel}' ({userCode})",
-            Payload = attentionPayload,
-            CreatedAt = now,
+                ["label"] = label,
+            }),
         };
 
-        await using (var db = await dbFactory.CreateDbContextAsync(ct))
+        using var resp = await client.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
         {
-            db.DeviceAuthorizations.Add(devEntity);
-            db.AttentionItems.Add(attention);
-            await db.SaveChangesAsync(ct);
+            return JsonSerializer.Serialize(new { error = "device_authorization_failed", status = (int)resp.StatusCode });
         }
 
-        var pubServer = orchestrator.GetPublicServerUrl(httpContextAccessor.HttpContext);
-        var dashboardUrl = (configuration["Landbridge:PublicDashboardUrl"] ?? pubServer).TrimEnd('/');
-
-        return JsonSerializer.Serialize(new
+        var started = await resp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartResponse, ct);
+        if (started is null)
         {
-            device_code = rawDeviceCode,
-            user_code = userCode,
-            approval_url = $"{dashboardUrl}/attention?code={Uri.EscapeDataString(userCode)}",
-            expires_in_seconds = 900,
-        });
+            return JsonSerializer.Serialize(new { error = "invalid_device_response" });
+        }
+
+        return JsonSerializer.Serialize(started, LandbridgeJsonContext.Default.DeviceAuthStartResponse);
     }
 
-    [McpServerTool(Name = "complete_lead_pairing"), Description("Check whether the human operator approved a start_lead_pairing request and retrieve the Lead MCP endpoint + credentials.")]
+    [McpServerTool(Name = "complete_lead_pairing"), Description("Exchange an approved device_code from start_lead_pairing for the Lead MCP URL and token.")]
     public async Task<string> CompleteLeadPairingAsync(
         [Description("The device_code returned by start_lead_pairing.")] string device_code,
         CancellationToken ct = default)
     {
-        var hash = CredentialService.HashToken(device_code.Trim());
-        var now = DateTimeOffset.UtcNow;
-
-        await using var db = await dbFactory.CreateDbContextAsync(ct);
-        var dev = await db.DeviceAuthorizations.FirstOrDefaultAsync(d => d.DeviceCodeHash == hash, ct);
-        if (dev is null || dev.Status == "consumed" || dev.ExpiresAt <= now)
+        var loopbackOrigin = ResolveLoopbackOrigin();
+        var pubServer = ResolveSafePublicOrigin(loopbackOrigin);
+        using var client = httpClientFactory.CreateClient("LoopbackOAuth");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{loopbackOrigin}/oauth/token")
         {
-            return """{"status":"expired"}""";
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = OnboardingService.BuiltInDeviceClientId,
+                ["grant_type"] = OpenIddictConstants.GrantTypes.DeviceCode,
+                ["device_code"] = device_code,
+            }),
+        };
+
+        using var resp = await client.SendAsync(req, ct);
+        var tokenResp = await resp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse, ct);
+
+        if (resp.IsSuccessStatusCode && tokenResp is not null && !string.IsNullOrEmpty(tokenResp.AccessToken))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                status = "approved",
+                scope_id = tokenResp.SubjectId,
+                access_token = tokenResp.AccessToken,
+                mcp_url = $"{pubServer}/mcp/lead",
+                capability_mcp_url = $"{pubServer}/mcp/lead/k/{tokenResp.AccessToken}",
+            });
         }
 
-        if (dev.Status == "pending")
+        return JsonSerializer.Serialize(new { status = tokenResp?.Error ?? "expired_token" });
+    }
+
+    private string ResolveLoopbackOrigin()
+    {
+        // Derive target strictly from Kestrel's bound socket / OS connection port, NEVER from Request.Host.
+        if (httpContextAccessor.HttpContext?.Connection.LocalPort is > 0 and var localPort)
         {
-            return """{"status":"authorization_pending"}""";
+            var isHttps = httpContextAccessor.HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.ITlsConnectionFeature>() is not null;
+            return $"{(isHttps ? "https" : "http")}://127.0.0.1:{localPort}";
         }
 
-        if (dev.Status == "denied")
+        var addresses = server.Features.Get<IServerAddressesFeature>()?.Addresses;
+        if (addresses is not null)
         {
-            return """{"status":"denied"}""";
+            foreach (var raw in addresses)
+            {
+                var candidate = raw
+                    .Replace("://+:", "://127.0.0.1:", StringComparison.Ordinal)
+                    .Replace("://*:", "://127.0.0.1:", StringComparison.Ordinal)
+                    .Replace("://0.0.0.0:", "://127.0.0.1:", StringComparison.Ordinal)
+                    .Replace("://[::]:", "://127.0.0.1:", StringComparison.Ordinal);
+                if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+                {
+                    return $"{uri.Scheme}://127.0.0.1:{uri.Port}";
+                }
+            }
         }
 
-        var secret = dev.IssuedSecret!;
-        var scopeId = dev.IssuedSubjectId;
-        dev.Status = "consumed";
-        dev.IssuedSecret = null;
-        await db.SaveChangesAsync(ct);
+        return "http://127.0.0.1:5050";
+    }
 
-        var pubServer = orchestrator.GetPublicServerUrl(httpContextAccessor.HttpContext);
-        return JsonSerializer.Serialize(new
-        {
-            status = "approved",
-            scope_id = scopeId,
-            access_token = secret,
-            mcp_url = $"{pubServer}/mcp/lead",
-            capability_mcp_url = $"{pubServer}/mcp/lead/k/{secret}",
-        });
+    private string ResolveSafePublicOrigin(string fallbackLoopbackOrigin)
+    {
+        var configured = orchestrator.GetConfiguredPublicServerUrl();
+        return !string.IsNullOrEmpty(configured) ? configured : fallbackLoopbackOrigin;
     }
 }

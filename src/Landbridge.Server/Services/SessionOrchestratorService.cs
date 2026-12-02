@@ -16,12 +16,17 @@ public sealed class SessionOrchestratorService(
 {
     public static readonly ActivitySource ActivitySource = new("Landbridge");
 
-    public string GetPublicServerUrl(HttpContext? httpContext = null)
+    public string? GetConfiguredPublicServerUrl()
     {
         var configured = configuration["Landbridge:PublicServerUrl"];
-        if (!string.IsNullOrWhiteSpace(configured))
+        return !string.IsNullOrWhiteSpace(configured) ? configured.TrimEnd('/') : null;
+    }
+
+    public string GetPublicServerUrl(HttpContext? httpContext = null)
+    {
+        if (GetConfiguredPublicServerUrl() is { } configured)
         {
-            return configured.TrimEnd('/');
+            return configured;
         }
 
         if (httpContext is not null)
@@ -328,7 +333,7 @@ public sealed class SessionOrchestratorService(
             r.ReadAt)).ToList();
     }
 
-    public async Task ResolveAttentionAsync(
+    public async Task<(bool Resolved, string? RedirectUrl)> ResolveAttentionAsync(
         Guid attentionId,
         string decision,
         string? optionId,
@@ -339,9 +344,13 @@ public sealed class SessionOrchestratorService(
     {
         var now = DateTimeOffset.UtcNow;
         AttentionItemEntity item;
+        string? redirectUrl = null;
+        var applied = true;
 
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+
             item = await db.AttentionItems.FirstOrDefaultAsync(a => a.Id == attentionId, ct)
                 ?? throw new InvalidOperationException($"Attention item {attentionId} not found.");
 
@@ -350,14 +359,7 @@ public sealed class SessionOrchestratorService(
                 throw new UnauthorizedAccessException("Attention item does not belong to caller scope.");
             }
 
-            if (item.Status != "open")
-            {
-                return;
-            }
-
-            item.Status = "resolved";
-            item.ResolvedAt = now;
-            item.Resolution = JsonSerializer.Serialize(
+            var resolutionJson = JsonSerializer.Serialize(
                 new Dictionary<string, string>
                 {
                     ["decision"] = decision,
@@ -366,13 +368,26 @@ public sealed class SessionOrchestratorService(
                 },
                 LandbridgeJsonContext.Default.DictionaryStringString);
 
-            if (item.Kind == "device_approval")
+            var claimed = await db.AttentionItems
+                .Where(a => a.Id == attentionId && a.Status == "open")
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(a => a.Status, "resolved")
+                    .SetProperty(a => a.ResolvedAt, now)
+                    .SetProperty(a => a.Resolution, resolutionJson), ct);
+
+            if (claimed == 0)
             {
-                await HandleDeviceApprovalInTransactionAsync(db, item, decision, now, ct);
+                await tx.RollbackAsync(ct);
+                return (false, null);
             }
-            else if (item.Kind == "plan_approval" && item.SessionId is { } planSessId &&
-                     (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase) ||
-                      string.Equals(decision, "allow", StringComparison.OrdinalIgnoreCase)))
+
+            item.Status = "resolved";
+            item.ResolvedAt = now;
+            item.Resolution = resolutionJson;
+
+            if (item.Kind == "plan_approval" && item.SessionId is { } planSessId &&
+                (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(decision, "allow", StringComparison.OrdinalIgnoreCase)))
             {
                 var planBody = ExtractPayloadField(item.Payload, "body");
                 if (!string.IsNullOrEmpty(planBody))
@@ -388,6 +403,12 @@ public sealed class SessionOrchestratorService(
             }
 
             await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+
+        if (!applied)
+        {
+            return (false, null);
         }
 
         if (item.Kind == "permission_request" && item.RunnerId is { } runnerId && item.SessionId is { } sessionId)
@@ -450,6 +471,8 @@ public sealed class SessionOrchestratorService(
                 publicServerUrl,
                 ct);
         }
+
+        return (true, redirectUrl);
     }
 
     private static string? ExtractPayloadField(string? payloadJson, string field)
@@ -463,100 +486,6 @@ public sealed class SessionOrchestratorService(
         return doc.RootElement.TryGetProperty(field, out var prop) && prop.ValueKind == JsonValueKind.String
             ? prop.GetString()
             : null;
-    }
-
-    private static async Task HandleDeviceApprovalInTransactionAsync(
-        LandbridgeDbContext db,
-        AttentionItemEntity item,
-        string decision,
-        DateTimeOffset now,
-        CancellationToken ct)
-    {
-        if (item.Payload is null)
-        {
-            return;
-        }
-
-        using var doc = JsonDocument.Parse(item.Payload);
-        if (!doc.RootElement.TryGetProperty("device_auth_id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var devId))
-        {
-            return;
-        }
-
-        var dev = await db.DeviceAuthorizations.FirstOrDefaultAsync(d => d.Id == devId, ct);
-        if (dev is null || dev.Status != "pending")
-        {
-            return;
-        }
-
-        var approved = string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase);
-        if (!approved)
-        {
-            dev.Status = "denied";
-            return;
-        }
-
-        var subjectId = Guid.CreateVersion7();
-        var prefix = dev.Kind == "runner" ? "lbr_r" : "lbr_l";
-        var rawToken = CredentialService.GenerateRawToken(prefix);
-
-        db.Credentials.Add(new CredentialEntity
-        {
-            Id = Guid.CreateVersion7(),
-            Kind = dev.Kind,
-            TokenHash = CredentialService.HashToken(rawToken),
-            SubjectId = subjectId,
-            Label = dev.RequestedLabel,
-            CreatedAt = now,
-        });
-
-        if (dev.Kind == "runner")
-        {
-            string? os = null, arch = null, capsJson = null;
-            if (dev.Metadata is not null)
-            {
-                using var metaDoc = JsonDocument.Parse(dev.Metadata);
-                if (metaDoc.RootElement.TryGetProperty("os", out var osEl) && osEl.ValueKind == JsonValueKind.String)
-                {
-                    os = osEl.GetString();
-                }
-
-                if (metaDoc.RootElement.TryGetProperty("arch", out var archEl) && archEl.ValueKind == JsonValueKind.String)
-                {
-                    arch = archEl.GetString();
-                }
-
-                if (metaDoc.RootElement.TryGetProperty("capabilities", out var capEl) && capEl.ValueKind == JsonValueKind.Object)
-                {
-                    capsJson = capEl.GetRawText();
-                }
-            }
-
-            db.Runners.Add(new RunnerEntity
-            {
-                Id = subjectId,
-                Kind = "daemon",
-                Label = dev.RequestedLabel,
-                Os = os,
-                Arch = arch,
-                Capabilities = capsJson,
-                Connected = false,
-                CreatedAt = now,
-            });
-        }
-        else if (dev.Kind == "lead")
-        {
-            db.Scopes.Add(new ScopeEntity
-            {
-                Id = subjectId,
-                Label = dev.RequestedLabel,
-                CreatedAt = now,
-            });
-        }
-
-        dev.Status = "approved";
-        dev.IssuedSubjectId = subjectId;
-        dev.IssuedSecret = rawToken;
     }
 
     public async Task StopSessionAsync(Guid sessionId, Guid? callerScopeId, CancellationToken ct)
