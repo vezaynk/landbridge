@@ -16,12 +16,17 @@ public sealed class SessionOrchestratorService(
 {
     public static readonly ActivitySource ActivitySource = new("Landbridge");
 
-    public string GetPublicServerUrl(HttpContext? httpContext = null)
+    public string? GetConfiguredPublicServerUrl()
     {
         var configured = configuration["Landbridge:PublicServerUrl"];
-        if (!string.IsNullOrWhiteSpace(configured))
+        return !string.IsNullOrWhiteSpace(configured) ? configured.TrimEnd('/') : null;
+    }
+
+    public string GetPublicServerUrl(HttpContext? httpContext = null)
+    {
+        if (GetConfiguredPublicServerUrl() is { } configured)
         {
-            return configured.TrimEnd('/');
+            return configured;
         }
 
         if (httpContext is not null)

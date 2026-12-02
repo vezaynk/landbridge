@@ -51,20 +51,44 @@ builder.Services.AddAntiforgery(opts =>
 });
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddHttpClient("ClassifierWebhook");
-builder.Services.AddHttpClient("LoopbackOAuth");
+builder.Services.AddHttpClient("LoopbackOAuth")
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        UseProxy = false,
+    });
 
+var oauthPermitLimit = builder.Configuration.GetValue("Landbridge:OAuthRateLimitPerMinute", 120);
 builder.Services.AddRateLimiter(opts =>
 {
     opts.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    opts.AddPolicy("oauth_public", http =>
-        RateLimitPartition.GetFixedWindowLimiter(
-            http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-            _ => new FixedWindowRateLimiterOptions
-            {
-                PermitLimit = 120,
-                Window = TimeSpan.FromMinutes(1),
-                QueueLimit = 0,
-            }));
+    opts.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(http =>
+    {
+        var isPublicAuthEndpoint =
+            http.Request.Path.StartsWithSegments("/oauth", StringComparison.OrdinalIgnoreCase) ||
+            http.Request.Path.StartsWithSegments("/mcp/connect", StringComparison.OrdinalIgnoreCase);
+
+        if (!isPublicAuthEndpoint)
+        {
+            return RateLimitPartition.GetNoLimiter("non_oauth");
+        }
+
+        if (http.Request.Headers.ContainsKey("X-Landbridge-Internal-Loopback") &&
+            http.Connection.RemoteIpAddress is { } remoteIp &&
+            System.Net.IPAddress.IsLoopback(remoteIp))
+        {
+            return RateLimitPartition.GetNoLimiter("internal_loopback");
+        }
+
+        var partitionKey = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = oauthPermitLimit,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+        });
+    });
 });
 
 builder.Services.AddSingleton<CredentialService>();

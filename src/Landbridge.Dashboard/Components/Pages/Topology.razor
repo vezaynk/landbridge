@@ -1,6 +1,7 @@
 @page "/"
 @rendermode InteractiveServer
 @inject DashboardReactiveQueries Queries
+@inject ServerApiClient Api
 
 <h2>System Topology</h2>
 <p class="muted-text">Live communication graph across Lead scopes, control plane, runners, active sessions, and tunnels.</p>
@@ -42,8 +43,11 @@
                         var scopeSessions = topo.Sessions.Where(s => s.ScopeId == scope.Id).ToList();
                         <div style="border-left: 2px solid var(--accent); padding-left: 0.75rem; margin-bottom: 1rem;">
                             <div class="row">
-                                <strong>Scope: @scope.Label</strong>
-                                <span class="mono muted-text">@scope.Id.ToString()[..8]</span>
+                                <span>
+                                    <strong>Scope: @scope.Label</strong>
+                                    <span class="mono muted-text" style="margin-left: 0.4rem;">@scope.Id.ToString()[..8]</span>
+                                </span>
+                                <button class="danger" style="padding: 2px 8px; font-size: 12px;" @onclick="() => Api.RevokeScopeAsync(scope.Id)">Revoke</button>
                             </div>
                             @if (scopeSessions.Count == 0)
                             {

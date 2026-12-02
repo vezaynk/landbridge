@@ -18,6 +18,12 @@ public static class OAuthEndpoints
 {
     public const string OperatorCookieScheme = CookieAuthenticationDefaults.AuthenticationScheme;
 
+    // Serialize concurrent /oauth/token redemptions per authorization code / device code so duplicate
+    // in-flight requests cleanly return 400 invalid_grant after the winner commits instead of racing
+    // OpenIddict's parent authorization optimistic concurrency check.
+    private static readonly SemaphoreSlim[] TokenRedemptionLocks =
+        Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
     /// <summary>
     /// Normalizes JSON POST bodies on /oauth/device and /oauth/token into RFC-standard
     /// application/x-www-form-urlencoded before OpenIddict's endpoint extractor runs,
@@ -27,6 +33,8 @@ public static class OAuthEndpoints
     {
         app.Use(async (http, next) =>
         {
+            string? tokenRedemptionKey = null;
+
             if (HttpMethods.IsPost(http.Request.Method) &&
                 (http.Request.Path.Equals("/oauth/device", StringComparison.OrdinalIgnoreCase) ||
                  http.Request.Path.Equals("/oauth/token", StringComparison.OrdinalIgnoreCase)))
@@ -95,6 +103,7 @@ public static class OAuthEndpoints
                         else
                         {
                             NormalizeTokenParameters(pairs);
+                            tokenRedemptionKey = pairs.GetValueOrDefault("code") ?? pairs.GetValueOrDefault("device_code");
                         }
 
                         await ReplaceFormBodyAsync(http, pairs);
@@ -136,6 +145,7 @@ public static class OAuthEndpoints
                     else
                     {
                         NormalizeTokenParameters(pairs);
+                        tokenRedemptionKey = pairs.GetValueOrDefault("code") ?? pairs.GetValueOrDefault("device_code");
                     }
 
                     await ReplaceFormBodyAsync(http, pairs);
@@ -174,6 +184,22 @@ public static class OAuthEndpoints
                     http.Response.Redirect($"/oauth/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
                     return;
                 }
+            }
+
+            if (!string.IsNullOrEmpty(tokenRedemptionKey))
+            {
+                var stripe = TokenRedemptionLocks[StringComparer.Ordinal.GetHashCode(tokenRedemptionKey) & (TokenRedemptionLocks.Length - 1)];
+                await stripe.WaitAsync(http.RequestAborted);
+                try
+                {
+                    await next();
+                }
+                finally
+                {
+                    stripe.Release();
+                }
+
+                return;
             }
 
             await next();
@@ -247,7 +273,7 @@ public static class OAuthEndpoints
             var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "operator")], OperatorCookieScheme);
             await http.SignInAsync(OperatorCookieScheme, new ClaimsPrincipal(identity));
             return Results.Redirect(returnUrl);
-        }).RequireRateLimiting("oauth_public");
+        });
 
         // RFC 7591 Dynamic Client Registration (rate-limited, strict redirect_uri pinning, backed by OpenIddict Applications)
         app.MapPost("/oauth/register", async (
@@ -310,7 +336,7 @@ public static class OAuthEndpoints
                     token_endpoint_auth_method = "none",
                 }, statusCode: StatusCodes.Status201Created);
             }
-        }).RequireRateLimiting("oauth_public");
+        });
 
         // Session-bound OpenIddict OAuth 2.1 Authorization Consent (zero writes to attention_items)
         app.MapGet("/oauth/authorize", async (
@@ -349,6 +375,12 @@ public static class OAuthEndpoints
             hiddenInputs.Append($"<input type=\"hidden\" name=\"{enc.Encode(tokens.FormFieldName)}\" value=\"{enc.Encode(tokens.RequestToken ?? "")}\" />");
             foreach (var param in request.GetParameters())
             {
+                if (string.Equals(param.Key, "decision", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(param.Key, tokens.FormFieldName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 if ((string?)param.Value is { } s)
                 {
                     hiddenInputs.Append($"<input type=\"hidden\" name=\"{enc.Encode(param.Key)}\" value=\"{enc.Encode(s)}\" />");
@@ -396,7 +428,7 @@ public static class OAuthEndpoints
             var request = http.GetOpenIddictServerRequest()
                 ?? throw new InvalidOperationException("OpenIddict authorization request missing.");
             var form = await http.Request.ReadFormAsync(ct);
-            var decision = form["decision"].ToString();
+            var decision = form["decision"].Count == 1 ? form["decision"][0] : null;
 
             if (!string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase))
             {
@@ -533,7 +565,7 @@ public static class OAuthEndpoints
             }
 
             var form = await http.Request.ReadFormAsync(ct);
-            var decision = form["decision"].ToString();
+            var decision = form["decision"].Count == 1 ? form["decision"][0] : null;
             if (!string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase))
             {
                 return Results.Forbid(
@@ -581,9 +613,34 @@ public static class OAuthEndpoints
         }
 
         var passphrase = config["Landbridge:OperatorPassphrase"];
-        return string.IsNullOrEmpty(passphrase) &&
-               http.Connection.RemoteIpAddress is { } ip &&
-               IPAddress.IsLoopback(ip);
+        if (!string.IsNullOrEmpty(passphrase))
+        {
+            return false;
+        }
+
+        if (http.Connection.RemoteIpAddress is not { } ip || !IPAddress.IsLoopback(ip))
+        {
+            return false;
+        }
+
+        // Localhost tunnels / reverse proxies (cloudflared, ngrok, caddy) connect from 127.0.0.1
+        // with a non-loopback Host or forwarding headers — never treat proxied traffic as local operator!
+        var headers = http.Request.Headers;
+        if (headers.ContainsKey("Forwarded") ||
+            headers.ContainsKey("X-Forwarded-For") ||
+            headers.ContainsKey("X-Forwarded-Host") ||
+            headers.ContainsKey("X-Forwarded-Proto") ||
+            headers.ContainsKey("X-Real-IP") ||
+            headers.ContainsKey("CF-Connecting-IP"))
+        {
+            return false;
+        }
+
+        var host = http.Request.Host.Host;
+        return string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host, "[::1]", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<bool> AuthorizeConsentPostAsync(

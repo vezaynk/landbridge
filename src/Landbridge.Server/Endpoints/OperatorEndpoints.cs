@@ -46,6 +46,7 @@ public static class OperatorEndpoints
             HttpContext http,
             CredentialService credentials,
             IOpenIddictTokenManager tokenManager,
+            IOpenIddictAuthorizationManager authorizationManager,
             IDbContextFactory<LandbridgeDbContext> dbFactory,
             CancellationToken ct) =>
         {
@@ -60,10 +61,48 @@ public static class OperatorEndpoints
                 await tokenManager.TryRevokeAsync(token, ct);
             }
 
+            await foreach (var auth in authorizationManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await authorizationManager.TryRevokeAsync(auth, ct);
+            }
+
             await using var db = await dbFactory.CreateDbContextAsync(ct);
             await db.Runners
                 .Where(r => r.Id == id)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.Connected, false), ct);
+            return Results.Ok();
+        });
+
+        group.MapPost("/scopes/{id:guid}/revoke", async (
+            Guid id,
+            HttpContext http,
+            CredentialService credentials,
+            IOpenIddictTokenManager tokenManager,
+            IOpenIddictAuthorizationManager authorizationManager,
+            IDbContextFactory<LandbridgeDbContext> dbFactory,
+            CancellationToken ct) =>
+        {
+            if (await credentials.ValidateBearerAsync(http, "operator", ct) is null)
+            {
+                return Results.Unauthorized();
+            }
+
+            await credentials.RevokeSubjectCredentialsAsync(id, ct);
+            await foreach (var token in tokenManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await tokenManager.TryRevokeAsync(token, ct);
+            }
+
+            await foreach (var auth in authorizationManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await authorizationManager.TryRevokeAsync(auth, ct);
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            await using var db = await dbFactory.CreateDbContextAsync(ct);
+            await db.Scopes
+                .Where(s => s.Id == id && s.ArchivedAt == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ArchivedAt, now), ct);
             return Results.Ok();
         });
 

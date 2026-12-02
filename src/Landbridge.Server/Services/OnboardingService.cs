@@ -7,6 +7,7 @@ using Landbridge.Server.Auth;
 using Landbridge.Server.Data;
 using Microsoft.EntityFrameworkCore;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
 
 namespace Landbridge.Server.Services;
 
@@ -230,6 +231,7 @@ public sealed class OnboardingService(
                 OpenIddictConstants.Permissions.Prefixes.Scope + "lead",
             },
         };
+        descriptor.Properties["lb_created_unix"] = JsonSerializer.SerializeToElement(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
         foreach (var uri in normalizedUris)
         {
@@ -317,6 +319,59 @@ public sealed class OnboardingService(
         var chars = input.Where(char.IsAsciiLetterOrDigit).Select(char.ToLowerInvariant).ToArray();
         return chars.Length > 0 ? new string(chars) : "client";
     }
+
+    public static async Task PruneStaleOAuthArtifactsAsync(
+        IServiceProvider scopedServices,
+        DateTimeOffset tokenThreshold,
+        DateTimeOffset unusedClientThreshold,
+        CancellationToken ct = default)
+    {
+        var tokens = scopedServices.GetRequiredService<IOpenIddictTokenManager>();
+        var auths = scopedServices.GetRequiredService<IOpenIddictAuthorizationManager>();
+        var apps = scopedServices.GetRequiredService<IOpenIddictApplicationManager>();
+        var dbFactory = scopedServices.GetRequiredService<IDbContextFactory<LandbridgeDbContext>>();
+
+        await tokens.PruneAsync(tokenThreshold, ct);
+        await auths.PruneAsync(tokenThreshold, ct);
+
+        var cutoffUnix = unusedClientThreshold.ToUnixTimeSeconds();
+        List<(string Id, string? Properties)> orphanApps;
+        await using (var db = await dbFactory.CreateDbContextAsync(ct))
+        {
+            orphanApps = await db.Set<OpenIddictEntityFrameworkCoreApplication>()
+                .AsNoTracking()
+                .Where(a => a.ClientId != BuiltInDeviceClientId && !a.Authorizations.Any() && !a.Tokens.Any() && a.Id != null)
+                .Select(a => new ValueTuple<string, string?>(a.Id!, a.Properties))
+                .ToListAsync(ct);
+        }
+
+        foreach (var (appId, properties) in orphanApps)
+        {
+            var shouldPrune = true;
+            if (!string.IsNullOrWhiteSpace(properties))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(properties);
+                    if (doc.RootElement.TryGetProperty("lb_created_unix", out var createdProp) &&
+                        createdProp.TryGetInt64(out var createdUnix) &&
+                        createdUnix > cutoffUnix)
+                    {
+                        shouldPrune = false;
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Malformed properties: eligible for cleanup when orphaned.
+                }
+            }
+
+            if (shouldPrune && await apps.FindByIdAsync(appId, ct) is { } trackedApp)
+            {
+                await apps.DeleteAsync(trackedApp, ct);
+            }
+        }
+    }
 }
 
 public sealed class OpenIddictPruningService(IServiceProvider serviceProvider) : BackgroundService
@@ -329,11 +384,12 @@ public sealed class OpenIddictPruningService(IServiceProvider serviceProvider) :
             try
             {
                 await using var scope = serviceProvider.CreateAsyncScope();
-                var tokens = scope.ServiceProvider.GetRequiredService<IOpenIddictTokenManager>();
-                var auths = scope.ServiceProvider.GetRequiredService<IOpenIddictAuthorizationManager>();
-                var threshold = DateTimeOffset.UtcNow.AddMinutes(-5);
-                await tokens.PruneAsync(threshold, stoppingToken);
-                await auths.PruneAsync(threshold, stoppingToken);
+                var now = DateTimeOffset.UtcNow;
+                await OnboardingService.PruneStaleOAuthArtifactsAsync(
+                    scope.ServiceProvider,
+                    tokenThreshold: now.AddMinutes(-5),
+                    unusedClientThreshold: now.AddMinutes(-30),
+                    stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

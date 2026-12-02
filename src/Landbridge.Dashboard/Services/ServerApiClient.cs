@@ -50,6 +50,13 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
         resp.EnsureSuccessStatusCode();
     }
 
+    public async Task RevokeScopeAsync(Guid scopeId, CancellationToken ct = default)
+    {
+        using var req = CreateAuthorizedEmptyPost($"/api/operator/scopes/{scopeId}/revoke");
+        using var resp = await http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+    }
+
     public async Task RegisterRemoteAcpAsync(string label, string endpointUrl, string? authHeader, CancellationToken ct = default)
     {
         var payload = new RegisterRemoteAcpRequest(label, endpointUrl, authHeader);
