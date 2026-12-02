@@ -14,7 +14,7 @@ namespace Landbridge.Acp;
 public sealed class AcpRunnerModule : IRunnerModule
 {
     private const string DoorbellPrompt =
-        "You have unread message(s) waiting in Landbridge. Call `pull_messages` now to read them, carry out the work, and call `send_message` to report results, plans, or questions.";
+        "You have unread message(s) waiting in Landbridge. Call `landbridge_pull_messages` now to read them, carry out the work, and call `landbridge_send_message` to report results, plans, or questions.";
 
     private readonly IAcpTransport _transport;
     private readonly IReadOnlyList<string> _advertisedHarnesses;

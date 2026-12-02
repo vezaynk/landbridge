@@ -28,14 +28,14 @@ public sealed class WorkerMcpTools(
         }
     }
 
-    [McpServerTool(Name = "pull_messages"), Description("Pull unread assignment prompts or answers for this worker session (records read receipt).")]
+    [McpServerTool(Name = "landbridge_pull_messages"), Description("Pull unread assignment prompts or answers for this worker session (records read receipt).")]
     public async Task<string> PullMessagesAsync(CancellationToken ct = default)
     {
         var msgs = await orchestrator.PullMessagesAsync("worker", scopeId: null, CurrentSessionId, ct);
         return JsonSerializer.Serialize(msgs);
     }
 
-    [McpServerTool(Name = "send_message"), Description("Send a report, plan, or blocking question back to the Lead.")]
+    [McpServerTool(Name = "landbridge_send_message"), Description("Send a report, plan, or blocking question back to the Lead.")]
     public async Task<string> SendMessageAsync(
         [Description("Message kind: report | plan | question.")] string kind,
         [Description("Message content.")] string body,
@@ -48,7 +48,7 @@ public sealed class WorkerMcpTools(
         return JsonSerializer.Serialize(new { message_id = msg.Id, seq = msg.Seq });
     }
 
-    [McpServerTool(Name = "open_tunnel"), Description("Open a TCP byte-splice tunnel from this worker's runner port.")]
+    [McpServerTool(Name = "landbridge_open_tunnel"), Description("Open a TCP byte-splice tunnel from this worker's runner port.")]
     public async Task<string> OpenTunnelAsync(
         [Description("Local port on this worker's machine.")] int target_port,
         CancellationToken ct = default)
@@ -61,7 +61,7 @@ public sealed class WorkerMcpTools(
         return JsonSerializer.Serialize(new { tunnel_id = tunnel.Id, grant_token = grant, relay_ws_url = relayUrl });
     }
 
-    [McpServerTool(Name = "open_preview"), Description("Publish a local HTTP port on this worker's machine as a shareable HTTP preview.")]
+    [McpServerTool(Name = "landbridge_open_preview"), Description("Publish a local HTTP port on this worker's machine as a shareable HTTP preview.")]
     public async Task<string> OpenPreviewAsync(
         [Description("Local HTTP port on this worker's machine.")] int target_port,
         [Description("Whether preview is public without operator auth.")] bool is_public = true,
@@ -74,7 +74,7 @@ public sealed class WorkerMcpTools(
         return JsonSerializer.Serialize(new { preview_id = preview.Id, slug = preview.Slug, is_public = preview.IsPublic });
     }
 
-    [McpServerTool(Name = "close_tunnel"), Description("Close a tunnel owned by this worker's scope.")]
+    [McpServerTool(Name = "landbridge_close_tunnel"), Description("Close a tunnel owned by this worker's scope.")]
     public async Task<string> CloseTunnelAsync(
         [Description("Target tunnel_id.")] Guid tunnel_id,
         CancellationToken ct = default)
