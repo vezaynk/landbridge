@@ -1,0 +1,46 @@
+<OAuthShell Title="Authorize OAuth Lead">
+    <h2>Authorize OAuth Lead</h2>
+    <div class="dest-box">
+        <div>
+            <strong>Callback destination (receives authorization code):</strong>
+            <code class="dest">@Target</code>
+            @if (IsPunycode)
+            {
+                <span class="badge">IDN / Punycode domain</span>
+            }
+        </div>
+        <div class="meta">Full redirect URI: <code>@RedirectUri</code></div>
+        <div class="meta">Unverified self-registered client name: <code>@ClientName</code> (<code>@ClientId</code>)</div>
+        <div class="note">Client names come from open registration. Only approve if you initiated this sign-in and trust <strong>@Target</strong>.</div>
+    </div>
+    <form method="post" action="/oauth/authorize">
+        @foreach (var field in HiddenFields)
+        {
+            <input type="hidden" name="@field.Key" value="@field.Value" />
+        }
+        <div class="actions">
+            <button type="submit" name="decision" value="approve" class="primary">Approve → @Target</button>
+            <button type="submit" name="decision" value="deny" class="danger">Deny</button>
+        </div>
+    </form>
+</OAuthShell>
+
+@code {
+    [Parameter, EditorRequired]
+    public required string Target { get; set; }
+
+    [Parameter, EditorRequired]
+    public required string RedirectUri { get; set; }
+
+    [Parameter, EditorRequired]
+    public required string ClientName { get; set; }
+
+    [Parameter, EditorRequired]
+    public required string ClientId { get; set; }
+
+    [Parameter]
+    public bool IsPunycode { get; set; }
+
+    [Parameter, EditorRequired]
+    public required IReadOnlyList<KeyValuePair<string, string>> HiddenFields { get; set; }
+}
