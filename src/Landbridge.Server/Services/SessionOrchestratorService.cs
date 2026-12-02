@@ -380,13 +380,9 @@ public sealed class SessionOrchestratorService(
             item.ResolvedAt = now;
             item.Resolution = resolutionJson;
 
-            if (item.Kind == "device_approval")
-            {
-                (applied, redirectUrl) = await OnboardingService.ApplyDecisionInTransactionAsync(db, item, decision, now, ct);
-            }
-            else if (item.Kind == "plan_approval" && item.SessionId is { } planSessId &&
-                     (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase) ||
-                      string.Equals(decision, "allow", StringComparison.OrdinalIgnoreCase)))
+            if (item.Kind == "plan_approval" && item.SessionId is { } planSessId &&
+                (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(decision, "allow", StringComparison.OrdinalIgnoreCase)))
             {
                 var planBody = ExtractPayloadField(item.Payload, "body");
                 if (!string.IsNullOrEmpty(planBody))

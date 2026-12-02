@@ -12,7 +12,7 @@ Multi-(model | harness | machine) agent control plane built on **MCP**, **ACP**,
 | `src/Landbridge.Acp` | Isolated `IRunnerModule` driving ACP v1 agents over either local stdio (`StdioAcpTransport`) or concurrent outbound WebSockets (`WebSocketAcpTransport`, e.g. `grok-bot-acp`). |
 | `src/Landbridge.Runner.Tunnel` | Isolated `IRunnerModule` splicing local runner TCP ports through `Landbridge.Relay`. |
 | `src/Landbridge.Runner` | Self-contained `landbridged` worker daemon & local TCP forwarder (`up`, `forward`) — RFC 8628 Device Auth onboarding, capability detection, and envelope bus router. |
-| `src/Landbridge.Server` | Headless ASP.NET Core control plane: Postgres ACID store, unified OAuth 2.1 + RFC 8628 Device Flow (`/oauth/*`), `/mcp/lead` + `/mcp/worker` + `/mcp/connect` (pull-is-receipt), `/runner/*` SSE/HTTP bus, in-process `remote_acp` runner host, and `/otlp/v1/traces` telemetry sink. |
+| `src/Landbridge.Server` | Headless ASP.NET Core control plane: Postgres ACID store, OpenIddict OAuth 2.1 + RFC 8628 Device Flow (`/oauth/*`), `/mcp/lead` + `/mcp/worker` + `/mcp/connect` (pull-is-receipt), `/runner/*` SSE/HTTP bus, in-process `remote_acp` runner host, and `/otlp/v1/traces` telemetry sink. |
 | `src/Landbridge.Dashboard` | Standalone `DbContext`-free Blazor Interactive Server UI powered 100% by `ElectricSql` observables (System Topology, Fleet Capabilities, Attention Queue, Session OTel Waterfall, Settings). |
 | `src/Landbridge.Classifier` | Optional standalone permission webhook (`POST /classify`), runtime-togglable between `ApproveAll` and `DenyAll` (`Deny` bubbles up as an `Ask`). |
 | `src/Landbridge.Relay` | Pure authenticated two-stream WebSocket byte-splice relay. |

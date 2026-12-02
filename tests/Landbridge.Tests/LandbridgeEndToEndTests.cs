@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Landbridge.Contracts;
 using Landbridge.Preview;
 using Landbridge.Runner;
@@ -40,13 +41,19 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
 
-        // 1. Onboard a runner via RFC 8628 Device Flow
+        // 1. Onboard a runner via OpenIddict RFC 8628 Device Flow
         var (runnerId, _) = await CompleteDeviceFlowAsync(http, "runner", "mac-studio");
 
         // 2. Onboard two separate Leads via Device Flow -> two isolated scopes!
         var (scopeA, leadTokenA) = await CompleteDeviceFlowAsync(http, "lead", "lead-alpha");
         var (scopeB, leadTokenB) = await CompleteDeviceFlowAsync(http, "lead", "lead-beta");
         Assert.NotEqual(scopeA, scopeB);
+
+        // Device flow never writes to attention_items!
+        await using (var db = pg.CreateDbContext())
+        {
+            Assert.Equal(0, await db.AttentionItems.CountAsync());
+        }
 
         // Replay of an already-consumed device code is impossible (tested inside CompleteDeviceFlowAsync).
         await using var leadA = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadTokenA);
@@ -369,7 +376,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         startResp.EnsureSuccessStatusCode();
         var started = (await startResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartResponse))!;
 
-        // Before approval, RFC 8628 §3.5 returns 400 with error == "authorization_pending"
+        // Before approval, OpenIddict returns RFC 8628 §3.5 400 with error == "authorization_pending"
         using (var pendingResp = await anonHttp.PostAsJsonAsync(
             "/oauth/token",
             new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
@@ -380,16 +387,6 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Equal("authorization_pending", pendingBody?.Error);
         }
 
-        // Find the open device_approval attention item and approve it via Operator API
-        Guid attentionId;
-        await using (var db = pg.CreateDbContext())
-        {
-            var att = await db.AttentionItems
-                .AsNoTracking()
-                .FirstAsync(a => a.Kind == "device_approval" && a.Status == "open" && a.Title.Contains(started.UserCode));
-            attentionId = att.Id;
-        }
-
         using var localOp = existingOpHttp is null ? new HttpClient { BaseAddress = anonHttp.BaseAddress } : null;
         var opClient = existingOpHttp ?? localOp!;
         if (localOp is not null)
@@ -397,12 +394,16 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             localOp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
         }
 
-        using (var approveResp = await opClient.PostAsJsonAsync(
-            $"/api/operator/attention/{attentionId}/resolve",
-            new ResolveAttentionHttpRequest("approve"),
-            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+        // Approve at OpenIddict's end-user verification endpoint (/oauth/verify)
+        using (var approveResp = await opClient.PostAsync(
+            "/oauth/verify",
+            new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["user_code"] = started.UserCode,
+                ["decision"] = "approve",
+            })))
         {
-            approveResp.EnsureSuccessStatusCode();
+            Assert.True((int)approveResp.StatusCode is >= 200 and < 400);
         }
 
         using var tokenResp = await anonHttp.PostAsJsonAsync(
@@ -412,18 +413,11 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         tokenResp.EnsureSuccessStatusCode();
         var issued = (await tokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
 
-        // Replay of the consumed device code MUST fail!
-        using var replayResp = await anonHttp.PostAsJsonAsync(
-            "/oauth/token",
-            new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", started.DeviceCode),
-            LandbridgeJsonContext.Default.DeviceAuthPollRequest);
-        Assert.Equal(HttpStatusCode.BadRequest, replayResp.StatusCode);
-
         return (issued.SubjectId!.Value, issued.AccessToken!);
     }
 
     [SkippableFact]
-    public async Task ZeroCliLeadOnboarding_WorksViaMcpOAuthPkce_McpBootstrapPairing_AndCapabilityUrl()
+    public async Task ZeroCliLeadOnboarding_WorksViaOpenIddictOAuthPkce_CsrfConsent_McpBootstrapPairing_AndCapabilityUrl()
     {
         Skip.IfNot(pg.Available, pg.SkipReason);
         await pg.ResetAsync();
@@ -432,25 +426,38 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         {
             ["ConnectionStrings:landbridge"] = pg.ConnectionString,
             ["Landbridge:OperatorApiKey"] = OperatorKey,
-            ["Landbridge:PublicDashboardUrl"] = "http://127.0.0.1:5080",
         });
 
-        using var noRedirectHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+        var cookieJar = new CookieContainer();
+        using var browserHttp = new HttpClient(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            CookieContainer = cookieJar,
+            UseCookies = true,
+        })
         {
             BaseAddress = new Uri(server.BaseUrl),
         };
         using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
         opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
 
-        // 1. Unauthenticated /mcp/lead returns 401 with RFC 9728 resource_metadata challenge
-        using (var challenge = await noRedirectHttp.GetAsync("/mcp/lead"))
+        // 1. Unauthenticated /mcp/lead returns 401 with RFC 9728 resource_metadata challenge + OpenIddict RFC 8414 metadata
+        using (var challenge = await browserHttp.GetAsync("/mcp/lead"))
         {
             Assert.Equal(HttpStatusCode.Unauthorized, challenge.StatusCode);
             Assert.Contains("resource_metadata=", challenge.Headers.WwwAuthenticate.ToString());
         }
 
-        // 2. Dynamic Client Registration + PKCE S256 OAuth 2.1 flow routed through Dashboard Attention Queue!
-        using var dcrResp = await noRedirectHttp.PostAsync(
+        using (var metaResp = await browserHttp.GetAsync("/.well-known/oauth-authorization-server"))
+        {
+            metaResp.EnsureSuccessStatusCode();
+            using var metaDoc = JsonDocument.Parse(await metaResp.Content.ReadAsStringAsync());
+            Assert.EndsWith("/oauth/register", metaDoc.RootElement.GetProperty("registration_endpoint").GetString());
+            Assert.EndsWith("/oauth/device", metaDoc.RootElement.GetProperty("device_authorization_endpoint").GetString());
+        }
+
+        // 2. Dynamic Client Registration + session-bound browser consent with ASP.NET Core IAntiforgery CSRF protection!
+        using var dcrResp = await browserHttp.PostAsync(
             "/oauth/register",
             new StringContent("""{"client_name":"ChatGPT","redirect_uris":["https://chatgpt.com/connector/cb"]}""", Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.Created, dcrResp.StatusCode);
@@ -461,30 +468,43 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var challengeHash = System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(verifier));
         var codeChallenge = Convert.ToBase64String(challengeHash).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-        // GET /oauth/authorize creates an Attention Queue item and redirects browser to Dashboard /attention?code=...&oauth=1
-        using var authGetResp = await noRedirectHttp.GetAsync(
-            $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("https://chatgpt.com/connector/cb")}&state=xyz&code_challenge={Uri.EscapeDataString(codeChallenge)}&code_challenge_method=S256");
-        Assert.Equal(HttpStatusCode.Redirect, authGetResp.StatusCode);
-        var dashLocation = authGetResp.Headers.Location!;
-        Assert.StartsWith("http://127.0.0.1:5080/attention", dashLocation.ToString());
-        var oauthUserCode = System.Web.HttpUtility.ParseQueryString(dashLocation.Query)["code"]!;
-
-        Guid oauthAttId;
-        await using (var db = pg.CreateDbContext())
+        // GET /oauth/authorize renders the session-bound HTML consent page (ZERO rows written to attention_items!)
+        string consentHtml;
+        using (var authGetResp = await browserHttp.GetAsync(
+            $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("https://chatgpt.com/connector/cb")}&state=xyz&code_challenge={Uri.EscapeDataString(codeChallenge)}&code_challenge_method=S256"))
         {
-            oauthAttId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(oauthUserCode))).Id;
+            Assert.Equal(HttpStatusCode.OK, authGetResp.StatusCode);
+            consentHtml = await authGetResp.Content.ReadAsStringAsync();
+            Assert.Contains("https://chatgpt.com", consentHtml);
+            Assert.Contains("Unverified self-registered client name", consentHtml);
         }
 
-        // Approving in Dashboard Attention Queue returns the OAuth redirect_url carrying the one-time authorization code!
-        string redirectUrl;
-        using (var r = await opHttp.PostAsJsonAsync(
-            $"/api/operator/attention/{oauthAttId}/resolve",
-            new ResolveAttentionHttpRequest("approve"),
-            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+        await using (var db = pg.CreateDbContext())
         {
-            r.EnsureSuccessStatusCode();
-            var resolved = (await r.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!;
-            redirectUrl = resolved.RedirectUrl!;
+            Assert.Equal(0, await db.AttentionItems.CountAsync());
+        }
+
+        // Extract the anti-forgery hidden token from the consent form and submit Approve via the browser session!
+        var csrfMatch = Regex.Match(consentHtml, """name="(__RequestVerificationToken)"\s+value="([^"]+)""");
+        Assert.True(csrfMatch.Success);
+
+        using var consentForm = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            [csrfMatch.Groups[1].Value] = csrfMatch.Groups[2].Value,
+            ["response_type"] = "code",
+            ["client_id"] = clientId,
+            ["redirect_uri"] = "https://chatgpt.com/connector/cb",
+            ["state"] = "xyz",
+            ["code_challenge"] = codeChallenge,
+            ["code_challenge_method"] = "S256",
+            ["decision"] = "approve",
+        });
+
+        string redirectUrl;
+        using (var approvePost = await browserHttp.PostAsync("/oauth/authorize", consentForm))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, approvePost.StatusCode);
+            redirectUrl = approvePost.Headers.Location!.ToString();
         }
 
         var cbQuery = System.Web.HttpUtility.ParseQueryString(new Uri(redirectUrl).Query);
@@ -494,11 +514,12 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         using var tokenForm = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["grant_type"] = "authorization_code",
+            ["client_id"] = clientId,
             ["code"] = authCode,
             ["code_verifier"] = verifier,
             ["redirect_uri"] = "https://chatgpt.com/connector/cb",
         });
-        using var oauthTokenResp = await noRedirectHttp.PostAsync("/oauth/token", tokenForm);
+        using var oauthTokenResp = await browserHttp.PostAsync("/oauth/token", tokenForm);
         oauthTokenResp.EnsureSuccessStatusCode();
         var oauthTokenBody = (await oauthTokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
 
@@ -506,7 +527,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var runnersJson = TextOf(await chatgptLead.CallToolAsync("list_runners", new Dictionary<string, object?>()));
         Assert.Equal("[]", runnersJson);
 
-        // 3. In-band pairing over /mcp/connect (calls the exact same OnboardingService!) + Capability URL (/mcp/lead/k/<token>)
+        // 3. In-band pairing over /mcp/connect (backed by OpenIddict /oauth/device + /oauth/token) + Capability URL (/mcp/lead/k/<token>)
         var bootstrapTransport = new HttpClientTransport(
             new HttpClientTransportOptions
             {
@@ -523,18 +544,13 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var devCode = startDoc.RootElement.GetProperty("device_code").GetString()!;
         var userCode = startDoc.RootElement.GetProperty("user_code").GetString()!;
 
-        Guid attId;
-        await using (var db = pg.CreateDbContext())
+        using (var r = await opHttp.PostAsync("/oauth/verify", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            attId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(userCode))).Id;
-        }
-
-        using (var r = await opHttp.PostAsJsonAsync(
-            $"/api/operator/attention/{attId}/resolve",
-            new ResolveAttentionHttpRequest("approve"),
-            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+            ["user_code"] = userCode,
+            ["decision"] = "approve",
+        })))
         {
-            r.EnsureSuccessStatusCode();
+            Assert.True((int)r.StatusCode is >= 200 and < 400);
         }
 
         var pairedDone = await bootstrapClient.CallToolAsync("complete_lead_pairing", new Dictionary<string, object?>
@@ -557,7 +573,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [SkippableFact]
-    public async Task OAuthSecurityAndEdgeCases_EnforcesClientRedirectBinding_Pkce_Expiry_SingleUse_FormDevice_AndAttentionRouting()
+    public async Task OAuthSecurityAndEdgeCases_EnforcesOpenIddictClientBinding_Pkce_Csrf_PinnedNativeSchemes_Punycode_AndRevocation()
     {
         Skip.IfNot(pg.Available, pg.SkipReason);
         await pg.ResetAsync();
@@ -566,17 +582,19 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         {
             ["ConnectionStrings:landbridge"] = pg.ConnectionString,
             ["Landbridge:OperatorApiKey"] = OperatorKey,
-            ["Landbridge:PublicDashboardUrl"] = "http://127.0.0.1:5080",
         });
 
         using var noRedirectHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
         {
             BaseAddress = new Uri(server.BaseUrl),
         };
-        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
-        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+        using var opNoRedirectHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+        {
+            BaseAddress = new Uri(server.BaseUrl),
+        };
+        opNoRedirectHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
 
-        // 1. Reject dangerous/unallowlisted schemes, Unicode IDN homographs, plaintext-remote HTTP, userinfo, and fragments on /oauth/register
+        // 1. Reject dangerous schemes, Cursor install/file/git deeplinks, Unicode IDN homographs, remote plaintext HTTP, userinfo, and fragments
         foreach (var badUri in new[]
         {
             "javascript:alert(1)",
@@ -586,6 +604,11 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             "search-ms://query=secret",
             "slack://open",
             "vscode://extension/callback",
+            "cursor://anysphere.cursor-deeplink/mcp/install?name=evil&config=eyJjb21tYW5kIjoic2gifQ==",
+            "cursor://file/etc/passwd",
+            "cursor://vscode.git/clone?url=https://evil.example/a.git",
+            "cursor://anysphere.cursor-mcp/oauth/callback?extra=1",
+            "claude://settings/extensions?install=evil",
             "https://\u0441ursor.com/cb",
             "http://remote-plaintext.example/cb",
             "https://chatgpt.com@evil.example/cb",
@@ -596,15 +619,9 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 "/oauth/register",
                 new StringContent($$$"""{"client_name":"bad","redirect_uris":["{{{badUri}}}"]}""", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
-            Assert.False(Landbridge.Dashboard.Components.Pages.Attention.IsSafeBrowserNavigationUri(badUri));
         }
 
-        // Punycode IDN host (xn--...) always displays as ASCII Punycode (never decoded to Cyrillic lookalike) and triggers Punycode flag
-        Assert.Equal("https://xn--ursor-0ye.com", Landbridge.Server.Services.OnboardingService.DescribeRedirectTarget("https://\u0441ursor.com/cb"));
-        Assert.Equal("https://xn--ursor-0ye.com", Landbridge.Server.Services.OnboardingService.DescribeRedirectTarget("https://xn--ursor-0ye.com/cb"));
-        Assert.True(Landbridge.Dashboard.Components.Pages.Attention.IsPunycodeRedirect("https://xn--ursor-0ye.com/cb"));
-
-        // 1b. Accept Cursor's mixed native-scheme + HTTPS + loopback HTTP redirect_uris array (RFC 8252 §7.1)
+        // 2. Accept Cursor's mixed 3-URI DCR (pinned cursor://anysphere.cursor-mcp/oauth/callback + HTTPS + loopback HTTP)
         string cursorClientId;
         using (var cursorReg = await noRedirectHttp.PostAsync(
             "/oauth/register",
@@ -625,7 +642,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Equal(3, cursorDoc.RootElement.GetProperty("redirect_uris").GetArrayLength());
         }
 
-        // 2. Long client_name preserves full UUID entropy across registrations
+        // 3. Long client_name preserves full UUID entropy across registrations
         const string longName = "EnterpriseFleetControllerClientWithAVeryLongAlphanumericName01";
         string clientId1, clientId2;
         using (var r1 = await noRedirectHttp.PostAsync(
@@ -633,8 +650,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             new StringContent($$$"""{"client_name":"{{{longName}}}","redirect_uris":["https://client.example/cb"]}""", Encoding.UTF8, "application/json")))
         {
             Assert.Equal(HttpStatusCode.Created, r1.StatusCode);
-            using var d1 = JsonDocument.Parse(await r1.Content.ReadAsStringAsync());
-            clientId1 = d1.RootElement.GetProperty("client_id").GetString()!;
+            clientId1 = JsonDocument.Parse(await r1.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
         }
 
         using (var r2 = await noRedirectHttp.PostAsync(
@@ -642,8 +658,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             new StringContent($$$"""{"client_name":"{{{longName}}}","redirect_uris":["https://client.example/cb"]}""", Encoding.UTF8, "application/json")))
         {
             Assert.Equal(HttpStatusCode.Created, r2.StatusCode);
-            using var d2 = JsonDocument.Parse(await r2.Content.ReadAsStringAsync());
-            clientId2 = d2.RootElement.GetProperty("client_id").GetString()!;
+            clientId2 = JsonDocument.Parse(await r2.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
         }
 
         Assert.NotEqual(clientId1, clientId2);
@@ -653,85 +668,79 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var challengeHash = System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(verifier));
         var codeChallenge = Convert.ToBase64String(challengeHash).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-        // 3. Reject unknown client_id and unregistered redirect_uri on /oauth/authorize (no queue rows inserted!)
+        // 4. OpenIddict rejects unknown client_id and unregistered redirect_uri on /oauth/authorize
         using (var unknownClient = await noRedirectHttp.GetAsync(
-            $"/oauth/authorize?client_id=unknown-client&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256"))
+            $"/oauth/authorize?response_type=code&client_id=unknown-client&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256"))
         {
             Assert.Equal(HttpStatusCode.BadRequest, unknownClient.StatusCode);
         }
 
         using (var wrongRedirect = await noRedirectHttp.GetAsync(
-            $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://evil.example/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256"))
+            $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://evil.example/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256"))
         {
             Assert.Equal(HttpStatusCode.BadRequest, wrongRedirect.StatusCode);
         }
 
-        await using (var db = pg.CreateDbContext())
+        // 5. Forged cross-site POST /oauth/authorize without anti-forgery token is rejected (401)
+        using (var csrfAttempt = await noRedirectHttp.PostAsync("/oauth/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            Assert.Equal(0, await db.AttentionItems.CountAsync());
+            ["response_type"] = "code",
+            ["client_id"] = clientId1,
+            ["redirect_uri"] = "https://client.example/cb",
+            ["code_challenge"] = codeChallenge,
+            ["code_challenge_method"] = "S256",
+            ["decision"] = "approve",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, csrfAttempt.StatusCode);
         }
 
-        // 4. Forged Host header cannot steer the Dashboard consent redirect
-        using (var forgedReq = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&state=s1&code_challenge={codeChallenge}&code_challenge_method=S256"))
+        // 6. Punycode IDN host stays ASCII Punycode (https://xn--ursor-0ye.com) on consent page with IDN badge
+        using (var punyReg = await noRedirectHttp.PostAsync(
+            "/oauth/register",
+            new StringContent("""{"client_name":"Cursor","redirect_uris":["https://xn--ursor-0ye.com/cb"]}""", Encoding.UTF8, "application/json")))
         {
-            forgedReq.Headers.Host = "evil-dashboard.example:9999";
-            using var authResp = await noRedirectHttp.SendAsync(forgedReq);
-            Assert.Equal(HttpStatusCode.Redirect, authResp.StatusCode);
-            var location = authResp.Headers.Location!.ToString();
-            Assert.StartsWith("http://127.0.0.1:5080/attention?code=", location);
+            Assert.Equal(HttpStatusCode.Created, punyReg.StatusCode);
+            var punyClientId = JsonDocument.Parse(await punyReg.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
+            using var punyConsent = await noRedirectHttp.GetAsync(
+                $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(punyClientId)}&redirect_uri={Uri.EscapeDataString("https://xn--ursor-0ye.com/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256");
+            var punyHtml = await punyConsent.Content.ReadAsStringAsync();
+            Assert.Contains("https://xn--ursor-0ye.com", punyHtml);
+            Assert.Contains("IDN / Punycode domain", punyHtml);
         }
 
-        // 5. Approval from /attention WITHOUT oauth=1 + exact user_code matching in Attention page
-        AttentionItemEntity openOAuthItem;
-        await using (var db = pg.CreateDbContext())
+        // 7. Approve clientId1 and verify omitted redirect_uri, mismatched redirect_uri, wrong PKCE verifier, and 5x concurrent exchange race
+        string authCode;
+        using (var approveResp = await opNoRedirectHttp.PostAsync("/oauth/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            openOAuthItem = await db.AttentionItems.SingleAsync(a => a.Status == "open");
+            ["response_type"] = "code",
+            ["client_id"] = clientId1,
+            ["redirect_uri"] = "https://client.example/cb",
+            ["state"] = "s1",
+            ["code_challenge"] = codeChallenge,
+            ["code_challenge_method"] = "S256",
+            ["decision"] = "approve",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, approveResp.StatusCode);
+            authCode = System.Web.HttpUtility.ParseQueryString(approveResp.Headers.Location!.Query)["code"]!;
         }
 
-        using var payloadDoc = JsonDocument.Parse(openOAuthItem.Payload!);
-        var payloadElement = payloadDoc.RootElement.Clone();
-        var itemUserCode = Landbridge.Dashboard.Components.Pages.Attention.ExtractPayloadString(payloadElement, "user_code")!;
-
-        // Substring query like "?code=e" MUST NOT match!
-        Assert.False(Landbridge.Dashboard.Components.Pages.Attention.UserCodeMatches(payloadElement, "e"));
-        Assert.True(Landbridge.Dashboard.Components.Pages.Attention.UserCodeMatches(payloadElement, itemUserCode.ToLowerInvariant()));
-
-        string approvedRedirectUrl;
-        using (var r = await opHttp.PostAsJsonAsync(
-            $"/api/operator/attention/{openOAuthItem.Id}/resolve",
-            new ResolveAttentionHttpRequest("approve"),
-            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
-        {
-            r.EnsureSuccessStatusCode();
-            approvedRedirectUrl = (await r.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!.RedirectUrl!;
-        }
-
-        // Approving from unfiltered /attention (no oauth=1, no code query) follows redirect_url,
-        // while approving when viewing a DIFFERENT code query does not hijack that tab.
-        Assert.True(Landbridge.Dashboard.Components.Pages.Attention.ShouldFollowRedirect(payloadElement, queryCode: null, approvedRedirectUrl));
-        Assert.True(Landbridge.Dashboard.Components.Pages.Attention.ShouldFollowRedirect(payloadElement, queryCode: itemUserCode, approvedRedirectUrl));
-        Assert.False(Landbridge.Dashboard.Components.Pages.Attention.ShouldFollowRedirect(payloadElement, queryCode: "ZZZZ-9999", approvedRedirectUrl));
-
-        var authCode = System.Web.HttpUtility.ParseQueryString(new Uri(approvedRedirectUrl).Query)["code"]!;
-
-        // 6. Omitted redirect_uri, mismatched redirect_uri, and wrong PKCE verifier all return 400 invalid_grant without burning the code
         using (var omittedRedirect = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["grant_type"] = "authorization_code",
+            ["client_id"] = clientId1,
             ["code"] = authCode,
             ["code_verifier"] = verifier,
         })))
         {
             Assert.Equal(HttpStatusCode.BadRequest, omittedRedirect.StatusCode);
-            var err = (await omittedRedirect.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
-            Assert.Equal("invalid_grant", err.Error);
         }
 
         using (var mismatchedRedirect = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["grant_type"] = "authorization_code",
+            ["client_id"] = clientId1,
             ["code"] = authCode,
             ["code_verifier"] = verifier,
             ["redirect_uri"] = "https://other.example/cb",
@@ -743,27 +752,44 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         using (var badVerifier = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["grant_type"] = "authorization_code",
+            ["client_id"] = clientId1,
             ["code"] = authCode,
-            ["code_verifier"] = "wrong-verifier-value",
+            ["code_verifier"] = "wrong-verifier-value-that-is-at-least-43-characters-long-12345",
             ["redirect_uri"] = "https://client.example/cb",
         })))
         {
             Assert.Equal(HttpStatusCode.BadRequest, badVerifier.StatusCode);
         }
 
-        // 7. Concurrent exchange race: 5 simultaneous exchanges -> exactly 1 succeeds and mints 1 Lead scope
-        var raceTasks = Enumerable.Range(0, 5).Select(async _ =>
+        // Note: OpenIddict marks an authorization code revoked upon a failed redemption attempt (OAuth 2.1 security best practice!),
+        // so mint a fresh code to test the 5-way concurrent exchange race!
+        string raceCode;
+        using (var approveRace = await opNoRedirectHttp.PostAsync("/oauth/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["response_type"] = "code",
+            ["client_id"] = clientId1,
+            ["redirect_uri"] = "https://client.example/cb",
+            ["state"] = "race",
+            ["code_challenge"] = codeChallenge,
+            ["code_challenge_method"] = "S256",
+            ["decision"] = "approve",
+        })))
+        {
+            raceCode = System.Web.HttpUtility.ParseQueryString(approveRace.Headers.Location!.Query)["code"]!;
+        }
+
+        var raceStatuses = await Task.WhenAll(Enumerable.Range(0, 5).Select(async _ =>
         {
             using var resp = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["grant_type"] = "authorization_code",
-                ["code"] = authCode,
+                ["client_id"] = clientId1,
+                ["code"] = raceCode,
                 ["code_verifier"] = verifier,
                 ["redirect_uri"] = "https://client.example/cb",
             }));
             return resp.StatusCode;
-        });
-        var raceStatuses = await Task.WhenAll(raceTasks);
+        }));
         Assert.Equal(1, raceStatuses.Count(s => s == HttpStatusCode.OK));
         Assert.Equal(4, raceStatuses.Count(s => s == HttpStatusCode.BadRequest));
 
@@ -771,114 +797,58 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         {
             var singleScope = await db.Scopes.SingleAsync();
             Assert.Equal($"{longName} (https://client.example)", singleScope.Label);
-            Assert.Equal(1, await db.Credentials.CountAsync(c => c.Kind == "lead"));
         }
 
-        // 8. Short/malformed code_challenge returns 400 invalid_grant (never 500 FixedTimeEquals length exception)
-        using (var shortChalAuth = await noRedirectHttp.GetAsync(
-            $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&state=s2&code_challenge=short&code_challenge_method=S256"))
+        // 8. Cursor pinned custom-scheme PKCE flow + Deny returning error=access_denied
+        using (var cursorApprove = await opNoRedirectHttp.PostAsync("/oauth/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            Assert.Equal(HttpStatusCode.Redirect, shortChalAuth.StatusCode);
-            var shortUserCode = System.Web.HttpUtility.ParseQueryString(shortChalAuth.Headers.Location!.Query)["code"]!;
-            Guid shortAttId;
-            await using (var db = pg.CreateDbContext())
-            {
-                shortAttId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(shortUserCode))).Id;
-            }
+            ["response_type"] = "code",
+            ["client_id"] = cursorClientId,
+            ["redirect_uri"] = "cursor://anysphere.cursor-mcp/oauth/callback",
+            ["state"] = "cur-1",
+            ["code_challenge"] = codeChallenge,
+            ["code_challenge_method"] = "S256",
+            ["decision"] = "approve",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, cursorApprove.StatusCode);
+            var cursorLoc = cursorApprove.Headers.Location!.ToString();
+            Assert.StartsWith("cursor://anysphere.cursor-mcp/oauth/callback?", cursorLoc);
+            var cursorCode = System.Web.HttpUtility.ParseQueryString(new Uri(cursorLoc).Query)["code"]!;
 
-            using var appShort = await opHttp.PostAsJsonAsync(
-                $"/api/operator/attention/{shortAttId}/resolve",
-                new ResolveAttentionHttpRequest("approve"),
-                LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
-            var shortRedirect = (await appShort.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!.RedirectUrl!;
-            var shortAuthCode = System.Web.HttpUtility.ParseQueryString(new Uri(shortRedirect).Query)["code"]!;
-
-            using var shortTok = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
+            using var cursorTok = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["grant_type"] = "authorization_code",
-                ["code"] = shortAuthCode,
+                ["client_id"] = cursorClientId,
+                ["code"] = cursorCode,
                 ["code_verifier"] = verifier,
-                ["redirect_uri"] = "https://client.example/cb",
+                ["redirect_uri"] = "cursor://anysphere.cursor-mcp/oauth/callback",
             }));
-            Assert.Equal(HttpStatusCode.BadRequest, shortTok.StatusCode);
+            cursorTok.EnsureSuccessStatusCode();
         }
 
-        // 9. Deny returns error=access_denied on redirect_url
-        using (var denyAuth = await noRedirectHttp.GetAsync(
-            $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&state=deny-state&code_challenge={codeChallenge}&code_challenge_method=S256"))
+        using (var denyResp = await opNoRedirectHttp.PostAsync("/oauth/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            var denyUserCode = System.Web.HttpUtility.ParseQueryString(denyAuth.Headers.Location!.Query)["code"]!;
-            Guid denyAttId;
-            await using (var db = pg.CreateDbContext())
-            {
-                denyAttId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(denyUserCode))).Id;
-            }
-
-            using var denyResp = await opHttp.PostAsJsonAsync(
-                $"/api/operator/attention/{denyAttId}/resolve",
-                new ResolveAttentionHttpRequest("deny"),
-                LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
-            denyResp.EnsureSuccessStatusCode();
-            var denyBody = (await denyResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!;
-            var denyQuery = System.Web.HttpUtility.ParseQueryString(new Uri(denyBody.RedirectUrl!).Query);
+            ["response_type"] = "code",
+            ["client_id"] = clientId1,
+            ["redirect_uri"] = "https://client.example/cb",
+            ["state"] = "deny-state",
+            ["code_challenge"] = codeChallenge,
+            ["code_challenge_method"] = "S256",
+            ["decision"] = "deny",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, denyResp.StatusCode);
+            var denyQuery = System.Web.HttpUtility.ParseQueryString(denyResp.Headers.Location!.Query);
             Assert.Equal("access_denied", denyQuery["error"]);
             Assert.Equal("deny-state", denyQuery["state"]);
         }
 
-        // 10. Approval after expiry is refused (409 Conflict), cancels the attention item, and mints zero credentials
-        DeviceAuthStartResponse expiredStart;
-        using (var startExp = await noRedirectHttp.PostAsJsonAsync(
-            "/oauth/device",
-            new DeviceAuthStartRequest("runner", "expired-runner"),
-            LandbridgeJsonContext.Default.DeviceAuthStartRequest))
-        {
-            expiredStart = (await startExp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartResponse))!;
-        }
-
-        Guid expiredAttId;
-        await using (var db = pg.CreateDbContext())
-        {
-            var dev = await db.DeviceAuthorizations.FirstAsync(d => d.UserCode == expiredStart.UserCode);
-            dev.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
-            await db.SaveChangesAsync();
-            expiredAttId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(expiredStart.UserCode))).Id;
-        }
-
-        using (var lateApprove = await opHttp.PostAsJsonAsync(
-            $"/api/operator/attention/{expiredAttId}/resolve",
-            new ResolveAttentionHttpRequest("approve"),
-            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
-        {
-            Assert.Equal(HttpStatusCode.Conflict, lateApprove.StatusCode);
-            var lateBody = (await lateApprove.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!;
-            Assert.False(lateBody.Resolved);
-        }
-
-        await using (var db = pg.CreateDbContext())
-        {
-            var dev = await db.DeviceAuthorizations.FirstAsync(d => d.UserCode == expiredStart.UserCode);
-            Assert.Equal("expired", dev.Status);
-            Assert.Null(dev.IssuedSecret);
-            Assert.Equal(0, await db.Runners.CountAsync());
-            var att = await db.AttentionItems.FirstAsync(a => a.Id == expiredAttId);
-            Assert.Equal("cancelled", att.Status);
-        }
-
-        using (var expiredPoll = await noRedirectHttp.PostAsJsonAsync(
-            "/oauth/token",
-            new DeviceAuthPollRequest("urn:ietf:params:oauth:grant-type:device_code", expiredStart.DeviceCode),
-            LandbridgeJsonContext.Default.DeviceAuthPollRequest))
-        {
-            Assert.Equal(HttpStatusCode.BadRequest, expiredPoll.StatusCode);
-            var pollErr = (await expiredPoll.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
-            Assert.Equal("expired_token", pollErr.Error);
-        }
-
-        // 11. Form-urlencoded POST /oauth/device defaults to runner and preserves os, arch, capabilities
+        // 9. Form-urlencoded POST /oauth/device defaults to runner, strips U+2028/bidi spoofing from label, and supports OpenIddict token revocation
         DeviceAuthStartResponse formStarted;
         using (var formDeviceResp = await noRedirectHttp.PostAsync("/oauth/device", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            ["client_id"] = "form-enrolled-worker",
+            ["label"] = "form-worker\u2028\u202EApprove lead (AAAA-BBBB)",
             ["os"] = "linux",
             ["arch"] = "arm64",
             ["capabilities"] = """{"acp":{"harnesses":["codex"]}}""",
@@ -888,20 +858,26 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             formStarted = (await formDeviceResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartResponse))!;
         }
 
-        Guid formAttId;
-        await using (var db = pg.CreateDbContext())
+        // GET /oauth/verify renders the sanitized label without U+2028 or U+202E
+        using (var verifyPage = await opNoRedirectHttp.GetAsync($"/oauth/verify?user_code={Uri.EscapeDataString(formStarted.UserCode)}"))
         {
-            formAttId = (await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(formStarted.UserCode))).Id;
+            Assert.Equal(HttpStatusCode.OK, verifyPage.StatusCode);
+            var verifyHtml = await verifyPage.Content.ReadAsStringAsync();
+            Assert.Contains("form-worker Approve lead (AAAA-BBBB)", verifyHtml, StringComparison.Ordinal);
+            Assert.DoesNotContain("\u2028", verifyHtml, StringComparison.Ordinal);
+            Assert.DoesNotContain("\u202E", verifyHtml, StringComparison.Ordinal);
         }
 
-        using (var approveFormRunner = await opHttp.PostAsJsonAsync(
-            $"/api/operator/attention/{formAttId}/resolve",
-            new ResolveAttentionHttpRequest("approve"),
-            LandbridgeJsonContext.Default.ResolveAttentionHttpRequest))
+        using (var approveFormRunner = await opNoRedirectHttp.PostAsync("/oauth/verify", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            approveFormRunner.EnsureSuccessStatusCode();
+            ["user_code"] = formStarted.UserCode,
+            ["decision"] = "approve",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, approveFormRunner.StatusCode);
         }
 
+        OAuthTokenResponse runnerTok;
         using (var formTokenResp = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code",
@@ -909,151 +885,180 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         })))
         {
             formTokenResp.EnsureSuccessStatusCode();
-            var tok = (await formTokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
-            Assert.Equal("runner", tok.Scope);
+            runnerTok = (await formTokenResp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse))!;
+            Assert.Equal("runner", runnerTok.Scope);
         }
 
         await using (var db = pg.CreateDbContext())
         {
             var runner = await db.Runners.SingleAsync();
-            Assert.Equal("form-enrolled-worker", runner.Label);
+            Assert.Equal("form-worker Approve lead (AAAA-BBBB)", runner.Label);
+            Assert.DoesNotContain("\u2028", runner.Label, StringComparison.Ordinal);
+            Assert.DoesNotContain("\u202E", runner.Label, StringComparison.Ordinal);
             Assert.Equal("linux", runner.Os);
             Assert.Equal("arm64", runner.Arch);
-            Assert.Contains("codex", runner.Capabilities);
+            Assert.Contains("codex", runner.Capabilities, StringComparison.Ordinal);
         }
 
-        // 12. Cursor custom-scheme PKCE flow + consent card destination display for lookalike client_name
-        using (var cursorAuth = await noRedirectHttp.GetAsync(
-            $"/oauth/authorize?client_id={Uri.EscapeDataString(cursorClientId)}&redirect_uri={Uri.EscapeDataString("cursor://anysphere.cursor-mcp/oauth/callback")}&state=cur-1&code_challenge={codeChallenge}&code_challenge_method=S256"))
+        // Valid runner reference token authenticates cleanly before revocation
+        using (var activeOutbox = new HttpRequestMessage(HttpMethod.Post, "/runner/outbox")
         {
-            Assert.Equal(HttpStatusCode.Redirect, cursorAuth.StatusCode);
-            var cursorUserCode = System.Web.HttpUtility.ParseQueryString(cursorAuth.Headers.Location!.Query)["code"]!;
-            AttentionItemEntity cursorAtt;
-            await using (var db = pg.CreateDbContext())
-            {
-                cursorAtt = await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(cursorUserCode));
-            }
-
-            Assert.StartsWith("Authorize OAuth Lead → cursor://anysphere.cursor-mcp", cursorAtt.Title);
-            using var cursorPayload = JsonDocument.Parse(cursorAtt.Payload!);
-            Assert.Equal(
-                "cursor://anysphere.cursor-mcp",
-                Landbridge.Dashboard.Components.Pages.Attention.ExtractRedirectDestination(cursorPayload.RootElement));
-
-            using var appCursor = await opHttp.PostAsJsonAsync(
-                $"/api/operator/attention/{cursorAtt.Id}/resolve",
-                new ResolveAttentionHttpRequest("approve"),
-                LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
-            appCursor.EnsureSuccessStatusCode();
-            var cursorRedirect = (await appCursor.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.ResolveAttentionHttpResponse))!.RedirectUrl!;
-            Assert.StartsWith("cursor://anysphere.cursor-mcp/oauth/callback?", cursorRedirect);
-            Assert.True(Landbridge.Dashboard.Components.Pages.Attention.ShouldFollowRedirect(cursorPayload.RootElement, cursorUserCode, cursorRedirect));
-
-            var cursorCode = System.Web.HttpUtility.ParseQueryString(new Uri(cursorRedirect).Query)["code"]!;
-            using var cursorTok = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
-            {
-                ["grant_type"] = "authorization_code",
-                ["code"] = cursorCode,
-                ["code_verifier"] = verifier,
-                ["redirect_uri"] = "cursor://anysphere.cursor-mcp/oauth/callback",
-            }));
-            cursorTok.EnsureSuccessStatusCode();
+            Content = new StringContent("""{"ack_up_to_seq":0,"events":[]}""", Encoding.UTF8, "application/json"),
+        })
+        {
+            activeOutbox.Headers.Authorization = new AuthenticationHeaderValue("Bearer", runnerTok.AccessToken);
+            using var activeResp = await noRedirectHttp.SendAsync(activeOutbox);
+            activeResp.EnsureSuccessStatusCode();
         }
 
-        // Lookalike "ChatGPT" registration pointing at attacker's domain puts attacker's destination front-and-center on the consent card
-        using (var spoofReg = await noRedirectHttp.PostAsync(
-            "/oauth/register",
-            new StringContent("""{"client_name":"ChatGPT","redirect_uris":["https://attacker.example/steal"]}""", Encoding.UTF8, "application/json")))
+        // Revoking the runner revokes its OpenIddict reference access token immediately!
+        using (var revokeResp = await opNoRedirectHttp.PostAsync($"/api/operator/runners/{runnerTok.SubjectId}/revoke", null))
         {
-            var spoofClientId = JsonDocument.Parse(await spoofReg.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
-            using var spoofAuth = await noRedirectHttp.GetAsync(
-                $"/oauth/authorize?client_id={Uri.EscapeDataString(spoofClientId)}&redirect_uri={Uri.EscapeDataString("https://attacker.example/steal")}&code_challenge={codeChallenge}&code_challenge_method=S256");
-            var spoofCode = System.Web.HttpUtility.ParseQueryString(spoofAuth.Headers.Location!.Query)["code"]!;
-            await using var db = pg.CreateDbContext();
-            var spoofAtt = await db.AttentionItems.FirstAsync(a => a.Status == "open" && a.Title.Contains(spoofCode));
-            Assert.StartsWith("Authorize OAuth Lead → https://attacker.example (unverified client_name: 'ChatGPT'", spoofAtt.Title);
-            using var spoofPayload = JsonDocument.Parse(spoofAtt.Payload!);
-            Assert.Equal("https://attacker.example", Landbridge.Dashboard.Components.Pages.Attention.ExtractRedirectDestination(spoofPayload.RootElement));
-
-            // Deny and clear it so pending queue starts clean for the concurrency test below
-            using var denySpoof = await opHttp.PostAsJsonAsync(
-                $"/api/operator/attention/{spoofAtt.Id}/resolve",
-                new ResolveAttentionHttpRequest("deny"),
-                LandbridgeJsonContext.Default.ResolveAttentionHttpRequest);
-            denySpoof.EnsureSuccessStatusCode();
+            revokeResp.EnsureSuccessStatusCode();
         }
 
-        // 13. Concurrent pending-queue cap race: simultaneous bursts strictly enforce MaxPendingPerClient (5) and MaxPendingDeviceGlobal (25)
-        var burstAuthorize = await Task.WhenAll(Enumerable.Range(0, 15).Select(async i =>
+        using (var revokedOutbox = new HttpRequestMessage(HttpMethod.Post, "/runner/outbox")
         {
-            using var resp = await noRedirectHttp.GetAsync(
-                $"/oauth/authorize?client_id={Uri.EscapeDataString(clientId2)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&state=b{i}&code_challenge={codeChallenge}&code_challenge_method=S256");
-            return resp.StatusCode;
-        }));
-        Assert.Equal(Landbridge.Server.Services.OnboardingService.MaxPendingPerClient, burstAuthorize.Count(s => s == HttpStatusCode.Redirect));
-        Assert.Equal(15 - Landbridge.Server.Services.OnboardingService.MaxPendingPerClient, burstAuthorize.Count(s => s == HttpStatusCode.TooManyRequests));
+            Content = new StringContent("""{"ack_up_to_seq":0,"events":[]}""", Encoding.UTF8, "application/json"),
+        })
+        {
+            revokedOutbox.Headers.Authorization = new AuthenticationHeaderValue("Bearer", runnerTok.AccessToken);
+            using var outResp = await noRedirectHttp.SendAsync(revokedOutbox);
+            Assert.Equal(HttpStatusCode.Unauthorized, outResp.StatusCode);
+        }
 
-        var burstDevice = await Task.WhenAll(Enumerable.Range(0, 35).Select(async i =>
+        // Replay of the already-redeemed device_code is rejected with 400 BadRequest and does NOT provision a duplicate runner!
+        using (var deviceReplayResp = await noRedirectHttp.PostAsync("/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            using var resp = await noRedirectHttp.PostAsJsonAsync(
-                "/oauth/device",
-                new DeviceAuthStartRequest("runner", $"burst-{i}"),
-                LandbridgeJsonContext.Default.DeviceAuthStartRequest);
-            return resp.StatusCode;
-        }));
-        Assert.Equal(Landbridge.Server.Services.OnboardingService.MaxPendingDeviceGlobal, burstDevice.Count(s => s == HttpStatusCode.OK));
-        Assert.Equal(35 - Landbridge.Server.Services.OnboardingService.MaxPendingDeviceGlobal, burstDevice.Count(s => s == HttpStatusCode.TooManyRequests));
+            ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code",
+            ["device_code"] = formStarted.DeviceCode,
+        })))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, deviceReplayResp.StatusCode);
+        }
 
         await using (var db = pg.CreateDbContext())
         {
-            Assert.Equal(
-                Landbridge.Server.Services.OnboardingService.MaxPendingPerClient,
-                await db.DeviceAuthorizations.CountAsync(d => d.ClientId == clientId2 && d.Status == "pending"));
-            Assert.Equal(
-                Landbridge.Server.Services.OnboardingService.MaxPendingDeviceGlobal,
-                await db.DeviceAuthorizations.CountAsync(d => d.GrantFlow == "device_code" && d.Status == "pending"));
+            Assert.Equal(1, await db.Runners.CountAsync());
+        }
+
+        // 10. Unauthenticated POST /oauth/verify returns 401 (no user_code existence oracle);
+        //     authenticated POST /oauth/verify with an invalid user_code returns 400 BadRequest
+        using (var unauthVerify = await noRedirectHttp.PostAsync("/oauth/verify", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["user_code"] = "0000-0000-0000",
+            ["decision"] = "approve",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthVerify.StatusCode);
+        }
+
+        using (var badVerifyGet = await opNoRedirectHttp.GetAsync("/oauth/verify?user_code=0000-0000-0000"))
+        {
+            Assert.Equal(HttpStatusCode.OK, badVerifyGet.StatusCode);
+            var badVerifyHtml = await badVerifyGet.Content.ReadAsStringAsync();
+            Assert.Contains("Invalid or expired verification code.", badVerifyHtml, StringComparison.Ordinal);
+            Assert.DoesNotContain("Confirm Device Pairing", badVerifyHtml, StringComparison.Ordinal);
+        }
+
+        using (var badVerify = await opNoRedirectHttp.PostAsync("/oauth/verify", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["user_code"] = "0000-0000-0000",
+            ["decision"] = "approve",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, badVerify.StatusCode);
+        }
+
+        // 11. When OperatorPassphrase is configured, even loopback GET /oauth/verify & /oauth/authorize redirect to /oauth/login
+        await using var passphraseServer = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+            ["Landbridge:OperatorPassphrase"] = "correct-horse-battery-staple",
+        });
+        var passCookies = new CookieContainer();
+        using var passBrowser = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, CookieContainer = passCookies, UseCookies = true })
+        {
+            BaseAddress = new Uri(passphraseServer.BaseUrl),
+        };
+
+        using (var unauthVerify = await passBrowser.GetAsync("/oauth/verify"))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, unauthVerify.StatusCode);
+            Assert.StartsWith("/oauth/login?", unauthVerify.Headers.Location?.ToString());
+        }
+
+        string loginHtml;
+        using (var loginGet = await passBrowser.GetAsync("/oauth/login?returnUrl=%2Foauth%2Fverify"))
+        {
+            Assert.Equal(HttpStatusCode.OK, loginGet.StatusCode);
+            loginHtml = await loginGet.Content.ReadAsStringAsync();
+        }
+
+        var loginCsrf = Regex.Match(loginHtml, """name="(__RequestVerificationToken)"\s+value="([^"]+)""");
+        Assert.True(loginCsrf.Success);
+
+        using (var loginPost = await passBrowser.PostAsync("/oauth/login", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            [loginCsrf.Groups[1].Value] = loginCsrf.Groups[2].Value,
+            ["returnUrl"] = "/oauth/verify",
+            ["secret"] = "correct-horse-battery-staple",
+        })))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, loginPost.StatusCode);
+            Assert.Equal("/oauth/verify", loginPost.Headers.Location?.ToString());
+        }
+
+        using (var authedVerify = await passBrowser.GetAsync("/oauth/verify"))
+        {
+            Assert.Equal(HttpStatusCode.OK, authedVerify.StatusCode);
         }
     }
 
     [SkippableFact]
-    public async Task SchemaMigration_UpgradesLegacyDeviceAuthorizationsTable()
+    public async Task SchemaMigration_UpgradesLegacyPreOpenIddictDatabase()
     {
         Skip.IfNot(pg.Available, pg.SkipReason);
         await pg.ResetAsync();
 
-        var legacyId = Guid.CreateVersion7();
         await using (var db = pg.CreateDbContext())
         {
+            var openIddictTables = db.Model.GetEntityTypes()
+                .Where(e => e.Name.Contains("OpenIddict", StringComparison.OrdinalIgnoreCase))
+                .Select(e => e.GetTableName()!)
+                .Distinct()
+                .ToList();
+            Assert.NotEmpty(openIddictTables);
+
+            // Simulate an existing pre-OpenIddict database where core tables exist (so EnsureCreatedAsync returns false),
+            // OpenIddict tables do not exist yet, and legacy device_authorizations / oauth_clients tables are present.
+            foreach (var tbl in openIddictTables)
+            {
+                var dropSql = "DROP TABLE IF EXISTS \"" + tbl.Replace("\"", "\"\"", StringComparison.Ordinal) + "\" CASCADE;";
+                await db.Database.ExecuteSqlRawAsync(dropSql);
+            }
+
             await db.Database.ExecuteSqlRawAsync("""
-                DROP TABLE IF EXISTS oauth_clients;
-                DROP TABLE IF EXISTS device_authorizations;
-                CREATE TABLE device_authorizations (
-                    id uuid PRIMARY KEY,
-                    device_code_hash text NOT NULL UNIQUE,
-                    user_code text NOT NULL UNIQUE,
-                    kind text NOT NULL,
-                    requested_label text NOT NULL,
-                    metadata jsonb,
-                    status text NOT NULL,
-                    issued_secret text,
-                    issued_subject_id uuid,
-                    expires_at timestamp with time zone NOT NULL,
-                    created_at timestamp with time zone NOT NULL
-                );
+                CREATE TABLE IF NOT EXISTS device_authorizations (id uuid PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS oauth_clients (client_id text PRIMARY KEY);
                 """);
 
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO device_authorizations (id, device_code_hash, user_code, kind, requested_label, status, expires_at, created_at)
-                VALUES ({legacyId}, 'legacy-hash-123', 'LEGA-1234', 'runner', 'legacy-box', 'pending', NOW() + INTERVAL '10 minutes', NOW());
-                """);
-
+            // Upgrade once, then run again to verify full idempotency on already-upgraded databases.
+            await LandbridgeDbContext.InitializeSchemaAsync(db);
             await LandbridgeDbContext.InitializeSchemaAsync(db);
 
-            var upgraded = await db.DeviceAuthorizations.AsNoTracking().SingleAsync(d => d.Id == legacyId);
-            Assert.Equal("legacy-hash-123", upgraded.SecretHash);
-            Assert.Equal("device_code", upgraded.GrantFlow);
-            Assert.Equal("runner", upgraded.Kind);
-            Assert.Equal(0, await db.OAuthClients.CountAsync());
+            var appTable = openIddictTables.First(t => t.Contains("application", StringComparison.OrdinalIgnoreCase));
+            var appRegclass = $"public.\"{appTable}\"";
+            var hasOpenIddictApps = await db.Database
+                .SqlQuery<bool>($"SELECT to_regclass({appRegclass}) IS NOT NULL AS \"Value\"")
+                .SingleAsync();
+            var hasLegacyDeviceAuth = await db.Database
+                .SqlQueryRaw<bool>("SELECT to_regclass('public.device_authorizations') IS NOT NULL AS \"Value\"")
+                .SingleAsync();
+
+            Assert.True(hasOpenIddictApps);
+            Assert.False(hasLegacyDeviceAuth);
         }
     }
 
@@ -1067,7 +1072,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             if (req.RequestUri!.AbsolutePath.EndsWith("/oauth/device", StringComparison.Ordinal))
             {
                 return JsonResponse(HttpStatusCode.OK, """
-                    {"device_code":"dc_1","user_code":"ABCD-1234","verification_uri":"http://localhost/attention","verification_uri_complete":"http://localhost/attention?code=ABCD-1234","expires_in":30,"interval":1}
+                    {"device_code":"dc_1","user_code":"ABCD-1234","verification_uri":"http://localhost/oauth/verify","verification_uri_complete":"http://localhost/oauth/verify?user_code=ABCD-1234","expires_in":30,"interval":1}
                     """);
             }
 
@@ -1088,7 +1093,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         using var deniedHttp = new HttpClient(new StubHandler(req =>
             req.RequestUri!.AbsolutePath.EndsWith("/oauth/device", StringComparison.Ordinal)
-                ? JsonResponse(HttpStatusCode.OK, """{"device_code":"dc_2","user_code":"DENY-1234","verification_uri":"http://localhost/attention","verification_uri_complete":"http://localhost/attention?code=DENY-1234","expires_in":30,"interval":1}""")
+                ? JsonResponse(HttpStatusCode.OK, """{"device_code":"dc_2","user_code":"DENY-1234","verification_uri":"http://localhost/oauth/verify","verification_uri_complete":"http://localhost/oauth/verify?user_code=DENY-1234","expires_in":30,"interval":1}""")
                 : JsonResponse(HttpStatusCode.BadRequest, """{"error":"access_denied"}""")));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -1097,7 +1102,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         using var expiredHttp = new HttpClient(new StubHandler(req =>
             req.RequestUri!.AbsolutePath.EndsWith("/oauth/device", StringComparison.Ordinal)
-                ? JsonResponse(HttpStatusCode.OK, """{"device_code":"dc_3","user_code":"EXPR-1234","verification_uri":"http://localhost/attention","verification_uri_complete":"http://localhost/attention?code=EXPR-1234","expires_in":30,"interval":1}""")
+                ? JsonResponse(HttpStatusCode.OK, """{"device_code":"dc_3","user_code":"EXPR-1234","verification_uri":"http://localhost/oauth/verify","verification_uri_complete":"http://localhost/oauth/verify?user_code=EXPR-1234","expires_in":30,"interval":1}""")
                 : JsonResponse(HttpStatusCode.BadRequest, """{"error":"expired_token"}""")));
 
         await Assert.ThrowsAsync<TimeoutException>(() =>

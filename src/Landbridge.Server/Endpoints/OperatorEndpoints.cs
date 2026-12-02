@@ -4,6 +4,7 @@ using Landbridge.Server.Auth;
 using Landbridge.Server.Data;
 using Landbridge.Server.Services;
 using Microsoft.EntityFrameworkCore;
+using OpenIddict.Abstractions;
 
 namespace Landbridge.Server.Endpoints;
 
@@ -44,6 +45,7 @@ public static class OperatorEndpoints
             Guid id,
             HttpContext http,
             CredentialService credentials,
+            IOpenIddictTokenManager tokenManager,
             IDbContextFactory<LandbridgeDbContext> dbFactory,
             CancellationToken ct) =>
         {
@@ -53,6 +55,11 @@ public static class OperatorEndpoints
             }
 
             await credentials.RevokeSubjectCredentialsAsync(id, ct);
+            await foreach (var token in tokenManager.FindBySubjectAsync(id.ToString(), ct))
+            {
+                await tokenManager.TryRevokeAsync(token, ct);
+            }
+
             await using var db = await dbFactory.CreateDbContextAsync(ct);
             await db.Runners
                 .Where(r => r.Id == id)

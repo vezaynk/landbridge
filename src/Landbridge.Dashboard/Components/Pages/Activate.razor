@@ -1,0 +1,20 @@
+@page "/activate"
+@inject ServerApiClient Api
+@inject NavigationManager Nav
+
+@code {
+    [SupplyParameterFromQuery(Name = "user_code")]
+    public string? UserCode { get; set; }
+
+    [SupplyParameterFromQuery(Name = "code")]
+    public string? LegacyCode { get; set; }
+
+    protected override void OnInitialized()
+    {
+        var code = !string.IsNullOrWhiteSpace(UserCode) ? UserCode : LegacyCode;
+        var target = string.IsNullOrWhiteSpace(code)
+            ? $"{Api.PublicServerUrl}/oauth/verify"
+            : $"{Api.PublicServerUrl}/oauth/verify?user_code={Uri.EscapeDataString(code.Trim())}";
+        Nav.NavigateTo(target, forceLoad: true);
+    }
+}

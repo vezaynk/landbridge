@@ -1,14 +1,10 @@
 @page "/attention"
-@page "/activate"
 @rendermode InteractiveServer
-@using System.Text.Json
 @inject DashboardReactiveQueries Queries
 @inject ServerApiClient Api
-@inject NavigationManager Nav
-@inject IConfiguration Config
 
 <h2>Attention Queue</h2>
-<p class="muted-text">Device approvals, pending ACP permission requests, worker questions, and session faults.</p>
+<p class="muted-text">Pending ACP permission requests, plan approvals, worker questions, and session faults.</p>
 
 <RxView Stream="@Queries.OpenAttention()" Context="items">
     <ChildContent>
@@ -22,19 +18,7 @@
         {
             @foreach (var item in items)
             {
-                bool matchesCode = UserCodeMatches(item.Payload, Code);
-                var itemUserCode = ExtractPayloadString(item.Payload, "user_code");
-                var grantFlow = ExtractPayloadString(item.Payload, "grant_flow");
-                var isOAuthAuthorizeCard = string.Equals(grantFlow, "authorization_code", StringComparison.Ordinal);
-                var redirectUri = isOAuthAuthorizeCard ? ExtractPayloadString(item.Payload, "redirect_uri") : null;
-                var redirectTarget = isOAuthAuthorizeCard ? ExtractRedirectDestination(item.Payload) : null;
-                var claimedClientName = isOAuthAuthorizeCard ? ExtractPayloadString(item.Payload, "label") : null;
-                var oauthClientId = isOAuthAuthorizeCard ? ExtractPayloadString(item.Payload, "client_id") : null;
-                bool isOtherOAuthRedirectCard = !string.IsNullOrWhiteSpace(Code) &&
-                                                !matchesCode &&
-                                                isOAuthAuthorizeCard;
-
-                <div class="card @(matchesCode ? "highlight" : "")">
+                <div class="card">
                     <div class="row">
                         <div>
                             <span class="badge warn">@item.Kind</span>
@@ -42,37 +26,6 @@
                         </div>
                         <span class="mono muted-text">@item.CreatedAt.ToLocalTime().ToString("HH:mm:ss")</span>
                     </div>
-
-                    @if (isOAuthAuthorizeCard && !string.IsNullOrEmpty(redirectUri))
-                    {
-                        var asciiUri = FormatAsciiRedirectUri(redirectUri);
-                        var isPunycode = IsPunycodeRedirect(redirectUri);
-                        <div style="margin-top: 0.55rem; padding: 0.65rem 0.8rem; border: 1px solid #d97706; border-radius: 6px; background: rgba(217, 119, 6, 0.08);">
-                            <div>
-                                <strong>Callback destination (receives authorization code):</strong>
-                                <span class="mono" style="margin-left: 0.35rem; font-weight: 700;">@(redirectTarget ?? asciiUri)</span>
-                                @if (isPunycode)
-                                {
-                                    <span class="badge warn" style="margin-left: 0.4rem;">IDN / Punycode domain</span>
-                                }
-                            </div>
-                            <div style="margin-top: 0.25rem;">
-                                <span class="muted-text">Full redirect URI:</span>
-                                <code class="mono">@asciiUri</code>
-                            </div>
-                            <div style="margin-top: 0.25rem;">
-                                <span class="muted-text">Self-asserted client name (unverified registration):</span>
-                                <span class="mono">@(claimedClientName ?? "unknown")</span>
-                                @if (!string.IsNullOrEmpty(oauthClientId))
-                                {
-                                    <span class="mono muted-text">(@oauthClientId)</span>
-                                }
-                            </div>
-                            <div class="muted-text" style="margin-top: 0.3rem; font-size: 0.88em;">
-                                Client names come from open registration and can be chosen by anyone. Only approve if you recognize and trust <strong>@(redirectTarget ?? asciiUri)</strong>.
-                            </div>
-                        </div>
-                    }
 
                     @if (item.SessionId is { } sid)
                     {
@@ -87,18 +40,10 @@
                     }
 
                     <div class="row" style="justify-content: flex-start; margin-top: 0.6rem;">
-                        @if (isOtherOAuthRedirectCard && !string.IsNullOrEmpty(itemUserCode))
+                        @if (item.Kind is "permission_request" or "plan_approval")
                         {
-                            <a class="btn" href="/attention?code=@Uri.EscapeDataString(itemUserCode)">Open OAuth Request</a>
-                        }
-                        else if (item.Kind is "device_approval" or "permission_request" or "plan_approval")
-                        {
-                            <button class="primary" @onclick='() => DecideAsync(item, "approve")'>
-                                @(isOAuthAuthorizeCard && !string.IsNullOrEmpty(redirectTarget ?? redirectUri)
-                                    ? $"Approve → {redirectTarget ?? redirectUri}"
-                                    : "Approve")
-                            </button>
-                            <button class="danger" @onclick='() => DecideAsync(item, "deny")'>Deny</button>
+                            <button class="primary" @onclick='() => DecideAsync(item.Id, "approve")'>Approve</button>
+                            <button class="danger" @onclick='() => DecideAsync(item.Id, "deny")'>Deny</button>
                         }
                         else if (item.Kind == "worker_question")
                         {
@@ -111,7 +56,7 @@
                         }
                         else
                         {
-                            <button @onclick='() => DecideAsync(item, "dismiss")'>Dismiss</button>
+                            <button @onclick='() => DecideAsync(item.Id, "dismiss")'>Dismiss</button>
                         }
                     </div>
                 </div>
@@ -121,43 +66,13 @@
 </RxView>
 
 @code {
-    [SupplyParameterFromQuery(Name = "code")]
-    public string? Code { get; set; }
-
     private readonly Dictionary<Guid, string> _draftAnswers = new();
 
     private string GetDraft(Guid id) => _draftAnswers.GetValueOrDefault(id, "");
 
-    private static readonly HashSet<string> DefaultAllowedNativeSchemes = new(StringComparer.OrdinalIgnoreCase)
+    private async Task DecideAsync(Guid id, string decision)
     {
-        "cursor",
-        "claude",
-    };
-
-    private IReadOnlySet<string> GetAllowedNativeSchemes()
-    {
-        var extra = Config["Landbridge:AllowedNativeRedirectSchemes"];
-        if (string.IsNullOrWhiteSpace(extra))
-        {
-            return DefaultAllowedNativeSchemes;
-        }
-
-        var merged = new HashSet<string>(DefaultAllowedNativeSchemes, StringComparer.OrdinalIgnoreCase);
-        foreach (var part in extra.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            merged.Add(part);
-        }
-
-        return merged;
-    }
-
-    private async Task DecideAsync(AttentionItemShapeRow item, string decision)
-    {
-        var resp = await Api.ResolveAttentionAsync(item.Id, decision);
-        if (ShouldFollowRedirect(item.Payload, Code, resp.RedirectUrl, GetAllowedNativeSchemes()))
-        {
-            Nav.NavigateTo(resp.RedirectUrl!, forceLoad: true);
-        }
+        await Api.ResolveAttentionAsync(id, decision);
     }
 
     private async Task SubmitAnswerAsync(Guid id)
@@ -170,147 +85,5 @@
 
         await Api.ResolveAttentionAsync(id, "answer", answer: answer);
         _draftAnswers.Remove(id);
-    }
-
-    public static bool UserCodeMatches(JsonElement? payload, string? queryCode)
-    {
-        if (string.IsNullOrWhiteSpace(queryCode))
-        {
-            return false;
-        }
-
-        var itemCode = ExtractPayloadString(payload, "user_code");
-        return !string.IsNullOrEmpty(itemCode) &&
-               string.Equals(itemCode, queryCode.Trim(), StringComparison.OrdinalIgnoreCase);
-    }
-
-    public static bool ShouldFollowRedirect(
-        JsonElement? payload,
-        string? queryCode,
-        string? redirectUrl,
-        IReadOnlySet<string>? allowedNativeSchemes = null)
-    {
-        if (string.IsNullOrEmpty(redirectUrl) || !IsSafeBrowserNavigationUri(redirectUrl, allowedNativeSchemes))
-        {
-            return false;
-        }
-
-        var grantFlow = ExtractPayloadString(payload, "grant_flow");
-        if (!string.Equals(grantFlow, "authorization_code", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        // Follow redirect when deciding from the unfiltered /attention queue OR when deciding the exact user_code opened.
-        return string.IsNullOrWhiteSpace(queryCode) || UserCodeMatches(payload, queryCode);
-    }
-
-    public static string? ExtractRedirectDestination(JsonElement? payload)
-    {
-        var redirectUri = ExtractPayloadString(payload, "redirect_uri");
-        if (!string.IsNullOrEmpty(redirectUri) && Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri))
-        {
-            var scheme = uri.Scheme.ToLowerInvariant();
-            if (!string.IsNullOrEmpty(uri.Host))
-            {
-                var asciiHost = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.IdnHost}]" : uri.IdnHost.ToLowerInvariant();
-                var portPart = !uri.IsDefaultPort && uri.Port > 0 ? $":{uri.Port}" : "";
-                return $"{scheme}://{asciiHost}{portPart}";
-            }
-
-            return $"{scheme}:{uri.AbsolutePath}";
-        }
-
-        return ExtractPayloadString(payload, "redirect_target") ?? redirectUri;
-    }
-
-    public static string FormatAsciiRedirectUri(string redirectUri)
-    {
-        if (!Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
-        {
-            return redirectUri;
-        }
-
-        var scheme = uri.Scheme.ToLowerInvariant();
-        var asciiHost = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.IdnHost}]" : uri.IdnHost.ToLowerInvariant();
-        var portPart = !uri.IsDefaultPort && uri.Port > 0 ? $":{uri.Port}" : "";
-        return $"{scheme}://{asciiHost}{portPart}{uri.PathAndQuery}";
-    }
-
-    public static bool IsPunycodeRedirect(string redirectUri) =>
-        Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri) &&
-        !string.IsNullOrEmpty(uri.Host) &&
-        (uri.IdnHost.Contains("xn--", StringComparison.OrdinalIgnoreCase) ||
-         !string.Equals(uri.Host, uri.IdnHost, StringComparison.OrdinalIgnoreCase));
-
-    public static bool IsSafeBrowserNavigationUri(string? raw, IReadOnlySet<string>? allowedNativeSchemes = null)
-    {
-        if (string.IsNullOrWhiteSpace(raw) ||
-            raw.Contains('#', StringComparison.Ordinal) ||
-            !raw.All(ch => char.IsAscii(ch) && !char.IsControl(ch)) ||
-            !Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
-            !string.IsNullOrEmpty(uri.Fragment) ||
-            !string.IsNullOrEmpty(uri.UserInfo))
-        {
-            return false;
-        }
-
-        string idnHost;
-        try
-        {
-            idnHost = uri.IdnHost;
-        }
-        catch (ArgumentException)
-        {
-            return false;
-        }
-
-        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
-        {
-            return !string.IsNullOrWhiteSpace(idnHost);
-        }
-
-        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
-        {
-            return !string.IsNullOrWhiteSpace(idnHost) &&
-                   (uri.IsLoopback || string.Equals(idnHost, "localhost", StringComparison.OrdinalIgnoreCase));
-        }
-
-        var allowlist = allowedNativeSchemes ?? DefaultAllowedNativeSchemes;
-        return allowlist.Contains(uri.Scheme) &&
-               (!string.IsNullOrWhiteSpace(idnHost) ||
-                (!string.IsNullOrWhiteSpace(uri.AbsolutePath) && uri.AbsolutePath != "/"));
-    }
-
-    public static string? ExtractPayloadString(JsonElement? payload, string propertyName)
-    {
-        if (payload is not { } root)
-        {
-            return null;
-        }
-
-        if (root.ValueKind == JsonValueKind.String && root.GetString() is { } json)
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(json);
-                return doc.RootElement.TryGetProperty(propertyName, out var inner) && inner.ValueKind == JsonValueKind.String
-                    ? inner.GetString()
-                    : null;
-            }
-            catch (JsonException)
-            {
-                return null;
-            }
-        }
-
-        if (root.ValueKind == JsonValueKind.Object &&
-            root.TryGetProperty(propertyName, out var prop) &&
-            prop.ValueKind == JsonValueKind.String)
-        {
-            return prop.GetString();
-        }
-
-        return null;
     }
 }

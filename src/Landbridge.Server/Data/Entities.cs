@@ -13,26 +13,6 @@ public sealed class CredentialEntity
     public DateTimeOffset CreatedAt { get; set; }
 }
 
-public sealed class DeviceAuthorizationEntity
-{
-    public Guid Id { get; set; }
-    public required string SecretHash { get; set; }
-    public required string UserCode { get; set; }
-    public required string GrantFlow { get; set; } // device_code | authorization_code
-    public required string Kind { get; set; } // runner | lead
-    public required string RequestedLabel { get; set; }
-    public string? Metadata { get; set; } // jsonb
-    public string? ClientId { get; set; }
-    public string? RedirectUri { get; set; }
-    public string? State { get; set; }
-    public string? CodeChallenge { get; set; }
-    public required string Status { get; set; } // pending | approved | denied | consumed
-    public string? IssuedSecret { get; set; } // ephemeral secret until consumed once, then wiped
-    public Guid? IssuedSubjectId { get; set; }
-    public DateTimeOffset ExpiresAt { get; set; }
-    public DateTimeOffset CreatedAt { get; set; }
-}
-
 public sealed class RunnerEntity
 {
     public Guid Id { get; set; }
@@ -174,13 +154,5 @@ public sealed class SystemSettingEntity
     public required string Key { get; set; }
     public string? Value { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
-}
-
-public sealed class OAuthClientEntity
-{
-    public required string ClientId { get; set; }
-    public required string ClientName { get; set; }
-    public required string RedirectUris { get; set; } // jsonb array of strings
-    public DateTimeOffset CreatedAt { get; set; }
 }
 

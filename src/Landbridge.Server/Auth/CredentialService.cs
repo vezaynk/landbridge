@@ -1,8 +1,12 @@
+using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using Landbridge.Server.Data;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using OpenIddict.Abstractions;
+using OpenIddict.Validation.AspNetCore;
 
 namespace Landbridge.Server.Auth;
 
@@ -30,26 +34,6 @@ public sealed class CredentialService(
         Span<byte> random = stackalloc byte[24];
         RandomNumberGenerator.Fill(random);
         return $"{prefix}_{Convert.ToHexStringLower(random)}";
-    }
-
-    public static string GenerateUserCode()
-    {
-        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // unambiguous chars
-        Span<byte> random = stackalloc byte[8];
-        RandomNumberGenerator.Fill(random);
-        Span<char> chars = stackalloc char[9];
-        for (int i = 0; i < 4; i++)
-        {
-            chars[i] = alphabet[random[i] % alphabet.Length];
-        }
-
-        chars[4] = '-';
-        for (int i = 0; i < 4; i++)
-        {
-            chars[i + 5] = alphabet[random[i + 4] % alphabet.Length];
-        }
-
-        return new string(chars);
     }
 
     public async Task<(Guid CredentialId, string RawToken)> MintCredentialAsync(
@@ -148,34 +132,64 @@ public sealed class CredentialService(
         if (expectedKind == "operator")
         {
             var configuredKey = configuration["Landbridge:OperatorApiKey"];
-            if (!string.IsNullOrEmpty(configuredKey) &&
-                CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(raw),
-                    Encoding.UTF8.GetBytes(configuredKey)))
+            if (!string.IsNullOrEmpty(configuredKey))
             {
-                return new ValidatedPrincipal(Guid.Empty, "operator", null, "dashboard-operator");
+                var rawBytes = Encoding.UTF8.GetBytes(raw);
+                var keyBytes = Encoding.UTF8.GetBytes(configuredKey);
+                if (rawBytes.Length == keyBytes.Length &&
+                    CryptographicOperations.FixedTimeEquals(rawBytes, keyBytes))
+                {
+                    return new ValidatedPrincipal(Guid.Empty, "operator", null, "dashboard-operator");
+                }
             }
         }
 
-        var hash = HashToken(raw);
-        var now = DateTimeOffset.UtcNow;
+        if (raw.StartsWith("lbr_", StringComparison.Ordinal))
+        {
+            var hash = HashToken(raw);
+            var now = DateTimeOffset.UtcNow;
 
-        await using var db = await dbFactory.CreateDbContextAsync(ct);
-        var cred = await db.Credentials
-            .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.TokenHash == hash && c.Kind == expectedKind, ct);
+            await using var db = await dbFactory.CreateDbContextAsync(ct);
+            var cred = await db.Credentials
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.TokenHash == hash && c.Kind == expectedKind, ct);
 
-        if (cred is null || cred.RevokedAt is not null)
+            if (cred is null || cred.RevokedAt is not null)
+            {
+                return null;
+            }
+
+            if (cred.ExpiresAt is { } exp && exp <= now)
+            {
+                return null;
+            }
+
+            return new ValidatedPrincipal(cred.Id, cred.Kind, cred.SubjectId, cred.Label);
+        }
+
+        // Validate OpenIddict-issued reference access tokens (from OAuth 2.1 or RFC 8628 Device Flow).
+        var oidc = await httpContext.AuthenticateAsync(OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);
+        if (!oidc.Succeeded || oidc.Principal is not { } principal)
         {
             return null;
         }
 
-        if (cred.ExpiresAt is { } exp && exp <= now)
+        var tokenKind = principal.FindFirst("kind")?.Value
+            ?? principal.FindFirst(OpenIddictConstants.Claims.Role)?.Value
+            ?? principal.FindFirst(ClaimTypes.Role)?.Value;
+        if (!string.Equals(tokenKind, expectedKind, StringComparison.Ordinal))
         {
             return null;
         }
 
-        return new ValidatedPrincipal(cred.Id, cred.Kind, cred.SubjectId, cred.Label);
+        var subRaw = principal.FindFirst("subject_id")?.Value
+            ?? principal.FindFirst(OpenIddictConstants.Claims.Subject)?.Value;
+        Guid? subjectId = Guid.TryParse(subRaw, out var parsedSub) ? parsedSub : null;
+        var label = principal.FindFirst(OpenIddictConstants.Claims.Name)?.Value
+            ?? principal.Identity?.Name
+            ?? expectedKind;
+
+        return new ValidatedPrincipal(Guid.Empty, expectedKind, subjectId, label);
     }
 
     public async Task RevokeSubjectCredentialsAsync(Guid subjectId, CancellationToken ct = default)

@@ -1,11 +1,185 @@
+using System.Net;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
-using Landbridge.Contracts;
+using Landbridge.Server.Auth;
 using Landbridge.Server.Services;
+using Microsoft.AspNetCore;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using OpenIddict.Abstractions;
+using OpenIddict.Server.AspNetCore;
 
 namespace Landbridge.Server.Endpoints;
 
 public static class OAuthEndpoints
 {
+    public const string OperatorCookieScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+
+    /// <summary>
+    /// Normalizes JSON POST bodies on /oauth/device and /oauth/token into RFC-standard
+    /// application/x-www-form-urlencoded before OpenIddict's endpoint extractor runs,
+    /// and ensures /oauth/device always carries an explicit "runner" or "lead" scope.
+    /// </summary>
+    public static void UseOAuthRequestNormalization(this IApplicationBuilder app)
+    {
+        app.Use(async (http, next) =>
+        {
+            if (HttpMethods.IsPost(http.Request.Method) &&
+                (http.Request.Path.Equals("/oauth/device", StringComparison.OrdinalIgnoreCase) ||
+                 http.Request.Path.Equals("/oauth/token", StringComparison.OrdinalIgnoreCase)))
+            {
+                var isDevice = http.Request.Path.Equals("/oauth/device", StringComparison.OrdinalIgnoreCase);
+                var contentType = http.Request.ContentType ?? "";
+
+                if (contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                {
+                    JsonDocument doc;
+                    try
+                    {
+                        doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted);
+                    }
+                    catch (JsonException)
+                    {
+                        http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        await http.Response.WriteAsJsonAsync(new { error = "invalid_request" }, http.RequestAborted);
+                        return;
+                    }
+
+                    using (doc)
+                    {
+                        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                        {
+                            http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                            await http.Response.WriteAsJsonAsync(new { error = "invalid_request" }, http.RequestAborted);
+                            return;
+                        }
+
+                        var pairs = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (var prop in doc.RootElement.EnumerateObject())
+                        {
+                            if (prop.NameEquals("capabilities"))
+                            {
+                                if (prop.Value.ValueKind == JsonValueKind.Null)
+                                {
+                                    continue;
+                                }
+
+                                if (prop.Value.ValueKind != JsonValueKind.Object)
+                                {
+                                    http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    await http.Response.WriteAsJsonAsync(new { error = "invalid_request" }, http.RequestAborted);
+                                    return;
+                                }
+
+                                pairs["capabilities"] = prop.Value.GetRawText();
+                            }
+                            else if (prop.Value.ValueKind == JsonValueKind.String && prop.Value.GetString() is { } s)
+                            {
+                                pairs[prop.Name] = s;
+                            }
+                            else if (prop.Value.ValueKind != JsonValueKind.Null)
+                            {
+                                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await http.Response.WriteAsJsonAsync(new { error = "invalid_request" }, http.RequestAborted);
+                                return;
+                            }
+                        }
+
+                        if (isDevice)
+                        {
+                            NormalizeDeviceParameters(pairs);
+                        }
+                        else
+                        {
+                            NormalizeTokenParameters(pairs);
+                        }
+
+                        await ReplaceFormBodyAsync(http, pairs);
+                    }
+                }
+                else if (http.Request.HasFormContentType)
+                {
+                    var form = await http.Request.ReadFormAsync(http.RequestAborted);
+                    var pairs = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var kv in form)
+                    {
+                        pairs[kv.Key] = kv.Value.ToString();
+                    }
+
+                    if (isDevice)
+                    {
+                        if (pairs.TryGetValue("capabilities", out var capsRaw) && !string.IsNullOrWhiteSpace(capsRaw))
+                        {
+                            try
+                            {
+                                using var parsed = JsonDocument.Parse(capsRaw);
+                                if (parsed.RootElement.ValueKind != JsonValueKind.Object)
+                                {
+                                    http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    await http.Response.WriteAsJsonAsync(new { error = "invalid_request" }, http.RequestAborted);
+                                    return;
+                                }
+                            }
+                            catch (JsonException)
+                            {
+                                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await http.Response.WriteAsJsonAsync(new { error = "invalid_request" }, http.RequestAborted);
+                                return;
+                            }
+                        }
+
+                        NormalizeDeviceParameters(pairs);
+                    }
+                    else
+                    {
+                        NormalizeTokenParameters(pairs);
+                    }
+
+                    await ReplaceFormBodyAsync(http, pairs);
+                }
+            }
+
+            // Gate consent & device-verification endpoints on operator auth/CSRF BEFORE OpenIddict's
+            // UseAuthentication() runs, preventing unauthenticated user_code / client_id DB probing.
+            if (http.Request.Path.Equals("/oauth/verify", StringComparison.OrdinalIgnoreCase) ||
+                http.Request.Path.Equals("/oauth/authorize", StringComparison.OrdinalIgnoreCase))
+            {
+                var credentials = http.RequestServices.GetRequiredService<CredentialService>();
+                var config = http.RequestServices.GetRequiredService<IConfiguration>();
+
+                if (HttpMethods.IsPost(http.Request.Method))
+                {
+                    http.Request.EnableBuffering();
+                    var antiforgery = http.RequestServices.GetRequiredService<IAntiforgery>();
+                    var authorized = await AuthorizeConsentPostAsync(http, credentials, config, antiforgery, http.RequestAborted);
+                    if (http.Request.Body.CanSeek)
+                    {
+                        http.Request.Body.Position = 0;
+                    }
+
+                    if (!authorized)
+                    {
+                        http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                        return;
+                    }
+                }
+                else if (HttpMethods.IsGet(http.Request.Method) &&
+                         http.Request.Path.Equals("/oauth/verify", StringComparison.OrdinalIgnoreCase) &&
+                         !await IsAuthorizedOperatorAsync(http, credentials, config, http.RequestAborted))
+                {
+                    var returnUrl = $"{http.Request.Path}{http.Request.QueryString}";
+                    http.Response.Redirect($"/oauth/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
+                    return;
+                }
+            }
+
+            await next();
+        });
+    }
+
     public static void MapOAuthEndpoints(this IEndpointRouteBuilder app)
     {
         // RFC 9728 Protected Resource Metadata
@@ -15,29 +189,67 @@ public static class OAuthEndpoints
         app.MapGet("/.well-known/oauth-protected-resource/{**subpath}", (HttpContext http, SessionOrchestratorService orch) =>
             BuildProtectedResourceMetadata(orch.GetPublicServerUrl(http)));
 
-        // RFC 8414 Authorization Server Metadata (advertises both authorization_code + RFC 8628 device_code!)
-        app.MapGet("/.well-known/oauth-authorization-server", (HttpContext http, SessionOrchestratorService orch) =>
+        // Operator login for non-loopback or passphrase-protected consent/verification
+        app.MapGet("/oauth/login", (HttpContext http, IAntiforgery antiforgery) =>
         {
-            var baseUrl = orch.GetPublicServerUrl(http);
-            return Results.Json(new
-            {
-                issuer = baseUrl,
-                authorization_endpoint = $"{baseUrl}/oauth/authorize",
-                device_authorization_endpoint = $"{baseUrl}/oauth/device",
-                token_endpoint = $"{baseUrl}/oauth/token",
-                registration_endpoint = $"{baseUrl}/oauth/register",
-                response_types_supported = new[] { "code" },
-                grant_types_supported = new[]
-                {
-                    "authorization_code",
-                    OnboardingService.DeviceCodeGrantType,
-                },
-                token_endpoint_auth_methods_supported = new[] { "none", "client_secret_post" },
-                code_challenge_methods_supported = new[] { "S256" },
-            });
+            var returnUrl = SafeLocalReturnUrl(http.Request.Query["returnUrl"]);
+            var error = http.Request.Query.ContainsKey("error");
+            var tokens = antiforgery.GetAndStoreTokens(http);
+            var enc = HtmlEncoder.Default;
+
+            var html = $$$"""
+                <!DOCTYPE html>
+                <html><head><meta charset="utf-8"><title>Landbridge Operator Sign-In</title>
+                <style>{{{ConsentStyles}}}</style></head>
+                <body><div class="card">
+                  <h2>Landbridge Operator Sign-In</h2>
+                  {{{(error ? "<p class=\"err\">Invalid operator passphrase or API key.</p>" : "")}}}
+                  <form method="post" action="/oauth/login">
+                    <input type="hidden" name="{{{enc.Encode(tokens.FormFieldName)}}}" value="{{{enc.Encode(tokens.RequestToken ?? "")}}}" />
+                    <input type="hidden" name="returnUrl" value="{{{enc.Encode(returnUrl)}}}" />
+                    <label>Operator Passphrase</label>
+                    <input type="password" name="secret" autofocus required />
+                    <div class="actions"><button type="submit" class="primary">Sign In</button></div>
+                  </form>
+                </div></body></html>
+                """;
+            return Results.Content(html, "text/html; charset=utf-8");
         });
 
-        // RFC 7591 Dynamic Client Registration (ChatGPT, Claude.ai, Claude Code, Cursor)
+        app.MapPost("/oauth/login", async (
+            HttpContext http,
+            IAntiforgery antiforgery,
+            IConfiguration config) =>
+        {
+            try
+            {
+                await antiforgery.ValidateRequestAsync(http);
+            }
+            catch (AntiforgeryValidationException)
+            {
+                return Results.BadRequest(new { error = "invalid_csrf_token" });
+            }
+
+            var form = await http.Request.ReadFormAsync(http.RequestAborted);
+            var entered = form["secret"].ToString();
+            var returnUrl = SafeLocalReturnUrl(form["returnUrl"]);
+            var expected = config["Landbridge:OperatorPassphrase"];
+            if (string.IsNullOrEmpty(expected))
+            {
+                expected = config["Landbridge:OperatorApiKey"];
+            }
+
+            if (string.IsNullOrEmpty(expected) || !FixedTimeEqualsUtf8(entered, expected))
+            {
+                return Results.Redirect($"/oauth/login?error=1&returnUrl={Uri.EscapeDataString(returnUrl)}");
+            }
+
+            var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "operator")], OperatorCookieScheme);
+            await http.SignInAsync(OperatorCookieScheme, new ClaimsPrincipal(identity));
+            return Results.Redirect(returnUrl);
+        }).RequireRateLimiting("oauth_public");
+
+        // RFC 7591 Dynamic Client Registration (rate-limited, strict redirect_uri pinning, backed by OpenIddict Applications)
         app.MapPost("/oauth/register", async (
             HttpContext http,
             OnboardingService onboarding,
@@ -61,7 +273,9 @@ public static class OAuthEndpoints
                     return Results.Json(new { error = "invalid_client_metadata" }, statusCode: StatusCodes.Status400BadRequest);
                 }
 
-                var clientName = ReadOptionalString(root, "client_name");
+                var clientName = root.TryGetProperty("client_name", out var cn) && cn.ValueKind == JsonValueKind.String
+                    ? cn.GetString()
+                    : null;
 
                 if (!root.TryGetProperty("redirect_uris", out var uris) || uris.ValueKind != JsonValueKind.Array)
                 {
@@ -96,179 +310,373 @@ public static class OAuthEndpoints
                     token_endpoint_auth_method = "none",
                 }, statusCode: StatusCodes.Status201Created);
             }
-        });
+        }).RequireRateLimiting("oauth_public");
 
-        // OAuth 2.1 Authorization Endpoint -> validates registered client & redirect_uri, then redirects to Landbridge.Dashboard
+        // Session-bound OpenIddict OAuth 2.1 Authorization Consent (zero writes to attention_items)
         app.MapGet("/oauth/authorize", async (
             HttpContext http,
-            OnboardingService onboarding,
+            IOpenIddictApplicationManager applicationManager,
+            CredentialService credentials,
+            IConfiguration config,
+            IAntiforgery antiforgery,
             CancellationToken ct) =>
         {
-            var clientId = http.Request.Query["client_id"].ToString();
-            var redirectUri = http.Request.Query["redirect_uri"].ToString();
-            var state = http.Request.Query["state"].ToString();
-            var codeChallenge = http.Request.Query["code_challenge"].ToString();
-            var method = http.Request.Query["code_challenge_method"].ToString();
-
-            if (string.IsNullOrWhiteSpace(clientId) ||
-                string.IsNullOrWhiteSpace(redirectUri) ||
-                string.IsNullOrWhiteSpace(codeChallenge) ||
-                (!string.IsNullOrEmpty(method) && !string.Equals(method, "S256", StringComparison.OrdinalIgnoreCase)))
+            if (!await IsAuthorizedOperatorAsync(http, credentials, config, ct))
             {
-                return Results.BadRequest("Missing or invalid OAuth 2.1 PKCE (S256) parameters.");
+                var returnUrl = $"{http.Request.Path}{http.Request.QueryString}";
+                return Results.Redirect($"/oauth/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
             }
 
-            var started = await onboarding.StartAuthorizationCodeFlowAsync(
-                clientId,
-                redirectUri,
-                string.IsNullOrEmpty(state) ? null : state,
-                codeChallenge,
-                onboarding.GetPublicDashboardUrl(),
-                ct);
-
-            if (started.DashboardRedirectUrl is null)
+            var request = http.GetOpenIddictServerRequest()
+                ?? throw new InvalidOperationException("OpenIddict authorization request missing.");
+            var appEntity = await applicationManager.FindByClientIdAsync(request.ClientId!, ct);
+            if (appEntity is null || string.IsNullOrEmpty(request.RedirectUri))
             {
-                return Results.Json(new { error = started.Error ?? "invalid_request" }, statusCode: started.StatusCode);
+                return Results.BadRequest(new { error = "invalid_client" });
             }
 
-            return Results.Redirect(started.DashboardRedirectUrl);
+            var clientName = OnboardingService.SanitizeDisplayLabel(
+                await applicationManager.GetDisplayNameAsync(appEntity, ct),
+                "mcp-client");
+            var redirectUri = request.RedirectUri!;
+            var target = OnboardingService.DescribeRedirectTarget(redirectUri);
+            var isPunycode = Uri.TryCreate(redirectUri, UriKind.Absolute, out var parsed) &&
+                             parsed.IdnHost.Contains("xn--", StringComparison.OrdinalIgnoreCase);
+
+            var tokens = antiforgery.GetAndStoreTokens(http);
+            var enc = HtmlEncoder.Default;
+            var hiddenInputs = new StringBuilder();
+            hiddenInputs.Append($"<input type=\"hidden\" name=\"{enc.Encode(tokens.FormFieldName)}\" value=\"{enc.Encode(tokens.RequestToken ?? "")}\" />");
+            foreach (var param in request.GetParameters())
+            {
+                if ((string?)param.Value is { } s)
+                {
+                    hiddenInputs.Append($"<input type=\"hidden\" name=\"{enc.Encode(param.Key)}\" value=\"{enc.Encode(s)}\" />");
+                }
+            }
+
+            var html = $$$"""
+                <!DOCTYPE html>
+                <html><head><meta charset="utf-8"><title>Authorize OAuth Lead</title>
+                <style>{{{ConsentStyles}}}</style></head>
+                <body><div class="card">
+                  <h2>Authorize OAuth Lead</h2>
+                  <div class="dest-box">
+                    <div><strong>Callback destination (receives authorization code):</strong> <code class="dest">{{{enc.Encode(target)}}}</code>
+                    {{{(isPunycode ? "<span class=\"badge\">IDN / Punycode domain</span>" : "")}}}</div>
+                    <div class="meta">Full redirect URI: <code>{{{enc.Encode(redirectUri)}}}</code></div>
+                    <div class="meta">Unverified self-registered client name: <code>{{{enc.Encode(clientName)}}}</code> (<code>{{{enc.Encode(request.ClientId!)}}}</code>)</div>
+                    <div class="note">Client names come from open registration. Only approve if you initiated this sign-in and trust <strong>{{{enc.Encode(target)}}}</strong>.</div>
+                  </div>
+                  <form method="post" action="/oauth/authorize">
+                    {{{hiddenInputs}}}
+                    <div class="actions">
+                      <button type="submit" name="decision" value="approve" class="primary">Approve → {{{enc.Encode(target)}}}</button>
+                      <button type="submit" name="decision" value="deny" class="danger">Deny</button>
+                    </div>
+                  </form>
+                </div></body></html>
+                """;
+            return Results.Content(html, "text/html; charset=utf-8");
         });
 
-        // RFC 8628 Device Authorization Endpoint (accepts JSON or form-urlencoded; both default to runner unless lead is requested)
-        app.MapPost("/oauth/device", async (
+        app.MapPost("/oauth/authorize", async (
             HttpContext http,
-            OnboardingService onboarding,
+            IOpenIddictApplicationManager applicationManager,
+            CredentialService credentials,
+            IConfiguration config,
+            IAntiforgery antiforgery,
             CancellationToken ct) =>
         {
-            DeviceAuthStartRequest req;
-            if (http.Request.HasFormContentType)
+            if (!await AuthorizeConsentPostAsync(http, credentials, config, antiforgery, ct))
             {
-                var form = await http.Request.ReadFormAsync(ct);
-                var explicitKind = form["kind"].FirstOrDefault();
-                var scopes = (form["scope"].FirstOrDefault() ?? "")
-                    .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-                var kind = string.Equals(explicitKind, "lead", StringComparison.OrdinalIgnoreCase) ||
-                           (string.IsNullOrEmpty(explicitKind) && scopes.Contains("lead", StringComparer.OrdinalIgnoreCase))
-                    ? "lead"
-                    : "runner";
-
-                var label = form["label"].FirstOrDefault() ?? form["client_id"].FirstOrDefault() ?? $"{kind}-client";
-                var os = form["os"].FirstOrDefault();
-                var arch = form["arch"].FirstOrDefault();
-
-                JsonElement? capabilities = null;
-                var capsRaw = form["capabilities"].FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(capsRaw))
-                {
-                    try
-                    {
-                        using var parsed = JsonDocument.Parse(capsRaw);
-                        if (parsed.RootElement.ValueKind != JsonValueKind.Object)
-                        {
-                            return Results.BadRequest(new { error = "invalid_request" });
-                        }
-
-                        capabilities = parsed.RootElement.Clone();
-                    }
-                    catch (JsonException)
-                    {
-                        return Results.BadRequest(new { error = "invalid_request" });
-                    }
-                }
-
-                req = new DeviceAuthStartRequest(kind, label, os, arch, capabilities);
-            }
-            else
-            {
-                try
-                {
-                    req = await http.Request.ReadFromJsonAsync(LandbridgeJsonContext.Default.DeviceAuthStartRequest, ct)
-                        ?? new DeviceAuthStartRequest("runner", "runner-client");
-                }
-                catch (JsonException)
-                {
-                    return Results.BadRequest(new { error = "invalid_request" });
-                }
+                return Results.Unauthorized();
             }
 
-            var (statusCode, resp, error) = await onboarding.StartDeviceFlowAsync(req, onboarding.GetPublicDashboardUrl(), ct);
-            if (resp is null)
+            var request = http.GetOpenIddictServerRequest()
+                ?? throw new InvalidOperationException("OpenIddict authorization request missing.");
+            var form = await http.Request.ReadFormAsync(ct);
+            var decision = form["decision"].ToString();
+
+            if (!string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase))
             {
-                return Results.Json(new { error = error ?? "slow_down" }, statusCode: statusCode);
+                return Results.Forbid(authenticationSchemes: [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
             }
 
-            return Results.Json(resp, LandbridgeJsonContext.Default.DeviceAuthStartResponse);
+            var appEntity = await applicationManager.FindByClientIdAsync(request.ClientId!, ct);
+            if (appEntity is null || string.IsNullOrEmpty(request.RedirectUri))
+            {
+                return Results.BadRequest(new { error = "invalid_client" });
+            }
+
+            var clientName = OnboardingService.SanitizeDisplayLabel(
+                await applicationManager.GetDisplayNameAsync(appEntity, ct),
+                "mcp-client");
+            var target = OnboardingService.DescribeRedirectTarget(request.RedirectUri!);
+
+            var identity = new ClaimsIdentity(
+                OpenIddictServerAspNetCoreDefaults.AuthenticationScheme,
+                OpenIddictConstants.Claims.Name,
+                OpenIddictConstants.Claims.Role);
+            identity.SetClaim(OpenIddictConstants.Claims.Subject, $"pending:{Guid.CreateVersion7()}");
+            identity.SetClaim("lb_kind", "lead");
+            identity.SetClaim("lb_label", $"{clientName} ({target})");
+
+            var principal = new ClaimsPrincipal(identity);
+            principal.SetScopes("lead");
+            return Results.SignIn(principal, authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         });
 
-        // Unified OAuth 2.1 Token Endpoint (supports BOTH authorization_code + PKCE AND RFC 8628 device_code!)
-        app.MapPost("/oauth/token", async (
+        // RFC 8628 End-User Device Verification (/oauth/verify)
+        app.MapGet("/oauth/verify", async (
             HttpContext http,
-            OnboardingService onboarding,
-            SessionOrchestratorService orchestrator,
+            CredentialService credentials,
+            IConfiguration config,
+            IAntiforgery antiforgery,
             CancellationToken ct) =>
         {
-            string? grantType = null, code = null, codeVerifier = null, redirectUri = null, deviceCode = null;
-            if (http.Request.HasFormContentType)
+            if (!await IsAuthorizedOperatorAsync(http, credentials, config, ct))
             {
-                var form = await http.Request.ReadFormAsync(ct);
-                grantType = form["grant_type"];
-                code = form["code"];
-                codeVerifier = form["code_verifier"];
-                redirectUri = form["redirect_uri"];
-                deviceCode = form["device_code"];
-            }
-            else
-            {
-                JsonDocument doc;
-                try
-                {
-                    doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
-                }
-                catch (JsonException)
-                {
-                    return Results.Json(
-                        new OAuthTokenResponse(Error: "invalid_request"),
-                        LandbridgeJsonContext.Default.OAuthTokenResponse,
-                        statusCode: StatusCodes.Status400BadRequest);
-                }
-
-                using (doc)
-                {
-                    var r = doc.RootElement;
-                    if (r.ValueKind != JsonValueKind.Object)
-                    {
-                        return Results.Json(
-                            new OAuthTokenResponse(Error: "invalid_request"),
-                            LandbridgeJsonContext.Default.OAuthTokenResponse,
-                            statusCode: StatusCodes.Status400BadRequest);
-                    }
-
-                    grantType = ReadOptionalString(r, "grant_type");
-                    code = ReadOptionalString(r, "code");
-                    codeVerifier = ReadOptionalString(r, "code_verifier");
-                    redirectUri = ReadOptionalString(r, "redirect_uri");
-                    deviceCode = ReadOptionalString(r, "device_code");
-                }
+                var returnUrl = $"{http.Request.Path}{http.Request.QueryString}";
+                return Results.Redirect($"/oauth/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
             }
 
-            var (statusCode, body) = await onboarding.ExchangeTokenAsync(
-                grantType,
-                code,
-                codeVerifier,
-                redirectUri,
-                deviceCode,
-                orchestrator.GetPublicServerUrl(http),
-                ct);
+            var enc = HtmlEncoder.Default;
+            var done = http.Request.Query["done"].ToString();
+            if (done is "approved" or "denied")
+            {
+                var doneHtml = $$$"""
+                    <!DOCTYPE html>
+                    <html><head><meta charset="utf-8"><title>Device Verification</title>
+                    <style>{{{ConsentStyles}}}</style></head>
+                    <body><div class="card">
+                      <h2>Device {{{(done == "approved" ? "Approved" : "Denied")}}}</h2>
+                      <p class="note">You can return to your terminal or agent session.</p>
+                    </div></body></html>
+                    """;
+                return Results.Content(doneHtml, "text/html; charset=utf-8");
+            }
 
-            return Results.Json(body, LandbridgeJsonContext.Default.OAuthTokenResponse, statusCode: statusCode);
+            var tokens = antiforgery.GetAndStoreTokens(http);
+            var authResult = await http.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+            var suppliedCode = http.Request.Query["user_code"].ToString();
+
+            if (authResult.Succeeded &&
+                authResult.Principal is { } userCodePrincipal &&
+                !string.IsNullOrEmpty(userCodePrincipal.GetClaim(OpenIddictConstants.Claims.Private.DeviceCodeId)))
+            {
+                var kind = userCodePrincipal.GetClaim("lb_kind") ?? "runner";
+                var label = OnboardingService.SanitizeDisplayLabel(userCodePrincipal.GetClaim("lb_label"), $"{kind}-client");
+                var verifyHtml = $$$"""
+                    <!DOCTYPE html>
+                    <html><head><meta charset="utf-8"><title>Verify Device Code</title>
+                    <style>{{{ConsentStyles}}}</style></head>
+                    <body><div class="card">
+                      <h2>Confirm Device Pairing</h2>
+                      <div class="dest-box">
+                        <div><strong>Terminal Verification Code:</strong> <code class="dest">{{{enc.Encode(suppliedCode)}}}</code></div>
+                        <div class="meta">Requested role: <code>{{{enc.Encode(kind)}}}</code></div>
+                        <div class="meta">Unverified caller label: <code>{{{enc.Encode(label)}}}</code></div>
+                        <div class="note">Only approve if this exact code is displayed on your own terminal or agent session.</div>
+                      </div>
+                      <form method="post" action="/oauth/verify">
+                        <input type="hidden" name="{{{enc.Encode(tokens.FormFieldName)}}}" value="{{{enc.Encode(tokens.RequestToken ?? "")}}}" />
+                        <input type="hidden" name="user_code" value="{{{enc.Encode(suppliedCode)}}}" />
+                        <div class="actions">
+                          <button type="submit" name="decision" value="approve" class="primary">Approve Code {{{enc.Encode(suppliedCode)}}}</button>
+                          <button type="submit" name="decision" value="deny" class="danger">Deny</button>
+                        </div>
+                      </form>
+                    </div></body></html>
+                    """;
+                return Results.Content(verifyHtml, "text/html; charset=utf-8");
+            }
+
+            var invalidMsg = !string.IsNullOrWhiteSpace(suppliedCode) || http.Request.Query.ContainsKey("error")
+                ? "<p class=\"err\">Invalid or expired verification code.</p>"
+                : "";
+            var entryHtml = $$$"""
+                <!DOCTYPE html>
+                <html><head><meta charset="utf-8"><title>Verify Device Code</title>
+                <style>{{{ConsentStyles}}}</style></head>
+                <body><div class="card">
+                  <h2>Enter Device Verification Code</h2>
+                  {{{invalidMsg}}}
+                  <form method="get" action="/oauth/verify">
+                    <label>User Code from Terminal</label>
+                    <input type="text" name="user_code" placeholder="XXXX-XXXX-XXXX" autofocus required />
+                    <div class="actions"><button type="submit" class="primary">Continue</button></div>
+                  </form>
+                </div></body></html>
+                """;
+            return Results.Content(entryHtml, "text/html; charset=utf-8");
+        });
+
+        app.MapPost("/oauth/verify", async (
+            HttpContext http,
+            CredentialService credentials,
+            IConfiguration config,
+            IAntiforgery antiforgery,
+            CancellationToken ct) =>
+        {
+            if (!await AuthorizeConsentPostAsync(http, credentials, config, antiforgery, ct))
+            {
+                return Results.Unauthorized();
+            }
+
+            var authResult = await http.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+            if (!authResult.Succeeded ||
+                authResult.Principal is not { } userCodePrincipal ||
+                string.IsNullOrEmpty(userCodePrincipal.GetClaim(OpenIddictConstants.Claims.Private.DeviceCodeId)))
+            {
+                return Results.Conflict(new { error = "invalid_or_expired_user_code" });
+            }
+
+            var form = await http.Request.ReadFormAsync(ct);
+            var decision = form["decision"].ToString();
+            if (!string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase))
+            {
+                return Results.Forbid(
+                    properties: new AuthenticationProperties { RedirectUri = "/oauth/verify?done=denied" },
+                    authenticationSchemes: [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
+            }
+
+            var kind = userCodePrincipal.GetClaim("lb_kind") ?? "runner";
+            var label = OnboardingService.SanitizeDisplayLabel(userCodePrincipal.GetClaim("lb_label"), $"{kind}-client");
+            var identity = new ClaimsIdentity(
+                OpenIddictServerAspNetCoreDefaults.AuthenticationScheme,
+                OpenIddictConstants.Claims.Name,
+                OpenIddictConstants.Claims.Role);
+            identity.SetClaim(OpenIddictConstants.Claims.Subject, $"pending:{Guid.CreateVersion7()}");
+            identity.SetClaim("lb_kind", kind);
+            identity.SetClaim("lb_label", label);
+            if (userCodePrincipal.GetClaim("lb_os") is { Length: > 0 } os) identity.SetClaim("lb_os", os);
+            if (userCodePrincipal.GetClaim("lb_arch") is { Length: > 0 } arch) identity.SetClaim("lb_arch", arch);
+            if (userCodePrincipal.GetClaim("lb_caps") is { Length: > 0 } caps) identity.SetClaim("lb_caps", caps);
+
+            var principal = new ClaimsPrincipal(identity);
+            principal.SetScopes(kind);
+            return Results.SignIn(
+                principal,
+                properties: new AuthenticationProperties { RedirectUri = "/oauth/verify?done=approved" },
+                authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         });
     }
 
-    private static string? ReadOptionalString(JsonElement obj, string propertyName) =>
-        obj.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString()
-            : null;
+    private static async Task<bool> IsAuthorizedOperatorAsync(
+        HttpContext http,
+        CredentialService credentials,
+        IConfiguration config,
+        CancellationToken ct)
+    {
+        if (await credentials.ValidateBearerAsync(http, "operator", ct) is not null)
+        {
+            return true;
+        }
+
+        var cookieAuth = await http.AuthenticateAsync(OperatorCookieScheme);
+        if (cookieAuth.Succeeded)
+        {
+            return true;
+        }
+
+        var passphrase = config["Landbridge:OperatorPassphrase"];
+        return string.IsNullOrEmpty(passphrase) &&
+               http.Connection.RemoteIpAddress is { } ip &&
+               IPAddress.IsLoopback(ip);
+    }
+
+    private static async Task<bool> AuthorizeConsentPostAsync(
+        HttpContext http,
+        CredentialService credentials,
+        IConfiguration config,
+        IAntiforgery antiforgery,
+        CancellationToken ct)
+    {
+        // Programmatic operator API callers pass Bearer <OperatorApiKey> (immune to browser form CSRF).
+        if (await credentials.ValidateBearerAsync(http, "operator", ct) is not null)
+        {
+            return true;
+        }
+
+        try
+        {
+            await antiforgery.ValidateRequestAsync(http);
+        }
+        catch (AntiforgeryValidationException)
+        {
+            return false;
+        }
+
+        return await IsAuthorizedOperatorAsync(http, credentials, config, ct);
+    }
+
+    private static void NormalizeDeviceParameters(Dictionary<string, string> pairs)
+    {
+        var explicitKind = pairs.GetValueOrDefault("kind");
+        var rawScope = pairs.GetValueOrDefault("scope") ?? "";
+        var scopes = rawScope.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        var kind = string.Equals(explicitKind, "lead", StringComparison.OrdinalIgnoreCase) ||
+                   (string.IsNullOrEmpty(explicitKind) && scopes.Contains("lead", StringComparer.OrdinalIgnoreCase))
+            ? "lead"
+            : "runner";
+
+        if (!pairs.ContainsKey("label") &&
+            pairs.TryGetValue("client_id", out var callerClientId) &&
+            !string.IsNullOrWhiteSpace(callerClientId) &&
+            !string.Equals(callerClientId, OnboardingService.BuiltInDeviceClientId, StringComparison.Ordinal))
+        {
+            pairs["label"] = callerClientId;
+        }
+
+        pairs["client_id"] = OnboardingService.BuiltInDeviceClientId;
+        pairs["kind"] = kind;
+        pairs["scope"] = kind;
+    }
+
+    private static void NormalizeTokenParameters(Dictionary<string, string> pairs)
+    {
+        if (pairs.TryGetValue("grant_type", out var gt) &&
+            (string.Equals(gt, "device_code", StringComparison.Ordinal) ||
+             string.Equals(gt, OnboardingService.DeviceCodeGrantType, StringComparison.Ordinal)))
+        {
+            pairs["grant_type"] = OnboardingService.DeviceCodeGrantType;
+            if (!pairs.ContainsKey("client_id") || string.IsNullOrWhiteSpace(pairs["client_id"]))
+            {
+                pairs["client_id"] = OnboardingService.BuiltInDeviceClientId;
+            }
+        }
+    }
+
+    private static async Task ReplaceFormBodyAsync(HttpContext http, Dictionary<string, string> pairs)
+    {
+        using var encoded = new FormUrlEncodedContent(pairs);
+        var bytes = await encoded.ReadAsByteArrayAsync(http.RequestAborted);
+        http.Request.ContentType = "application/x-www-form-urlencoded";
+        http.Request.ContentLength = bytes.Length;
+        http.Request.Body = new MemoryStream(bytes);
+        http.Request.Form = new FormCollection(
+            pairs.ToDictionary(
+                kv => kv.Key,
+                kv => new Microsoft.Extensions.Primitives.StringValues(kv.Value),
+                StringComparer.Ordinal));
+    }
+
+    private static string SafeLocalReturnUrl(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) &&
+        raw.StartsWith('/') &&
+        !raw.StartsWith("//", StringComparison.Ordinal) &&
+        !raw.StartsWith("/\\", StringComparison.Ordinal)
+            ? raw
+            : "/oauth/verify";
+
+    private static bool FixedTimeEqualsUtf8(string a, string b)
+    {
+        var ba = Encoding.UTF8.GetBytes(a);
+        var bb = Encoding.UTF8.GetBytes(b);
+        return ba.Length == bb.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(ba, bb);
+    }
 
     private static IResult BuildProtectedResourceMetadata(string baseUrl) =>
         Results.Json(new
@@ -277,4 +685,22 @@ public static class OAuthEndpoints
             authorization_servers = new[] { baseUrl },
             bearer_methods_supported = new[] { "header" },
         });
+
+    private const string ConsentStyles = """
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0d1117; color: #e6edf3; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+        .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1.5rem; max-width: 540px; width: 92%; }
+        h2 { margin-top: 0; font-size: 1.2rem; }
+        .dest-box { border: 1px solid #d97706; background: rgba(217,119,6,0.1); border-radius: 6px; padding: 0.85rem; margin-bottom: 1rem; }
+        .dest { font-size: 1rem; font-weight: 700; color: #fbbf24; }
+        .meta { margin-top: 0.35rem; font-size: 0.88rem; color: #8b949e; word-break: break-all; }
+        .note { margin-top: 0.5rem; font-size: 0.86rem; color: #8b949e; }
+        .err { color: #f85149; font-size: 0.9rem; }
+        .badge { display: inline-block; background: #d97706; color: #0d1117; font-size: 0.75rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-left: 6px; }
+        input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 0.5rem; margin: 0.4rem 0 0.9rem; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; color: #e6edf3; font-family: monospace; }
+        .actions { display: flex; gap: 0.6rem; margin-top: 0.5rem; }
+        button { padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid #30363d; cursor: pointer; font-weight: 600; }
+        button.primary { background: #238636; border-color: #2ea043; color: #fff; }
+        button.danger { background: #da3633; border-color: #f85149; color: #fff; }
+        code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+        """;
 }

@@ -55,6 +55,7 @@ public sealed class PostgresTestFixture : IAsyncLifetime
         var opts = new DbContextOptionsBuilder<LandbridgeDbContext>()
             .UseNpgsql(ConnectionString)
             .UseSnakeCaseNamingConvention()
+            .UseOpenIddict()
             .Options;
         return new LandbridgeDbContext(opts);
     }
@@ -62,22 +63,21 @@ public sealed class PostgresTestFixture : IAsyncLifetime
     public async Task ResetAsync()
     {
         await using var db = CreateDbContext();
+        await LandbridgeDbContext.InitializeSchemaAsync(db);
         await db.Database.ExecuteSqlRawAsync("""
-            TRUNCATE
-                credentials,
-                device_authorizations,
-                runners,
-                scopes,
-                runner_envelopes,
-                sessions,
-                session_messages,
-                attention_items,
-                previews,
-                tunnels,
-                telemetry_spans,
-                system_settings,
-                oauth_clients
-            RESTART IDENTITY CASCADE;
+            DO $$
+            DECLARE
+                stmt text;
+            BEGIN
+                SELECT 'TRUNCATE ' || string_agg(quote_ident(tablename), ', ') || ' RESTART IDENTITY CASCADE'
+                INTO stmt
+                FROM pg_tables
+                WHERE schemaname = 'public';
+
+                IF stmt IS NOT NULL THEN
+                    EXECUTE stmt;
+                END IF;
+            END $$;
             """);
     }
 
