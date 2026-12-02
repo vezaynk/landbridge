@@ -1,0 +1,746 @@
+namespace ElectricSql.Tests;
+
+public sealed class AffordanceTests
+{
+    [Fact]
+    public async Task TypeInfoResolver_And_ShapeDefinition_ShareCachedShape()
+    {
+        var r1 = Guid.NewGuid();
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            if (i == 0)
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha")},{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var runners = ShapeDefinition.ForTable<FakeRunnerRow>("runners");
+
+        var fromDefinition = client.GetShape(runners);
+        var fromExplicit = client.GetShape(new ShapeStreamOptions { Table = "runners" }, TestElectricJsonContext.Default.FakeRunnerRow);
+
+        Assert.Same(fromExplicit, fromDefinition);
+
+        var rows = await fromDefinition.GetRowsAsync();
+        Assert.Single(rows);
+        Assert.Equal("alpha", rows[0].Label);
+    }
+
+    [Fact]
+    public async Task GetShape_WithoutTypeInfoOrResolver_ThrowsHelpfulMessage()
+    {
+        await using var server = await FakeElectric.StartAsync((ctx, _) => FakeElectric.HangAsync(ctx));
+        await using var client = server.CreateElectricClient();
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            client.GetShape<FakeRunnerRow>(new ShapeStreamOptions { Table = "runners" }));
+        Assert.Contains("TypeInfoResolver", ex.Message);
+    }
+
+    [Fact]
+    public async Task Select_EmitsOnlyWhenProjectedValueChanges()
+    {
+        var r1 = Guid.NewGuid();
+        var liveGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            switch (i)
+            {
+                case 0:
+                    await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha", active: 1)},{FakeElectric.UpToDate}]");
+                    break;
+                case 1:
+                    // Mutates status, leavingRows.Count == 1 unchanged.
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"r1","headers":{"operation":"update"},"value":{"id":"{{{r1}}}","status":"busy"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_1",
+                        cursor: "c1",
+                        schema: null);
+                    break;
+                case 2:
+                    await liveGate.Task.WaitAsync(ctx.RequestAborted);
+                    var r2 = Guid.NewGuid();
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $"[{FakeElectric.Insert("r2", r2, "beta")},{FakeElectric.UpToDate}]",
+                        offset: "0_2",
+                        cursor: "c2",
+                        schema: null);
+                    break;
+                default:
+                    await FakeElectric.HangAsync(ctx);
+                    break;
+            }
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+
+        var counts = new List<int>();
+        using var sub = shape.Select(s => s.Rows.Count).Subscribe(new RecordingObserver<int>(counts));
+
+        await shape.NextStateAsync(s => s.Rows.Any(r => r.Status == "busy"));
+        Assert.Equal([1], counts); // status update did not re-emit unchanged count
+
+        liveGate.SetResult();
+        await shape.NextStateAsync(s => s.Rows.Count == 2);
+        Assert.Equal([1, 2], counts);
+    }
+
+    [Fact]
+    public async Task WaitForTxIdAsync_ResolvesAfterBatchMaterializes_AndHandlesAlreadySeenTxId()
+    {
+        var r1 = Guid.NewGuid();
+        var r2 = Guid.NewGuid();
+        var secondBatchGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            switch (i)
+            {
+                case 0:
+                    await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha")},{FakeElectric.UpToDate}]");
+                    break;
+                case 1:
+                    // Out-of-order higher txid 901 arrives BEFORE txid 900!
+                    var other = Guid.NewGuid();
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"r_other","headers":{"operation":"insert","txids":[901]},"value":{"id":"{{{other}}}","label":"other","status":"idle","active_count":"0"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_1",
+                        cursor: "c1",
+                        schema: null);
+                    break;
+                case 2:
+                    await secondBatchGate.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"r2","headers":{"operation":"insert","txids":[900]},"value":{"id":"{{{r2}}}","label":"committed","status":"idle","active_count":"0"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_2",
+                        cursor: "c2",
+                        schema: null);
+                    break;
+                default:
+                    await FakeElectric.HangAsync(ctx);
+                    break;
+            }
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+        await shape.GetRowsAsync();
+
+        var waitTask = shape.WaitForTxIdAsync(900);
+        await shape.NextStateAsync(s => s.Rows.Any(r => r.Label == "other"));
+        Assert.False(waitTask.IsCompleted); // txid 901 must NOT prematurely satisfy WaitForTxIdAsync(900)
+
+        secondBatchGate.SetResult();
+        await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // CurrentRows must already contain the row written in txid 900 as soon as WaitForTxIdAsync resumes.
+        Assert.Contains(shape.CurrentRows, r => r.Id == r2 && r.Label == "committed");
+
+        // A late call for an already-processed txid returns synchronously without hanging.
+        var immediate = shape.WaitForTxIdAsync(900);
+        Assert.True(immediate.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task MustRefetch_TransitionsIsUpToDateToFalse_ClearsSeenTxIds_WithoutEmptyFlashToExistingSubscribers()
+    {
+        var rOld = Guid.NewGuid();
+        var rNew = Guid.NewGuid();
+        var triggerRotate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowRefetchComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enteredRefetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            switch (i)
+            {
+                case 0:
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"r_old","headers":{"operation":"insert","txids":[500]},"value":{"id":"{{{rOld}}}","label":"before-rotate","status":"idle","active_count":"0"}},{{{FakeElectric.UpToDate}}}]""",
+                        handle: "h1");
+                    break;
+                case 1:
+                    await triggerRotate.Task.WaitAsync(ctx.RequestAborted);
+                    ctx.Response.StatusCode = 409;
+                    ctx.Response.Headers["electric-handle"] = "h2";
+                    break;
+                case 2:
+                    enteredRefetch.TrySetResult();
+                    await allowRefetchComplete.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"r_new","headers":{"operation":"insert","txids":[600]},"value":{"id":"{{{rNew}}}","label":"after-rotate","status":"idle","active_count":"0"}},{{{FakeElectric.UpToDate}}}]""",
+                        handle: "h2",
+                        offset: "0_1");
+                    break;
+                default:
+                    await FakeElectric.HangAsync(ctx);
+                    break;
+            }
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+
+        var observedStates = new List<ShapeState<FakeRunnerRow>>();
+        using var existingSub = shape.Subscribe(new RecordingObserver<ShapeState<FakeRunnerRow>>(observedStates));
+        await TestExtensions.WaitUntilAsync(() => observedStates.Count == 1);
+        Assert.True(shape.WaitForTxIdAsync(500).IsCompletedSuccessfully);
+
+        // Trigger the 409 rotation and wait until MustRefetch has been processed and the stream is paused mid-refetch on h2.
+        triggerRotate.SetResult();
+        await enteredRefetch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(shape.IsUpToDate);
+        Assert.Empty(shape.CurrentRows);
+        Assert.Single(observedStates); // existing subscriber was NOT flashed with an intermediate empty state (N1)
+
+        // Pre-rotation txid 500 was wiped from TxIdTracker, so awaiting 500 does not complete against stale history.
+        using var cts = new CancellationTokenSource();
+        var wipedTxWait = shape.WaitForTxIdAsync(500, cts.Token);
+        Assert.False(wipedTxWait.IsCompleted);
+        cts.Cancel();
+
+        // GetRowsAsync() and a new subscriber mid-refetch both wait for the fresh h2 snapshot instead of getting stale h1 rows.
+        var midRefetchRowsTask = shape.GetRowsAsync();
+        var lateSubscriberStates = new List<ShapeState<FakeRunnerRow>>();
+        using var lateSub = shape.Subscribe(new RecordingObserver<ShapeState<FakeRunnerRow>>(lateSubscriberStates));
+        Assert.False(midRefetchRowsTask.IsCompleted);
+        Assert.Empty(lateSubscriberStates);
+
+        allowRefetchComplete.SetResult();
+        var freshRows = await midRefetchRowsTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("after-rotate", Assert.Single(freshRows).Label);
+        Assert.Equal(2, observedStates.Count);
+        Assert.True(observedStates[1].IsReset);
+        Assert.Single(lateSubscriberStates);
+        Assert.Equal("after-rotate", Assert.Single(lateSubscriberStates[0].Rows).Label);
+    }
+
+    [Fact]
+    public async Task SubsetSnapshotXmax_DoesNotPrematurelySatisfy_WaitForTxIdAsync()
+    {
+        var r1 = Guid.NewGuid();
+        var r2 = Guid.NewGuid();
+        var liveGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query.ContainsKey("subset__where"))
+            {
+                ctx.Response.Headers["electric-handle"] = "h1";
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                ctx.Response.ContentType = "application/json";
+                await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
+                    ctx.Response,
+                    $$$"""{"metadata":{"snapshot_mark":1,"database_lsn":"10","xmin":"100","xmax":"999","xip_list":[]},"data":[{{{FakeElectric.Insert("r1", r1, "subset-row")}}}]}""");
+                return;
+            }
+
+            if (ctx.Request.Query["offset"] == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h1");
+                return;
+            }
+
+            if (ctx.Request.Query["offset"] == "0_2")
+            {
+                await FakeElectric.HangAsync(ctx);
+                return;
+            }
+
+            await liveGate.Task.WaitAsync(ctx.RequestAborted);
+            await FakeElectric.WriteJsonAsync(
+                ctx,
+                $$$"""[{"key":"r2","headers":{"operation":"insert","txids":[750]},"value":{"id":"{{{r2}}}","label":"outside-subset","status":"idle","active_count":"0"}},{{{FakeElectric.UpToDate}}}]""",
+                handle: "h1",
+                offset: "0_2",
+                cursor: "c2",
+                schema: ctx.Request.Query.ContainsKey("live") ? null : FakeElectric.RunnerSchema);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>(new ShapeStreamOptions { Table = "runners", Log = LogMode.ChangesOnly }));
+        await shape.GetRowsAsync();
+
+        // Subset snapshot has xmax=999 (> 750), yet txid 750 touched a row outside that subset and hasn't arrived yet!
+        await shape.RequestSnapshotAsync(new SubsetParams { Where = "label = 'subset-row'" });
+        var wait750 = shape.WaitForTxIdAsync(750);
+        Assert.False(wait750.IsCompleted);
+
+        liveGate.SetResult();
+        await wait750.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(shape.CurrentRows, r => r.Id == r2);
+    }
+
+    [Fact]
+    public async Task UserCallbackException_InOnFailedAttempt_OrOnError_SetsError_NotifiesOnError_AndDoesNotAbortClientDisposeAsync()
+    {
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query["table"] == "healthy")
+            {
+                if (ctx.Request.Query["live"] != "true")
+                {
+                    await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", cursor: "c1");
+                    return;
+                }
+
+                await FakeElectric.HangAsync(ctx);
+                return;
+            }
+
+            ctx.Response.StatusCode = ctx.Request.Query["table"] == "fail_attempt" ? 503 : 400;
+        });
+
+        var client = server.CreateElectricClient(o =>
+        {
+            o.TypeInfoResolver = TestElectricJsonContext.Default;
+            o.Backoff = new BackoffOptions
+            {
+                InitialDelay = TimeSpan.FromMilliseconds(5),
+                MaxDelay = TimeSpan.FromMilliseconds(10),
+                OnFailedAttempt = _ => throw new InvalidOperationException("OnFailedAttempt boom"),
+            };
+        });
+
+        var failAttemptStream = client.GetShapeStream(new ShapeStreamOptions { Table = "fail_attempt" });
+        Exception? seenFailAttemptError = null;
+        var failAttemptCompleted = false;
+        using var sub1 = failAttemptStream.Subscribe(
+            (_, _) => ValueTask.CompletedTask,
+            err => seenFailAttemptError = err,
+            () => failAttemptCompleted = true);
+
+        // OnError throwing an internal OperationCanceledException (when stream ct was NOT cancelled) also stops with Error.
+        var failOnErrorStream = client.GetShapeStream(new ShapeStreamOptions
+        {
+            Table = "fail_onerror",
+            OnError = (_, _) => throw new OperationCanceledException("internal handler timeout"),
+        });
+        Exception? seenOnError = null;
+        var onErrorCompleted = false;
+        using var sub2 = failOnErrorStream.Subscribe(
+            (_, _) => ValueTask.CompletedTask,
+            err => seenOnError = err,
+            () => onErrorCompleted = true);
+
+        // Keep a healthy live stream in the same client to prove DisposeAsync disposes ALL streams without aborting partway.
+        var healthyShape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("healthy"));
+        using var sub3 = healthyShape.Subscribe(_ => { });
+        await healthyShape.GetRowsAsync();
+
+        await failAttemptStream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        await failOnErrorStream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(failAttemptCompleted);
+        Assert.NotNull(failAttemptStream.Error);
+        Assert.IsType<InvalidOperationException>(seenFailAttemptError);
+        Assert.Equal("OnFailedAttempt boom", seenFailAttemptError!.Message);
+
+        Assert.False(onErrorCompleted);
+        Assert.NotNull(failOnErrorStream.Error);
+        Assert.NotNull(seenOnError);
+
+        await client.DisposeAsync();
+        await healthyShape.Stream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(healthyShape.Stream.Completion.IsCompleted);
+    }
+
+    [Fact]
+    public async Task SecondShapeContract_AndShapeAfterStartedRawStream_BothSeeFullInitialHistory()
+    {
+        var r1 = Guid.NewGuid();
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query["live"] != "true")
+            {
+                await FakeElectric.WriteJsonAsync(
+                    ctx,
+                    $"[{FakeElectric.Insert("r1", r1, "initial-row", active: 7)},{FakeElectric.UpToDate}]",
+                    offset: "0_1",
+                    cursor: "c1");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient();
+        var opts = new ShapeStreamOptions { Table = "runners" };
+
+        // Case A: Raw stream starts and consumes -1 before GetShape is ever called on those options.
+        var rawStream = client.GetShapeStream(opts);
+        var sawRawUpToDate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var rawSub = rawStream.Subscribe((msgs, _) =>
+        {
+            if (msgs.Any(m => m is ControlMessage { Control: ControlMessage.UpToDate }))
+            {
+                sawRawUpToDate.TrySetResult();
+            }
+
+            return ValueTask.CompletedTask;
+        });
+        await sawRawUpToDate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var firstShape = client.GetShape(opts, TestElectricJsonContext.Default.FakeRunnerRow);
+        var firstRows = await firstShape.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("initial-row", Assert.Single(firstRows).Label);
+
+        // Case B: A second Shape on the exact same options with a different JsonTypeInfo contract also gets all initial rows!
+        var secondContext = new TestElectricJsonContext(new System.Text.Json.JsonSerializerOptions());
+        var secondShape = client.GetShape(opts, secondContext.FakeRunnerRow);
+        Assert.NotSame(firstShape, secondShape);
+        var secondRows = await secondShape.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("initial-row", Assert.Single(secondRows).Label);
+    }
+
+    [Fact]
+    public async Task DisposingUserOwnedStream_CompletesSubscribers_AndUnblocksPendingShapeReads()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            gate.TrySetResult();
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var userStream = client.CreateShapeStream(new ShapeStreamOptions { Table = "runners" });
+        var completedCount = 0;
+        using var rawSub = userStream.Subscribe((_, _) => ValueTask.CompletedTask, onCompleted: () => Interlocked.Increment(ref completedCount));
+        using var shape = new Shape<FakeRunnerRow>(userStream, TestElectricJsonContext.Default.FakeRunnerRow);
+        var pendingRows = shape.GetRowsAsync();
+
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await userStream.DisposeAsync();
+
+        Assert.Equal(1, Volatile.Read(ref completedCount));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pendingRows.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task IdleSuspendedShape_MarksIsUpToDateFalse_WhileKeepingCachedRows_SoPreloadAwaitsCatchUp()
+    {
+        var r1 = Guid.NewGuid();
+        var r2 = Guid.NewGuid();
+        var catchUpCount = 0;
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query["offset"] == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha")},{FakeElectric.UpToDate}]", offset: "0_0", cursor: "c1");
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                Interlocked.Increment(ref catchUpCount);
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r2", r2, "written-while-idle")},{FakeElectric.UpToDate}]", offset: "1_0", cursor: "c2");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default, time: time);
+        var def = new ShapeDefinition<FakeRunnerRow>("runners");
+
+        var shape = client.GetShape(def);
+        using (shape.Subscribe(_ => { }))
+        {
+            await shape.GetRowsAsync();
+            await TestExtensions.WaitUntilAsync(() => server.Requests.Any(r => r["live"] == "true"));
+        }
+
+        // Advance past the 30s idle disconnect window.
+        time.Step(TimeSpan.FromSeconds(35));
+        Assert.True(shape.Stream.IsSuspendedForIdle);
+        Assert.False(shape.IsConnected);
+        Assert.False(shape.IsUpToDate);
+        Assert.False(shape.Stream.IsUpToDate);
+        Assert.Single(shape.CurrentRows); // cached rows remain available for synchronous stale-while-revalidate reads
+
+        // PreloadShapeAsync / GetRowsAsync must NOT return the stale 1-row snapshot; it resumes and awaits the catch-up!
+        var preloaded = await client.PreloadShapeAsync(def.Options, def.TypeInfo).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(preloaded.IsUpToDate);
+        Assert.Equal(2, preloaded.CurrentRows.Count);
+        Assert.Contains(preloaded.CurrentRows, r => r.Label == "written-while-idle");
+        Assert.True(Volatile.Read(ref catchUpCount) >= 1);
+    }
+
+    [Fact]
+    public async Task FastLoopReset_AndStaleSelfHealReset_EmitMustRefetch_RemovingDeletedRowsFromShape()
+    {
+        var rOld = Guid.NewGuid();
+        var rFresh = Guid.NewGuid();
+        var phase = 0;
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            var p = Volatile.Read(ref phase);
+            if (p == 0)
+            {
+                if (ctx.Request.Query["live"] != "true")
+                {
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $"[{FakeElectric.Insert("r_old", rOld, "will-be-deleted")},{FakeElectric.UpToDate}]",
+                        handle: "h1",
+                        offset: "0_1",
+                        cursor: "c1");
+                    return;
+                }
+
+                Interlocked.Exchange(ref phase, 1);
+                ctx.Response.StatusCode = 409;
+                ctx.Response.Headers["electric-handle"] = "h2";
+                return;
+            }
+
+            // Simulate CDN serving stale h1 for the 3 cache-busted retries, then succeeding on the self-heal reset (no expired_handle) with h3!
+            if (ctx.Request.Query.ContainsKey("expired_handle"))
+            {
+                await FakeElectric.WriteJsonAsync(
+                    ctx,
+                    $"[{FakeElectric.Insert("r_old", rOld, "will-be-deleted")},{FakeElectric.UpToDate}]",
+                    handle: "h1",
+                    offset: "0_1",
+                    cursor: "c1");
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                await FakeElectric.WriteJsonAsync(
+                    ctx,
+                    $"[{FakeElectric.Insert("r_fresh", rFresh, "only-survivor")},{FakeElectric.UpToDate}]",
+                    handle: "h3",
+                    offset: "0_2",
+                    cursor: "c3");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+        System.Collections.Immutable.ImmutableDictionary<Guid, FakeRunnerRow>? latestIndex = null;
+        using var indexSub = shape.IndexBy(r => r.Id).Subscribe(idx => latestIndex = idx);
+
+        await TestExtensions.WaitUntilAsync(() => shape.CurrentRows.Any(r => r.Id == rFresh));
+        Assert.Single(shape.CurrentRows);
+        Assert.Equal(rFresh, shape.CurrentRows[0].Id);
+        Assert.NotNull(latestIndex);
+        Assert.False(latestIndex!.ContainsKey(rOld));
+        Assert.True(latestIndex.ContainsKey(rFresh));
+    }
+
+    [Fact]
+    public async Task StreamSubscriber_ReentrancyThrowsImmediatelyInsteadOfDeadlocking_AndRepeatedErrorReadsPreserveStackTrace()
+    {
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query["table"] == "failing")
+            {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", cursor: "c1");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var stream = client.CreateShapeStream(new ShapeStreamOptions { Table = "runners", Log = LogMode.ChangesOnly });
+        var checksDone = new TaskCompletionSource<(Exception? Snap, Exception? Refresh, Exception? Tx)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var sub = stream.Subscribe(async (_, _) =>
+        {
+            var snapEx = await Record.ExceptionAsync(() => stream.RequestSnapshotAsync(new SubsetParams { Where = "1=1" }));
+            var refreshEx = await Record.ExceptionAsync(() => stream.ForceDisconnectAndRefreshAsync());
+            var txEx = await Record.ExceptionAsync(() => stream.WaitForTxIdAsync(1));
+            checksDone.TrySetResult((snapEx, refreshEx, txEx));
+        });
+
+        var (snap, refresh, tx) = await checksDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsType<InvalidOperationException>(snap);
+        Assert.IsType<InvalidOperationException>(refresh);
+        Assert.IsType<InvalidOperationException>(tx);
+        await stream.DisposeAsync();
+
+        // Repeated calls to GetRowsAsync() on a failed shape preserve the original throw site via ExceptionDispatchInfo.
+        var failingShape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("failing"));
+        var ex1 = await Assert.ThrowsAsync<ElectricFetchException>(() => failingShape.GetRowsAsync());
+        var ex2 = await Assert.ThrowsAsync<ElectricFetchException>(() => failingShape.GetRowsAsync());
+        Assert.Contains("RequestLongPollAsync", ex1.StackTrace);
+        Assert.Contains("RequestLongPollAsync", ex2.StackTrace);
+    }
+
+    [Fact]
+    public async Task StateMachines_KeepSnapshotPausedAcrossIdleToggle_AndRejectSnapshotAfterFaultOrNonLiveCompletion()
+    {
+        var snapshotCalls = 0;
+        var allowSnapshotComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var snapshotEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query.ContainsKey("subset__where"))
+            {
+                Interlocked.Increment(ref snapshotCalls);
+                snapshotEntered.TrySetResult();
+                await allowSnapshotComplete.Task.WaitAsync(ctx.RequestAborted);
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.Headers["electric-handle"] = "h1";
+                ctx.Response.Headers["electric-offset"] = "0_1";
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
+                    ctx.Response,
+                    """{"metadata":{"snapshot_mark":1,"database_lsn":"1","xmin":"1","xmax":"2","xip_list":[]},"data":[]}""",
+                    ctx.RequestAborted);
+                return;
+            }
+
+            if (ctx.Request.Query["table"] == "forbidden")
+            {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h1", offset: "0_1", cursor: "c1");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+
+        // 1. Overlapping SuspendForIdle + ResumeFromIdle while a snapshot is in flight keeps IsPaused == true until the snapshot completes
+        await using (var liveStream = client.CreateShapeStream(new ShapeStreamOptions { Table = "runners", Log = LogMode.ChangesOnly }))
+        {
+            using var sub = liveStream.Subscribe((_, _) => ValueTask.CompletedTask);
+            await TestExtensions.WaitUntilAsync(() => liveStream.IsUpToDate);
+
+            var snapTask = liveStream.RequestSnapshotAsync(new SubsetParams { Where = "1=1" });
+            await snapshotEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(liveStream.IsPaused);
+
+            liveStream.SuspendForIdle();
+            liveStream.ResumeFromIdle();
+            Assert.True(liveStream.IsPaused);
+
+            allowSnapshotComplete.TrySetResult();
+            await snapTask;
+            Assert.False(liveStream.IsPaused);
+        }
+
+        var callsBeforeTerminalChecks = Volatile.Read(ref snapshotCalls);
+
+        // 2. Faulted stream rethrows its stopping error on RequestSnapshotAsync without issuing an HTTP snapshot request
+        await using (var faultedStream = client.CreateShapeStream(new ShapeStreamOptions { Table = "forbidden", Log = LogMode.ChangesOnly }))
+        {
+            using var sub = faultedStream.Subscribe((_, _) => ValueTask.CompletedTask);
+            await faultedStream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotNull(faultedStream.Error);
+
+            await Assert.ThrowsAsync<ElectricFetchException>(() =>
+                faultedStream.RequestSnapshotAsync(new SubsetParams { Where = "1=1" }));
+            Assert.Equal(callsBeforeTerminalChecks, Volatile.Read(ref snapshotCalls));
+        }
+
+        // 3. Completed non-live stream rejects RequestSnapshotAsync without issuing an HTTP snapshot request
+        await using (var nonLiveStream = client.CreateShapeStream(new ShapeStreamOptions { Table = "runners", Log = LogMode.ChangesOnly, Live = false }))
+        {
+            using var sub = nonLiveStream.Subscribe((_, _) => ValueTask.CompletedTask);
+            await nonLiveStream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                nonLiveStream.RequestSnapshotAsync(new SubsetParams { Where = "1=1" }));
+            Assert.Equal(callsBeforeTerminalChecks, Volatile.Read(ref snapshotCalls));
+        }
+    }
+
+    [Fact]
+    public async Task StaleCacheBuster_SurvivesTransientFailureAfter409_UntilCleanResponseArrives()
+    {
+        var step = 0;
+        var post409SuccessHadCacheBuster = false;
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            var currentStep = Interlocked.Increment(ref step);
+            if (currentStep == 1)
+            {
+                ctx.Response.StatusCode = 409;
+                ctx.Response.Headers["electric-handle"] = "h2";
+                return;
+            }
+
+            if (currentStep == 2)
+            {
+                // Transient 503 after 409: BuildRequestAsync already ran, so the NEXT retry must still carry cache-buster!
+                ctx.Response.StatusCode = 503;
+                return;
+            }
+
+            if (currentStep == 3)
+            {
+                post409SuccessHadCacheBuster = ctx.Request.Query.ContainsKey("cache-buster");
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h2", offset: "0_1", cursor: "c2");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o =>
+        {
+            o.TypeInfoResolver = TestElectricJsonContext.Default;
+            o.Backoff = new BackoffOptions { InitialDelay = TimeSpan.FromMilliseconds(5), MaxDelay = TimeSpan.FromMilliseconds(10) };
+        });
+
+        var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+        await shape.GetRowsAsync();
+        Assert.True(post409SuccessHadCacheBuster);
+    }
+
+    private sealed class RecordingObserver<T>(List<T> sink) : IObserver<T>
+    {
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnNext(T value)
+        {
+            lock (sink)
+            {
+                sink.Add(value);
+            }
+        }
+    }
+}

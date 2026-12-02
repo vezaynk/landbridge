@@ -1,0 +1,131 @@
+@typeparam T
+@using System.Runtime.ExceptionServices
+@implements IDisposable
+
+@*
+    Renders the latest value of an IObservable. Pass Dependencies when the Stream expression builds a new
+    observable on every render (for example Queries.ForSession(Id)), so the subscription is kept until they change.
+*@
+
+@{
+    var error = _live?.Error;
+    var effectiveError = ErrorContent ?? Defaults?.ErrorContent;
+    var effectiveLoading = Loading ?? Defaults?.Loading;
+    var effectiveDefer = DeferRendering ?? Defaults?.DeferRendering ?? false;
+}
+
+@if (error is not null)
+{
+    @if (effectiveError is not null)
+    {
+        @effectiveError(error)
+    }
+    else
+    {
+        ExceptionDispatchInfo.Capture(error).Throw();
+    }
+}
+else if (_live is { HasValue: true })
+{
+    _lastRendered = _live.Value;
+    _hasRendered = true;
+    @ChildContent(_live.Value!)
+}
+else if (effectiveDefer && _hasRendered)
+{
+    @ChildContent(_lastRendered!)
+}
+else if (!effectiveDefer && effectiveLoading is not null)
+{
+    @effectiveLoading
+}
+
+@code {
+    private LiveValue<T, object?>? _live;
+    private CancellationTokenSource? _waitCts;
+    private T? _lastRendered;
+    private bool _hasRendered;
+
+    [CascadingParameter]
+    private ElectricDefaults? Defaults { get; set; }
+
+    /// <summary>The observable to render.</summary>
+    [Parameter, EditorRequired]
+    public required IObservable<T> Stream { get; set; }
+
+    /// <summary>
+    /// Resubscribe only when this value changes. When unset, resubscribes whenever <see cref="Stream"/> is a different instance.
+    /// </summary>
+    [Parameter]
+    public object? Dependencies { get; set; }
+
+    /// <summary>Renders a value.</summary>
+    [Parameter, EditorRequired]
+    public required RenderFragment<T> ChildContent { get; set; }
+
+    /// <summary>Rendered before the first value (unless <see cref="DeferRendering"/> is enabled).</summary>
+    [Parameter]
+    public RenderFragment? Loading { get; set; }
+
+    /// <summary>
+    /// Rendered when the observable fails. When unset (and no <see cref="ElectricDefaults.ErrorContent"/> is cascaded),
+    /// the exception is rethrown to the nearest <see cref="Microsoft.AspNetCore.Components.Web.ErrorBoundary"/>.
+    /// </summary>
+    [Parameter]
+    public RenderFragment<Exception>? ErrorContent { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, awaits the first emission in <c>OnParametersSetAsync</c> (for SSR and <c>[StreamRendering]</c>)
+    /// and keeps the previously rendered content in place while transitioning to new <see cref="Dependencies"/> instead of flashing <see cref="Loading"/>.
+    /// </summary>
+    [Parameter]
+    public bool? DeferRendering { get; set; }
+
+    /// <inheritdoc />
+    protected override async Task OnParametersSetAsync()
+    {
+        var dependencies = Dependencies ?? Stream;
+        if (_live is null || !_live.HasDependencies(dependencies))
+        {
+            CancelWait();
+            _live?.Dispose();
+            _live = new LiveValue<T, object?>(Stream, dependencies, InvokeAsync, StateHasChanged);
+        }
+
+        var effectiveDefer = DeferRendering ?? Defaults?.DeferRendering ?? false;
+        if (effectiveDefer && _live is { IsLoading: true })
+        {
+            CancelWait();
+            var cts = _waitCts = new CancellationTokenSource();
+            await _live.WaitForFirstSignalAsync(cts.Token);
+        }
+    }
+
+    /// <inheritdoc />
+    protected override bool ShouldRender()
+    {
+        var effectiveDefer = DeferRendering ?? Defaults?.DeferRendering ?? false;
+        if (effectiveDefer && _hasRendered && _live is { HasValue: false, Error: null })
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        CancelWait();
+        _live?.Dispose();
+    }
+
+    private void CancelWait()
+    {
+        if (Interlocked.Exchange(ref _waitCts, null) is { } cts)
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
+    }
+}

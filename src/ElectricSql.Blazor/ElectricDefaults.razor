@@ -1,0 +1,29 @@
+@*
+    Provides app-wide or subtree defaults for <ShapeView> and <ObservableView>:
+    loading template, error template, and DeferRendering.
+*@
+
+<CascadingValue Value="this" IsFixed="false">
+    @ChildContent
+</CascadingValue>
+
+@code {
+    /// <summary>Default loading content for descendant <see cref="ShapeView{TRow}"/> and <see cref="ObservableView{T}"/> components.</summary>
+    [Parameter]
+    public RenderFragment? Loading { get; set; }
+
+    /// <summary>
+    /// Default error content for descendant <see cref="ShapeView{TRow}"/> and <see cref="ObservableView{T}"/> components.
+    /// When unset, unhandled errors are rethrown to the nearest <see cref="Microsoft.AspNetCore.Components.Web.ErrorBoundary"/>.
+    /// </summary>
+    [Parameter]
+    public RenderFragment<Exception>? ErrorContent { get; set; }
+
+    /// <summary>Default <c>DeferRendering</c> setting for descendant <see cref="ShapeView{TRow}"/> and <see cref="ObservableView{T}"/> components.</summary>
+    [Parameter]
+    public bool DeferRendering { get; set; }
+
+    /// <summary>The subtree that inherits these defaults.</summary>
+    [Parameter]
+    public RenderFragment? ChildContent { get; set; }
+}

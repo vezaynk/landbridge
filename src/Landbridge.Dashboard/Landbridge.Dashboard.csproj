@@ -3,6 +3,9 @@
     <RootNamespace>Landbridge.Dashboard</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="System.Reactive" Version="6.0.1" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\ElectricSql\ElectricSql.csproj" />
     <ProjectReference Include="..\ElectricSql.Blazor\ElectricSql.Blazor.csproj" />
     <ProjectReference Include="..\Landbridge.Contracts\Landbridge.Contracts.csproj" />

@@ -1,533 +1,490 @@
-using System.Buffers;
-using System.Collections.Concurrent;
-using System.Collections.Immutable;
-using System.Net;
-using System.Net.ServerSentEvents;
-using System.Reactive.Disposables;
-using System.Reactive.Linq;
-using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace ElectricSql;
 
-public interface IElectricClient : IDisposable
+/// <summary>
+/// Creates shape streams and caches them by their options, like <c>getShapeStream</c>/<c>getShape</c> in
+/// <c>@electric-sql/react</c>. Idle cached streams are disconnected and later evicted according to
+/// <see cref="ElectricClientOptions.Cache"/>.
+/// </summary>
+public interface IElectricClient
 {
-    IObservable<ImmutableDictionary<TKey, TRow>> Shape<TRow, TKey>(
-        ShapeDefinition shape,
-        Func<TRow, TKey> keySelector,
-        JsonTypeInfo<TRow> typeInfo)
-        where TKey : notnull;
+    /// <summary>The client-wide settings.</summary>
+    ElectricClientOptions Options { get; }
+
+    /// <summary>Creates a new, uncached stream. The caller owns and disposes it; it is never evicted.</summary>
+    ShapeStream CreateShapeStream(ShapeStreamOptions options);
+
+    /// <summary>
+    /// Returns the cached stream for equal options, creating it on first use. A cached stream lives while something
+    /// observes it; holding a reference without subscribing does not keep it alive (see <see cref="ShapeCacheOptions"/>).
+    /// Use <see cref="CreateShapeStream"/> to own a stream's lifetime.
+    /// </summary>
+    ShapeStream GetShapeStream(ShapeStreamOptions options);
+
+    /// <summary>
+    /// Resolves the <see cref="JsonTypeInfo{T}"/> contract for <typeparamref name="TRow"/>, returning
+    /// <paramref name="typeInfo"/> when supplied or falling back to <see cref="ElectricClientOptions.TypeInfoResolver"/>.
+    /// </summary>
+    JsonTypeInfo<TRow> ResolveTypeInfo<TRow>(JsonTypeInfo<TRow>? typeInfo = null);
+
+    /// <summary>
+    /// Returns the cached materialized shape for equal options and row contract. When <paramref name="typeInfo"/> is
+    /// <see langword="null"/>, it is resolved from <see cref="ElectricClientOptions.TypeInfoResolver"/>.
+    /// </summary>
+    Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null);
+
+    /// <summary>Gets the cached shape and waits for its first sync. The TypeScript <c>preloadShape</c>.</summary>
+    /// <remarks>A preloaded shape nobody observes is subject to the idle policy like any other.</remarks>
+    Task<Shape<TRow>> PreloadShapeAsync<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Stops and removes the cached stream (and its shapes) for these options. Returns false if none was cached.</summary>
+    ValueTask<bool> EvictAsync(ShapeStreamOptions options);
 }
 
-public sealed class ElectricClient : IElectricClient
+/// <summary>The default <see cref="IElectricClient"/>.</summary>
+public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposable
 {
-    private readonly HttpClient _http;
-    private readonly ElectricOptions _options;
-    private readonly ILogger<ElectricClient> _logger;
-    private readonly ConcurrentDictionary<(ShapeDefinition Shape, Type RowType, Type KeyType), object> _streams = new();
+    private readonly Func<HttpClient> _httpFactory;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly TimeProvider _time;
+    private readonly ShapeCacheOptions? _cache;
+    private readonly object _gate = new();
+    private readonly Dictionary<ShapeStreamOptions, List<CacheEntry>> _entries = [];
+    private readonly Internal.ExpiredShapesCache _expiredShapes = new();
+    private readonly ITimer? _sweeper;
+    private JsonSerializerOptions? _serializerOptions;
+    private IJsonTypeInfoResolver? _serializerResolver;
     private bool _disposed;
 
-    public ElectricClient(HttpClient http, ElectricOptions? options = null, ILogger<ElectricClient>? logger = null)
+    /// <summary>Creates a client that sends every request through <paramref name="httpClient"/>.</summary>
+    /// <exception cref="ArgumentException"><see cref="ElectricClientOptions.BaseUri"/> is missing or relative.</exception>
+    public ElectricClient(HttpClient httpClient, ElectricClientOptions options, ILoggerFactory? loggerFactory = null, TimeProvider? timeProvider = null)
+        : this(() => httpClient, options, loggerFactory, timeProvider)
     {
-        _http = http;
-        _options = options ?? new ElectricOptions();
-        _logger = logger ?? NullLogger<ElectricClient>.Instance;
+        ArgumentNullException.ThrowIfNull(httpClient);
     }
 
-    public IObservable<ImmutableDictionary<TKey, TRow>> Shape<TRow, TKey>(
-        ShapeDefinition shape,
-        Func<TRow, TKey> keySelector,
-        JsonTypeInfo<TRow> typeInfo)
-        where TKey : notnull
+    /// <summary>Creates a client that takes a client from <paramref name="httpClientFactory"/> for each request, so connection pools rotate.</summary>
+    public ElectricClient(
+        IHttpClientFactory httpClientFactory,
+        IOptions<ElectricClientOptions> options,
+        ILoggerFactory? loggerFactory = null,
+        TimeProvider? timeProvider = null)
+        : this(() => httpClientFactory.CreateClient(ElectricServiceCollectionExtensions.HttpClientName), options.Value, loggerFactory, timeProvider)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        var cacheKey = (shape, typeof(TRow), typeof(TKey));
-        var boxed = _streams.GetOrAdd(cacheKey, _ => CreateSharedShapeStream(shape, keySelector, typeInfo));
-        return (IObservable<ImmutableDictionary<TKey, TRow>>)boxed;
     }
 
-    private IObservable<ImmutableDictionary<TKey, TRow>> CreateSharedShapeStream<TRow, TKey>(
-        ShapeDefinition shape,
-        Func<TRow, TKey> keySelector,
-        JsonTypeInfo<TRow> typeInfo)
-        where TKey : notnull
+    private ElectricClient(Func<HttpClient> httpFactory, ElectricClientOptions options, ILoggerFactory? loggerFactory, TimeProvider? timeProvider)
     {
-        var raw = Observable.Create<ImmutableDictionary<TKey, TRow>>((observer, ct) =>
-            RunShapeLoopAsync(shape, keySelector, typeInfo, observer, ct));
-
-        if (_options.IdleLinger <= TimeSpan.Zero)
+        ArgumentNullException.ThrowIfNull(options);
+        if (ElectricClientOptions.GetValidationError(options) is { } error)
         {
-            return raw.Replay(1).RefCount();
+            throw new ArgumentException(error, nameof(options));
         }
 
-        return raw.Replay(1).RefCount(_options.IdleLinger);
+        _httpFactory = httpFactory;
+        Options = options;
+        _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
+        _time = timeProvider ?? TimeProvider.System;
+        _cache = options.Cache;
+
+        if (_cache?.SweepInterval is { } interval)
+        {
+            _sweeper = _time.CreateTimer(_ => Sweep(), null, interval, interval);
+        }
     }
 
-    private async Task RunShapeLoopAsync<TRow, TKey>(
-        ShapeDefinition shape,
-        Func<TRow, TKey> keySelector,
-        JsonTypeInfo<TRow> typeInfo,
-        IObserver<ImmutableDictionary<TKey, TRow>> observer,
-        CancellationToken ct)
-        where TKey : notnull
-    {
-        var accumulator = new ShapeAccumulator<TRow, TKey>(keySelector, typeInfo);
-        string offset = "-1";
-        string? handle = null;
-        bool caughtUp = false;
-        int consecutiveFailures = 0;
+    /// <inheritdoc />
+    public ElectricClientOptions Options { get; }
 
-        while (!ct.IsCancellationRequested)
+    /// <inheritdoc />
+    public ShapeStream CreateShapeStream(ShapeStreamOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        return new ShapeStream(
+            _httpFactory,
+            options.WithDefaultUrl(Options.ShapeUrl),
+            Options,
+            _loggerFactory.CreateLogger<ShapeStream>(),
+            _time,
+            _expiredShapes);
+    }
+
+    /// <inheritdoc />
+    public ShapeStream GetShapeStream(ShapeStreamOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        lock (_gate)
+        {
+            return GetOrCreateStreamEntry(options).Stream;
+        }
+    }
+
+    /// <inheritdoc />
+    public JsonTypeInfo<TRow> ResolveTypeInfo<TRow>(JsonTypeInfo<TRow>? typeInfo = null)
+    {
+        if (typeInfo is not null)
+        {
+            return typeInfo;
+        }
+
+        var resolver = Options.TypeInfoResolver;
+        if (resolver is JsonSerializerContext context && context.GetTypeInfo(typeof(TRow)) is JsonTypeInfo<TRow> fromContext)
+        {
+            return fromContext;
+        }
+
+        if (resolver is not null)
+        {
+            JsonSerializerOptions serializerOptions;
+            lock (_gate)
+            {
+                if (_serializerOptions is null || !ReferenceEquals(_serializerResolver, resolver))
+                {
+                    _serializerResolver = resolver;
+                    _serializerOptions = new JsonSerializerOptions { TypeInfoResolver = resolver };
+                }
+
+                serializerOptions = _serializerOptions;
+            }
+
+            if (serializerOptions.TryGetTypeInfo(typeof(TRow), out var resolved) && resolved is JsonTypeInfo<TRow> typed)
+            {
+                return typed;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"No JsonTypeInfo<{typeof(TRow).Name}> was supplied and ElectricClientOptions.TypeInfoResolver " +
+            $"could not resolve {typeof(TRow)}. Pass a JsonTypeInfo<{typeof(TRow).Name}> or set " +
+            "ElectricClientOptions.TypeInfoResolver (for example to your JsonSerializerContext.Default).");
+    }
+
+    /// <inheritdoc />
+    public Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var resolvedTypeInfo = ResolveTypeInfo(typeInfo);
+        lock (_gate)
+        {
+            var entry = GetOrCreateShapeEntry(options, resolvedTypeInfo);
+            if (entry.Shapes.TryGetValue(resolvedTypeInfo, out var cached))
+            {
+                return (Shape<TRow>)cached.Shape;
+            }
+
+            // Attached to an unstarted stream, so it is guaranteed to observe the log from offset -1. Owned by the
+            // cache: a caller's Dispose() can't break it for the other components sharing it.
+            var created = new Shape<TRow>(entry.Stream, resolvedTypeInfo, _loggerFactory.CreateLogger("ElectricSql.Shape")) { OwnedByCache = true };
+            created.UsageChanged += () => OnUsageChanged(entry);
+            entry.Shapes[resolvedTypeInfo] = new CachedShape(created, () => created.SubscriberCount, created.DisposeCore);
+            return created;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<Shape<TRow>> PreloadShapeAsync<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null, CancellationToken cancellationToken = default)
+    {
+        var shape = GetShape(options, typeInfo);
+        await shape.GetValueAsync(cancellationToken).ConfigureAwait(false);
+        return shape;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> EvictAsync(ShapeStreamOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        List<CacheEntry>? bucket;
+        lock (_gate)
+        {
+            if (!_entries.Remove(options, out bucket) || bucket.Count == 0)
+            {
+                return false;
+            }
+        }
+
+        foreach (var entry in bucket)
+        {
+            await DisposeEntryAsync(entry).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    /// <summary>Stops every cached stream.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        List<Exception>? errors = null;
+        foreach (var entry in TakeAllForDisposal())
         {
             try
             {
-                if (!caughtUp)
-                {
-                    var uri = BuildShapeUri(shape, offset, handle, live: false, sse: false);
-                    using var req = CreateRequest(uri);
-                    using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-
-                    if (resp.StatusCode == HttpStatusCode.Conflict)
-                    {
-                        accumulator.Clear();
-                        offset = "-1";
-                        handle = null;
-                        caughtUp = false;
-                        continue;
-                    }
-
-                    resp.EnsureSuccessStatusCode();
-
-                    if (TryGetHeader(resp, "electric-handle", out var newHandle))
-                    {
-                        handle = newHandle;
-                    }
-
-                    if (TryGetHeader(resp, "electric-offset", out var newOffset))
-                    {
-                        offset = newOffset;
-                    }
-
-                    await using var body = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                    using var doc = await JsonDocument.ParseAsync(body, cancellationToken: ct).ConfigureAwait(false);
-
-                    var signal = ProcessElement(doc.RootElement, accumulator, ref offset);
-                    if (signal == ControlSignal.MustRefetch)
-                    {
-                        accumulator.Clear();
-                        offset = "-1";
-                        handle = null;
-                        caughtUp = false;
-                        continue;
-                    }
-
-                    bool headerUpToDate = resp.Headers.Contains("electric-up-to-date");
-                    if (signal == ControlSignal.UpToDate || headerUpToDate)
-                    {
-                        caughtUp = true;
-                        observer.OnNext(accumulator.Snapshot());
-                    }
-
-                    consecutiveFailures = 0;
-                }
-                else
-                {
-                    var uri = BuildShapeUri(shape, offset, handle, live: true, sse: true);
-                    using var req = CreateRequest(uri);
-                    req.Headers.Accept.ParseAdd("text/event-stream");
-
-                    using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-
-                    if (resp.StatusCode == HttpStatusCode.Conflict)
-                    {
-                        accumulator.Clear();
-                        offset = "-1";
-                        handle = null;
-                        caughtUp = false;
-                        continue;
-                    }
-
-                    resp.EnsureSuccessStatusCode();
-
-                    if (TryGetHeader(resp, "electric-handle", out var newHandle))
-                    {
-                        handle = newHandle;
-                    }
-
-                    if (TryGetHeader(resp, "electric-offset", out var newOffset))
-                    {
-                        offset = newOffset;
-                    }
-
-                    consecutiveFailures = 0;
-
-                    var mediaType = resp.Content.Headers.ContentType?.MediaType;
-                    await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-
-                    if (string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var parser = SseParser.Create(stream);
-                        bool needsRefetch = false;
-                        await foreach (var item in parser.EnumerateAsync(ct).ConfigureAwait(false))
-                        {
-                            if (string.IsNullOrWhiteSpace(item.Data))
-                            {
-                                continue;
-                            }
-
-                            using var doc = JsonDocument.Parse(item.Data);
-                            var signal = ProcessElement(doc.RootElement, accumulator, ref offset);
-                            if (signal == ControlSignal.MustRefetch)
-                            {
-                                needsRefetch = true;
-                                break;
-                            }
-
-                            if (signal == ControlSignal.UpToDate)
-                            {
-                                observer.OnNext(accumulator.Snapshot());
-                            }
-                        }
-
-                        if (needsRefetch)
-                        {
-                            accumulator.Clear();
-                            offset = "-1";
-                            handle = null;
-                            caughtUp = false;
-                        }
-                    }
-                    else
-                    {
-                        // Fallback if server returned a JSON array batch instead of SSE.
-                        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-                        var signal = ProcessElement(doc.RootElement, accumulator, ref offset);
-                        if (signal == ControlSignal.MustRefetch)
-                        {
-                            accumulator.Clear();
-                            offset = "-1";
-                            handle = null;
-                            caughtUp = false;
-                        }
-                        else if (signal == ControlSignal.UpToDate)
-                        {
-                            observer.OnNext(accumulator.Snapshot());
-                        }
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
+                await DisposeEntryAsync(entry).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                consecutiveFailures++;
-                var delayMs = Math.Min(
-                    _options.ReconnectMaxDelay.TotalMilliseconds,
-                    _options.ReconnectBaseDelay.TotalMilliseconds * Math.Pow(2, Math.Min(consecutiveFailures - 1, 6)));
-                _logger.LogWarning(ex, "Electric shape stream error on table {Table}; retrying in {DelayMs}ms", shape.Table, (int)delayMs);
-                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private HttpRequestMessage CreateRequest(Uri uri)
-    {
-        var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        if (!string.IsNullOrEmpty(_options.Secret))
-        {
-            req.Headers.TryAddWithoutValidation("electric-secret", _options.Secret);
-        }
-
-        return req;
-    }
-
-    private Uri BuildShapeUri(ShapeDefinition shape, string offset, string? handle, bool live, bool sse)
-    {
-        var sb = new StringBuilder();
-        sb.Append("v1/shape?table=").Append(Uri.EscapeDataString(shape.Table));
-        sb.Append("&offset=").Append(Uri.EscapeDataString(offset));
-
-        if (!string.IsNullOrEmpty(handle) && offset != "-1")
-        {
-            sb.Append("&handle=").Append(Uri.EscapeDataString(handle));
-        }
-
-        if (!string.IsNullOrEmpty(shape.Where))
-        {
-            sb.Append("&where=").Append(Uri.EscapeDataString(shape.Where));
-        }
-
-        if (!string.IsNullOrEmpty(shape.Columns))
-        {
-            sb.Append("&columns=").Append(Uri.EscapeDataString(shape.Columns));
-        }
-
-        if (live)
-        {
-            sb.Append("&live=true");
-            if (sse)
-            {
-                sb.Append("&live_sse=true");
+                (errors ??= []).Add(ex);
             }
         }
 
-        var baseStr = _options.BaseUri.AbsoluteUri;
-        if (!baseStr.EndsWith('/'))
+        if (errors is not null)
         {
-            baseStr += "/";
+            throw new AggregateException(errors);
         }
-
-        return new Uri(new Uri(baseStr), sb.ToString());
     }
 
-    private static bool TryGetHeader(HttpResponseMessage resp, string name, out string value)
-    {
-        if (resp.Headers.TryGetValues(name, out var values))
-        {
-            var first = values.FirstOrDefault();
-            if (!string.IsNullOrEmpty(first))
-            {
-                value = first;
-                return true;
-            }
-        }
-
-        value = "";
-        return false;
-    }
-
-    private enum ControlSignal
-    {
-        None,
-        UpToDate,
-        MustRefetch,
-    }
-
-    private static ControlSignal ProcessElement<TRow, TKey>(
-        JsonElement element,
-        ShapeAccumulator<TRow, TKey> accumulator,
-        ref string offset)
-        where TKey : notnull
-    {
-        if (element.ValueKind == JsonValueKind.Array)
-        {
-            var signal = ControlSignal.None;
-            foreach (var item in element.EnumerateArray())
-            {
-                var itemSignal = ProcessSingleMessage(item, accumulator, ref offset);
-                if (itemSignal == ControlSignal.MustRefetch)
-                {
-                    return ControlSignal.MustRefetch;
-                }
-
-                if (itemSignal == ControlSignal.UpToDate)
-                {
-                    signal = ControlSignal.UpToDate;
-                }
-            }
-
-            return signal;
-        }
-
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            return ProcessSingleMessage(element, accumulator, ref offset);
-        }
-
-        return ControlSignal.None;
-    }
-
-    private static ControlSignal ProcessSingleMessage<TRow, TKey>(
-        JsonElement msg,
-        ShapeAccumulator<TRow, TKey> accumulator,
-        ref string offset)
-        where TKey : notnull
-    {
-        if (msg.TryGetProperty("offset", out var offsetProp) && offsetProp.ValueKind == JsonValueKind.String)
-        {
-            var str = offsetProp.GetString();
-            if (!string.IsNullOrEmpty(str))
-            {
-                offset = str;
-            }
-        }
-
-        if (!msg.TryGetProperty("headers", out var headers) || headers.ValueKind != JsonValueKind.Object)
-        {
-            return ControlSignal.None;
-        }
-
-        if (headers.TryGetProperty("control", out var controlProp) && controlProp.ValueKind == JsonValueKind.String)
-        {
-            return controlProp.GetString() switch
-            {
-                "up-to-date" => ControlSignal.UpToDate,
-                "must-refetch" => ControlSignal.MustRefetch,
-                _ => ControlSignal.None,
-            };
-        }
-
-        if (headers.TryGetProperty("operation", out var opProp) && opProp.ValueKind == JsonValueKind.String)
-        {
-            var op = opProp.GetString();
-            var electricKey = msg.TryGetProperty("key", out var kProp) && kProp.ValueKind == JsonValueKind.String
-                ? kProp.GetString() ?? ""
-                : "";
-
-            switch (op)
-            {
-                case "insert":
-                    if (msg.TryGetProperty("value", out var insVal) && insVal.ValueKind == JsonValueKind.Object)
-                    {
-                        accumulator.ApplyInsert(electricKey, insVal);
-                    }
-                    break;
-
-                case "update":
-                    if (msg.TryGetProperty("value", out var updVal) && updVal.ValueKind == JsonValueKind.Object)
-                    {
-                        accumulator.ApplyUpdate(electricKey, updVal);
-                    }
-                    break;
-
-                case "delete":
-                    msg.TryGetProperty("value", out var delVal);
-                    accumulator.ApplyDelete(electricKey, delVal);
-                    break;
-            }
-        }
-
-        return ControlSignal.None;
-    }
-
+    /// <summary>Stops every cached stream without waiting.</summary>
     public void Dispose()
     {
-        _disposed = true;
-        _streams.Clear();
-    }
-}
-
-internal sealed class ShapeAccumulator<TRow, TKey>
-    where TKey : notnull
-{
-    private readonly Func<TRow, TKey> _keySelector;
-    private readonly JsonTypeInfo<TRow> _typeInfo;
-    private readonly Dictionary<string, (TKey DomainKey, Dictionary<string, string> RawProps)> _byElectricKey = new(StringComparer.Ordinal);
-    private readonly ImmutableDictionary<TKey, TRow>.Builder _rows = ImmutableDictionary.CreateBuilder<TKey, TRow>();
-    private readonly ArrayBufferWriter<byte> _jsonScratch = new(1024);
-
-    public ShapeAccumulator(Func<TRow, TKey> keySelector, JsonTypeInfo<TRow> typeInfo)
-    {
-        _keySelector = keySelector;
-        _typeInfo = typeInfo;
-    }
-
-    public void Clear()
-    {
-        _byElectricKey.Clear();
-        _rows.Clear();
-    }
-
-    public ImmutableDictionary<TKey, TRow> Snapshot() => _rows.ToImmutable();
-
-    public void ApplyInsert(string electricKey, JsonElement valueObj)
-    {
-        var props = ExtractRawProps(valueObj);
-        var row = JsonSerializer.Deserialize(valueObj, _typeInfo)
-            ?? throw new InvalidOperationException($"Deserialized null {typeof(TRow).Name} from Electric insert.");
-        var domainKey = _keySelector(row);
-
-        if (!string.IsNullOrEmpty(electricKey))
+        foreach (var entry in TakeAllForDisposal())
         {
-            if (_byElectricKey.TryGetValue(electricKey, out var existing) && !EqualityComparer<TKey>.Default.Equals(existing.DomainKey, domainKey))
-            {
-                _rows.Remove(existing.DomainKey);
-            }
-
-            _byElectricKey[electricKey] = (domainKey, props);
-        }
-
-        _rows[domainKey] = row;
-    }
-
-    public void ApplyUpdate(string electricKey, JsonElement deltaObj)
-    {
-        if (!string.IsNullOrEmpty(electricKey) && _byElectricKey.TryGetValue(electricKey, out var existing))
-        {
-            foreach (var prop in deltaObj.EnumerateObject())
-            {
-                existing.RawProps[prop.Name] = prop.Value.GetRawText();
-            }
-
-            var mergedRow = DeserializeMerged(existing.RawProps);
-            var newDomainKey = _keySelector(mergedRow);
-
-            if (!EqualityComparer<TKey>.Default.Equals(existing.DomainKey, newDomainKey))
-            {
-                _rows.Remove(existing.DomainKey);
-            }
-
-            _byElectricKey[electricKey] = (newDomainKey, existing.RawProps);
-            _rows[newDomainKey] = mergedRow;
-        }
-        else
-        {
-            // Row moved into a WHERE-filtered shape via UPDATE.
-            ApplyInsert(electricKey, deltaObj);
+            DisposeEntry(entry);
         }
     }
 
-    public void ApplyDelete(string electricKey, JsonElement valueObj)
+    /// <summary>Runs the idle policy now. Called periodically by a timer; internal for tests.</summary>
+    internal void Sweep()
     {
-        if (!string.IsNullOrEmpty(electricKey) && _byElectricKey.Remove(electricKey, out var existing))
+        if (_cache is null)
         {
-            _rows.Remove(existing.DomainKey);
             return;
         }
 
-        if (valueObj.ValueKind == JsonValueKind.Object)
+        var evicted = new List<CacheEntry>();
+        lock (_gate)
         {
-            var row = JsonSerializer.Deserialize(valueObj, _typeInfo);
-            if (row is not null)
+            if (_disposed)
             {
-                _rows.Remove(_keySelector(row));
+                return;
+            }
+
+            var now = _time.GetUtcNow();
+            var idle = new List<CacheEntry>();
+            foreach (var bucket in _entries.Values)
+            {
+                foreach (var entry in bucket)
+                {
+                    if (IsInUse(entry))
+                    {
+                        entry.IdleSince = null;
+                        continue;
+                    }
+
+                    var idleFor = now - (entry.IdleSince ??= now);
+                    var stoppedWithError = entry.Stream.Completion.IsCompleted && entry.Stream.Error is not null;
+                    if (stoppedWithError || (_cache.EvictAfter is { } evictAfter && idleFor >= evictAfter))
+                    {
+                        // Errored streams go at once, so the next use retries instead of getting a dead stream.
+                        evicted.Add(entry);
+                        continue;
+                    }
+
+                    if (_cache.DisconnectAfter is { } disconnectAfter && idleFor >= disconnectAfter && entry.Stream.HasStarted)
+                    {
+                        entry.Stream.SuspendForIdle();
+                    }
+
+                    idle.Add(entry);
+                }
+            }
+
+            if (_cache.MaxIdleStreams is { } max && idle.Count > max)
+            {
+                // Entries fetched since the last sweep are about to be subscribed to; never evict them for space.
+                var recent = _cache.SweepInterval ?? TimeSpan.Zero;
+                evicted.AddRange(idle
+                    .Where(e => now - e.LastTouched >= recent)
+                    .OrderBy(e => e.IdleSince)
+                    .Take(idle.Count - max));
+            }
+
+            foreach (var entry in evicted)
+            {
+                RemoveEntryFromBucket(entry);
+            }
+        }
+
+        foreach (var entry in evicted)
+        {
+            DisposeEntry(entry);
+        }
+    }
+
+    private CacheEntry GetOrCreateStreamEntry(ShapeStreamOptions options)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var now = _time.GetUtcNow();
+        var bucket = PruneAndGetBucket(options);
+        if (bucket.Count > 0)
+        {
+            Touch(bucket[0], now);
+            return bucket[0];
+        }
+
+        return CreateAndRegisterEntry(options, bucket, now);
+    }
+
+    private CacheEntry GetOrCreateShapeEntry(ShapeStreamOptions options, object typeInfoKey)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var now = _time.GetUtcNow();
+        var bucket = PruneAndGetBucket(options);
+
+        foreach (var existing in bucket)
+        {
+            if (existing.Shapes.ContainsKey(typeInfoKey))
+            {
+                Touch(existing, now);
+                return existing;
+            }
+        }
+
+        foreach (var unstarted in bucket)
+        {
+            if (!unstarted.Stream.HasStarted)
+            {
+                Touch(unstarted, now);
+                return unstarted;
+            }
+        }
+
+        return CreateAndRegisterEntry(options, bucket, now);
+    }
+
+    private List<CacheEntry> PruneAndGetBucket(ShapeStreamOptions options)
+    {
+        if (!_entries.TryGetValue(options, out var bucket))
+        {
+            bucket = [];
+            _entries[options] = bucket;
+            return bucket;
+        }
+
+        for (var i = bucket.Count - 1; i >= 0; i--)
+        {
+            var candidate = bucket[i];
+            var stream = candidate.Stream;
+            var disposedOutside = stream.IsDisposed;
+            var deadAndIdle = stream.Completion.IsCompleted && stream.Error is not null && !IsInUse(candidate);
+            if (disposedOutside || deadAndIdle)
+            {
+                bucket.RemoveAt(i);
+                DisposeEntry(candidate);
+            }
+        }
+
+        return bucket;
+    }
+
+    private CacheEntry CreateAndRegisterEntry(ShapeStreamOptions options, List<CacheEntry> bucket, DateTimeOffset now)
+    {
+        var created = new CacheEntry(options, CreateShapeStream(options)) { IdleSince = now, LastTouched = now };
+        created.Stream.UsageChanged += () => OnUsageChanged(created);
+        bucket.Add(created);
+        return created;
+    }
+
+    private static void Touch(CacheEntry entry, DateTimeOffset now)
+    {
+        // Fetching the entry restarts its idle clock, so it can't be evicted between this call and a subscription.
+        entry.LastTouched = now;
+        if (entry.IdleSince is not null)
+        {
+            entry.IdleSince = now;
+        }
+    }
+
+    private void RemoveEntryFromBucket(CacheEntry entry)
+    {
+        if (_entries.TryGetValue(entry.Options, out var bucket))
+        {
+            bucket.Remove(entry);
+            if (bucket.Count == 0)
+            {
+                _entries.Remove(entry.Options);
             }
         }
     }
 
-    private static Dictionary<string, string> ExtractRawProps(JsonElement obj)
+    private void OnUsageChanged(CacheEntry entry)
     {
-        var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var prop in obj.EnumerateObject())
+        lock (_gate)
         {
-            dict[prop.Name] = prop.Value.GetRawText();
-        }
-
-        return dict;
-    }
-
-    private TRow DeserializeMerged(Dictionary<string, string> rawProps)
-    {
-        _jsonScratch.Clear();
-        using (var writer = new Utf8JsonWriter(_jsonScratch))
-        {
-            writer.WriteStartObject();
-            foreach (var (name, rawJson) in rawProps)
+            if (!IsInUse(entry))
             {
-                writer.WritePropertyName(name);
-                writer.WriteRawValue(rawJson, skipInputValidation: true);
+                entry.IdleSince ??= _time.GetUtcNow();
+                return;
             }
 
-            writer.WriteEndObject();
+            entry.IdleSince = null;
+
+            // Reconnect at once on use; the stream catches up from the offset it was suspended at. Inside the lock so
+            // a concurrent sweep can't suspend it again in between.
+            entry.Stream.ResumeFromIdle();
+        }
+    }
+
+    private static bool IsInUse(CacheEntry entry) =>
+        entry.Stream.ExternalSubscriberCount > 0 || entry.Shapes.Values.Any(s => s.SubscriberCount() > 0);
+
+    private List<CacheEntry> TakeAllForDisposal()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return [];
+            }
+
+            _disposed = true;
+            _sweeper?.Dispose();
+            var all = _entries.Values.SelectMany(b => b).ToList();
+            _entries.Clear();
+            return all;
+        }
+    }
+
+    private static void DisposeEntry(CacheEntry entry)
+    {
+        foreach (var shape in entry.Shapes.Values)
+        {
+            shape.Dispose();
         }
 
-        return JsonSerializer.Deserialize(_jsonScratch.WrittenSpan, _typeInfo)
-            ?? throw new InvalidOperationException($"Deserialized null {typeof(TRow).Name} from merged Electric update.");
+        entry.Stream.Dispose();
+    }
+
+    private static async ValueTask DisposeEntryAsync(CacheEntry entry)
+    {
+        foreach (var shape in entry.Shapes.Values)
+        {
+            shape.Dispose();
+        }
+
+        await entry.Stream.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private sealed record CachedShape(object Shape, Func<int> SubscriberCount, Action Dispose);
+
+    private sealed class CacheEntry(ShapeStreamOptions options, ShapeStream stream)
+    {
+        public ShapeStreamOptions Options { get; } = options;
+
+        public ShapeStream Stream { get; } = stream;
+
+        public Dictionary<object, CachedShape> Shapes { get; } = [];
+
+        /// <summary>When the entry last stopped being observed; <see langword="null"/> while in use.</summary>
+        public DateTimeOffset? IdleSince { get; set; }
+
+        /// <summary>When the entry was last handed out by the cache.</summary>
+        public DateTimeOffset LastTouched { get; set; }
     }
 }

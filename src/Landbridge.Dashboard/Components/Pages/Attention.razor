@@ -7,7 +7,7 @@
 <h2>Attention Queue</h2>
 <p class="muted-text">Device approvals, pending ACP permission requests, worker questions, and session faults.</p>
 
-<RxView Stream="@Queries.OpenAttention()" Context="items">
+<ObservableView Stream="@Queries.OpenAttention()" Context="items">
     <ChildContent>
         @if (items.Count == 0)
         {
@@ -67,7 +67,7 @@
             }
         }
     </ChildContent>
-</RxView>
+</ObservableView>
 
 @code {
     [SupplyParameterFromQuery(Name = "code")]

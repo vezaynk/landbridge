@@ -1,0 +1,178 @@
+@typeparam TRow
+@using System.Runtime.ExceptionServices
+@implements IDisposable
+@inject IElectricClient Electric
+
+@*
+    Renders a cached shape. Equal options share one stream across the app, like useShape.
+    Pass either Shape (a ShapeDefinition<TRow>, which lets Razor infer TRow) or Options (+ optional TypeInfo).
+*@
+
+@{
+    var state = _live?.Value;
+    var error = _live?.Error ?? state?.Error;
+    var effectiveError = ErrorContent ?? Defaults?.ErrorContent;
+    var effectiveLoading = Loading ?? Defaults?.Loading;
+    var effectiveDefer = DeferRendering ?? Defaults?.DeferRendering ?? false;
+}
+
+@if (error is not null)
+{
+    @if (effectiveError is not null)
+    {
+        @effectiveError(error)
+    }
+    else
+    {
+        ExceptionDispatchInfo.Capture(error).Throw();
+    }
+}
+else if (state is { IsUpToDate: true } || (!effectiveDefer && state is { Version: > 0, IsReset: false }))
+{
+    _lastRendered = state;
+    _hasRendered = true;
+    @if (state.Rows.Count == 0 && Empty is not null)
+    {
+        @Empty
+    }
+    else
+    {
+        @ChildContent(state)
+    }
+}
+else if (effectiveDefer && _hasRendered && _lastRendered is not null)
+{
+    @if (_lastRendered.Rows.Count == 0 && Empty is not null)
+    {
+        @Empty
+    }
+    else
+    {
+        @ChildContent(_lastRendered)
+    }
+}
+else if (!effectiveDefer && effectiveLoading is not null)
+{
+    @effectiveLoading
+}
+
+@code {
+    private LiveValue<ShapeState<TRow>, (ShapeStreamOptions Options, JsonTypeInfo<TRow> TypeInfo)>? _live;
+    private Shape<TRow>? _shape;
+    private CancellationTokenSource? _waitCts;
+    private ShapeState<TRow>? _lastRendered;
+    private bool _hasRendered;
+
+    [CascadingParameter]
+    private ElectricDefaults? Defaults { get; set; }
+
+    /// <summary>Typed shape definition. Alternative to <see cref="Options"/> that lets Razor infer <typeparamref name="TRow"/>.</summary>
+    [Parameter]
+    public ShapeDefinition<TRow>? Shape { get; set; }
+
+    /// <summary>The shape to render when not passing <see cref="Shape"/>. Compared by value, so building it inline is fine.</summary>
+    [Parameter]
+    public ShapeStreamOptions? Options { get; set; }
+
+    /// <summary>
+    /// The row contract, or <see langword="null"/> to use <see cref="ShapeDefinition{TRow}.TypeInfo"/> or
+    /// <see cref="ElectricClientOptions.TypeInfoResolver"/>.
+    /// </summary>
+    [Parameter]
+    public JsonTypeInfo<TRow>? TypeInfo { get; set; }
+
+    /// <summary>Renders the shape once it is up to date.</summary>
+    [Parameter, EditorRequired]
+    public required RenderFragment<ShapeState<TRow>> ChildContent { get; set; }
+
+    /// <summary>Rendered until the first sync completes (unless <see cref="DeferRendering"/> is enabled).</summary>
+    [Parameter]
+    public RenderFragment? Loading { get; set; }
+
+    /// <summary>Optional content rendered when the shape is up to date and has zero rows.</summary>
+    [Parameter]
+    public RenderFragment? Empty { get; set; }
+
+    /// <summary>
+    /// Rendered when the shape fails. When unset (and no <see cref="ElectricDefaults.ErrorContent"/> is cascaded),
+    /// the exception is rethrown to the nearest <see cref="Microsoft.AspNetCore.Components.Web.ErrorBoundary"/>.
+    /// </summary>
+    [Parameter]
+    public RenderFragment<Exception>? ErrorContent { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, awaits initial sync in <c>OnParametersSetAsync</c> (for SSR and <c>[StreamRendering]</c>)
+    /// and keeps the previously rendered content in place while transitioning to a new shape instead of flashing <see cref="Loading"/>.
+    /// </summary>
+    [Parameter]
+    public bool? DeferRendering { get; set; }
+
+    /// <inheritdoc />
+    protected override async Task OnParametersSetAsync()
+    {
+        var options = Shape?.Options ?? Options
+            ?? throw new InvalidOperationException($"{nameof(ShapeView<TRow>)} requires either {nameof(Shape)} or {nameof(Options)}.");
+        var resolvedTypeInfo = Electric.ResolveTypeInfo(TypeInfo ?? Shape?.TypeInfo);
+        var deps = (options, resolvedTypeInfo);
+
+        if (_live is null || !_live.HasDependencies(deps))
+        {
+            CancelWait();
+            _live?.Dispose();
+            var shape = Electric.GetShape(options, resolvedTypeInfo);
+            _shape = shape;
+            _live = new LiveValue<ShapeState<TRow>, (ShapeStreamOptions, JsonTypeInfo<TRow>)>(
+                shape, deps, InvokeAsync, StateHasChanged);
+        }
+
+        var effectiveDefer = DeferRendering ?? Defaults?.DeferRendering ?? false;
+        if (effectiveDefer && _live is { Error: null, IsCompleted: false } && _live.Value is not { IsUpToDate: true })
+        {
+            CancelWait();
+            var cts = _waitCts = new CancellationTokenSource();
+            if (_shape is { } activeShape)
+            {
+                try
+                {
+                    await activeShape.GetValueAsync(cts.Token);
+                }
+                catch (Exception)
+                {
+                    // Stream errors are captured on _live.Error; cancellation means a newer parameter set or disposal superseded this wait.
+                }
+            }
+            else
+            {
+                await _live.WaitForFirstSignalAsync(cts.Token);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    protected override bool ShouldRender()
+    {
+        var effectiveDefer = DeferRendering ?? Defaults?.DeferRendering ?? false;
+        if (effectiveDefer && _hasRendered && _live is { Value.IsUpToDate: not true, Error: null, Value.Error: null })
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        CancelWait();
+        _live?.Dispose();
+    }
+
+    private void CancelWait()
+    {
+        if (Interlocked.Exchange(ref _waitCts, null) is { } cts)
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
+    }
+}

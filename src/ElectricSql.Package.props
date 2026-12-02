@@ -1,0 +1,31 @@
+<Project>
+  <!-- Shared NuGet packaging settings for the ElectricSql.* libraries. -->
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFramework></TargetFramework>
+    <IsPackable>true</IsPackable>
+    <Authors>Slava Knyazev</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageTags>electric;electricsql;postgres;sync;realtime;shapes;local-first</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/vezaynk/landbridge</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/vezaynk/landbridge</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true' or '$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <!-- Public packages document every public member. -->
+    <NoWarn>$(NoWarn.Replace('CS1591', ''))</NoWarn>
+    <!-- ShapeStream keeps the name used by every Electric client. -->
+    <NoWarn>$(NoWarn);CA1711</NoWarn>
+    <Version Condition="'$(Version)' == ''">0.1.0-preview.1</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

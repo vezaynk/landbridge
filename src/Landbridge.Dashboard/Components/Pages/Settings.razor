@@ -14,7 +14,7 @@
             returning <code class="mono">{"approved": false}</code> (DenyAll), unset, or error bubbles up as an <strong>Ask</strong> in the Attention Queue.
         </p>
 
-        <RxView Stream="@Queries.Settings()" Context="settings">
+        <ObservableView Stream="@Queries.Settings()" Context="settings">
             <ChildContent>
                 @{
                     var current = settings.TryGetValue("classifier_webhook_url", out var row) ? row.Value : null;
@@ -28,7 +28,7 @@
                     <button @onclick="ClearWebhookAsync">Clear</button>
                 </div>
             </ChildContent>
-        </RxView>
+        </ObservableView>
     </div>
 
     <div class="card">
