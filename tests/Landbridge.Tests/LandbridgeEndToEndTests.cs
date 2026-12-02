@@ -468,10 +468,19 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var challengeHash = System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(verifier));
         var codeChallenge = Convert.ToBase64String(challengeHash).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
+        // When OperatorApiKey is configured (as in AppHost), even loopback GET /oauth/authorize redirects to /oauth/login first!
+        var authzPathAndQuery = $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("https://chatgpt.com/connector/cb")}&state=xyz&code_challenge={Uri.EscapeDataString(codeChallenge)}&code_challenge_method=S256";
+        using (var unauthAuthz = await browserHttp.GetAsync(authzPathAndQuery))
+        {
+            Assert.Equal(HttpStatusCode.Redirect, unauthAuthz.StatusCode);
+            Assert.StartsWith("/oauth/login?", unauthAuthz.Headers.Location?.ToString());
+        }
+
+        await SignInOperatorBrowserAsync(browserHttp, OperatorKey, authzPathAndQuery);
+
         // GET /oauth/authorize renders the session-bound HTML consent page (ZERO rows written to attention_items!)
         string consentHtml;
-        using (var authGetResp = await browserHttp.GetAsync(
-            $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("https://chatgpt.com/connector/cb")}&state=xyz&code_challenge={Uri.EscapeDataString(codeChallenge)}&code_challenge_method=S256"))
+        using (var authGetResp = await browserHttp.GetAsync(authzPathAndQuery))
         {
             Assert.Equal(HttpStatusCode.OK, authGetResp.StatusCode);
             consentHtml = await authGetResp.Content.ReadAsStringAsync();
@@ -702,8 +711,9 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         {
             Assert.Equal(HttpStatusCode.Created, punyReg.StatusCode);
             var punyClientId = JsonDocument.Parse(await punyReg.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
-            using var punyConsent = await noRedirectHttp.GetAsync(
+            using var punyConsent = await opNoRedirectHttp.GetAsync(
                 $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(punyClientId)}&redirect_uri={Uri.EscapeDataString("https://xn--ursor-0ye.com/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256");
+            Assert.Equal(HttpStatusCode.OK, punyConsent.StatusCode);
             var punyHtml = await punyConsent.Content.ReadAsStringAsync();
             Assert.Contains("https://xn--ursor-0ye.com", punyHtml);
             Assert.Contains("IDN / Punycode domain", punyHtml);
@@ -1066,20 +1076,34 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.False(string.IsNullOrWhiteSpace(forgedDoc.RootElement.GetProperty("user_code").GetString()));
         }
 
-        // 13. Loopback connection with Host: tunnel.example is sent to /oauth/login when OperatorApiKey is set and no passphrase is set
-        using (var tunnelHttp = new HttpClient(new HostOverrideHandler("tunnel.example", allowAutoRedirect: false))
+        // 13. Loopback + loopback Host is STILL redirected to /oauth/login whenever OperatorApiKey is set (protects TCP tunnels & nginx proxy_pass);
+        //     only when BOTH OperatorApiKey and OperatorPassphrase are unset does direct loopback + loopback Host get the no-login shortcut!
+        using (var loopbackVerifyWithApiKey = await noRedirectHttp.GetAsync("/oauth/verify"))
         {
-            BaseAddress = new Uri(server.BaseUrl),
-        })
+            Assert.Equal(HttpStatusCode.Redirect, loopbackVerifyWithApiKey.StatusCode);
+            Assert.StartsWith("/oauth/login?", loopbackVerifyWithApiKey.Headers.Location?.ToString());
+        }
+
+        using (var loopbackAuthzWithApiKey = await noRedirectHttp.GetAsync(
+            $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256"))
         {
+            Assert.Equal(HttpStatusCode.Redirect, loopbackAuthzWithApiKey.StatusCode);
+            Assert.StartsWith("/oauth/login?", loopbackAuthzWithApiKey.Headers.Location?.ToString());
+        }
+
+        await using (var zeroSecretServer = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+        }))
+        {
+            using var localHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri(zeroSecretServer.BaseUrl) };
+            using var directVerify = await localHttp.GetAsync("/oauth/verify");
+            Assert.Equal(HttpStatusCode.OK, directVerify.StatusCode);
+
+            using var tunnelHttp = new HttpClient(new HostOverrideHandler("tunnel.example", allowAutoRedirect: false)) { BaseAddress = new Uri(zeroSecretServer.BaseUrl) };
             using var tunVerify = await tunnelHttp.GetAsync("/oauth/verify");
             Assert.Equal(HttpStatusCode.Redirect, tunVerify.StatusCode);
             Assert.StartsWith("/oauth/login?", tunVerify.Headers.Location?.ToString());
-
-            using var tunAuthz = await tunnelHttp.GetAsync(
-                $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&code_challenge={codeChallenge}&code_challenge_method=S256");
-            Assert.Equal(HttpStatusCode.Redirect, tunAuthz.StatusCode);
-            Assert.StartsWith("/oauth/login?", tunAuthz.Headers.Location?.ToString());
         }
 
         // 14. Authorization request containing ?decision=deny in query string does NOT poison the Approve button submit!
@@ -1089,6 +1113,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             BaseAddress = new Uri(server.BaseUrl),
         })
         {
+            await SignInOperatorBrowserAsync(decisionBrowser, OperatorKey, "/oauth/verify");
             using var getWithDecision = await decisionBrowser.GetAsync(
                 $"/oauth/authorize?response_type=code&client_id={Uri.EscapeDataString(clientId1)}&redirect_uri={Uri.EscapeDataString("https://client.example/cb")}&state=dec-ok&code_challenge={codeChallenge}&code_challenge_method=S256&decision=deny");
             Assert.Equal(HttpStatusCode.OK, getWithDecision.StatusCode);
@@ -1115,7 +1140,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Null(decQuery["error"]);
         }
 
-        // 15. Public /oauth/device endpoint enforces rate limiting (429 TooManyRequests)
+        // 15. Public /oauth/device endpoint enforces rate limiting (429 TooManyRequests), even if caller spoofs X-Landbridge-Internal-Loopback
         await using var rateLimitedServer = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
         {
             ["ConnectionStrings:landbridge"] = pg.ConnectionString,
@@ -1124,6 +1149,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         });
         using (var rlHttp = new HttpClient { BaseAddress = new Uri(rateLimitedServer.BaseUrl) })
         {
+            rlHttp.DefaultRequestHeaders.TryAddWithoutValidation("X-Landbridge-Internal-Loopback", "1");
             using var r1 = await rlHttp.PostAsync("/oauth/device", new FormUrlEncodedContent(new Dictionary<string, string> { ["label"] = "rl-1" }));
             using var r2 = await rlHttp.PostAsync("/oauth/device", new FormUrlEncodedContent(new Dictionary<string, string> { ["label"] = "rl-2" }));
             using var r3 = await rlHttp.PostAsync("/oauth/device", new FormUrlEncodedContent(new Dictionary<string, string> { ["label"] = "rl-3" }));
@@ -1270,6 +1296,27 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             request.Headers.Host = hostHeader;
             return base.SendAsync(request, cancellationToken);
         }
+    }
+
+    private static async Task SignInOperatorBrowserAsync(HttpClient browserHttp, string secret, string returnUrl)
+    {
+        string loginHtml;
+        using (var loginGet = await browserHttp.GetAsync($"/oauth/login?returnUrl={Uri.EscapeDataString(returnUrl)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, loginGet.StatusCode);
+            loginHtml = await loginGet.Content.ReadAsStringAsync();
+        }
+
+        var csrf = Regex.Match(loginHtml, """name="(__RequestVerificationToken)"\s+value="([^"]+)""");
+        Assert.True(csrf.Success);
+
+        using var loginPost = await browserHttp.PostAsync("/oauth/login", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            [csrf.Groups[1].Value] = csrf.Groups[2].Value,
+            ["returnUrl"] = returnUrl,
+            ["secret"] = secret,
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, loginPost.StatusCode);
     }
 
     private static async Task<McpClient> ConnectMcpAsync(string endpointUrl, string bearerToken)

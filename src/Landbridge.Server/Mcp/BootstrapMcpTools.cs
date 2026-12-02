@@ -38,7 +38,6 @@ public sealed class BootstrapMcpTools(
                 ["label"] = label,
             }),
         };
-        req.Headers.TryAddWithoutValidation("X-Landbridge-Internal-Loopback", "1");
 
         using var resp = await client.SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode)
@@ -72,7 +71,6 @@ public sealed class BootstrapMcpTools(
                 ["device_code"] = device_code,
             }),
         };
-        req.Headers.TryAddWithoutValidation("X-Landbridge-Internal-Loopback", "1");
 
         using var resp = await client.SendAsync(req, ct);
         var tokenResp = await resp.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.OAuthTokenResponse, ct);

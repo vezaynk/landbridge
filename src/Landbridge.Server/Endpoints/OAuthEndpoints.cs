@@ -612,8 +612,8 @@ public static class OAuthEndpoints
             return true;
         }
 
-        var passphrase = config["Landbridge:OperatorPassphrase"];
-        if (!string.IsNullOrEmpty(passphrase))
+        if (!string.IsNullOrEmpty(config["Landbridge:OperatorPassphrase"]) ||
+            !string.IsNullOrEmpty(config["Landbridge:OperatorApiKey"]))
         {
             return false;
         }

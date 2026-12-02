@@ -74,13 +74,6 @@ builder.Services.AddRateLimiter(opts =>
             return RateLimitPartition.GetNoLimiter("non_oauth");
         }
 
-        if (http.Request.Headers.ContainsKey("X-Landbridge-Internal-Loopback") &&
-            http.Connection.RemoteIpAddress is { } remoteIp &&
-            System.Net.IPAddress.IsLoopback(remoteIp))
-        {
-            return RateLimitPartition.GetNoLimiter("internal_loopback");
-        }
-
         var partitionKey = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
         return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
         {
