@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace ElectricSql;
@@ -80,7 +81,34 @@ public sealed class ChangeMessage : ShapeMessage
     }
 
     /// <summary>The log sequence number of the change, when sent.</summary>
-    public string? Lsn => Headers["lsn"] is JsonValue v && v.TryGetValue<string>(out var lsn) ? lsn : null;
+    public string? Lsn =>
+        Headers["lsn"] is JsonValue v
+            ? (v.TryGetValue<string>(out var s) ? s : v.TryGetValue<ulong>(out var n) ? n.ToString(CultureInfo.InvariantCulture) : null)
+            : null;
+
+    /// <summary>The operation position within <see cref="Lsn"/>, when sent.</summary>
+    public ulong? OpPosition
+    {
+        get
+        {
+            if (Headers["op_position"] is not JsonValue v)
+            {
+                return null;
+            }
+
+            if (v.TryGetValue<ulong>(out var num))
+            {
+                return num;
+            }
+
+            return v.TryGetValue<string>(out var s) && ulong.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : null;
+        }
+    }
+
+    internal Offset? LogOffset =>
+        Lsn is { Length: > 0 } lsn ? new Offset($"{lsn}_{(OpPosition ?? 0).ToString(CultureInfo.InvariantCulture)}") : (Offset?)null;
 }
 
 /// <summary>A control message such as <c>up-to-date</c> or <c>must-refetch</c>.</summary>
@@ -113,7 +141,9 @@ public sealed class ControlMessage : ShapeMessage
 
     /// <summary>The <c>global_last_seen_lsn</c> header on <c>up-to-date</c> messages in SSE mode.</summary>
     public string? GlobalLastSeenLsn =>
-        Headers["global_last_seen_lsn"] is JsonValue v && v.TryGetValue<string>(out var lsn) ? lsn : null;
+        Headers["global_last_seen_lsn"] is JsonValue v
+            ? (v.TryGetValue<string>(out var s) ? s : v.TryGetValue<ulong>(out var n) ? n.ToString(CultureInfo.InvariantCulture) : null)
+            : null;
 
     internal static ControlMessage Create(string control)
     {

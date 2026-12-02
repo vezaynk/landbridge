@@ -36,28 +36,39 @@ public readonly struct Offset : IEquatable<Offset>
     internal static Offset FromLsn(string lsn) => new($"{lsn}_0");
 
     /// <summary>
-    /// Advances an SSE stream's offset at a completed <c>up-to-date</c> batch without rewinding past the response's
-    /// <c>electric-offset</c> header when a transaction produced multiple ops at the same LSN (electric#4806).
+    /// Advances an SSE stream's offset at a completed <c>up-to-date</c> batch without rewinding past either the response's
+    /// <c>electric-offset</c> header or the batch's last <c>{lsn}_{op_position}</c> change when a transaction produced
+    /// multiple ops at the same LSN (electric#4806).
     /// </summary>
-    internal static Offset AdvanceSse(Offset current, Offset? headerOffset, string? globalLastSeenLsn)
+    internal static Offset AdvanceSse(
+        Offset current,
+        Offset? headerOffset,
+        Offset? batchLastChangeOffset,
+        string? globalLastSeenLsn)
     {
         var best = current;
-        if (headerOffset is { } header && (best.IsInitial || best == Now || IsStrictlyAhead(header, best)))
+        if (headerOffset is { } header)
         {
-            best = header;
+            best = MaxPosition(best, header);
+        }
+
+        if (batchLastChangeOffset is { } lastChange)
+        {
+            best = MaxPosition(best, lastChange);
         }
 
         if (!string.IsNullOrEmpty(globalLastSeenLsn))
         {
-            var lsnOffset = FromLsn(globalLastSeenLsn);
-            if (best.IsInitial || best == Now || IsStrictlyAhead(lsnOffset, best))
-            {
-                best = lsnOffset;
-            }
+            best = MaxPosition(best, FromLsn(globalLastSeenLsn));
         }
 
         return best;
     }
+
+    internal static Offset MaxPosition(Offset current, Offset candidate) =>
+        current.IsInitial || current == Now || IsStrictlyAhead(candidate, current)
+            ? candidate
+            : current;
 
     internal static bool IsStrictlyAhead(Offset candidate, Offset baseline)
     {

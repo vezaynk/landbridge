@@ -188,18 +188,30 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
             // If that stream already started consuming past offset -1, replay from -1 so the newly attached
             // shape materializes the full initial snapshot alongside any existing shapes.
             replayNeeded = entry.Stream.PrepareForNewShapeSubscriber();
-            var created = new Shape<TRow>(
-                entry.Stream,
-                resolvedTypeInfo,
-                _loggerFactory.CreateLogger("ElectricSql.Shape"),
-                awaitingInitialReplay: replayNeeded)
+            try
             {
-                OwnedByCache = true,
-            };
-            created.UsageChanged += () => OnUsageChanged(entry);
-            entry.Shapes[resolvedTypeInfo] = new CachedShape(created, () => created.SubscriberCount, created.DisposeCore);
-            streamToReplay = entry.Stream;
-            result = created;
+                var created = new Shape<TRow>(
+                    entry.Stream,
+                    resolvedTypeInfo,
+                    _loggerFactory.CreateLogger("ElectricSql.Shape"),
+                    awaitingInitialReplay: replayNeeded)
+                {
+                    OwnedByCache = true,
+                };
+                created.UsageChanged += () => OnUsageChanged(entry);
+                entry.Shapes[resolvedTypeInfo] = new CachedShape(created, () => created.SubscriberCount, created.DisposeCore);
+                streamToReplay = entry.Stream;
+                result = created;
+            }
+            catch
+            {
+                if (replayNeeded)
+                {
+                    entry.Stream.ReleasePendingReplay();
+                }
+
+                throw;
+            }
         }
 
         if (replayNeeded)

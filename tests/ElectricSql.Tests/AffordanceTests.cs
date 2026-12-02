@@ -747,8 +747,11 @@ public sealed class AffordanceTests
         var r1 = Guid.NewGuid();
         var r2 = Guid.NewGuid();
         var r3 = Guid.NewGuid();
+        var r4 = Guid.NewGuid();
         var step = 0;
-        var reconnectOffset = string.Empty;
+        var reconnectOffsetAfterDrop = string.Empty;
+        var reconnectOffsetAfterMultiOpLiveTx = string.Empty;
+        var sawPostLiveTxReconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowSecondSseBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
@@ -781,7 +784,7 @@ public sealed class AffordanceTests
 
             if (currentStep == 3)
             {
-                reconnectOffset = ctx.Request.Query["offset"].ToString();
+                reconnectOffsetAfterDrop = ctx.Request.Query["offset"].ToString();
                 ctx.Response.Headers["electric-handle"] = "h1";
                 ctx.Response.Headers["electric-offset"] = "11_2";
                 ctx.Response.Headers["electric-cursor"] = "c3";
@@ -796,13 +799,22 @@ public sealed class AffordanceTests
 
                 await allowSecondSseBatch.Task.WaitAsync(ctx.RequestAborted);
 
-                // Batch 2 on the same open SSE connection advances LSN to 15 -> 15_0 IS strictly ahead of 11_2!
+                // Batch 2 on the same open SSE connection: multi-op transaction at LSN 15 (ops 0 and 2) after header 11_2 is stale!
+                // Closing the SSE stream afterwards must reconnect at 15_2, NOT 15_0!
+                var op0 = $$$"""{"key":"r3","headers":{"operation":"insert","lsn":"15","op_position":0},"value":{"id":"{{{r3}}}","label":"third","status":"idle","active_count":"0"}}""";
+                var op2 = $$$"""{"key":"r4","headers":{"operation":"insert","lsn":"15","op_position":2},"value":{"id":"{{{r4}}}","label":"fourth","status":"idle","active_count":"0"}}""";
                 await Microsoft.AspNetCore.Http.HttpResponseWritingExtensions.WriteAsync(
                     ctx.Response,
-                    $"data: {FakeElectric.Insert("r3", r3, "third")}\n\n" +
+                    $"data: {op0}\n\ndata: {op2}\n\n" +
                     "data: {\"headers\":{\"control\":\"up-to-date\",\"global_last_seen_lsn\":\"15\"}}\n\n");
                 await ctx.Response.Body.FlushAsync();
+                return;
+            }
 
+            if (currentStep == 4)
+            {
+                reconnectOffsetAfterMultiOpLiveTx = ctx.Request.Query["offset"].ToString();
+                sawPostLiveTxReconnect.TrySetResult();
                 await FakeElectric.HangAsync(ctx);
                 return;
             }
@@ -814,12 +826,15 @@ public sealed class AffordanceTests
         var shape = client.GetShape(new ShapeStreamOptions { Table = "runners", LiveSse = true }, TestElectricJsonContext.Default.FakeRunnerRow);
 
         await shape.NextStateAsync(s => s.IsUpToDate && s.Rows.Any(r => r.Label == "second"));
-        Assert.Equal("10_0", reconnectOffset);
+        Assert.Equal("10_0", reconnectOffsetAfterDrop);
         Assert.Equal(new Offset("11_2"), shape.Stream.LastOffset);
 
         allowSecondSseBatch.TrySetResult();
-        await shape.NextStateAsync(s => s.IsUpToDate && s.Rows.Any(r => r.Label == "third"));
-        Assert.Equal(new Offset("15_0"), shape.Stream.LastOffset);
+        await shape.NextStateAsync(s => s.IsUpToDate && s.Rows.Any(r => r.Label == "fourth"));
+        Assert.Equal(new Offset("15_2"), shape.Stream.LastOffset);
+
+        await sawPostLiveTxReconnect.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("15_2", reconnectOffsetAfterMultiOpLiveTx);
     }
 
     [Fact]
@@ -865,9 +880,12 @@ public sealed class AffordanceTests
         var id1 = Guid.NewGuid();
         var id2 = Guid.NewGuid();
         var id3 = Guid.NewGuid();
+        var id4 = Guid.NewGuid();
         var stepGate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stepGate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stepGate3 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stepGate4 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stepGate5 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
         {
@@ -876,35 +894,58 @@ public sealed class AffordanceTests
                 case 0:
                     await FakeElectric.WriteJsonAsync(
                         ctx,
-                        $"[{FakeElectric.Insert("e1", id1, "runner-one", status: "idle")},{FakeElectric.Insert("e2", id2, "runner-two", status: "idle")},{FakeElectric.UpToDate}]",
+                        $"[{FakeElectric.Insert("e1", id1, "runner-one", status: "idle")},{FakeElectric.UpToDate}]",
                         offset: "0_1",
                         cursor: "c1");
                     break;
                 case 1:
+                    // Add e2 and e3 onto "idle" -> 3 rows share "idle", and "runner-three" (e3) is the displayed row!
                     await stepGate1.Task.WaitAsync(ctx.RequestAborted);
                     await FakeElectric.WriteJsonAsync(
                         ctx,
-                        $$$"""[{"key":"e2","headers":{"operation":"update"},"value":{"id":"{{{id2}}}","status":"busy"}},{{{FakeElectric.UpToDate}}}]""",
+                        $"[{FakeElectric.Insert("e2", id2, "runner-two", status: "idle")},{FakeElectric.Insert("e3", id3, "runner-three", status: "idle")},{FakeElectric.UpToDate}]",
                         offset: "0_2",
                         cursor: "c2",
                         schema: null);
                     break;
                 case 2:
+                    // Delete hidden duplicate e1 -> "idle" MUST keep showing "runner-three" (NOT replace it with "runner-two")!
                     await stepGate2.Task.WaitAsync(ctx.RequestAborted);
                     await FakeElectric.WriteJsonAsync(
                         ctx,
-                        $$$"""[{{{FakeElectric.Insert("e3", id3, "runner-three", status: "busy")}}},{"key":"e3","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
+                        $$$"""[{"key":"e1","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
                         offset: "0_3",
                         cursor: "c3",
                         schema: null);
                     break;
                 case 3:
+                    // Move hidden duplicate e2 from "idle" to "busy" -> "idle" STILL shows "runner-three", "busy" shows "runner-two"!
                     await stepGate3.Task.WaitAsync(ctx.RequestAborted);
                     await FakeElectric.WriteJsonAsync(
                         ctx,
-                        $$$"""[{"key":"e1","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
+                        $$$"""[{"key":"e2","headers":{"operation":"update"},"value":{"id":"{{{id2}}}","status":"busy"}},{{{FakeElectric.UpToDate}}}]""",
                         offset: "0_4",
                         cursor: "c4",
+                        schema: null);
+                    break;
+                case 4:
+                    // Insert e4 onto "busy" (now "busy" shows "runner-four"), then delete visible e4 -> "busy" falls back to "runner-two"!
+                    await stepGate4.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{{{FakeElectric.Insert("e4", id4, "runner-four", status: "busy")}}},{"key":"e4","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_5",
+                        cursor: "c5",
+                        schema: null);
+                    break;
+                case 5:
+                    // Delete e3 (the last "idle" row) -> "idle" is removed cleanly!
+                    await stepGate5.Task.WaitAsync(ctx.RequestAborted);
+                    await FakeElectric.WriteJsonAsync(
+                        ctx,
+                        $$$"""[{"key":"e3","headers":{"operation":"delete"}},{{{FakeElectric.UpToDate}}}]""",
+                        offset: "0_6",
+                        cursor: "c6",
                         schema: null);
                     break;
                 default:
@@ -921,39 +962,126 @@ public sealed class AffordanceTests
         await TestExtensions.WaitUntilAsync(() => { lock (emissions) return emissions.Count >= 1; });
         lock (emissions)
         {
-            Assert.Single(emissions[^1]);
-            Assert.True(emissions[^1].ContainsKey("idle"));
+            Assert.Equal("runner-one", emissions[^1]["idle"].Label);
         }
 
-        // e2 moves from "idle" to "busy" -> "idle" must fall back to surviving e1 ("runner-one")!
         stepGate1.SetResult();
-        await TestExtensions.WaitUntilAsync(() => { lock (emissions) return emissions.Count >= 2; });
+        await TestExtensions.WaitUntilAsync(() => shape.LastOffset == new Offset("0_2"));
         lock (emissions)
         {
-            var dict = emissions[^1];
-            Assert.Equal("runner-one", dict["idle"].Label);
-            Assert.Equal("runner-two", dict["busy"].Label);
+            Assert.Equal("runner-three", emissions[^1]["idle"].Label);
         }
 
-        // e3 inserts with "busy" and deletes in same batch -> "busy" must retain surviving e2 ("runner-two")!
+        // Deleting hidden duplicate e1 among 3 duplicates must NOT replace the displayed "runner-three"!
         stepGate2.SetResult();
         await TestExtensions.WaitUntilAsync(() => shape.LastOffset == new Offset("0_3"));
         lock (emissions)
         {
+            Assert.Equal("runner-three", emissions[^1]["idle"].Label);
+        }
+
+        // Moving hidden duplicate e2 to "busy" keeps "runner-three" on "idle" and adds "runner-two" on "busy"!
+        stepGate3.SetResult();
+        await TestExtensions.WaitUntilAsync(() => shape.LastOffset == new Offset("0_4"));
+        lock (emissions)
+        {
             var dict = emissions[^1];
-            Assert.Equal("runner-one", dict["idle"].Label);
+            Assert.Equal("runner-three", dict["idle"].Label);
             Assert.Equal("runner-two", dict["busy"].Label);
         }
 
-        // e1 (the last "idle" row) deletes -> "idle" is now removed cleanly!
-        stepGate3.SetResult();
-        await TestExtensions.WaitUntilAsync(() => { lock (emissions) return emissions[^1].Count == 1 && !emissions[^1].ContainsKey("idle"); });
+        // Deleting displayed e4 falls back to surviving e2 ("runner-two")!
+        stepGate4.SetResult();
+        await TestExtensions.WaitUntilAsync(() => shape.LastOffset == new Offset("0_5"));
+        lock (emissions)
+        {
+            var dict = emissions[^1];
+            Assert.Equal("runner-three", dict["idle"].Label);
+            Assert.Equal("runner-two", dict["busy"].Label);
+        }
+
+        // Deleting the last "idle" row (e3) removes "idle"!
+        stepGate5.SetResult();
+        await TestExtensions.WaitUntilAsync(() => shape.LastOffset == new Offset("0_6"));
         lock (emissions)
         {
             var dict = emissions[^1];
             Assert.False(dict.ContainsKey("idle"));
             Assert.Equal("runner-two", dict["busy"].Label);
         }
+    }
+
+    [Fact]
+    public async Task AttachingSecondShapeContract_DiscardsAlreadyReadInFlightResponse_AndReplaysFullLog()
+    {
+        var r1 = Guid.NewGuid();
+        var r2 = Guid.NewGuid();
+        var tailBodyReadTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTailParseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var interceptedOnce = 0;
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            var reqOffset = ctx.Request.Query["offset"].ToString();
+            if (reqOffset == "-1")
+            {
+                // Before r2 is live, initial log has r1; on replay (after interceptedOnce == 1), initial log has BOTH r1 and r2!
+                var body = Volatile.Read(ref interceptedOnce) == 0
+                    ? $"[{FakeElectric.Insert("r1", r1, "initial-row")},{FakeElectric.UpToDate}]"
+                    : $"[{FakeElectric.Insert("r1", r1, "initial-row")},{FakeElectric.Insert("r2", r2, "tail-row")},{FakeElectric.UpToDate}]";
+                var off = Volatile.Read(ref interceptedOnce) == 0 ? "0_1" : "0_2";
+                await FakeElectric.WriteJsonAsync(ctx, body, handle: "h1", offset: off, cursor: "c1");
+                return;
+            }
+
+            if (reqOffset == "0_1")
+            {
+                await FakeElectric.WriteJsonAsync(
+                    ctx,
+                    $"[{FakeElectric.Insert("r2", r2, "tail-row")},{FakeElectric.UpToDate}]",
+                    handle: "h1",
+                    offset: "0_2",
+                    cursor: "c2",
+                    schema: null);
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient();
+        var opts = new ShapeStreamOptions
+        {
+            Table = "runners",
+            Transformer = row =>
+            {
+                if (row["label"]?.GetValue<string>() == "tail-row" && Interlocked.Exchange(ref interceptedOnce, 1) == 0)
+                {
+                    tailBodyReadTcs.TrySetResult();
+                    releaseTailParseGate.Task.GetAwaiter().GetResult();
+                }
+
+                return row;
+            },
+        };
+
+        var firstShape = client.GetShape(opts, TestElectricJsonContext.Default.FakeRunnerRow);
+        var initialFirstRows = await firstShape.GetRowsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("initial-row", Assert.Single(initialFirstRows).Label);
+
+        // Wait until the live request at offset=0_1 has ALREADY read its body and is inside ParseBatch!
+        await tailBodyReadTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Attach a second row contract while that pre-reset 0_2 response is already read in memory!
+        var secondContext = new TestElectricJsonContext(new System.Text.Json.JsonSerializerOptions());
+        var secondShape = client.GetShape(opts, secondContext.FakeRunnerRow);
+        releaseTailParseGate.TrySetResult();
+
+        var secondState = await secondShape.NextStateAsync(s => s.IsUpToDate && s.Rows.Count == 2);
+        var firstState = await firstShape.NextStateAsync(s => s.IsUpToDate && s.Rows.Count == 2);
+
+        Assert.Equal(["initial-row", "tail-row"], secondState.Rows.Select(r => r.Label).OrderBy(x => x).ToArray());
+        Assert.Equal(["initial-row", "tail-row"], firstState.Rows.Select(r => r.Label).OrderBy(x => x).ToArray());
     }
 
     [Fact]

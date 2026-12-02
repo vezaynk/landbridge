@@ -63,7 +63,7 @@ public static class ShapeObservableExtensions
         {
             private readonly ImmutableDictionary<TKey, TRow>.Builder _rows = ImmutableDictionary.CreateBuilder<TKey, TRow>(comparer);
             private readonly Dictionary<string, TKey> _keys = new(StringComparer.Ordinal);
-            private readonly Dictionary<TKey, HashSet<string>> _electricKeysByDomainKey = new(comparer);
+            private readonly Dictionary<TKey, List<string>> _electricKeysByDomainKey = new(comparer);
             private long _version = -1;
             private IDisposable? _upstream;
             private bool _stopped;
@@ -160,19 +160,23 @@ public static class ShapeObservableExtensions
                 {
                     if (_electricKeysByDomainKey.TryGetValue(oldKey, out var bucket))
                     {
+                        var wasDisplayed = bucket.Count > 0 && string.Equals(bucket[^1], change.Key, StringComparison.Ordinal);
                         bucket.Remove(change.Key);
                         if (bucket.Count == 0)
                         {
                             _electricKeysByDomainKey.Remove(oldKey);
                             _rows.Remove(oldKey);
                         }
-                        else if (state.Value.TryGetValue(bucket.First(), out var survivingRow))
+                        else if (wasDisplayed)
                         {
-                            _rows[oldKey] = survivingRow;
-                        }
-                        else
-                        {
-                            _rows.Remove(oldKey);
+                            if (state.Value.TryGetValue(bucket[^1], out var survivingRow))
+                            {
+                                _rows[oldKey] = survivingRow;
+                            }
+                            else
+                            {
+                                _rows.Remove(oldKey);
+                            }
                         }
                     }
                     else
@@ -190,11 +194,11 @@ public static class ShapeObservableExtensions
                 }
             }
 
-            private HashSet<string> GetOrCreateBucket(TKey key)
+            private List<string> GetOrCreateBucket(TKey key)
             {
                 if (!_electricKeysByDomainKey.TryGetValue(key, out var bucket))
                 {
-                    bucket = new HashSet<string>(StringComparer.Ordinal);
+                    bucket = [];
                     _electricKeysByDomainKey[key] = bucket;
                 }
 
