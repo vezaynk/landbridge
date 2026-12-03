@@ -80,11 +80,11 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
     }
 
     var transport = new CompositeAcpTransport(
-        h => reloader.ReloadSafeProfiles().GetValueOrDefault(h),
+        h => reloader.ReloadSafe().GetValueOrDefault(h),
         onWarning: msg => runnerLogger.LogWarning("{AcpSpawnWarning}", msg));
     await using var acpModule = new AcpRunnerModule(
         transport,
-        () => reloader.ReloadSafeProfiles(),
+        () => reloader.ReloadSafe(),
         loggerFactory.CreateLogger<AcpRunnerModule>());
     await using var tunnelModule = new TunnelRunnerModule(loggerFactory.CreateLogger<TunnelRunnerModule>());
     IRunnerModule[] modules = [acpModule, tunnelModule];
@@ -131,7 +131,7 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
 
     var serverLabel = await busClient.SyncInitialStateAsync(ct);
     var resolvedRunnerId = busClient.AuthoritativeRunnerId?.ToString() ?? "unknown";
-    var activeHarnesses = reloader.CurrentProfiles.Keys;
+    var activeHarnesses = reloader.Current.Keys;
     Console.WriteLine($"landbridged online: id={resolvedRunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", activeHarnesses)}]");
     await busClient.RunAsync(ct, skipInitialSync: true);
     return 0;

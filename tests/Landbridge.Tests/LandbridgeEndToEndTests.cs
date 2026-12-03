@@ -1615,14 +1615,11 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 Assert.Equal("https://api.example", doc.RootElement.GetProperty("server_url").GetString());
             }
 
-            // Backwards compatibility: existing credentials.json files that still contain "runner_id" and "label" deserialize cleanly
+            // Strict v2 schema: unknown/unmapped fields (such as "runner_id" or "label") are rejected
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "credentials.json"),
-                $$$"""{"runner_id":"{{{Guid.NewGuid()}}}","access_token":"tok_legacy","server_url":"https://api.example","label":"old-local-label"}""");
-            var loaded = Landbridge.Runner.RunnerStateStore.TryLoadCredentials(tempDir);
-            Assert.NotNull(loaded);
-            Assert.Equal("tok_legacy", loaded!.AccessToken);
-            Assert.Equal("https://api.example", loaded.ServerUrl);
+                $$$"""{"runner_id":"{{{Guid.NewGuid()}}}","access_token":"tok_bad","server_url":"https://api.example","label":"unexpected"}""");
+            Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.TryLoadCredentials(tempDir));
         }
         finally
         {
@@ -1642,48 +1639,6 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             k => k == "LANDBRIDGE_RUNNER_NAME" ? "env-default-box" : null);
         Assert.Equal("explicit-cli-box", explicitFlagOpts.ResolveEnrollmentLabel("host-fallback"));
         Assert.Equal("explicit-cli-box", explicitFlagOpts.ResolvePostEnrollmentLabelOverride());
-
-        // Legacy outbox fallback: if an older server replies 200 OK with an empty body (ignoring batch.Label),
-        // RunnerBusClient keeps _pendingLabelUpdate so the next capability post retries until acknowledged.
-        var outboxCalls = 0;
-        var seenOutboxLabels = new List<string?>();
-        var stubRunnerId = Guid.NewGuid();
-        using (var legacyTransitionHttp = new HttpClient(new StubHandler(req =>
-        {
-            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
-            using var parsed = JsonDocument.Parse(body);
-            seenOutboxLabels.Add(parsed.RootElement.TryGetProperty("label", out var lbl) ? lbl.GetString() : null);
-            outboxCalls++;
-            if (outboxCalls == 1)
-            {
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("") };
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(
-                    $$$"""{"label":"retried-box","runner_id":"{{{stubRunnerId}}}"}""",
-                    Encoding.UTF8,
-                    "application/json"),
-            };
-        }))
-        {
-            BaseAddress = new Uri("https://plane.example/"),
-        })
-        {
-            await using var retryBus = new Landbridge.Runner.RunnerBusClient(
-                legacyTransitionHttp,
-                "tok_retry",
-                [],
-                initialLabelOverride: "retried-box");
-
-            Assert.Null(await retryBus.SyncInitialStateAsync(CancellationToken.None));
-            Assert.Equal("retried-box", await retryBus.SyncInitialStateAsync(CancellationToken.None));
-            Assert.Equal(stubRunnerId, retryBus.AuthoritativeRunnerId);
-            Assert.Null(await retryBus.SyncInitialStateAsync(CancellationToken.None) is var finalLbl ? seenOutboxLabels.Last() : null);
-            Assert.Equal("retried-box", finalLbl);
-            Assert.Equal(["retried-box", "retried-box", null], seenOutboxLabels);
-        }
 
         Skip.IfNot(pg.Available, pg.SkipReason);
         await pg.ResetAsync();
@@ -1763,7 +1718,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             var transport = new Landbridge.Acp.CompositeAcpTransport(h => reloader.ReloadSafe().GetValueOrDefault(h));
             await using var acpModule = new Landbridge.Acp.AcpRunnerModule(
                 transport,
-                () => reloader.ReloadSafe().Keys);
+                () => reloader.ReloadSafe());
 
             var initialCaps = acpModule.GetCapabilities();
             Assert.Equal(0, initialCaps.GetProperty("harnesses").GetArrayLength());
@@ -1787,19 +1742,19 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 {
                   // Agent-generated runner.json with comments & trailing commas
                   "harnesses": {
-                    "claude": ["{{{escapedClaude}}}", "--model", "claude-opus-4-6",],
-                    "opencode": ["opencode", "acp",],
-                    "placeholder_broken": ["/full/path/to/codex-acp"],
-                    "ignored_empty": [],
-                    "ignored_blank": ["   "],
+                    "claude": { "command": ["{{{escapedClaude}}}", "--model", "claude-opus-4-6",] },
+                    "opencode": { "command": ["opencode", "acp",] },
+                    "placeholder_broken": { "command": ["/full/path/to/codex-acp"] },
+                    "ignored_empty": { "command": [] },
+                    "ignored_blank": { "command": ["   "] },
                   },
                 }
                 """);
 
             var loaded = reloader.ReloadSafe();
             Assert.Equal(2, loaded.Count);
-            Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"]);
-            Assert.Equal([pathOpencode, "acp"], loaded["opencode"]);
+            Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"].Command);
+            Assert.Equal([pathOpencode, "acp"], loaded["opencode"].Command);
             Assert.Contains(warnings, w => w.Contains("placeholder_broken", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_empty", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_blank", StringComparison.Ordinal));
@@ -1901,7 +1856,6 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 "LANDBRIDGE_WORKER_TOKEN",
                 "LANDBRIDGE_SESSION_ID",
                 "LANDBRIDGE_RUNNER_ID",
-                "LANDBRIDGE_MACHINE_ID",
                 "LANDBRIDGE_MCP_URL",
                 "LANDBRIDGE_TRACEPARENT",
             })
@@ -1912,17 +1866,19 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
             }
 
-            // Invalid heartbeat_seconds / wind_down_seconds / empty session_mode / blank config_options also fail load
+            // Invalid heartbeat_seconds / wind_down_seconds / unmapped keys also fail load
             await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"heartbeat_seconds":0,"harnesses":{}}""");
+            Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"unknown_field":123,"harnesses":{}}""");
             Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
 
             var escapedBinDir = customBinDir.Replace("\\", "\\\\", StringComparison.Ordinal);
             var sep = Path.PathSeparator;
 
-            // 2. Full v1-parity runner.json:
+            // 2. Canonical v2 runner.json:
             //    - work_root using {env:TEST_WORK_PARENT}/scratch
-            //    - deferred {work_dir} spawn token in argv[0] is NOT falsely rejected at load time
-            //    - shorthand entry leaves WindDown null (keeps fast 3s default)
+            //    - deferred {work_dir} spawn token in command[0] is NOT falsely rejected at load time
+            //    - omitted wind_down_seconds leaves WindDown null (keeps fast 3s default)
             //    - SCRUBBED_HOST_KEY: null genuinely removes a variable inherited from the parent OS process
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "runner.json"),
@@ -1936,10 +1892,14 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                     "OVERRIDDEN_KEY": "machine-default"
                   },
                   "harnesses": {
-                    "shorthand": ["{{{scriptName}}}"],
-                    "deferred_spawn": ["{work_dir}/custom-agent", "--stdio"],
+                    "minimal": {
+                      "command": ["{{{scriptName}}}"]
+                    },
+                    "deferred_spawn": {
+                      "command": ["{work_dir}/custom-agent", "--stdio"]
+                    },
                     "dumper": {
-                      "spawn": ["{{{scriptName}}}", "--session={session_id}"],
+                      "command": ["{{{scriptName}}}", "--session={session_id}"],
                       "env": {
                         "OVERRIDDEN_KEY": "profile-winner",
                         "SCRUBBED_HOST_KEY": null,
@@ -1949,7 +1909,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                       "auth_method": "api-key",
                       "config_options": { "model": "anthropic/claude-sonnet-4-5" },
                       "session_mode": "approve",
-                      "stop": { "wind_down_seconds": 18 },
+                      "wind_down_seconds": 18,
                       "telemetry": {
                         "otel": true,
                         "endpoint": "http://127.0.0.1:4318",
@@ -1977,7 +1937,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.True(hasExplicit);
             Assert.Equal(TimeSpan.FromSeconds(12.5), runtime.HeartbeatInterval);
             Assert.Equal(3, runtime.Profiles.Count);
-            Assert.Null(runtime.Profiles["shorthand"].WindDown);
+            Assert.Null(runtime.Profiles["minimal"].WindDown);
             Assert.Equal(["{work_dir}/custom-agent", "--stdio"], runtime.Profiles["deferred_spawn"].Command);
 
             var profile = runtime.Profiles["dumper"];
@@ -2018,7 +1978,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 .Where(parts => parts.Length == 2)
                 .ToDictionary(parts => parts[0], parts => parts[1], StringComparer.OrdinalIgnoreCase);
 
-            var expectedSessionWorkDir = Path.Combine(workRootDir, sessionId.ToString("D"));
+            var expectedSessionWorkDir = Path.GetFullPath(Path.Combine(workRootDir, sessionId.ToString("D")));
             Assert.True(Directory.Exists(expectedSessionWorkDir));
             Assert.True(File.Exists(Path.Combine(expectedSessionWorkDir, "spawned-here.marker")));
             if (!OperatingSystem.IsWindows())
@@ -2032,34 +1992,50 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Equal("profile-winner", lines["OVERRIDDEN_KEY"]);
             Assert.False(lines.ContainsKey("SCRUBBED_HOST_KEY"));
             Assert.Equal("sk-live-secret-999", lines["API_PASSTHROUGH"]);
-            Assert.Equal($"{runnerId:D}|https://plane.example/mcp/worker|lbr_w_token_xyz|{Path.Combine(workRootDir, sessionId.ToString("D"))}", lines["TEMPLATE_CHECK"]);
+            Assert.Equal($"{runnerId:D}|https://plane.example/mcp/worker|lbr_w_token_xyz|{expectedSessionWorkDir}", lines["TEMPLATE_CHECK"]);
 
             // Authoritative LANDBRIDGE_* stamps
             Assert.Equal(sessionId.ToString("D"), lines["LANDBRIDGE_SESSION_ID"]);
             Assert.Equal(runnerId.ToString("D"), lines["LANDBRIDGE_RUNNER_ID"]);
-            Assert.Equal(runnerId.ToString("D"), lines["LANDBRIDGE_MACHINE_ID"]);
             Assert.Equal("lbr_w_token_xyz", lines["LANDBRIDGE_WORKER_TOKEN"]);
             Assert.Equal("https://plane.example/mcp/worker", lines["LANDBRIDGE_MCP_URL"]);
             Assert.Equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", lines["LANDBRIDGE_TRACEPARENT"]);
 
-            // Vendor-neutral OTel + harness opt-in + preserved operator OTEL_RESOURCE_ATTRIBUTES (with both runner_id and v1 machine_id)
+            // Vendor-neutral OTel + harness opt-in + preserved operator OTEL_RESOURCE_ATTRIBUTES
             Assert.Equal("http://127.0.0.1:4318", lines["OTEL_EXPORTER_OTLP_ENDPOINT"]);
             Assert.Equal("http/protobuf", lines["OTEL_EXPORTER_OTLP_PROTOCOL"]);
             Assert.Equal("otlp", lines["OTEL_METRICS_EXPORTER"]);
             Assert.Equal("otlp", lines["OTEL_LOGS_EXPORTER"]);
             Assert.Equal("1", lines["CLAUDE_CODE_ENABLE_TELEMETRY"]);
             Assert.Contains("deployment.environment=staging", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
-            Assert.Contains($"landbridge.session_id={sessionId:D},landbridge.runner_id={runnerId:D},landbridge.machine_id={runnerId:D}", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
+            Assert.Contains($"landbridge.session_id={sessionId:D},landbridge.runner_id={runnerId:D}", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
 
-            // 4. Explicit named absolute Cwd that does not exist yet is created and used (not replaced by scratch dir)
+            // 4. Explicit named absolute Cwd that does not exist yet is created and used (not replaced by scratch dir),
+            //    and relative work_root always returns an absolute path and stays idempotent on second resolution!
             Assert.False(Directory.Exists(namedTargetDir));
             var resolvedExplicit = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir(
                 namedTargetDir,
                 profile.WorkRoot,
                 sessionId,
                 k => hostEnv.GetValueOrDefault(k));
-            Assert.Equal(namedTargetDir, resolvedExplicit);
+            Assert.Equal(Path.GetFullPath(namedTargetDir), resolvedExplicit);
             Assert.True(Directory.Exists(namedTargetDir));
+
+            var prevCwd = Environment.CurrentDirectory;
+            try
+            {
+                Environment.CurrentDirectory = workParentDir;
+                var canonicalParent = Environment.CurrentDirectory;
+                var firstRel = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir("/", "rel-work", sessionId);
+                Assert.True(Path.IsPathRooted(firstRel));
+                Assert.Equal(Path.GetFullPath(Path.Combine(canonicalParent, "rel-work", sessionId.ToString("D"))), firstRel);
+                var secondRel = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir(firstRel, "rel-work", sessionId);
+                Assert.Equal(firstRel, secondRel);
+            }
+            finally
+            {
+                Environment.CurrentDirectory = prevCwd;
+            }
         }
         finally
         {
@@ -2177,6 +2153,33 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         Assert.Equal($"Opening turn for {okSessionId:D} on {runnerId:D}", prompts[0]);
         Assert.Equal($"Wake-up turn for {okSessionId:D}", prompts[1]);
+
+        // 3. Stop followed immediately by a new wake on the same sessionId awaits predecessor teardown
+        //    and does NOT emit a stale "stopped" state over the live replacement session!
+        var stopJson = JsonSerializer.SerializeToElement(
+            new AcpStopPayload(okSessionId),
+            LandbridgeJsonContext.Default.AcpStopPayload);
+        await acpModule.HandleEnvelopeAsync(
+            new RunnerEnvelope(4, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.stop", stopJson, null, DateTimeOffset.UtcNow),
+            moduleCtx,
+            CancellationToken.None);
+        await acpModule.HandleEnvelopeAsync(
+            new RunnerEnvelope(5, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.wake", wakeJson, null, DateTimeOffset.UtcNow),
+            moduleCtx,
+            CancellationToken.None);
+
+        await WaitForAsync(
+            () => Task.FromResult(fakeAcp.ReceivedDoorbellPrompts.Count),
+            count => count >= 3);
+
+        var okSessionStates = emittedEvents
+            .Where(e => e.Type == "acp.state")
+            .Select(e => JsonSerializer.Deserialize(e.Payload, LandbridgeJsonContext.Default.AcpStateEvent)!)
+            .Where(s => s.SessionId == okSessionId)
+            .Select(s => s.ObservedState)
+            .ToArray();
+        Assert.DoesNotContain("stopped", okSessionStates);
+        Assert.Equal("idle", okSessionStates[^1]);
     }
 
     private sealed class CapturingModuleContext(Guid runnerId, Action<string, JsonElement> onEmit) : IModuleContext

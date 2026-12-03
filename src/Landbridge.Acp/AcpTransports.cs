@@ -20,7 +20,6 @@ public interface IAcpTransport
 public sealed record AcpTransportTarget(
     string Harness,
     string Cwd,
-    IReadOnlyList<string>? CommandArgv = null,
     string? WebSocketUrl = null,
     string? AuthHeader = null,
     AcpHarnessProfile? Profile = null,
@@ -31,16 +30,6 @@ public sealed class CompositeAcpTransport : IAcpTransport
     private readonly Func<string, AcpHarnessProfile?> _resolveProfile;
     private readonly Func<string, string?>? _getHostEnv;
     private readonly Action<string>? _onWarning;
-
-    public CompositeAcpTransport(Func<string, IReadOnlyList<string>?> resolveHarnessArgv)
-    {
-        ArgumentNullException.ThrowIfNull(resolveHarnessArgv);
-        _resolveProfile = harness =>
-        {
-            var argv = resolveHarnessArgv(harness);
-            return argv is null ? null : new AcpHarnessProfile(harness, argv);
-        };
-    }
 
     public CompositeAcpTransport(
         Func<string, AcpHarnessProfile?> resolveHarnessProfile,
@@ -67,14 +56,14 @@ public sealed class CompositeAcpTransport : IAcpTransport
         }
 
         var profile = target.Profile ?? _resolveProfile(target.Harness);
-        var argv = target.CommandArgv ?? profile?.Command
+        var argv = profile?.Command
             ?? throw new InvalidOperationException($"No ACP command configured in runner.json for harness '{target.Harness}'.");
         return StdioAcpSessionStream.Start(
             argv,
             target.Cwd,
             profile,
             target.SpawnContext,
-            profile?.WindDown,
+            profile.WindDown,
             _getHostEnv,
             _onWarning);
     }

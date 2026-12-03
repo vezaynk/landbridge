@@ -42,7 +42,6 @@ public static partial class AcpSpawnEnvironment
     private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "LANDBRIDGE_RUNNER_ID",
-        "LANDBRIDGE_MACHINE_ID",
         "LANDBRIDGE_SESSION_ID",
         "LANDBRIDGE_WORKER_TOKEN",
         "LANDBRIDGE_MCP_URL",
@@ -54,7 +53,6 @@ public static partial class AcpSpawnEnvironment
         "{session_id}",
         "{isolation_key}",
         "{runner_id}",
-        "{machine_id}",
         "{work_dir}",
         "{mcp_url}",
         "{worker_token}",
@@ -122,8 +120,9 @@ public static partial class AcpSpawnEnvironment
         var expandedCwd = ExpandHostEnvTokens(trimmedCwd, getHostEnv);
         if (Path.IsPathRooted(expandedCwd))
         {
-            Directory.CreateDirectory(expandedCwd);
-            return expandedCwd;
+            var fullRooted = Path.GetFullPath(expandedCwd);
+            Directory.CreateDirectory(fullRooted);
+            return fullRooted;
         }
 
         var baseDir = !string.IsNullOrWhiteSpace(workRoot)
@@ -139,11 +138,11 @@ public static partial class AcpSpawnEnvironment
         Guid sessionId,
         Func<string, string?>? getHostEnv)
     {
-        var expandedRoot = ExpandHostEnvTokens(workRoot.Trim(), getHostEnv);
+        var expandedRoot = Path.GetFullPath(ExpandHostEnvTokens(workRoot.Trim(), getHostEnv));
         CreateOwnerOnlyDirectory(expandedRoot);
 
         var leaf = sessionId != Guid.Empty ? sessionId.ToString("D") : "default";
-        var sessionDir = Path.Combine(expandedRoot, leaf);
+        var sessionDir = Path.GetFullPath(Path.Combine(expandedRoot, leaf));
         CreateOwnerOnlyDirectory(sessionDir);
         return sessionDir;
     }
@@ -180,7 +179,6 @@ public static partial class AcpSpawnEnvironment
             .Replace("{session_id}", sessionStr, StringComparison.Ordinal)
             .Replace("{isolation_key}", sessionStr, StringComparison.Ordinal)
             .Replace("{runner_id}", runnerStr, StringComparison.Ordinal)
-            .Replace("{machine_id}", runnerStr, StringComparison.Ordinal)
             .Replace("{work_dir}", context?.ResolvedWorkDir ?? string.Empty, StringComparison.Ordinal)
             .Replace("{mcp_url}", context?.WorkerMcpUrl ?? string.Empty, StringComparison.Ordinal)
             .Replace("{worker_token}", context?.WorkerToken ?? string.Empty, StringComparison.Ordinal)
@@ -342,9 +340,7 @@ public static partial class AcpSpawnEnvironment
 
             if (context.RunnerId != Guid.Empty)
             {
-                var runnerStr = context.RunnerId.ToString("D");
-                psi.Environment["LANDBRIDGE_RUNNER_ID"] = runnerStr;
-                psi.Environment["LANDBRIDGE_MACHINE_ID"] = runnerStr;
+                psi.Environment["LANDBRIDGE_RUNNER_ID"] = context.RunnerId.ToString("D");
             }
 
             if (!string.IsNullOrEmpty(context.WorkerToken))
@@ -413,7 +409,7 @@ public static partial class AcpSpawnEnvironment
         var runnerAttr = context.RunnerId != Guid.Empty ? SanitizeOtelValue(context.RunnerId.ToString("D")) : "unknown";
         var attribution = string.Create(
             CultureInfo.InvariantCulture,
-            $"landbridge.session_id={sessionAttr},landbridge.runner_id={runnerAttr},landbridge.machine_id={runnerAttr}");
+            $"landbridge.session_id={sessionAttr},landbridge.runner_id={runnerAttr}");
         psi.Environment[OtlpResourceAttributesVar] = existingAttrs is null
             ? attribution
             : $"{existingAttrs.TrimEnd(',')},{attribution}";

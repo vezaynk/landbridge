@@ -31,28 +31,6 @@ public sealed class AcpRunnerModule : IRunnerModule
 
     public AcpRunnerModule(
         IAcpTransport transport,
-        IEnumerable<string>? advertisedHarnesses = null,
-        ILogger<AcpRunnerModule>? logger = null)
-    {
-        _transport = transport;
-        var snapshot = advertisedHarnesses?.ToList() ?? [];
-        _resolveAdvertisedHarnesses = () => snapshot;
-        _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
-    }
-
-    public AcpRunnerModule(
-        IAcpTransport transport,
-        Func<IEnumerable<string>> resolveAdvertisedHarnesses,
-        ILogger<AcpRunnerModule>? logger = null)
-    {
-        ArgumentNullException.ThrowIfNull(resolveAdvertisedHarnesses);
-        _transport = transport;
-        _resolveAdvertisedHarnesses = () => resolveAdvertisedHarnesses().ToList();
-        _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
-    }
-
-    public AcpRunnerModule(
-        IAcpTransport transport,
         Func<IReadOnlyDictionary<string, AcpHarnessProfile>> resolveProfiles,
         ILogger<AcpRunnerModule>? logger = null)
     {
@@ -143,9 +121,18 @@ public sealed class AcpRunnerModule : IRunnerModule
                     var stop = JsonSerializer.Deserialize(envelope.Payload, LandbridgeJsonContext.Default.AcpStopPayload);
                     if (stop is not null && _sessions.TryRemove(stop.SessionId, out var session))
                     {
-                        var stopId = Guid.NewGuid();
-                        var stopTask = StopAndEmitInBackgroundAsync(stopId, context, stop.SessionId, session, envelope.Traceparent);
-                        _stoppingTasks[stopId] = stopTask;
+                        var priorStop = _stoppingTasks.TryGetValue(stop.SessionId, out var existingStop)
+                            ? existingStop
+                            : Task.CompletedTask;
+                        var stopGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _stoppingTasks[stop.SessionId] = stopGate.Task;
+                        _ = StopAndEmitInBackgroundAsync(
+                            priorStop,
+                            stopGate,
+                            context,
+                            stop.SessionId,
+                            session,
+                            envelope.Traceparent);
                     }
                     break;
                 }
@@ -153,7 +140,8 @@ public sealed class AcpRunnerModule : IRunnerModule
     }
 
     private async Task StopAndEmitInBackgroundAsync(
-        Guid stopId,
+        Task priorStop,
+        TaskCompletionSource stopGate,
         IModuleContext context,
         Guid sessionId,
         ManagedSession session,
@@ -161,8 +149,13 @@ public sealed class AcpRunnerModule : IRunnerModule
     {
         try
         {
+            await priorStop;
             await session.StopAndDisposeAsync();
-            await EmitStateAsync(context, sessionId, "stopped", null, null, traceparent);
+
+            if (!_sessions.TryGetValue(sessionId, out var successor) || successor.IsDead)
+            {
+                await EmitStateAsync(context, sessionId, "stopped", null, null, traceparent);
+            }
         }
         catch (Exception ex)
         {
@@ -170,7 +163,9 @@ public sealed class AcpRunnerModule : IRunnerModule
         }
         finally
         {
-            _stoppingTasks.TryRemove(stopId, out _);
+            ((ICollection<KeyValuePair<Guid, Task>>)_stoppingTasks)
+                .Remove(new KeyValuePair<Guid, Task>(sessionId, stopGate.Task));
+            stopGate.TrySetResult();
         }
     }
 
@@ -191,6 +186,7 @@ public sealed class AcpRunnerModule : IRunnerModule
             return Task.FromResult(existing);
         }
 
+        _stoppingTasks.TryGetValue(sessionId, out var inFlightStop);
         var created = new ManagedSession(
             this,
             context,
@@ -202,7 +198,8 @@ public sealed class AcpRunnerModule : IRunnerModule
             workerToken,
             remoteEndpointUrl,
             remoteAuthHeader,
-            traceparent);
+            traceparent,
+            inFlightStop);
 
         _sessions[sessionId] = created;
         created.Start();
@@ -261,6 +258,7 @@ public sealed class AcpRunnerModule : IRunnerModule
         private readonly string? _remoteEndpointUrl;
         private readonly string? _remoteAuthHeader;
         private readonly string? _initialTraceparent;
+        private readonly Task? _priorStopTask;
 
         private readonly Channel<string?> _wakeQueue = Channel.CreateUnbounded<string?>();
         private readonly CancellationTokenSource _cts = new();
@@ -285,7 +283,8 @@ public sealed class AcpRunnerModule : IRunnerModule
             string workerToken,
             string? remoteEndpointUrl,
             string? remoteAuthHeader,
-            string? initialTraceparent)
+            string? initialTraceparent,
+            Task? priorStopTask)
         {
             _owner = owner;
             _context = context;
@@ -298,6 +297,7 @@ public sealed class AcpRunnerModule : IRunnerModule
             _remoteEndpointUrl = remoteEndpointUrl;
             _remoteAuthHeader = remoteAuthHeader;
             _initialTraceparent = initialTraceparent;
+            _priorStopTask = priorStopTask;
         }
 
         public bool IsDead { get; private set; }
@@ -318,6 +318,11 @@ public sealed class AcpRunnerModule : IRunnerModule
         {
             try
             {
+                if (_priorStopTask is not null)
+                {
+                    await _priorStopTask.WaitAsync(ct);
+                }
+
                 var profile = _owner._resolveProfile?.Invoke(_harness);
                 var isRemoteWs = !string.IsNullOrWhiteSpace(_remoteEndpointUrl) ||
                     _harness.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||

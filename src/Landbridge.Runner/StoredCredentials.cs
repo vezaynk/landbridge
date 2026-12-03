@@ -37,13 +37,6 @@ public sealed record RunnerUpOptions(
         string.IsNullOrWhiteSpace(ExplicitNameArg) ? null : ExplicitNameArg.Trim();
 }
 
-public sealed record RunnerMachineSectionDto(
-    [property: JsonPropertyName("work_root")] string? WorkRoot = null,
-    [property: JsonPropertyName("heartbeat_seconds")] double? HeartbeatSeconds = null);
-
-public sealed record RunnerStopSectionDto(
-    [property: JsonPropertyName("wind_down_seconds")] double? WindDownSeconds = null);
-
 public sealed record RunnerTelemetrySectionDto(
     [property: JsonPropertyName("otel")] bool? Otel = null,
     [property: JsonPropertyName("endpoint")] string? Endpoint = null,
@@ -51,13 +44,11 @@ public sealed record RunnerTelemetrySectionDto(
 
 public sealed record RunnerHarnessProfileDto(
     [property: JsonPropertyName("command")] List<string>? Command = null,
-    [property: JsonPropertyName("spawn")] List<string>? Spawn = null,
     [property: JsonPropertyName("env")] Dictionary<string, string?>? Env = null,
     [property: JsonPropertyName("auth_method")] string? AuthMethod = null,
     [property: JsonPropertyName("config_options")] Dictionary<string, string>? ConfigOptions = null,
     [property: JsonPropertyName("session_mode")] string? SessionMode = null,
     [property: JsonPropertyName("wind_down_seconds")] double? WindDownSeconds = null,
-    [property: JsonPropertyName("stop")] RunnerStopSectionDto? Stop = null,
     [property: JsonPropertyName("telemetry")] RunnerTelemetrySectionDto? Telemetry = null,
     [property: JsonPropertyName("prompt")] string? Prompt = null,
     [property: JsonPropertyName("follow_up")] string? FollowUp = null);
@@ -66,8 +57,7 @@ public sealed record RunnerLocalConfig(
     [property: JsonPropertyName("work_root")] string? WorkRoot = null,
     [property: JsonPropertyName("heartbeat_seconds")] double? HeartbeatSeconds = null,
     [property: JsonPropertyName("env")] Dictionary<string, string?>? Env = null,
-    [property: JsonPropertyName("machine")] RunnerMachineSectionDto? Machine = null,
-    [property: JsonPropertyName("harnesses")] Dictionary<string, JsonElement>? Harnesses = null);
+    [property: JsonPropertyName("harnesses")] Dictionary<string, RunnerHarnessProfileDto?>? Harnesses = null);
 
 public sealed record RunnerRuntimeConfig(
     string? WorkRoot,
@@ -80,12 +70,11 @@ public sealed record RunnerRuntimeConfig(
 [JsonSourceGenerationOptions(
     WriteIndented = true,
     AllowTrailingCommas = true,
-    ReadCommentHandling = JsonCommentHandling.Skip)]
+    ReadCommentHandling = JsonCommentHandling.Skip,
+    UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
 [JsonSerializable(typeof(StoredRunnerCredentials))]
 [JsonSerializable(typeof(RunnerLocalConfig))]
 [JsonSerializable(typeof(RunnerHarnessProfileDto))]
-[JsonSerializable(typeof(List<string>))]
-[JsonSerializable(typeof(Dictionary<string, JsonElement>))]
 internal partial class RunnerLocalJsonContext : JsonSerializerContext;
 
 public sealed class RunnerHarnessReloader
@@ -162,15 +151,9 @@ public sealed class RunnerHarnessReloader
 
     public TimeSpan HeartbeatInterval => Volatile.Read(ref _current).HeartbeatInterval;
 
-    public IReadOnlyDictionary<string, AcpHarnessProfile> CurrentProfiles => Volatile.Read(ref _current).Profiles;
+    public IReadOnlyDictionary<string, AcpHarnessProfile> Current => Volatile.Read(ref _current).Profiles;
 
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> Current =>
-        Volatile.Read(ref _current).Profiles.ToDictionary(
-            kv => kv.Key,
-            kv => kv.Value.Command,
-            StringComparer.OrdinalIgnoreCase);
-
-    public IReadOnlyDictionary<string, AcpHarnessProfile> ReloadSafeProfiles()
+    public IReadOnlyDictionary<string, AcpHarnessProfile> ReloadSafe()
     {
         try
         {
@@ -212,12 +195,6 @@ public sealed class RunnerHarnessReloader
             return Volatile.Read(ref _current).Profiles;
         }
     }
-
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> ReloadSafe() =>
-        ReloadSafeProfiles().ToDictionary(
-            kv => kv.Key,
-            kv => kv.Value.Command,
-            StringComparer.OrdinalIgnoreCase);
 
     private void EmitIfChanged(List<string> warnings)
     {
@@ -316,25 +293,6 @@ public static class RunnerStateStore
         }
     }
 
-    public static Dictionary<string, IReadOnlyList<string>> LoadConfiguredHarnesses(
-        string stateDir,
-        Action<string>? onWarning = null,
-        string? pathEnvOverride = null) =>
-        LoadConfiguredHarnesses(stateDir, out _, onWarning, pathEnvOverride);
-
-    public static Dictionary<string, IReadOnlyList<string>> LoadConfiguredHarnesses(
-        string stateDir,
-        out bool hasExplicitHarnessesObject,
-        Action<string>? onWarning = null,
-        string? pathEnvOverride = null)
-    {
-        var runtime = LoadRuntimeConfig(stateDir, out hasExplicitHarnessesObject, onWarning, pathEnvOverride);
-        return runtime.Profiles.ToDictionary(
-            kv => kv.Key,
-            kv => kv.Value.Command,
-            StringComparer.OrdinalIgnoreCase);
-    }
-
     public static RunnerRuntimeConfig LoadRuntimeConfig(
         string stateDir,
         out bool hasExplicitHarnessesObject,
@@ -354,9 +312,8 @@ public static class RunnerStateStore
         var cfg = JsonSerializer.Deserialize(raw, RunnerLocalJsonContext.Default.RunnerLocalConfig)
             ?? throw new JsonException("runner.json root cannot be null.");
 
-        var rawHeartbeat = cfg.HeartbeatSeconds ?? cfg.Machine?.HeartbeatSeconds;
         TimeSpan heartbeat = RunnerRuntimeConfig.DefaultHeartbeatInterval;
-        if (rawHeartbeat is { } hb)
+        if (cfg.HeartbeatSeconds is { } hb)
         {
             if (hb <= 0 || double.IsNaN(hb) || double.IsInfinity(hb))
             {
@@ -366,9 +323,7 @@ public static class RunnerStateStore
             heartbeat = TimeSpan.FromSeconds(hb);
         }
 
-        var rawWorkRoot = !string.IsNullOrWhiteSpace(cfg.WorkRoot)
-            ? cfg.WorkRoot.Trim()
-            : (!string.IsNullOrWhiteSpace(cfg.Machine?.WorkRoot) ? cfg.Machine!.WorkRoot!.Trim() : null);
+        var rawWorkRoot = !string.IsNullOrWhiteSpace(cfg.WorkRoot) ? cfg.WorkRoot.Trim() : null;
 
         ValidateEnvKeys("runner.json env", cfg.Env?.Keys);
 
@@ -385,7 +340,7 @@ public static class RunnerStateStore
                 : baseEnvReader(varName);
 
         hasExplicitHarnessesObject = true;
-        foreach (var (name, rawEntry) in cfg.Harnesses)
+        foreach (var (name, dto) in cfg.Harnesses)
         {
             if (string.IsNullOrWhiteSpace(name))
             {
@@ -394,10 +349,14 @@ public static class RunnerStateStore
             }
 
             var trimmedName = name.Trim();
-            var dto = ParseHarnessEntry(trimmedName, rawEntry);
+            if (dto is null)
+            {
+                throw new JsonException($"Harness '{trimmedName}' in runner.json cannot be null.");
+            }
+
             ValidateProfileDto(trimmedName, dto);
 
-            var argv = dto.Command ?? dto.Spawn;
+            var argv = dto.Command;
             if (argv is not { Count: > 0 } || string.IsNullOrWhiteSpace(argv[0]))
             {
                 onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because its command argv is empty.");
@@ -434,8 +393,7 @@ public static class RunnerStateStore
                 continue;
             }
 
-            var rawWindDown = dto.WindDownSeconds ?? dto.Stop?.WindDownSeconds;
-            TimeSpan? windDown = rawWindDown is { } w ? TimeSpan.FromSeconds(w) : null;
+            TimeSpan? windDown = dto.WindDownSeconds is { } w ? TimeSpan.FromSeconds(w) : null;
 
             AcpHarnessTelemetryConfig? telemetry = dto.Telemetry is null
                 ? null
@@ -465,23 +423,12 @@ public static class RunnerStateStore
         return new RunnerRuntimeConfig(rawWorkRoot, heartbeat, profiles);
     }
 
-    private static RunnerHarnessProfileDto ParseHarnessEntry(string name, JsonElement element) => element.ValueKind switch
-    {
-        JsonValueKind.Array => new RunnerHarnessProfileDto(
-            Command: element.Deserialize(RunnerLocalJsonContext.Default.ListString)),
-        JsonValueKind.Object => element.Deserialize(RunnerLocalJsonContext.Default.RunnerHarnessProfileDto)
-            ?? throw new JsonException($"Harness '{name}' in runner.json cannot be null."),
-        _ => throw new JsonException(
-            $"Harness '{name}' in runner.json must be a command argv array or a profile object."),
-    };
-
     private static void ValidateProfileDto(string name, RunnerHarnessProfileDto dto)
     {
         ValidateEnvKeys($"harness '{name}' env", dto.Env?.Keys);
         ValidateEnvKeys($"harness '{name}' telemetry.env", dto.Telemetry?.Env?.Keys);
 
-        var windDown = dto.WindDownSeconds ?? dto.Stop?.WindDownSeconds;
-        if (windDown is { } w && (w <= 0 || double.IsNaN(w) || double.IsInfinity(w)))
+        if (dto.WindDownSeconds is { } w && (w <= 0 || double.IsNaN(w) || double.IsInfinity(w)))
         {
             throw new JsonException($"Harness '{name}' wind_down_seconds in runner.json must be greater than 0.");
         }
