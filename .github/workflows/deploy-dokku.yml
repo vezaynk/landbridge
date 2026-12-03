@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy_dokku:
-        description: 'Roll out pushed GHCR images to Dokku via git:from-image'
+        description: 'Roll out pushed GHCR images to Dokku via git:from-image (master only)'
         type: boolean
         default: true
 
@@ -15,7 +15,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy-dokku
   cancel-in-progress: false
 
 jobs:
@@ -115,21 +115,30 @@ jobs:
   deploy-dokku:
     name: Roll Out to Dokku (git:from-image)
     needs: [publish-images]
+    # Only deploy from master; DOKKU_HOST is checked inside steps so it works whether set on
+    # the 'production' GitHub Environment or at repository/organization scope.
     if: >-
-      vars.DOKKU_HOST != '' &&
+      github.ref == 'refs/heads/master' &&
       (github.event_name != 'workflow_dispatch' || inputs.deploy_dokku == true)
     runs-on: ubuntu-latest
     environment: production
     permissions:
       contents: read
     steps:
-      - name: Configure SSH key and verified known_hosts
+      - name: Check Dokku target and configure SSH (dokku ssh-keys:add key)
+        id: target
         env:
+          DOKKU_HOST: ${{ vars.DOKKU_HOST }}
           DOKKU_SSH_PRIVATE_KEY: ${{ secrets.DOKKU_SSH_PRIVATE_KEY }}
           DOKKU_SSH_KNOWN_HOSTS: ${{ secrets.DOKKU_SSH_KNOWN_HOSTS }}
         run: |
+          if [[ -z "$DOKKU_HOST" ]]; then
+            echo "DOKKU_HOST is not configured in 'production' environment or repository variables; skipping Dokku rollout."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ -z "$DOKKU_SSH_PRIVATE_KEY" ]]; then
-            echo "::error::Missing DOKKU_SSH_PRIVATE_KEY secret in 'production' environment."
+            echo "::error::Missing DOKKU_SSH_PRIVATE_KEY secret (provisioned via 'dokku ssh-keys:add') in 'production' environment."
             exit 1
           fi
           if [[ -z "$DOKKU_SSH_KNOWN_HOSTS" ]]; then
@@ -141,8 +150,10 @@ jobs:
           chmod 0600 ~/.ssh/id_dokku
           printf '%s\n' "$DOKKU_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 0600 ~/.ssh/known_hosts
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - name: Authenticate Dokku to GHCR
+        if: steps.target.outputs.enabled == 'true'
         env:
           DOKKU_HOST: ${{ vars.DOKKU_HOST }}
           DOKKU_SSH_PORT: ${{ vars.DOKKU_SSH_PORT || '22' }}
@@ -152,7 +163,7 @@ jobs:
         run: |
           if [[ -z "$GHCR_PULL_TOKEN" ]]; then
             if [[ "$GHCR_PUBLIC_IMAGES" == "true" ]]; then
-              echo "GHCR_PUBLIC_IMAGES=true; skipping dokku registry:login."
+              echo "GHCR_PUBLIC_IMAGES=true; skipping registry:login."
               exit 0
             fi
             echo "::error::Missing GHCR_PULL_TOKEN secret (read:packages). GHCR packages pushed via GITHUB_TOKEN default to private; set GHCR_PULL_TOKEN or set vars.GHCR_PUBLIC_IMAGES=true once packages are public."
@@ -173,9 +184,10 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -p "$DOKKU_SSH_PORT" \
             "dokku@${DOKKU_HOST}" \
-            dokku registry:login --global --password-stdin ghcr.io "$GHCR_PULL_USER"
+            registry:login --global --password-stdin ghcr.io "$GHCR_PULL_USER"
 
-      - name: Deploy services via dokku git:from-image (by manifest digest)
+      - name: Deploy services via git:from-image (by manifest digest)
+        if: steps.target.outputs.enabled == 'true'
         env:
           DOKKU_HOST: ${{ vars.DOKKU_HOST }}
           DOKKU_SSH_PORT: ${{ vars.DOKKU_SSH_PORT || '22' }}
@@ -226,7 +238,7 @@ jobs:
               -o StrictHostKeyChecking=yes \
               -p "$DOKKU_SSH_PORT" \
               "dokku@${DOKKU_HOST}" \
-              dokku git:from-image "$app" "$image" 2>&1)" || rc=$?
+              git:from-image "$app" "$image" 2>&1)" || rc=$?
             printf '%s\n' "$out"
             if [[ "$rc" -ne 0 ]]; then
               if [[ "$out" == *"No changes detected"* ]]; then
