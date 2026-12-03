@@ -91,6 +91,7 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
     IRunnerModule[] modules = [acpModule, tunnelModule];
 
     var stored = RunnerStateStore.TryLoadCredentials(stateDir);
+    bool enrolledNow = false;
     if (stored is null)
     {
         if (string.IsNullOrWhiteSpace(serverUrl))
@@ -99,17 +100,18 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
             return 2;
         }
 
-        var label = string.IsNullOrWhiteSpace(name) ? Environment.MachineName : name;
+        var initialLabel = string.IsNullOrWhiteSpace(name) ? Environment.MachineName : name.Trim();
         var capsDict = modules.ToDictionary(m => m.ModuleName, m => m.GetCapabilities());
         var capsJson = JsonSerializer.SerializeToElement(capsDict, LandbridgeJsonContext.Default.DictionaryStringJsonElement);
 
         using var enrollHttp = new HttpClient();
         var (runnerId, accessToken, resolvedServerUrl) = await DeviceAuthCli.AuthorizeInteractiveAsync(
-            enrollHttp, serverUrl, "runner", label, capsJson, Console.Out, ct);
+            enrollHttp, serverUrl, "runner", initialLabel, capsJson, Console.Out, ct);
 
-        stored = new StoredRunnerCredentials(runnerId, accessToken, resolvedServerUrl, label);
+        stored = new StoredRunnerCredentials(runnerId, accessToken, resolvedServerUrl);
         RunnerStateStore.SaveCredentials(stateDir, stored);
-        Console.WriteLine($"Enrolled runner '{label}' ({runnerId}). Credentials saved to {stateDir}.");
+        enrolledNow = true;
+        Console.WriteLine($"Enrolled runner '{initialLabel}' ({runnerId}). Credentials saved to {stateDir}.");
     }
 
     var activeServerUrl = (serverUrl ?? stored.ServerUrl).TrimEnd('/') + "/";
@@ -119,15 +121,18 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
         Timeout = Timeout.InfiniteTimeSpan,
     };
 
+    var explicitLabelUpdate = !enrolledNow && !string.IsNullOrWhiteSpace(name) ? name.Trim() : null;
     await using var busClient = new RunnerBusClient(
         busHttp,
         stored.RunnerId,
         stored.AccessToken,
         modules,
-        loggerFactory.CreateLogger<RunnerBusClient>());
+        loggerFactory.CreateLogger<RunnerBusClient>(),
+        initialLabelOverride: explicitLabelUpdate);
 
-    Console.WriteLine($"landbridged online: id={stored.RunnerId} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
-    await busClient.RunAsync(ct);
+    var serverLabel = await busClient.SyncInitialStateAsync(ct);
+    Console.WriteLine($"landbridged online: id={stored.RunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
+    await busClient.RunAsync(ct, skipInitialSync: true);
     return 0;
 }
 

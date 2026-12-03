@@ -40,7 +40,7 @@ flowchart TB
     Lead -->|"MCP /mcp/lead: landbridge_create_session, landbridge_send_message (prompt|answer), landbridge_pull_messages, landbridge_watch_attention, landbridge_resolve_attention, landbridge_open_tunnel, landbridge_open_preview"| Server
     Operator -->|"OAuth Login, Consent & Device Verify (/oauth/login, /oauth/authorize, /oauth/verify)"| Server
     Operator -->|"Interactive UI"| Dashboard
-    Dashboard -->|"Operator HTTP Mutations (/api/operator/*: resolve attention, revoke runner/scope, register remote ACP, session message, stop session, classifier settings, mint lead scope)"| Server
+    Dashboard -->|"Operator HTTP Mutations (/api/operator/*: resolve attention, rename/revoke runner, revoke scope, register remote ACP, session message, stop session, classifier settings, mint lead scope)"| Server
 
     %% State & Reactive Shapes
     Server -->|"EF Core ACID Writes + OpenIddict Store"| Postgres
@@ -128,7 +128,7 @@ sequenceDiagram
 | **Bootstrap MCP** (`/mcp/connect`) | Streamable HTTP MCP (unauthenticated bootstrap wrapper over local RFC 8628 endpoints) | `landbridge_start_lead_pairing`, `landbridge_complete_lead_pairing` |
 | **Lead MCP** (`/mcp/lead`, `/mcp/lead/k/<token>`) | Streamable HTTP MCP (`Bearer` OAuth access token or `lbr_` token with `lead` role) | `landbridge_bind_scope`, `landbridge_list_runners`, `landbridge_create_session`, `landbridge_send_message` (`prompt \| answer`), `landbridge_pull_messages`, `landbridge_list_attention`, `landbridge_watch_attention`, `landbridge_resolve_attention`, `landbridge_stop_session`, `landbridge_open_tunnel`, `landbridge_open_preview`, `landbridge_close_tunnel` |
 | **Worker MCP** (`/mcp/worker`) | Streamable HTTP MCP (`Bearer` per-session worker token) | `landbridge_pull_messages`, `landbridge_send_message` (`report \| plan \| question`), `landbridge_open_tunnel`, `landbridge_open_preview`, `landbridge_close_tunnel` |
-| **Runner Bus** (`GET /runner/inbox`, `POST /runner/outbox`) | Server-Sent Events (`GET /runner/inbox?after_seq=`) + HTTP POST batch with `ack_up_to_seq` (`Bearer` `runner` token) | **Inbound `RunnerEnvelope`:** `acp.start`, `acp.wake`, `acp.permission_verdict`, `acp.stop`, `tunnel.open`, `tunnel.close` · **Outbound `RunnerOutboundEvent`:** `acp.state`, `acp.permission_request`, `acp.usage`, `acp.tool_span`, `tunnel.state` |
+| **Runner Bus** (`GET /runner/inbox`, `POST /runner/outbox`) | Server-Sent Events (`GET /runner/inbox?after_seq=`) + HTTP POST batch with `ack_up_to_seq` returning server-authoritative `RunnerOutboxResponse` (`Bearer` `runner` token) | **Inbound `RunnerEnvelope`:** `acp.start`, `acp.wake`, `acp.permission_verdict`, `acp.stop`, `tunnel.open`, `tunnel.close` · **Outbound `RunnerOutboundEvent`:** `acp.state`, `acp.permission_request`, `acp.usage`, `acp.tool_span`, `tunnel.state` |
 | **ACP v1 Harness Link** (`Landbridge.Acp`) | JSON-RPC 2.0 over local child `stdio` or outbound `wss://` | `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/update`, `session/request_permission` |
 | **Classifier Webhook** (`POST /classify`) | Optional HTTP JSON webhook | `ClassifyRequest` → `ClassifyResponse` (`approved: bool`) |
 | **Reactive Shapes** (`ElectricSql`) | HTTP `/v1/shape` + `live_sse` (`ELECTRIC_SECRET` authenticated in production) | `runners`, `scopes`, `sessions`, `session_messages`, `attention_items`, `previews`, `tunnels`, `telemetry_spans`, `system_settings` |

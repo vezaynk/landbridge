@@ -10,8 +10,7 @@ namespace Landbridge.Runner;
 public sealed record StoredRunnerCredentials(
     [property: JsonPropertyName("runner_id")] Guid RunnerId,
     [property: JsonPropertyName("access_token")] string AccessToken,
-    [property: JsonPropertyName("server_url")] string ServerUrl,
-    [property: JsonPropertyName("label")] string Label);
+    [property: JsonPropertyName("server_url")] string ServerUrl);
 
 public sealed record RunnerLocalConfig(
     [property: JsonPropertyName("harnesses")] Dictionary<string, List<string>>? Harnesses = null);
