@@ -326,7 +326,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var (runnerId, runnerToken) = await CompleteDeviceFlowAsync(anonHttp, "runner", "linux-worker");
 
         await using var tunnelModule = new TunnelRunnerModule();
-        await using var runnerBus = new RunnerBusClient(anonHttp, runnerId, runnerToken, [tunnelModule]);
+        await using var runnerBus = new RunnerBusClient(anonHttp, runnerToken, [tunnelModule]);
         using var runnerCts = new CancellationTokenSource();
         var runnerLoop = runnerBus.RunAsync(runnerCts.Token);
 
@@ -1596,36 +1596,93 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [SkippableFact]
-    public async Task RunnerLabel_IsServerAuthoritative_AndOmittedFromStoredCredentials()
+    public async Task RunnerIdentityAndLabel_AreServerAuthoritative_AndOmittedFromStoredCredentials()
     {
         var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-creds-").FullName;
         try
         {
-            var expectedId = Guid.NewGuid();
             Landbridge.Runner.RunnerStateStore.SaveCredentials(
                 tempDir,
-                new Landbridge.Runner.StoredRunnerCredentials(expectedId, "tok_abc", "https://api.example"));
+                new Landbridge.Runner.StoredRunnerCredentials("tok_abc", "https://api.example"));
 
             var rawCredsJson = await File.ReadAllTextAsync(Path.Combine(tempDir, "credentials.json"));
             using (var doc = JsonDocument.Parse(rawCredsJson))
             {
                 Assert.False(doc.RootElement.TryGetProperty("label", out _));
-                Assert.Equal(expectedId, doc.RootElement.GetProperty("runner_id").GetGuid());
+                Assert.False(doc.RootElement.TryGetProperty("runner_id", out _));
+                Assert.Equal(2, doc.RootElement.EnumerateObject().Count());
                 Assert.Equal("tok_abc", doc.RootElement.GetProperty("access_token").GetString());
                 Assert.Equal("https://api.example", doc.RootElement.GetProperty("server_url").GetString());
             }
 
-            // Backwards compatibility: existing credentials.json files that still contain "label" deserialize cleanly
+            // Backwards compatibility: existing credentials.json files that still contain "runner_id" and "label" deserialize cleanly
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "credentials.json"),
-                $$$"""{"runner_id":"{{{expectedId}}}","access_token":"tok_legacy","server_url":"https://api.example","label":"old-local-label"}""");
+                $$$"""{"runner_id":"{{{Guid.NewGuid()}}}","access_token":"tok_legacy","server_url":"https://api.example","label":"old-local-label"}""");
             var loaded = Landbridge.Runner.RunnerStateStore.TryLoadCredentials(tempDir);
             Assert.NotNull(loaded);
             Assert.Equal("tok_legacy", loaded!.AccessToken);
+            Assert.Equal("https://api.example", loaded.ServerUrl);
         }
         finally
         {
             Directory.Delete(tempDir, recursive: true);
+        }
+
+        // CLI option semantics: LANDBRIDGE_RUNNER_NAME is strictly an enrollment default and never triggers a post-enrollment rename,
+        // whereas an explicit --name flag does.
+        var envOnlyOpts = Landbridge.Runner.RunnerStateStore.ParseUpArgs(
+            [],
+            k => k == "LANDBRIDGE_RUNNER_NAME" ? "env-default-box" : null);
+        Assert.Equal("env-default-box", envOnlyOpts.ResolveEnrollmentLabel("host-fallback"));
+        Assert.Null(envOnlyOpts.ResolvePostEnrollmentLabelOverride());
+
+        var explicitFlagOpts = Landbridge.Runner.RunnerStateStore.ParseUpArgs(
+            ["--name", "  explicit-cli-box  "],
+            k => k == "LANDBRIDGE_RUNNER_NAME" ? "env-default-box" : null);
+        Assert.Equal("explicit-cli-box", explicitFlagOpts.ResolveEnrollmentLabel("host-fallback"));
+        Assert.Equal("explicit-cli-box", explicitFlagOpts.ResolvePostEnrollmentLabelOverride());
+
+        // Legacy outbox fallback: if an older server replies 200 OK with an empty body (ignoring batch.Label),
+        // RunnerBusClient keeps _pendingLabelUpdate so the next capability post retries until acknowledged.
+        var outboxCalls = 0;
+        var seenOutboxLabels = new List<string?>();
+        var stubRunnerId = Guid.NewGuid();
+        using (var legacyTransitionHttp = new HttpClient(new StubHandler(req =>
+        {
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var parsed = JsonDocument.Parse(body);
+            seenOutboxLabels.Add(parsed.RootElement.TryGetProperty("label", out var lbl) ? lbl.GetString() : null);
+            outboxCalls++;
+            if (outboxCalls == 1)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("") };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$$"""{"label":"retried-box","runner_id":"{{{stubRunnerId}}}"}""",
+                    Encoding.UTF8,
+                    "application/json"),
+            };
+        }))
+        {
+            BaseAddress = new Uri("https://plane.example/"),
+        })
+        {
+            await using var retryBus = new Landbridge.Runner.RunnerBusClient(
+                legacyTransitionHttp,
+                "tok_retry",
+                [],
+                initialLabelOverride: "retried-box");
+
+            Assert.Null(await retryBus.SyncInitialStateAsync(CancellationToken.None));
+            Assert.Equal("retried-box", await retryBus.SyncInitialStateAsync(CancellationToken.None));
+            Assert.Equal(stubRunnerId, retryBus.AuthoritativeRunnerId);
+            Assert.Null(await retryBus.SyncInitialStateAsync(CancellationToken.None) is var finalLbl ? seenOutboxLabels.Last() : null);
+            Assert.Equal("retried-box", finalLbl);
+            Assert.Equal(["retried-box", "retried-box", null], seenOutboxLabels);
         }
 
         Skip.IfNot(pg.Available, pg.SkipReason);
@@ -1645,19 +1702,21 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         using var busHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl.TrimEnd('/') + "/") };
 
-        // 1. Connecting without --name reads the server's authoritative label
-        await using (var readOnlyBus = new Landbridge.Runner.RunnerBusClient(busHttp, runnerId, runnerToken, []))
+        // 1. Connecting with ONLY the access_token resolves both runner_id and authoritative label from the server
+        await using (var readOnlyBus = new Landbridge.Runner.RunnerBusClient(busHttp, runnerToken, []))
         {
             var initialServerLabel = await readOnlyBus.SyncInitialStateAsync(CancellationToken.None);
             Assert.Equal("initial-box", initialServerLabel);
+            Assert.Equal(runnerId, readOnlyBus.AuthoritativeRunnerId);
         }
 
         // 2. Connecting with initialLabelOverride (--name) updates the server once, and later server-side operator renames win!
         await using (var namedBus = new Landbridge.Runner.RunnerBusClient(
-            busHttp, runnerId, runnerToken, [], initialLabelOverride: "cli-renamed-box"))
+            busHttp, runnerToken, [], initialLabelOverride: "cli-renamed-box"))
         {
             var updatedLabel = await namedBus.SyncInitialStateAsync(CancellationToken.None);
             Assert.Equal("cli-renamed-box", updatedLabel);
+            Assert.Equal(runnerId, namedBus.AuthoritativeRunnerId);
 
             using (var renameResp = await opHttp.PostAsJsonAsync(
                 $"/api/operator/runners/{runnerId}/label",

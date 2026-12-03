@@ -47,7 +47,8 @@ public sealed record RunnerOutboxBatch(
     [property: JsonPropertyName("label")] string? Label = null);
 
 public sealed record RunnerOutboxResponse(
-    [property: JsonPropertyName("label")] string? Label);
+    [property: JsonPropertyName("label")] string? Label,
+    [property: JsonPropertyName("runner_id")] Guid? RunnerId = null);
 
 // --- ACP Module Payloads ---
 

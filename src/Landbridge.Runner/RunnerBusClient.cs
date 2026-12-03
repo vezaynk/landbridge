@@ -16,30 +16,31 @@ public sealed class RunnerBusClient : IAsyncDisposable
     public static readonly ActivitySource ActivitySource = new("Landbridge.Runner");
 
     private readonly HttpClient _http;
-    private readonly Guid _runnerId;
     private readonly string _accessToken;
     private readonly Dictionary<string, IRunnerModule> _modules;
     private readonly ILogger<RunnerBusClient> _logger;
     private readonly Channel<RunnerOutboundEvent> _outbound = Channel.CreateUnbounded<RunnerOutboundEvent>();
     private string? _pendingLabelUpdate;
     private string? _authoritativeLabel;
+    private string? _authoritativeRunnerId;
     private long _ackedSeq;
 
     public RunnerBusClient(
         HttpClient http,
-        Guid runnerId,
         string accessToken,
         IEnumerable<IRunnerModule> modules,
         ILogger<RunnerBusClient>? logger = null,
         string? initialLabelOverride = null)
     {
         _http = http;
-        _runnerId = runnerId;
         _accessToken = accessToken;
         _modules = modules.ToDictionary(m => m.ModuleName, StringComparer.OrdinalIgnoreCase);
         _logger = logger ?? NullLogger<RunnerBusClient>.Instance;
         _pendingLabelUpdate = string.IsNullOrWhiteSpace(initialLabelOverride) ? null : initialLabelOverride.Trim();
     }
+
+    public Guid? AuthoritativeRunnerId =>
+        Guid.TryParse(Volatile.Read(ref _authoritativeRunnerId), out var id) ? id : null;
 
     public string? AuthoritativeLabel => Volatile.Read(ref _authoritativeLabel);
 
@@ -137,6 +138,12 @@ public sealed class RunnerBusClient : IAsyncDisposable
 
     private async Task DispatchEnvelopeToModuleAsync(RunnerEnvelope envelope, CancellationToken ct)
     {
+        var resolvedRunnerId = AuthoritativeRunnerId ?? envelope.RunnerId;
+        if (resolvedRunnerId != Guid.Empty)
+        {
+            Volatile.Write(ref _authoritativeRunnerId, resolvedRunnerId.ToString());
+        }
+
         ActivityContext parentCtx = default;
         if (!string.IsNullOrEmpty(envelope.Traceparent))
         {
@@ -147,9 +154,9 @@ public sealed class RunnerBusClient : IAsyncDisposable
             $"runner.handle.{envelope.Type}",
             ActivityKind.Consumer,
             parentCtx);
-        activity?.SetTag("landbridge.runner_id", _runnerId.ToString());
+        activity?.SetTag("landbridge.runner_id", resolvedRunnerId.ToString());
         activity?.SetTag("landbridge.source_node", "server");
-        activity?.SetTag("landbridge.target_node", $"runner:{_runnerId}");
+        activity?.SetTag("landbridge.target_node", $"runner:{resolvedRunnerId}");
         if (envelope.Payload.ValueKind == JsonValueKind.Object &&
             envelope.Payload.TryGetProperty("session_id", out var sidProp) &&
             sidProp.ValueKind == JsonValueKind.String)
@@ -159,11 +166,11 @@ public sealed class RunnerBusClient : IAsyncDisposable
 
         if (!_modules.TryGetValue(envelope.Module, out var module))
         {
-            _logger.LogWarning("Runner {RunnerId} has no module '{Module}' for envelope {Seq}", _runnerId, envelope.Module, envelope.Seq);
+            _logger.LogWarning("Runner {RunnerId} has no module '{Module}' for envelope {Seq}", resolvedRunnerId, envelope.Module, envelope.Seq);
             return;
         }
 
-        var ctx = new RunnerModuleContext(_runnerId, module.ModuleName, _outbound.Writer);
+        var ctx = new RunnerModuleContext(resolvedRunnerId, module.ModuleName, _outbound.Writer);
         await module.HandleEnvelopeAsync(envelope, ctx, ct);
 
         if (activity is not null)
@@ -241,25 +248,32 @@ public sealed class RunnerBusClient : IAsyncDisposable
         using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
 
-        if (labelOverride is not null)
-        {
-            Interlocked.CompareExchange(ref _pendingLabelUpdate, null, labelOverride);
-        }
-
         if (resp.Content.Headers.ContentLength is null or > 0)
         {
             try
             {
                 var outboxResp = await resp.Content.ReadFromJsonAsync(
                     LandbridgeJsonContext.Default.RunnerOutboxResponse, ct);
-                if (!string.IsNullOrEmpty(outboxResp?.Label))
+                if (outboxResp is not null)
                 {
-                    Volatile.Write(ref _authoritativeLabel, outboxResp.Label);
+                    if (outboxResp.RunnerId is { } rid && rid != Guid.Empty)
+                    {
+                        Volatile.Write(ref _authoritativeRunnerId, rid.ToString());
+                    }
+
+                    if (!string.IsNullOrEmpty(outboxResp.Label))
+                    {
+                        Volatile.Write(ref _authoritativeLabel, outboxResp.Label);
+                        if (labelOverride is not null)
+                        {
+                            Interlocked.CompareExchange(ref _pendingLabelUpdate, null, labelOverride);
+                        }
+                    }
                 }
             }
             catch (JsonException)
             {
-                // Ignore empty or legacy responses
+                // Ignore empty or legacy responses; retain _pendingLabelUpdate so next capability post retries
             }
         }
     }
