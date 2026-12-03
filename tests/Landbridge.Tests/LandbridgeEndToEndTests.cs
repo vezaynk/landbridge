@@ -815,6 +815,75 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 Assert.Equal(HttpStatusCode.Redirect, origResp.StatusCode);
                 Assert.StartsWith("/oauth/login?", origResp.Headers.Location?.ToString());
             }
+
+            // 6. Dashboard in Production refuses to start when BOTH OperatorPassphrase and OperatorApiKey are unset,
+            //    and gates routes on OperatorApiKey (with CSRF) when OperatorPassphrase is unset
+            var dashDll = typeof(DashboardHost).Assembly.Location;
+            var failPort = PostgresTestFixture.FreePort();
+            using (var failProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("dotnet")
+            {
+                ArgumentList = { dashDll, $"--urls=http://127.0.0.1:{failPort}", "--environment=Production", "--Electric:Url=http://127.0.0.1:5320" },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            })!)
+            {
+                var stderr = await failProc.StandardError.ReadToEndAsync();
+                await failProc.WaitForExitAsync();
+                Assert.NotEqual(0, failProc.ExitCode);
+                Assert.Contains("OperatorPassphrase or Landbridge:OperatorApiKey", stderr, StringComparison.Ordinal);
+            }
+
+            await using (var prodDash = await StartRealHostAsync<DashboardHost>(
+                new Dictionary<string, string?>
+                {
+                    ["Electric:Url"] = "http://127.0.0.1:5320",
+                    ["Landbridge:OperatorApiKey"] = "prod-fallback-api-key-123",
+                },
+                environment: "Production"))
+            {
+                var dashCookies = new CookieContainer();
+                using var dashClient = new HttpClient(new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    CookieContainer = dashCookies,
+                    UseCookies = true,
+                })
+                {
+                    BaseAddress = new Uri(prodDash.BaseUrl),
+                };
+
+                using var rootRedirect = await dashClient.GetAsync("/");
+                Assert.Equal(HttpStatusCode.Redirect, rootRedirect.StatusCode);
+                Assert.Equal("/login", rootRedirect.Headers.Location?.ToString());
+
+                using var loginGet = await dashClient.GetAsync("/login");
+                Assert.Equal(HttpStatusCode.OK, loginGet.StatusCode);
+                var loginHtml = await loginGet.Content.ReadAsStringAsync();
+                var csrf = Regex.Match(loginHtml, """name="(__RequestVerificationToken)"\s+value="([^"]+)""");
+                Assert.True(csrf.Success);
+
+                // POST without CSRF token fails closed
+                using (var noCsrfPost = await dashClient.PostAsync("/login", new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["passphrase"] = "prod-fallback-api-key-123",
+                })))
+                {
+                    Assert.Equal(HttpStatusCode.Redirect, noCsrfPost.StatusCode);
+                    Assert.Equal("/login?error=1", noCsrfPost.Headers.Location?.ToString());
+                }
+
+                // POST with valid CSRF token + OperatorApiKey fallback signs in and redirects to /
+                using (var okPost = await dashClient.PostAsync("/login", new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    [csrf.Groups[1].Value] = csrf.Groups[2].Value,
+                    ["passphrase"] = "prod-fallback-api-key-123",
+                })))
+                {
+                    Assert.Equal(HttpStatusCode.Redirect, okPost.StatusCode);
+                    Assert.Equal("/", okPost.Headers.Location?.ToString());
+                }
+            }
         }
         finally
         {
@@ -1602,13 +1671,14 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     private static async Task<RunningKestrelHost> StartRealHostAsync<TEntryPoint>(
         Dictionary<string, string?> config,
         int? fixedPort = null,
-        IReadOnlyDictionary<string, string?>? env = null)
+        IReadOnlyDictionary<string, string?>? env = null,
+        string environment = "Development")
         where TEntryPoint : class
     {
         var port = fixedPort ?? PostgresTestFixture.FreePort();
         var baseUrl = $"http://127.0.0.1:{port}";
 
-        var args = new List<string> { $"--urls={baseUrl}", "--environment=Development" };
+        var args = new List<string> { $"--urls={baseUrl}", $"--environment={environment}" };
         foreach (var (k, v) in config)
         {
             if (v is not null)

@@ -3,6 +3,9 @@
     <RootNamespace>Landbridge.Preview</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <ContainerPort Include="5200" Type="tcp" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\Landbridge.Contracts\Landbridge.Contracts.csproj" />
     <ProjectReference Include="..\Landbridge.ServiceDefaults\Landbridge.ServiceDefaults.csproj" />
   </ItemGroup>

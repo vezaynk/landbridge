@@ -1,11 +1,26 @@
 using System.Security.Cryptography;
+using Aspire.Hosting.Docker.Resources.ServiceNodes;
 
 var builder = DistributedApplication.CreateBuilder(args);
 var isPublish = builder.ExecutionContext.IsPublishMode;
 var aspNetEnvironment = isPublish ? "Production" : "Development";
 
 var compose = builder.AddDockerComposeEnvironment("compose")
-    .WithDashboard(enabled: false);
+    .WithDashboard(enabled: false)
+    .ConfigureComposeFile(composeFile =>
+    {
+        composeFile.AddVolume(new Volume
+        {
+            Name = "landbridge-v2-server-keys",
+            Driver = "local",
+        });
+        composeFile.AddVolume(new Volume
+        {
+            Name = "landbridge-v2-dashboard-keys",
+            Driver = "local",
+        });
+    });
+
 var registryEndpoint = builder.Configuration["REGISTRY_ENDPOINT"] ?? "ghcr.io";
 var registryRepository = builder.Configuration["REGISTRY_REPOSITORY"] ?? "vezaynk/landbridge";
 var registry = builder.AddContainerRegistry("ghcr", registryEndpoint, registryRepository);
@@ -18,6 +33,7 @@ const int previewPort = 5200;
 const int previewHealthPort = 5202;
 const int classifierPort = 5310;
 const int electricPort = 5320;
+const string containerKeysDir = "/home/app/.landbridge/keys";
 
 string serverUrl = $"http://127.0.0.1:{serverPort}";
 string serverListenUrl = $"http://+:{serverPort}";
@@ -76,7 +92,8 @@ var preview = builder.AddProject<Projects.Landbridge_Preview>("preview", o => o.
     .WithContainerRegistry(registry)
     .WaitFor(server)
     .WaitFor(relay)
-    .WithHttpEndpoint(port: previewHealthPort, targetPort: previewHealthPort, name: "http", isProxied: false)
+    .WithEndpoint(port: previewPort, targetPort: previewPort, scheme: "http", name: "gateway", isExternal: isPublish, isProxied: false)
+    .WithHttpEndpoint(port: previewHealthPort, targetPort: previewHealthPort, name: "health", isProxied: false)
     .WithEnvironment("ASPNETCORE_URLS", previewHealthListenUrl)
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", aspNetEnvironment)
     .WithEnvironment("Preview__ListenPort", previewPort.ToString());
@@ -92,6 +109,7 @@ var dashboard = builder.AddProject<Projects.Landbridge_Dashboard>("dashboard", o
 if (isPublish)
 {
     var operatorApiKeyParam = builder.AddParameter("operator-api-key", secret: true);
+    var operatorPassphraseParam = builder.AddParameter("operator-passphrase", secret: true);
     var electricSecretParam = builder.AddParameter("electric-secret", secret: true);
     var publicServerUrlParam = builder.AddParameter("public-server-url");
     var publicDashboardUrlParam = builder.AddParameter("public-dashboard-url");
@@ -108,15 +126,28 @@ if (isPublish)
     classifier.WithEnvironment("Landbridge__TrustedProxyCidrs", trustedProxyCidrsParam);
 
     server
+        .WithEnvironment("Landbridge__DataProtectionKeysDir", containerKeysDir)
         .WithEnvironment("Electric__Url", electricHttp)
         .WithEnvironment("Electric__Secret", electricSecretParam)
         .WithEnvironment("Landbridge__ClassifierWebhookUrl", ReferenceExpression.Create($"{classifierHttp}/classify"))
         .WithEnvironment("Landbridge__OperatorApiKey", operatorApiKeyParam)
+        .WithEnvironment("Landbridge__OperatorPassphrase", operatorPassphraseParam)
         .WithEnvironment("Landbridge__PublicServerUrl", publicServerUrlParam)
         .WithEnvironment("Landbridge__PublicDashboardUrl", publicDashboardUrlParam)
         .WithEnvironment("Landbridge__RelayWsUrl", publicRelayWsUrlParam)
         .WithEnvironment("Landbridge__TrustForwardedHeaders", "true")
-        .WithEnvironment("Landbridge__TrustedProxyCidrs", trustedProxyCidrsParam);
+        .WithEnvironment("Landbridge__TrustedProxyCidrs", trustedProxyCidrsParam)
+        .PublishAsDockerComposeService((_, service) =>
+        {
+            service.AddVolume(new Volume
+            {
+                Name = "landbridge-v2-server-keys",
+                Source = "landbridge-v2-server-keys",
+                Target = containerKeysDir,
+                Type = "volume",
+                ReadOnly = false,
+            });
+        });
 
     relay
         .WithEnvironment("Landbridge__ServerUrl", serverHttp)
@@ -130,13 +161,26 @@ if (isPublish)
         .WithEnvironment("Landbridge__TrustedProxyCidrs", trustedProxyCidrsParam);
 
     dashboard
+        .WithEnvironment("Landbridge__DataProtectionKeysDir", containerKeysDir)
         .WithEnvironment("Electric__Url", electricHttp)
         .WithEnvironment("Electric__Secret", electricSecretParam)
         .WithEnvironment("Landbridge__ServerUrl", serverHttp)
         .WithEnvironment("Landbridge__PublicServerUrl", publicServerUrlParam)
         .WithEnvironment("Landbridge__OperatorApiKey", operatorApiKeyParam)
+        .WithEnvironment("Landbridge__OperatorPassphrase", operatorPassphraseParam)
         .WithEnvironment("Landbridge__TrustForwardedHeaders", "true")
-        .WithEnvironment("Landbridge__TrustedProxyCidrs", trustedProxyCidrsParam);
+        .WithEnvironment("Landbridge__TrustedProxyCidrs", trustedProxyCidrsParam)
+        .PublishAsDockerComposeService((_, service) =>
+        {
+            service.AddVolume(new Volume
+            {
+                Name = "landbridge-v2-dashboard-keys",
+                Source = "landbridge-v2-dashboard-keys",
+                Target = containerKeysDir,
+                Type = "volume",
+                ReadOnly = false,
+            });
+        });
 }
 else
 {
