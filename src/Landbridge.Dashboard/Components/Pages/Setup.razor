@@ -86,12 +86,33 @@
         <code class="mono">landbridged</code> does not auto-detect harnesses on <code class="mono">PATH</code> — populate <code class="mono">$HOME/.landbridge/runner.json</code> (or <code class="mono">%USERPROFILE%\.landbridge\runner.json</code> on Windows) with the real executable paths installed on your machine:
     </p>
     <div style="margin-bottom: 0.85rem;">
-        <div class="muted-text" style="font-size: 12px;">Example <code class="mono">runner.json</code> schema (replace with actual installed binary paths):</div>
+        <div class="muted-text" style="font-size: 12px;">Example <code class="mono">runner.json</code> schema (supports shorthand <code class="mono">[...]</code> argv or full profile objects with <code class="mono">env</code>, <code class="mono">auth_method</code>, <code class="mono">config_options</code>, <code class="mono">session_mode</code>, <code class="mono">telemetry</code>, and <code class="mono">wind_down_seconds</code>):</div>
         <pre>{
+  "work_root": "/var/tmp/landbridge-work",
+  "heartbeat_seconds": 25,
+  "env": {
+    "PATH": "/opt/homebrew/bin:/usr/local/bin:{env:PATH}"
+  },
   "harnesses": {
-    "claude": ["/opt/homebrew/bin/claude-agent-acp"],
-    "codex": ["/usr/local/bin/codex-acp"],
-    "opencode": ["/usr/local/bin/opencode", "acp"]
+    "claude": {
+      "command": ["/opt/homebrew/bin/claude-agent-acp"],
+      "env": { "ANTHROPIC_MODEL": "claude-sonnet-4-5" },
+      "telemetry": { "otel": true, "env": { "CLAUDE_CODE_ENABLE_TELEMETRY": "1" } },
+      "wind_down_seconds": 30
+    },
+    "codex": {
+      "command": ["/usr/local/bin/codex-acp"],
+      "auth_method": "api-key",
+      "env": { "CODEX_API_KEY": "{env:CODEX_API_KEY}" }
+    },
+    "opencode": {
+      "command": ["/usr/local/bin/opencode", "acp"],
+      "config_options": { "model": "anthropic/claude-sonnet-4-5" }
+    },
+    "goose": {
+      "command": ["/usr/local/bin/goose", "acp"],
+      "session_mode": "approve"
+    }
   }
 }</pre>
     </div>
@@ -143,12 +164,24 @@ Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download
         2. Resolve the OS-specific state directory to a real absolute path (do NOT pass an unexpanded `~` to file-write tools):
            - macOS / Linux: `"$HOME/.landbridge"` (create with mode `0700`) → write `"$HOME/.landbridge/runner.json"`
            - Windows:       `"$env:USERPROFILE\.landbridge"` → write `"$env:USERPROFILE\.landbridge\runner.json"`
-           Write `runner.json` with the full resolved executable paths and arguments you verified in step 1:
+           Write `runner.json` with `work_root`, any needed machine/per-harness `env` variables (using `{env:VAR}` for host pass-through and `null` to unset inherited vars), and each verified harness profile:
            {
+             "work_root": "<resolved-state-dir>/work",
+             "env": {
+               "PATH": "<toolchain-dirs-if-needed>:{env:PATH}"
+             },
              "harnesses": {
-               "<name>": ["/absolute/path/to/binary", "...optional-args"]
+               "<name>": {
+                 "command": ["/absolute/path/to/binary", "...optional-args"],
+                 "env": {},
+                 "auth_method": "<optional: e.g. 'api-key' for unattended codex-acp>",
+                 "config_options": {},
+                 "session_mode": "<optional: e.g. 'approve' for goose acp>",
+                 "wind_down_seconds": 30
+               }
              }
            }
+           (Shorthand `["/absolute/path/to/binary", "..."]` is also accepted when a harness needs no extra options; omit `auth_method` / `session_mode` unless needed.)
         3. Download the matching release binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> to an OS-appropriate path:
            - macOS arm64:  download `landbridged-osx-arm64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)
            - Linux x86_64: download `landbridged-linux-x64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)

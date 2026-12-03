@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
@@ -22,6 +23,7 @@ public sealed class AcpRunnerModule : IRunnerModule
 
     private readonly IAcpTransport _transport;
     private readonly Func<IReadOnlyList<string>> _resolveAdvertisedHarnesses;
+    private readonly Func<string, AcpHarnessProfile?>? _resolveProfile;
     private readonly ILogger<AcpRunnerModule> _logger;
     private readonly ConcurrentDictionary<Guid, ManagedSession> _sessions = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<AcpPermissionVerdictPayload>> _permissionWaiters = new();
@@ -45,6 +47,18 @@ public sealed class AcpRunnerModule : IRunnerModule
         ArgumentNullException.ThrowIfNull(resolveAdvertisedHarnesses);
         _transport = transport;
         _resolveAdvertisedHarnesses = () => resolveAdvertisedHarnesses().ToList();
+        _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
+    }
+
+    public AcpRunnerModule(
+        IAcpTransport transport,
+        Func<IReadOnlyDictionary<string, AcpHarnessProfile>> resolveProfiles,
+        ILogger<AcpRunnerModule>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(resolveProfiles);
+        _transport = transport;
+        _resolveAdvertisedHarnesses = () => resolveProfiles().Keys.ToList();
+        _resolveProfile = harness => resolveProfiles().GetValueOrDefault(harness);
         _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
     }
 
@@ -274,11 +288,31 @@ public sealed class AcpRunnerModule : IRunnerModule
         {
             try
             {
+                var profile = _owner._resolveProfile?.Invoke(_harness);
+                var isRemoteWs = !string.IsNullOrWhiteSpace(_remoteEndpointUrl) ||
+                    _harness.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
+                    _harness.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
+
+                var effectiveCwd = isRemoteWs
+                    ? _cwd
+                    : AcpSpawnEnvironment.ResolveWorkDir(_cwd, profile?.WorkRoot, _sessionId);
+
+                var spawnContext = new AcpSpawnContext(
+                    _sessionId,
+                    _context.RunnerId,
+                    effectiveCwd,
+                    _workerMcpUrl,
+                    Volatile.Read(ref _workerToken),
+                    _resumeRef,
+                    _initialTraceparent);
+
                 var target = new AcpTransportTarget(
                     _harness,
-                    _cwd,
+                    effectiveCwd,
                     WebSocketUrl: _remoteEndpointUrl,
-                    AuthHeader: _remoteAuthHeader);
+                    AuthHeader: _remoteAuthHeader,
+                    Profile: profile,
+                    SpawnContext: spawnContext);
 
                 _stream = await _owner._transport.ConnectAsync(target, ct);
                 await using var connection = AgentConnection.Create(
@@ -309,41 +343,45 @@ public sealed class AcpRunnerModule : IRunnerModule
                     },
                     ct);
 
+                var declaredAuthMethods = ReadDeclaredAuthMethods(init);
                 var mcpServers = BuildMcpServers();
-                if (!string.IsNullOrEmpty(_resumeRef) && init.AgentCapabilities?.LoadSession == true)
+                var canResume = !string.IsNullOrEmpty(_resumeRef) && init.AgentCapabilities?.LoadSession == true;
+
+                (string SessionId, SessionConfigOption[]? ConfigOptions, SessionModeState? Modes) opened;
+                try
                 {
-                    await connection.SessionLoadAsync(
-                        new LoadSessionRequest
-                        {
-                            SessionId = new SessionId(_resumeRef),
-                            Cwd = _cwd,
-                            McpServers = mcpServers,
-                        },
-                        ct);
-                    _acpSessionId = _resumeRef;
+                    opened = await OpenOrLoadSessionAsync(connection, effectiveCwd, mcpServers, canResume, ct);
                 }
-                else
+                catch (AcpException ex) when (ex.IsAuthRequired)
                 {
-                    var created = await connection.SessionNewAsync(
-                        new NewSessionRequest
-                        {
-                            Cwd = _cwd,
-                            McpServers = mcpServers,
-                        },
-                        ct);
-                    _acpSessionId = created.SessionId.Value;
+                    await AuthenticateAgentAsync(connection, profile?.AuthMethod, declaredAuthMethods, ex, ct);
+                    opened = await OpenOrLoadSessionAsync(connection, effectiveCwd, mcpServers, canResume, ct);
                 }
+
+                _acpSessionId = opened.SessionId;
+                await MaybeApplyConfigOptionsAsync(connection, _acpSessionId, opened.ConfigOptions, profile?.ConfigOptions, ct);
+                await MaybeSetSessionModeAsync(connection, _acpSessionId, opened.Modes, profile?.SessionMode, ct);
 
                 await EmitStateAsync(_context, _sessionId, "idle", _acpSessionId, null, _initialTraceparent);
 
+                int turnsSent = 0;
                 await foreach (var wakeTraceparent in _wakeQueue.Reader.ReadAllAsync(ct))
                 {
                     await EmitStateAsync(_context, _sessionId, "busy", _acpSessionId, null, wakeTraceparent);
 
+                    var turnContext = spawnContext with
+                    {
+                        WorkerToken = Volatile.Read(ref _workerToken),
+                        Traceparent = wakeTraceparent,
+                    };
+                    var isInitialColdTurn = turnsSent == 0 && !canResume;
+                    var doorbellText = SelectDoorbellPrompt(profile, turnContext, isInitialColdTurn);
+                    turnsSent++;
+
                     var promptReq = new PromptRequest
                     {
                         SessionId = new SessionId(_acpSessionId),
-                        Prompt = [new ContentBlockText { Value = new TextContent { Text = BuildDoorbellPrompt(_sessionId) } }],
+                        Prompt = [new ContentBlockText { Value = new TextContent { Text = doorbellText } }],
                     };
                     var payload = AcpPayload.Serialize(promptReq, AcpJsonContext.Default.PromptRequest);
                     using var promptResult = await connection.Peer.SendRawRequestAsync(AcpMethods.SessionPrompt, payload, ct);
@@ -372,6 +410,235 @@ public sealed class AcpRunnerModule : IRunnerModule
                     await _stream.DisposeAsync();
                 }
             }
+        }
+
+        private string SelectDoorbellPrompt(AcpHarnessProfile? profile, AcpSpawnContext context, bool isInitialColdTurn)
+        {
+            if (isInitialColdTurn && !string.IsNullOrWhiteSpace(profile?.Prompt))
+            {
+                return AcpSpawnEnvironment.Substitute(profile.Prompt, context);
+            }
+
+            if (!isInitialColdTurn && !string.IsNullOrWhiteSpace(profile?.FollowUp))
+            {
+                return AcpSpawnEnvironment.Substitute(profile.FollowUp, context);
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile?.Prompt))
+            {
+                return AcpSpawnEnvironment.Substitute(profile.Prompt, context);
+            }
+
+            return BuildDoorbellPrompt(_sessionId);
+        }
+
+        private async Task<(string SessionId, SessionConfigOption[]? ConfigOptions, SessionModeState? Modes)> OpenOrLoadSessionAsync(
+            AgentConnection connection,
+            string cwd,
+            McpServer[] mcpServers,
+            bool resume,
+            CancellationToken ct)
+        {
+            if (resume)
+            {
+                var loaded = await connection.SessionLoadAsync(
+                    new LoadSessionRequest
+                    {
+                        SessionId = new SessionId(_resumeRef!),
+                        Cwd = cwd,
+                        McpServers = mcpServers,
+                    },
+                    ct);
+                return (_resumeRef!, loaded.ConfigOptions, loaded.Modes);
+            }
+
+            var created = await connection.SessionNewAsync(
+                new NewSessionRequest
+                {
+                    Cwd = cwd,
+                    McpServers = mcpServers,
+                },
+                ct);
+            return (created.SessionId.Value, created.ConfigOptions, created.Modes);
+        }
+
+        private async Task AuthenticateAgentAsync(
+            AgentConnection connection,
+            string? configuredMethod,
+            IReadOnlyList<string> declaredMethods,
+            AcpException refusal,
+            CancellationToken ct)
+        {
+            var offered = declaredMethods.Count == 0 ? "(none)" : string.Join(", ", declaredMethods);
+            if (string.IsNullOrWhiteSpace(configuredMethod))
+            {
+                throw new InvalidOperationException(
+                    $"ACP harness '{_harness}' requires authentication ({refusal.Message}), but no 'auth_method' is configured in runner.json. Declared methods: {offered}.");
+            }
+
+            try
+            {
+                await connection.AuthenticateAsync(
+                    new AuthenticateRequest { MethodId = new AuthMethodId(configuredMethod.Trim()) },
+                    ct);
+            }
+            catch (AcpException ex)
+            {
+                throw new InvalidOperationException(
+                    $"ACP harness '{_harness}' refused authenticate method '{configuredMethod}' ({ex.Message}). Declared methods: {offered}.",
+                    ex);
+            }
+        }
+
+        private static List<string> ReadDeclaredAuthMethods(InitializeResponse init)
+        {
+            var list = new List<string>();
+            if (init.AuthMethods is not { Length: > 0 } methods)
+            {
+                return list;
+            }
+
+            foreach (var method in methods)
+            {
+                var id = method switch
+                {
+                    AuthMethodTerminal terminal => terminal.Id.Value,
+                    AuthMethodUnknown unknown when unknown.Raw.TryGetProperty("id", out var rawId) &&
+                        rawId.ValueKind == JsonValueKind.String => rawId.GetString(),
+                    _ => null,
+                };
+
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    list.Add(id);
+                }
+            }
+
+            return list;
+        }
+
+        private static async Task MaybeApplyConfigOptionsAsync(
+            AgentConnection connection,
+            string sessionId,
+            SessionConfigOption[]? advertisedOptions,
+            IReadOnlyDictionary<string, string>? requestedOptions,
+            CancellationToken ct)
+        {
+            if (requestedOptions is not { Count: > 0 })
+            {
+                return;
+            }
+
+            var currentOptions = advertisedOptions;
+            foreach (var (configId, value) in requestedOptions)
+            {
+                if (string.IsNullOrWhiteSpace(configId) || string.IsNullOrWhiteSpace(value))
+                {
+                    continue;
+                }
+
+                if (!AdvertisesSelectValue(currentOptions, configId, value))
+                {
+                    continue;
+                }
+
+                using var doc = BuildConfigOptionParams(sessionId, configId, value);
+                var updated = await connection.SessionSetConfigOptionAsync(
+                    new SetSessionConfigOptionRequestUnknown
+                    {
+                        SessionId = new SessionId(sessionId),
+                        ConfigId = new SessionConfigId(configId),
+                        Kind = string.Empty,
+                        Raw = doc.RootElement.Clone(),
+                    },
+                    ct);
+                currentOptions = updated.ConfigOptions;
+            }
+        }
+
+        private static JsonDocument BuildConfigOptionParams(string sessionId, string configId, string value)
+        {
+            var buffer = new ArrayBufferWriter<byte>(128);
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("sessionId", sessionId);
+                writer.WriteString("configId", configId);
+                writer.WriteString("value", value);
+                writer.WriteEndObject();
+            }
+
+            return JsonDocument.Parse(buffer.WrittenMemory);
+        }
+
+        private static bool AdvertisesSelectValue(SessionConfigOption[]? options, string configId, string value)
+        {
+            if (options is null)
+            {
+                return false;
+            }
+
+            foreach (var opt in options)
+            {
+                if (opt is not SessionConfigOptionSelect select || select.Id.Value != configId)
+                {
+                    continue;
+                }
+
+                if (!select.Value.Options.TryGetSessionConfigSelectOptionArray(out var choices))
+                {
+                    return false;
+                }
+
+                foreach (var choice in choices)
+                {
+                    if (choice.Value.Value == value)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            return false;
+        }
+
+        private static async Task MaybeSetSessionModeAsync(
+            AgentConnection connection,
+            string sessionId,
+            SessionModeState? modes,
+            string? requestedMode,
+            CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(requestedMode) || modes is null)
+            {
+                return;
+            }
+
+            var trimmed = requestedMode.Trim();
+            bool advertised = false;
+            foreach (var available in modes.AvailableModes)
+            {
+                if (available.Id.Value == trimmed)
+                {
+                    advertised = true;
+                    break;
+                }
+            }
+
+            if (!advertised)
+            {
+                return;
+            }
+
+            await connection.SessionSetModeAsync(
+                new SetSessionModeRequest
+                {
+                    SessionId = new SessionId(sessionId),
+                    ModeId = new SessionModeId(trimmed),
+                },
+                ct);
         }
 
         private McpServer[] BuildMcpServers()

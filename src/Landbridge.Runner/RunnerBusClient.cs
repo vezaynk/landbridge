@@ -19,6 +19,7 @@ public sealed class RunnerBusClient : IAsyncDisposable
     private readonly string _accessToken;
     private readonly Dictionary<string, IRunnerModule> _modules;
     private readonly ILogger<RunnerBusClient> _logger;
+    private readonly Func<TimeSpan> _resolveHeartbeatInterval;
     private readonly Channel<RunnerOutboundEvent> _outbound = Channel.CreateUnbounded<RunnerOutboundEvent>();
     private string? _pendingLabelUpdate;
     private string? _authoritativeLabel;
@@ -30,13 +31,15 @@ public sealed class RunnerBusClient : IAsyncDisposable
         string accessToken,
         IEnumerable<IRunnerModule> modules,
         ILogger<RunnerBusClient>? logger = null,
-        string? initialLabelOverride = null)
+        string? initialLabelOverride = null,
+        Func<TimeSpan>? resolveHeartbeatInterval = null)
     {
         _http = http;
         _accessToken = accessToken;
         _modules = modules.ToDictionary(m => m.ModuleName, StringComparer.OrdinalIgnoreCase);
         _logger = logger ?? NullLogger<RunnerBusClient>.Instance;
         _pendingLabelUpdate = string.IsNullOrWhiteSpace(initialLabelOverride) ? null : initialLabelOverride.Trim();
+        _resolveHeartbeatInterval = resolveHeartbeatInterval ?? (() => RunnerRuntimeConfig.DefaultHeartbeatInterval);
     }
 
     public Guid? AuthoritativeRunnerId =>
@@ -183,51 +186,69 @@ public sealed class RunnerBusClient : IAsyncDisposable
     private async Task FlushOutboxLoopAsync(CancellationToken ct)
     {
         var buffer = new List<RunnerOutboundEvent>(32);
-        using var heartbeatTimer = new PeriodicTimer(TimeSpan.FromSeconds(25));
-
-        var waitRead = _outbound.Reader.WaitToReadAsync(ct).AsTask();
-        var waitTick = heartbeatTimer.WaitForNextTickAsync(ct).AsTask();
-
-        while (!ct.IsCancellationRequested)
+        var currentInterval = NormalizeHeartbeatInterval(_resolveHeartbeatInterval());
+        var heartbeatTimer = new PeriodicTimer(currentInterval);
+        try
         {
-            var finished = await Task.WhenAny(waitRead, waitTick);
-            bool includeCaps = finished == waitTick;
+            var waitRead = _outbound.Reader.WaitToReadAsync(ct).AsTask();
+            var waitTick = heartbeatTimer.WaitForNextTickAsync(ct).AsTask();
 
-            if (finished == waitTick)
+            while (!ct.IsCancellationRequested)
             {
-                waitTick = heartbeatTimer.WaitForNextTickAsync(ct).AsTask();
-            }
+                var finished = await Task.WhenAny(waitRead, waitTick);
+                bool includeCaps = finished == waitTick;
 
-            buffer.Clear();
-            while (buffer.Count < 32 && _outbound.Reader.TryRead(out var ev))
-            {
-                buffer.Add(ev);
-            }
-
-            if (finished == waitRead)
-            {
-                waitRead = _outbound.Reader.WaitToReadAsync(ct).AsTask();
-            }
-
-            if (buffer.Count > 0 || includeCaps)
-            {
-                try
+                if (finished == waitTick)
                 {
-                    await PostOutboxBatchAsync(buffer, includeCaps, ct);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning(ex, "Failed to flush outbox batch ({Count} events)", buffer.Count);
-                    foreach (var ev in buffer)
+                    var desired = NormalizeHeartbeatInterval(_resolveHeartbeatInterval());
+                    if (desired != currentInterval)
                     {
-                        _outbound.Writer.TryWrite(ev);
+                        heartbeatTimer.Dispose();
+                        currentInterval = desired;
+                        heartbeatTimer = new PeriodicTimer(currentInterval);
                     }
 
-                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                    waitTick = heartbeatTimer.WaitForNextTickAsync(ct).AsTask();
+                }
+
+                buffer.Clear();
+                while (buffer.Count < 32 && _outbound.Reader.TryRead(out var ev))
+                {
+                    buffer.Add(ev);
+                }
+
+                if (finished == waitRead)
+                {
+                    waitRead = _outbound.Reader.WaitToReadAsync(ct).AsTask();
+                }
+
+                if (buffer.Count > 0 || includeCaps)
+                {
+                    try
+                    {
+                        await PostOutboxBatchAsync(buffer, includeCaps, ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(ex, "Failed to flush outbox batch ({Count} events)", buffer.Count);
+                        foreach (var ev in buffer)
+                        {
+                            _outbound.Writer.TryWrite(ev);
+                        }
+
+                        await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                    }
                 }
             }
         }
+        finally
+        {
+            heartbeatTimer.Dispose();
+        }
     }
+
+    private static TimeSpan NormalizeHeartbeatInterval(TimeSpan interval) =>
+        interval > TimeSpan.Zero ? interval : RunnerRuntimeConfig.DefaultHeartbeatInterval;
 
     private async Task PostOutboxBatchAsync(IReadOnlyList<RunnerOutboundEvent> events, bool includeCapabilities, CancellationToken ct)
     {

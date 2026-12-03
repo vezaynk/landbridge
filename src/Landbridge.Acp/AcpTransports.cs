@@ -22,11 +22,37 @@ public sealed record AcpTransportTarget(
     string Cwd,
     IReadOnlyList<string>? CommandArgv = null,
     string? WebSocketUrl = null,
-    string? AuthHeader = null);
+    string? AuthHeader = null,
+    AcpHarnessProfile? Profile = null,
+    AcpSpawnContext? SpawnContext = null);
 
-public sealed class CompositeAcpTransport(
-    Func<string, IReadOnlyList<string>?> resolveHarnessArgv) : IAcpTransport
+public sealed class CompositeAcpTransport : IAcpTransport
 {
+    private readonly Func<string, AcpHarnessProfile?> _resolveProfile;
+    private readonly Func<string, string?>? _getHostEnv;
+    private readonly Action<string>? _onWarning;
+
+    public CompositeAcpTransport(Func<string, IReadOnlyList<string>?> resolveHarnessArgv)
+    {
+        ArgumentNullException.ThrowIfNull(resolveHarnessArgv);
+        _resolveProfile = harness =>
+        {
+            var argv = resolveHarnessArgv(harness);
+            return argv is null ? null : new AcpHarnessProfile(harness, argv);
+        };
+    }
+
+    public CompositeAcpTransport(
+        Func<string, AcpHarnessProfile?> resolveHarnessProfile,
+        Func<string, string?>? getHostEnv = null,
+        Action<string>? onWarning = null)
+    {
+        ArgumentNullException.ThrowIfNull(resolveHarnessProfile);
+        _resolveProfile = resolveHarnessProfile;
+        _getHostEnv = getHostEnv;
+        _onWarning = onWarning;
+    }
+
     public async Task<IAcpSessionStream> ConnectAsync(AcpTransportTarget target, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(target.WebSocketUrl))
@@ -40,19 +66,29 @@ public sealed class CompositeAcpTransport(
             return await WebSocketAcpSessionStream.ConnectAsync(target.Harness, target.AuthHeader, ct);
         }
 
-        var argv = target.CommandArgv ?? resolveHarnessArgv(target.Harness)
+        var profile = target.Profile ?? _resolveProfile(target.Harness);
+        var argv = target.CommandArgv ?? profile?.Command
             ?? throw new InvalidOperationException($"No ACP command configured in runner.json for harness '{target.Harness}'.");
-        return StdioAcpSessionStream.Start(argv, target.Cwd);
+        return StdioAcpSessionStream.Start(
+            argv,
+            target.Cwd,
+            profile,
+            target.SpawnContext,
+            profile?.WindDown,
+            _getHostEnv,
+            _onWarning);
     }
 }
 
 public sealed class StdioAcpSessionStream : IAcpSessionStream
 {
     private readonly Process _process;
+    private readonly TimeSpan _windDown;
 
-    private StdioAcpSessionStream(Process process)
+    private StdioAcpSessionStream(Process process, TimeSpan windDown)
     {
         _process = process;
+        _windDown = windDown;
         Incoming = process.StandardOutput.BaseStream;
         Outgoing = process.StandardInput.BaseStream;
     }
@@ -60,15 +96,35 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
     public Stream Incoming { get; }
     public Stream Outgoing { get; }
 
-    public static StdioAcpSessionStream Start(IReadOnlyList<string> argv, string cwd)
+    public static StdioAcpSessionStream Start(
+        IReadOnlyList<string> argv,
+        string cwd,
+        AcpHarnessProfile? profile = null,
+        AcpSpawnContext? spawnContext = null,
+        TimeSpan? windDown = null,
+        Func<string, string?>? getHostEnv = null,
+        Action<string>? onWarning = null)
     {
         if (argv.Count == 0)
         {
             throw new ArgumentException("ACP command argv cannot be empty.", nameof(argv));
         }
 
-        var workDir = Directory.Exists(cwd) ? cwd : Environment.CurrentDirectory;
-        var psi = new ProcessStartInfo(argv[0])
+        var workDir = AcpSpawnEnvironment.ResolveWorkDir(
+            cwd,
+            profile?.WorkRoot,
+            spawnContext?.SessionId ?? Guid.Empty);
+        var effectiveContext = spawnContext is null
+            ? null
+            : spawnContext with { ResolvedWorkDir = workDir };
+
+        var resolvedArgv = new string[argv.Count];
+        for (int i = 0; i < argv.Count; i++)
+        {
+            resolvedArgv[i] = AcpSpawnEnvironment.Substitute(argv[i], effectiveContext, getHostEnv);
+        }
+
+        var psi = new ProcessStartInfo(resolvedArgv[0])
         {
             WorkingDirectory = workDir,
             RedirectStandardInput = true,
@@ -78,13 +134,16 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
             CreateNoWindow = true,
         };
 
-        for (int i = 1; i < argv.Count; i++)
+        for (int i = 1; i < resolvedArgv.Length; i++)
         {
-            psi.ArgumentList.Add(argv[i]);
+            psi.ArgumentList.Add(resolvedArgv[i]);
         }
 
+        AcpSpawnEnvironment.ApplyToProcessStartInfo(psi, profile, effectiveContext, getHostEnv, onWarning);
+        psi.FileName = ResolveExecutableFromEffectivePath(psi.FileName, psi);
+
         var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException($"Failed to spawn ACP process '{argv[0]}'.");
+            ?? throw new InvalidOperationException($"Failed to spawn ACP process '{psi.FileName}'.");
 
         // Drain stderr quietly so pipe buffer never blocks child process.
         _ = Task.Run(async () =>
@@ -102,7 +161,53 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
             }
         });
 
-        return new StdioAcpSessionStream(proc);
+        var effectiveWindDown = windDown is { } w && w > TimeSpan.Zero ? w : TimeSpan.FromSeconds(3);
+        return new StdioAcpSessionStream(proc, effectiveWindDown);
+    }
+
+    private static string ResolveExecutableFromEffectivePath(string executable, ProcessStartInfo psi)
+    {
+        if (string.IsNullOrWhiteSpace(executable) ||
+            Path.IsPathRooted(executable) ||
+            executable.Contains(Path.DirectorySeparatorChar) ||
+            executable.Contains(Path.AltDirectorySeparatorChar))
+        {
+            return executable;
+        }
+
+        if (!psi.Environment.TryGetValue("PATH", out var pathVal) || string.IsNullOrWhiteSpace(pathVal))
+        {
+            return executable;
+        }
+
+        foreach (var dir in pathVal.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                var candidate = Path.Combine(dir, executable);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+
+                if (OperatingSystem.IsWindows() && !Path.HasExtension(candidate))
+                {
+                    foreach (var ext in new[] { ".exe", ".cmd", ".bat" })
+                    {
+                        if (File.Exists(candidate + ext))
+                        {
+                            return candidate + ext;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore invalid PATH segment
+            }
+        }
+
+        return executable;
     }
 
     public async ValueTask DisposeAsync()
@@ -119,7 +224,7 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
 
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var cts = new CancellationTokenSource(_windDown);
             await _process.WaitForExitAsync(cts.Token);
         }
         catch

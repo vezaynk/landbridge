@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Landbridge.Acp;
 using Landbridge.Contracts;
 
 namespace Landbridge.Runner;
@@ -36,8 +37,45 @@ public sealed record RunnerUpOptions(
         string.IsNullOrWhiteSpace(ExplicitNameArg) ? null : ExplicitNameArg.Trim();
 }
 
+public sealed record RunnerMachineSectionDto(
+    [property: JsonPropertyName("work_root")] string? WorkRoot = null,
+    [property: JsonPropertyName("heartbeat_seconds")] double? HeartbeatSeconds = null);
+
+public sealed record RunnerStopSectionDto(
+    [property: JsonPropertyName("wind_down_seconds")] double? WindDownSeconds = null);
+
+public sealed record RunnerTelemetrySectionDto(
+    [property: JsonPropertyName("otel")] bool? Otel = null,
+    [property: JsonPropertyName("endpoint")] string? Endpoint = null,
+    [property: JsonPropertyName("env")] Dictionary<string, string>? Env = null);
+
+public sealed record RunnerHarnessProfileDto(
+    [property: JsonPropertyName("command")] List<string>? Command = null,
+    [property: JsonPropertyName("spawn")] List<string>? Spawn = null,
+    [property: JsonPropertyName("env")] Dictionary<string, string?>? Env = null,
+    [property: JsonPropertyName("auth_method")] string? AuthMethod = null,
+    [property: JsonPropertyName("config_options")] Dictionary<string, string>? ConfigOptions = null,
+    [property: JsonPropertyName("session_mode")] string? SessionMode = null,
+    [property: JsonPropertyName("wind_down_seconds")] double? WindDownSeconds = null,
+    [property: JsonPropertyName("stop")] RunnerStopSectionDto? Stop = null,
+    [property: JsonPropertyName("telemetry")] RunnerTelemetrySectionDto? Telemetry = null,
+    [property: JsonPropertyName("prompt")] string? Prompt = null,
+    [property: JsonPropertyName("follow_up")] string? FollowUp = null);
+
 public sealed record RunnerLocalConfig(
-    [property: JsonPropertyName("harnesses")] Dictionary<string, List<string>>? Harnesses = null);
+    [property: JsonPropertyName("work_root")] string? WorkRoot = null,
+    [property: JsonPropertyName("heartbeat_seconds")] double? HeartbeatSeconds = null,
+    [property: JsonPropertyName("env")] Dictionary<string, string?>? Env = null,
+    [property: JsonPropertyName("machine")] RunnerMachineSectionDto? Machine = null,
+    [property: JsonPropertyName("harnesses")] Dictionary<string, JsonElement>? Harnesses = null);
+
+public sealed record RunnerRuntimeConfig(
+    string? WorkRoot,
+    TimeSpan HeartbeatInterval,
+    IReadOnlyDictionary<string, AcpHarnessProfile> Profiles)
+{
+    public static readonly TimeSpan DefaultHeartbeatInterval = TimeSpan.FromSeconds(25);
+}
 
 [JsonSourceGenerationOptions(
     WriteIndented = true,
@@ -45,6 +83,9 @@ public sealed record RunnerLocalConfig(
     ReadCommentHandling = JsonCommentHandling.Skip)]
 [JsonSerializable(typeof(StoredRunnerCredentials))]
 [JsonSerializable(typeof(RunnerLocalConfig))]
+[JsonSerializable(typeof(RunnerHarnessProfileDto))]
+[JsonSerializable(typeof(List<string>))]
+[JsonSerializable(typeof(Dictionary<string, JsonElement>))]
 internal partial class RunnerLocalJsonContext : JsonSerializerContext;
 
 public sealed class RunnerHarnessReloader
@@ -52,31 +93,36 @@ public sealed class RunnerHarnessReloader
     private readonly string _stateDir;
     private readonly Action<string>? _onWarning;
     private readonly string? _pathEnvOverride;
-    private Dictionary<string, IReadOnlyList<string>> _current;
+    private readonly Func<string, string?>? _getHostEnv;
+    private RunnerRuntimeConfig _current;
 
     private RunnerHarnessReloader(
         string stateDir,
-        Dictionary<string, IReadOnlyList<string>> initial,
+        RunnerRuntimeConfig initial,
         Action<string>? onWarning,
-        string? pathEnvOverride)
+        string? pathEnvOverride,
+        Func<string, string?>? getHostEnv)
     {
         _stateDir = stateDir;
         _current = initial;
         _onWarning = onWarning;
         _pathEnvOverride = pathEnvOverride;
+        _getHostEnv = getHostEnv;
     }
 
     public static RunnerHarnessReloader LoadInitial(
         string stateDir,
         Action<string>? onWarning = null,
-        string? pathEnvOverride = null)
+        string? pathEnvOverride = null,
+        Func<string, string?>? getHostEnv = null)
     {
         var configPath = Path.Combine(stateDir, "runner.json");
-        var initial = RunnerStateStore.LoadConfiguredHarnesses(
+        var initial = RunnerStateStore.LoadRuntimeConfig(
             stateDir,
             out bool hasExplicitHarnesses,
             onWarning,
-            pathEnvOverride);
+            pathEnvOverride,
+            getHostEnv);
 
         if (!File.Exists(configPath))
         {
@@ -88,55 +134,72 @@ public sealed class RunnerHarnessReloader
             onWarning?.Invoke(
                 $"runner.json at {configPath} has no 'harnesses' object; zero ACP harnesses are configured.");
         }
-        else if (initial.Count == 0)
+        else if (initial.Profiles.Count == 0)
         {
             onWarning?.Invoke(
                 $"runner.json at {configPath} declared zero valid ACP harnesses.");
         }
 
-        return new RunnerHarnessReloader(stateDir, initial, onWarning, pathEnvOverride);
+        return new RunnerHarnessReloader(stateDir, initial, onWarning, pathEnvOverride, getHostEnv);
     }
 
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> Current => Volatile.Read(ref _current);
+    public RunnerRuntimeConfig CurrentRuntimeConfig => Volatile.Read(ref _current);
 
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> ReloadSafe()
+    public TimeSpan HeartbeatInterval => Volatile.Read(ref _current).HeartbeatInterval;
+
+    public IReadOnlyDictionary<string, AcpHarnessProfile> CurrentProfiles => Volatile.Read(ref _current).Profiles;
+
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Current =>
+        Volatile.Read(ref _current).Profiles.ToDictionary(
+            kv => kv.Key,
+            kv => kv.Value.Command,
+            StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyDictionary<string, AcpHarnessProfile> ReloadSafeProfiles()
     {
         try
         {
-            var fresh = RunnerStateStore.LoadConfiguredHarnesses(
+            var fresh = RunnerStateStore.LoadRuntimeConfig(
                 _stateDir,
                 out bool hasExplicitHarnesses,
                 _onWarning,
-                _pathEnvOverride);
+                _pathEnvOverride,
+                _getHostEnv);
 
             if (!hasExplicitHarnesses)
             {
                 var kept = Volatile.Read(ref _current);
-                if (kept.Count > 0)
+                if (kept.Profiles.Count > 0)
                 {
                     _onWarning?.Invoke(
                         "runner.json is missing or omits 'harnesses' during reload; keeping last valid harness configuration.");
                 }
 
-                return kept;
+                return kept.Profiles;
             }
 
             var previous = Interlocked.Exchange(ref _current, fresh);
-            if (previous.Count > 0 && fresh.Count == 0)
+            if (previous.Profiles.Count > 0 && fresh.Profiles.Count == 0)
             {
                 _onWarning?.Invoke(
                     "runner.json reload resulted in zero valid harnesses; runner now advertises harnesses=[].");
             }
 
-            return fresh;
+            return fresh.Profiles;
         }
         catch (Exception ex)
         {
             _onWarning?.Invoke(
                 $"Failed to reload runner.json ({ex.Message}); keeping last valid harness configuration.");
-            return Volatile.Read(ref _current);
+            return Volatile.Read(ref _current).Profiles;
         }
     }
+
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> ReloadSafe() =>
+        ReloadSafeProfiles().ToDictionary(
+            kv => kv.Key,
+            kv => kv.Value.Command,
+            StringComparer.OrdinalIgnoreCase);
 }
 
 public static class RunnerStateStore
@@ -234,25 +297,64 @@ public static class RunnerStateStore
         Action<string>? onWarning = null,
         string? pathEnvOverride = null)
     {
-        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        var runtime = LoadRuntimeConfig(stateDir, out hasExplicitHarnessesObject, onWarning, pathEnvOverride);
+        return runtime.Profiles.ToDictionary(
+            kv => kv.Key,
+            kv => kv.Value.Command,
+            StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static RunnerRuntimeConfig LoadRuntimeConfig(
+        string stateDir,
+        out bool hasExplicitHarnessesObject,
+        Action<string>? onWarning = null,
+        string? pathEnvOverride = null,
+        Func<string, string?>? getHostEnv = null)
+    {
+        var profiles = new Dictionary<string, AcpHarnessProfile>(StringComparer.OrdinalIgnoreCase);
         var path = Path.Combine(stateDir, "runner.json");
         if (!File.Exists(path))
         {
             hasExplicitHarnessesObject = false;
-            return result;
+            return new RunnerRuntimeConfig(null, RunnerRuntimeConfig.DefaultHeartbeatInterval, profiles);
         }
 
         var raw = File.ReadAllText(path);
         var cfg = JsonSerializer.Deserialize(raw, RunnerLocalJsonContext.Default.RunnerLocalConfig)
             ?? throw new JsonException("runner.json root cannot be null.");
+
+        var rawHeartbeat = cfg.HeartbeatSeconds ?? cfg.Machine?.HeartbeatSeconds;
+        TimeSpan heartbeat = RunnerRuntimeConfig.DefaultHeartbeatInterval;
+        if (rawHeartbeat is { } hb)
+        {
+            if (hb <= 0 || double.IsNaN(hb) || double.IsInfinity(hb))
+            {
+                throw new JsonException("heartbeat_seconds in runner.json must be greater than 0.");
+            }
+
+            heartbeat = TimeSpan.FromSeconds(hb);
+        }
+
+        var rawWorkRoot = !string.IsNullOrWhiteSpace(cfg.WorkRoot)
+            ? cfg.WorkRoot.Trim()
+            : (!string.IsNullOrWhiteSpace(cfg.Machine?.WorkRoot) ? cfg.Machine!.WorkRoot!.Trim() : null);
+
+        ValidateEnvKeys("runner.json env", cfg.Env?.Keys);
+
         if (cfg.Harnesses is null)
         {
             hasExplicitHarnessesObject = false;
-            return result;
+            return new RunnerRuntimeConfig(rawWorkRoot, heartbeat, profiles);
         }
 
+        var baseEnvReader = getHostEnv ?? Environment.GetEnvironmentVariable;
+        Func<string, string?> effectiveHostEnv = varName =>
+            string.Equals(varName, "PATH", StringComparison.OrdinalIgnoreCase) && pathEnvOverride is not null
+                ? pathEnvOverride
+                : baseEnvReader(varName);
+
         hasExplicitHarnessesObject = true;
-        foreach (var (name, argv) in cfg.Harnesses)
+        foreach (var (name, rawEntry) in cfg.Harnesses)
         {
             if (string.IsNullOrWhiteSpace(name))
             {
@@ -261,22 +363,166 @@ public static class RunnerStateStore
             }
 
             var trimmedName = name.Trim();
+            var dto = ParseHarnessEntry(trimmedName, rawEntry);
+            ValidateProfileDto(trimmedName, dto);
+
+            var argv = dto.Command ?? dto.Spawn;
             if (argv is not { Count: > 0 } || string.IsNullOrWhiteSpace(argv[0]))
             {
                 onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because its command argv is empty.");
                 continue;
             }
 
-            if (!IsExecutableResolvable(argv[0], pathEnvOverride))
+            var mergedEnv = MergeEnvironments(cfg.Env, dto.Env);
+            var effectivePath = ResolveEffectiveSearchPath(mergedEnv, pathEnvOverride, effectiveHostEnv);
+            var resolvedArgv0 = AcpSpawnEnvironment.Substitute(argv[0], null, effectiveHostEnv);
+
+            if (!IsExecutableResolvable(resolvedArgv0, effectivePath))
             {
-                onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because executable '{argv[0]}' was not found.");
+                onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because executable '{resolvedArgv0}' was not found.");
                 continue;
             }
 
-            result[trimmedName] = argv;
+            var rawWindDown = dto.WindDownSeconds ?? dto.Stop?.WindDownSeconds;
+            var windDown = rawWindDown is { } w ? TimeSpan.FromSeconds(w) : TimeSpan.FromSeconds(30);
+
+            AcpHarnessTelemetryConfig? telemetry = dto.Telemetry is null
+                ? null
+                : new AcpHarnessTelemetryConfig(
+                    dto.Telemetry.Otel ?? false,
+                    dto.Telemetry.Endpoint,
+                    dto.Telemetry.Env);
+
+            profiles[trimmedName] = new AcpHarnessProfile(
+                Name: trimmedName,
+                Command: argv,
+                Env: mergedEnv,
+                AuthMethod: string.IsNullOrWhiteSpace(dto.AuthMethod) ? null : dto.AuthMethod.Trim(),
+                ConfigOptions: dto.ConfigOptions,
+                SessionMode: string.IsNullOrWhiteSpace(dto.SessionMode) ? null : dto.SessionMode.Trim(),
+                WindDown: windDown,
+                Telemetry: telemetry,
+                Prompt: dto.Prompt,
+                FollowUp: dto.FollowUp,
+                WorkRoot: rawWorkRoot);
         }
 
-        return result;
+        return new RunnerRuntimeConfig(rawWorkRoot, heartbeat, profiles);
+    }
+
+    private static RunnerHarnessProfileDto ParseHarnessEntry(string name, JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.Array => new RunnerHarnessProfileDto(
+            Command: element.Deserialize(RunnerLocalJsonContext.Default.ListString)),
+        JsonValueKind.Object => element.Deserialize(RunnerLocalJsonContext.Default.RunnerHarnessProfileDto)
+            ?? throw new JsonException($"Harness '{name}' in runner.json cannot be null."),
+        _ => throw new JsonException(
+            $"Harness '{name}' in runner.json must be a command argv array or a profile object."),
+    };
+
+    private static void ValidateProfileDto(string name, RunnerHarnessProfileDto dto)
+    {
+        ValidateEnvKeys($"harness '{name}' env", dto.Env?.Keys);
+        ValidateEnvKeys($"harness '{name}' telemetry.env", dto.Telemetry?.Env?.Keys);
+
+        var windDown = dto.WindDownSeconds ?? dto.Stop?.WindDownSeconds;
+        if (windDown is { } w && (w <= 0 || double.IsNaN(w) || double.IsInfinity(w)))
+        {
+            throw new JsonException($"Harness '{name}' wind_down_seconds in runner.json must be greater than 0.");
+        }
+
+        if (dto.SessionMode is { Length: 0 })
+        {
+            throw new JsonException($"Harness '{name}' session_mode in runner.json cannot be empty.");
+        }
+
+        if (dto.ConfigOptions is { Count: > 0 })
+        {
+            foreach (var (key, val) in dto.ConfigOptions)
+            {
+                if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(val))
+                {
+                    throw new JsonException(
+                        $"Harness '{name}' config_options in runner.json cannot contain blank keys or values.");
+                }
+            }
+        }
+    }
+
+    private static void ValidateEnvKeys(string scope, IEnumerable<string>? keys)
+    {
+        if (keys is null)
+        {
+            return;
+        }
+
+        foreach (var key in keys)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                throw new JsonException($"{scope} in runner.json contains an empty variable name.");
+            }
+
+            if (key.Contains('=', StringComparison.Ordinal) || key.Contains('\0'))
+            {
+                throw new JsonException($"{scope} key '{key}' in runner.json cannot contain '=' or NUL.");
+            }
+
+            if (AcpSpawnEnvironment.IsReservedVariable(key))
+            {
+                throw new JsonException(
+                    $"{scope} cannot set reserved variable '{key}' — landbridged stamps it automatically on every worker spawn.");
+            }
+        }
+    }
+
+    private static Dictionary<string, string?>? MergeEnvironments(
+        Dictionary<string, string?>? machineEnv,
+        Dictionary<string, string?>? profileEnv)
+    {
+        if (machineEnv is not { Count: > 0 } && profileEnv is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var merged = new Dictionary<string, string?>(comparer);
+        if (machineEnv is not null)
+        {
+            foreach (var (k, v) in machineEnv)
+            {
+                merged[k] = v;
+            }
+        }
+
+        if (profileEnv is not null)
+        {
+            foreach (var (k, v) in profileEnv)
+            {
+                merged[k] = v;
+            }
+        }
+
+        return merged;
+    }
+
+    private static string? ResolveEffectiveSearchPath(
+        Dictionary<string, string?>? mergedEnv,
+        string? pathEnvOverride,
+        Func<string, string?> effectiveHostEnv)
+    {
+        if (mergedEnv is not null)
+        {
+            foreach (var (key, value) in mergedEnv)
+            {
+                if (string.Equals(key, "PATH", StringComparison.OrdinalIgnoreCase))
+                {
+                    return value is null ? string.Empty : AcpSpawnEnvironment.Substitute(value, null, effectiveHostEnv);
+                }
+            }
+        }
+
+        return pathEnvOverride ?? effectiveHostEnv("PATH");
     }
 
     public static bool IsExecutableResolvable(string executable, string? pathEnvOverride = null)
