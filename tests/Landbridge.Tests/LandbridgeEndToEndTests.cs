@@ -326,7 +326,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         var (runnerId, runnerToken) = await CompleteDeviceFlowAsync(anonHttp, "runner", "linux-worker");
 
         await using var tunnelModule = new TunnelRunnerModule();
-        await using var runnerBus = new RunnerBusClient(anonHttp, runnerId, runnerToken, [tunnelModule]);
+        await using var runnerBus = new RunnerBusClient(anonHttp, runnerToken, [tunnelModule]);
         using var runnerCts = new CancellationTokenSource();
         var runnerLoop = runnerBus.RunAsync(runnerCts.Token);
 
@@ -1596,36 +1596,93 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [SkippableFact]
-    public async Task RunnerLabel_IsServerAuthoritative_AndOmittedFromStoredCredentials()
+    public async Task RunnerIdentityAndLabel_AreServerAuthoritative_AndOmittedFromStoredCredentials()
     {
         var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-creds-").FullName;
         try
         {
-            var expectedId = Guid.NewGuid();
             Landbridge.Runner.RunnerStateStore.SaveCredentials(
                 tempDir,
-                new Landbridge.Runner.StoredRunnerCredentials(expectedId, "tok_abc", "https://api.example"));
+                new Landbridge.Runner.StoredRunnerCredentials("tok_abc", "https://api.example"));
 
             var rawCredsJson = await File.ReadAllTextAsync(Path.Combine(tempDir, "credentials.json"));
             using (var doc = JsonDocument.Parse(rawCredsJson))
             {
                 Assert.False(doc.RootElement.TryGetProperty("label", out _));
-                Assert.Equal(expectedId, doc.RootElement.GetProperty("runner_id").GetGuid());
+                Assert.False(doc.RootElement.TryGetProperty("runner_id", out _));
+                Assert.Equal(2, doc.RootElement.EnumerateObject().Count());
                 Assert.Equal("tok_abc", doc.RootElement.GetProperty("access_token").GetString());
                 Assert.Equal("https://api.example", doc.RootElement.GetProperty("server_url").GetString());
             }
 
-            // Backwards compatibility: existing credentials.json files that still contain "label" deserialize cleanly
+            // Backwards compatibility: existing credentials.json files that still contain "runner_id" and "label" deserialize cleanly
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "credentials.json"),
-                $$$"""{"runner_id":"{{{expectedId}}}","access_token":"tok_legacy","server_url":"https://api.example","label":"old-local-label"}""");
+                $$$"""{"runner_id":"{{{Guid.NewGuid()}}}","access_token":"tok_legacy","server_url":"https://api.example","label":"old-local-label"}""");
             var loaded = Landbridge.Runner.RunnerStateStore.TryLoadCredentials(tempDir);
             Assert.NotNull(loaded);
             Assert.Equal("tok_legacy", loaded!.AccessToken);
+            Assert.Equal("https://api.example", loaded.ServerUrl);
         }
         finally
         {
             Directory.Delete(tempDir, recursive: true);
+        }
+
+        // CLI option semantics: LANDBRIDGE_RUNNER_NAME is strictly an enrollment default and never triggers a post-enrollment rename,
+        // whereas an explicit --name flag does.
+        var envOnlyOpts = Landbridge.Runner.RunnerStateStore.ParseUpArgs(
+            [],
+            k => k == "LANDBRIDGE_RUNNER_NAME" ? "env-default-box" : null);
+        Assert.Equal("env-default-box", envOnlyOpts.ResolveEnrollmentLabel("host-fallback"));
+        Assert.Null(envOnlyOpts.ResolvePostEnrollmentLabelOverride());
+
+        var explicitFlagOpts = Landbridge.Runner.RunnerStateStore.ParseUpArgs(
+            ["--name", "  explicit-cli-box  "],
+            k => k == "LANDBRIDGE_RUNNER_NAME" ? "env-default-box" : null);
+        Assert.Equal("explicit-cli-box", explicitFlagOpts.ResolveEnrollmentLabel("host-fallback"));
+        Assert.Equal("explicit-cli-box", explicitFlagOpts.ResolvePostEnrollmentLabelOverride());
+
+        // Legacy outbox fallback: if an older server replies 200 OK with an empty body (ignoring batch.Label),
+        // RunnerBusClient keeps _pendingLabelUpdate so the next capability post retries until acknowledged.
+        var outboxCalls = 0;
+        var seenOutboxLabels = new List<string?>();
+        var stubRunnerId = Guid.NewGuid();
+        using (var legacyTransitionHttp = new HttpClient(new StubHandler(req =>
+        {
+            var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var parsed = JsonDocument.Parse(body);
+            seenOutboxLabels.Add(parsed.RootElement.TryGetProperty("label", out var lbl) ? lbl.GetString() : null);
+            outboxCalls++;
+            if (outboxCalls == 1)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("") };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$$"""{"label":"retried-box","runner_id":"{{{stubRunnerId}}}"}""",
+                    Encoding.UTF8,
+                    "application/json"),
+            };
+        }))
+        {
+            BaseAddress = new Uri("https://plane.example/"),
+        })
+        {
+            await using var retryBus = new Landbridge.Runner.RunnerBusClient(
+                legacyTransitionHttp,
+                "tok_retry",
+                [],
+                initialLabelOverride: "retried-box");
+
+            Assert.Null(await retryBus.SyncInitialStateAsync(CancellationToken.None));
+            Assert.Equal("retried-box", await retryBus.SyncInitialStateAsync(CancellationToken.None));
+            Assert.Equal(stubRunnerId, retryBus.AuthoritativeRunnerId);
+            Assert.Null(await retryBus.SyncInitialStateAsync(CancellationToken.None) is var finalLbl ? seenOutboxLabels.Last() : null);
+            Assert.Equal("retried-box", finalLbl);
+            Assert.Equal(["retried-box", "retried-box", null], seenOutboxLabels);
         }
 
         Skip.IfNot(pg.Available, pg.SkipReason);
@@ -1645,19 +1702,21 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
         using var busHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl.TrimEnd('/') + "/") };
 
-        // 1. Connecting without --name reads the server's authoritative label
-        await using (var readOnlyBus = new Landbridge.Runner.RunnerBusClient(busHttp, runnerId, runnerToken, []))
+        // 1. Connecting with ONLY the access_token resolves both runner_id and authoritative label from the server
+        await using (var readOnlyBus = new Landbridge.Runner.RunnerBusClient(busHttp, runnerToken, []))
         {
             var initialServerLabel = await readOnlyBus.SyncInitialStateAsync(CancellationToken.None);
             Assert.Equal("initial-box", initialServerLabel);
+            Assert.Equal(runnerId, readOnlyBus.AuthoritativeRunnerId);
         }
 
         // 2. Connecting with initialLabelOverride (--name) updates the server once, and later server-side operator renames win!
         await using (var namedBus = new Landbridge.Runner.RunnerBusClient(
-            busHttp, runnerId, runnerToken, [], initialLabelOverride: "cli-renamed-box"))
+            busHttp, runnerToken, [], initialLabelOverride: "cli-renamed-box"))
         {
             var updatedLabel = await namedBus.SyncInitialStateAsync(CancellationToken.None);
             Assert.Equal("cli-renamed-box", updatedLabel);
+            Assert.Equal(runnerId, namedBus.AuthoritativeRunnerId);
 
             using (var renameResp = await opHttp.PostAsJsonAsync(
                 $"/api/operator/runners/{runnerId}/label",
@@ -1675,52 +1734,106 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [Fact]
-    public async Task RunnerHarnessConfig_NeverAutoDetectsPath_AndReloadsExplicitRunnerJsonLive()
+    public async Task RunnerHarnessConfig_NeverAutoDetectsPath_ValidatesExecutables_AndPreservesLastValidMapOnReloadErrors()
     {
         var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-harnesses-").FullName;
+        var fakePathDir = Directory.CreateTempSubdirectory("landbridge-fake-path-").FullName;
         try
         {
-            // 1. Without runner.json, zero harnesses are advertised even when ACP binaries exist on PATH
-            var empty = Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir);
-            Assert.Empty(empty);
+            // Place real executable files in fakePathDir ("claude-agent-acp", "opencode") and in tempDir/bin
+            var pathClaude = Path.Combine(fakePathDir, OperatingSystem.IsWindows() ? "claude-agent-acp.exe" : "claude-agent-acp");
+            var pathOpencode = Path.Combine(fakePathDir, OperatingSystem.IsWindows() ? "opencode.exe" : "opencode");
+            await File.WriteAllTextAsync(pathClaude, "#!/bin/sh\nexit 0\n");
+            await File.WriteAllTextAsync(pathOpencode, "#!/bin/sh\nexit 0\n");
 
-            var transport = new Landbridge.Acp.CompositeAcpTransport(
-                h => Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir).GetValueOrDefault(h));
+            var localBinDir = Directory.CreateDirectory(Path.Combine(tempDir, "bin")).FullName;
+            var explicitClaude = Path.Combine(localBinDir, OperatingSystem.IsWindows() ? "claude-agent-acp.exe" : "claude-agent-acp");
+            await File.WriteAllTextAsync(explicitClaude, "#!/bin/sh\nexit 0\n");
+
+            var warnings = new List<string>();
+            var reloader = Landbridge.Runner.RunnerHarnessReloader.LoadInitial(
+                tempDir,
+                warnings.Add,
+                pathEnvOverride: fakePathDir);
+
+            // 1. Without runner.json, LoadInitial warns and advertises ZERO harnesses even though claude-agent-acp & opencode exist on PATH!
+            Assert.Empty(reloader.Current);
+            Assert.Contains(warnings, w => w.Contains("No runner.json found", StringComparison.Ordinal));
+
+            var transport = new Landbridge.Acp.CompositeAcpTransport(h => reloader.ReloadSafe().GetValueOrDefault(h));
             await using var acpModule = new Landbridge.Acp.AcpRunnerModule(
                 transport,
-                () => Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir).Keys);
+                () => reloader.ReloadSafe().Keys);
 
             var initialCaps = acpModule.GetCapabilities();
             Assert.Equal(0, initialCaps.GetProperty("harnesses").GetArrayLength());
 
-            // 2. Writing runner.json dynamically updates advertised capabilities & resolves exact argv (ignoring empty entries)
+            var missingEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                transport.ConnectAsync(new Landbridge.Acp.AcpTransportTarget("claude", tempDir), CancellationToken.None));
+            Assert.Contains("configured in runner.json", missingEx.Message, StringComparison.Ordinal);
+
+            // 2. Malformed JSON throws JsonException on direct/startup load
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{ broken json");
+            Assert.ThrowsAny<JsonException>(() =>
+                Landbridge.Runner.RunnerHarnessReloader.LoadInitial(tempDir, pathEnvOverride: fakePathDir));
+
+            // 3. Valid runner.json with comments + trailing commas loads real executables (both rooted path & bare command resolved on PATH)
+            //    while warning & skipping placeholder paths ("/full/path/to/codex-acp") and blank argv entries!
+            warnings.Clear();
+            var escapedClaude = explicitClaude.Replace("\\", "\\\\", StringComparison.Ordinal);
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "runner.json"),
-                """
+                $$$"""
                 {
+                  // Agent-generated runner.json with comments & trailing commas
                   "harnesses": {
-                    "claude": ["/opt/bin/claude-agent-acp", "--model", "claude-opus-4-6"],
-                    "opencode": ["/opt/bin/opencode", "acp"],
+                    "claude": ["{{{escapedClaude}}}", "--model", "claude-opus-4-6",],
+                    "opencode": ["opencode", "acp",],
+                    "placeholder_broken": ["/full/path/to/codex-acp"],
                     "ignored_empty": [],
-                    "ignored_blank": ["   "]
-                  }
+                    "ignored_blank": ["   "],
+                  },
                 }
                 """);
 
-            var loaded = Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir);
+            var loaded = reloader.ReloadSafe();
             Assert.Equal(2, loaded.Count);
-            Assert.Equal(["/opt/bin/claude-agent-acp", "--model", "claude-opus-4-6"], loaded["claude"]);
-            Assert.Equal(["/opt/bin/opencode", "acp"], loaded["opencode"]);
+            Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"]);
+            Assert.Equal(["opencode", "acp"], loaded["opencode"]);
+            Assert.Contains(warnings, w => w.Contains("placeholder_broken", StringComparison.Ordinal));
+            Assert.Contains(warnings, w => w.Contains("ignored_empty", StringComparison.Ordinal));
+            Assert.Contains(warnings, w => w.Contains("ignored_blank", StringComparison.Ordinal));
 
             var liveCaps = acpModule.GetCapabilities();
             var advertised = liveCaps.GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
             Assert.Contains("claude", advertised);
             Assert.Contains("opencode", advertised);
             Assert.Equal(2, advertised.Length);
+
+            // 4. Reload resilience: malformed JSON, missing file (atomic delete-and-replace), {}, and {"harnesses": null}
+            //    all preserve the last valid harness configuration instead of dropping capabilities!
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{ truncated");
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            File.Delete(Path.Combine(tempDir, "runner.json"));
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{}");
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"harnesses": null}""");
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            // 5. Explicitly writing {"harnesses": {}} clears the live set intentionally and logs a warning
+            warnings.Clear();
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"harnesses": {}}""");
+            Assert.Empty(reloader.ReloadSafe());
+            Assert.Contains(warnings, w => w.Contains("zero valid harnesses", StringComparison.Ordinal));
         }
         finally
         {
             Directory.Delete(tempDir, recursive: true);
+            Directory.Delete(fakePathDir, recursive: true);
         }
     }
 

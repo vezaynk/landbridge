@@ -102,7 +102,7 @@ public static class OperatorEndpoints
             runner.Label = sanitized;
             await db.SaveChangesAsync(ct);
             return Results.Json(
-                new RunnerOutboxResponse(runner.Label),
+                new RunnerOutboxResponse(runner.Label, runner.Id),
                 LandbridgeJsonContext.Default.RunnerOutboxResponse);
         });
 

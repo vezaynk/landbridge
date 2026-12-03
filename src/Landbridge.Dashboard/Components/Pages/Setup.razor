@@ -83,21 +83,24 @@
     <h3>3. Manual Worker Binary Install (<code class="mono">landbridged</code>)</h3>
     <p class="muted-text">
         Prebuilt single-file binaries are published on <a href="https://github.com/vezaynk/landbridge/releases/latest" target="_blank">GitHub Releases</a>.
-        <code class="mono">landbridged</code> does not auto-detect harnesses on <code class="mono">PATH</code> — list your ACP harness executables explicitly in <code class="mono">~/.landbridge/runner.json</code>:
+        <code class="mono">landbridged</code> does not auto-detect harnesses on <code class="mono">PATH</code> — populate <code class="mono">$HOME/.landbridge/runner.json</code> (or <code class="mono">%USERPROFILE%\.landbridge\runner.json</code> on Windows) with the real executable paths installed on your machine:
     </p>
+    <div style="margin-bottom: 0.85rem;">
+        <div class="muted-text" style="font-size: 12px;">Example <code class="mono">runner.json</code> schema (replace with actual installed binary paths):</div>
+        <pre>{
+  "harnesses": {
+    "claude": ["/opt/homebrew/bin/claude-agent-acp"],
+    "codex": ["/usr/local/bin/codex-acp"],
+    "opencode": ["/usr/local/bin/opencode", "acp"]
+  }
+}</pre>
+    </div>
     <div class="grid-2">
         <div>
             <div class="muted-text">macOS (Apple Silicon) / Linux:</div>
-            <pre>mkdir -p ~/.landbridge &amp;&amp; chmod 700 ~/.landbridge
-cat &gt; ~/.landbridge/runner.json &lt;&lt;'EOF'
-{
-  "harnesses": {
-    "claude": ["/full/path/to/claude-agent-acp"],
-    "codex": ["/full/path/to/codex-acp"],
-    "opencode": ["/full/path/to/opencode", "acp"]
-  }
-}
-EOF
+            <pre>mkdir -p "$HOME/.landbridge" &amp;&amp; chmod 700 "$HOME/.landbridge"
+[ -f "$HOME/.landbridge/runner.json" ] || printf '%s\n' '{"harnesses":{}}' &gt; "$HOME/.landbridge/runner.json"
+# Edit $HOME/.landbridge/runner.json to add your installed ACP harness paths before or after starting.
 # Pick asset: landbridged-osx-arm64 | landbridged-linux-x64 | landbridged-linux-arm64
 curl -fsSL https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-osx-arm64 -o landbridged
 chmod +x ./landbridged
@@ -105,15 +108,11 @@ chmod +x ./landbridged
         </div>
         <div>
             <div class="muted-text">Windows (PowerShell x64):</div>
-            <pre>New-Item -ItemType Directory -Force "$HOME\.landbridge" | Out-Null
-@@'
-{
-  "harnesses": {
-    "claude": ["C:\\path\\to\\claude-agent-acp.exe"],
-    "codex": ["C:\\path\\to\\codex-acp.exe"]
-  }
+            <pre>New-Item -ItemType Directory -Force "$env:USERPROFILE\.landbridge" | Out-Null
+if (-not (Test-Path "$env:USERPROFILE\.landbridge\runner.json")) {
+  '{"harnesses":{}}' | Set-Content "$env:USERPROFILE\.landbridge\runner.json"
 }
-'@@ | Set-Content "$HOME\.landbridge\runner.json"
+# Edit $env:USERPROFILE\.landbridge\runner.json to add your installed ACP harness paths.
 Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-win-x64.exe -OutFile landbridged.exe
 .\landbridged.exe up @Api.PublicServerUrl</pre>
         </div>
@@ -131,27 +130,34 @@ Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download
     private string WorkerAgentPrompt => $$$"""
         Please enroll and start this machine as a Landbridge Worker Runner connected to {{{Api.PublicServerUrl}}}.
 
-        `landbridged` does NOT auto-detect harnesses on PATH — you must discover what is installed on this machine and write `~/.landbridge/runner.json` explicitly.
+        `landbridged` does NOT auto-detect harnesses on PATH — you must discover what is actually installed on this machine and write `runner.json` explicitly.
 
         Follow these exact steps:
-        1. Inspect this machine (check PATH, ~/.volta/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin, npm/cargo/pipx globals, etc.) to find all installed ACP-compatible coding harnesses and verify their exact CLI subcommands/flags, such as:
-           - claude:   ["/full/path/to/claude-agent-acp"]
-           - codex:    ["/full/path/to/codex-acp"]
-           - opencode: ["/full/path/to/opencode", "acp"]
-           - goose:    ["/full/path/to/goose", "acp"]
-           - grok:     ["/full/path/to/grok", "agent", "stdio"]
-        2. Create `~/.landbridge` (mode 0700 on Unix) and write `~/.landbridge/runner.json` with the full resolved executable paths and arguments for every harness you found on this machine:
+        1. Detect this machine's OS and CPU architecture first, and inspect the machine (PATH, ~/.volta/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin, %APPDATA%\npm, %USERPROFILE%\.cargo\bin, npm/cargo/pipx globals, etc.) to find all installed ACP-compatible coding harnesses and verify their exact CLI subcommands/flags:
+           - claude:   ["<resolved-path-to-claude-agent-acp>"]
+           - codex:    ["<resolved-path-to-codex-acp>"]
+           - opencode: ["<resolved-path-to-opencode>", "acp"]
+           - goose:    ["<resolved-path-to-goose>", "acp"]
+           - grok:     ["<resolved-path-to-grok>", "agent", "stdio"]
+           Only include harnesses whose binary actually exists on this machine.
+        2. Resolve the OS-specific state directory to a real absolute path (do NOT pass an unexpanded `~` to file-write tools):
+           - macOS / Linux: `"$HOME/.landbridge"` (create with mode `0700`) → write `"$HOME/.landbridge/runner.json"`
+           - Windows:       `"$env:USERPROFILE\.landbridge"` → write `"$env:USERPROFILE\.landbridge\runner.json"`
+           Write `runner.json` with the full resolved executable paths and arguments you verified in step 1:
            {
              "harnesses": {
                "<name>": ["/absolute/path/to/binary", "...optional-args"]
              }
            }
-        3. Detect this machine's OS and CPU architecture and download the matching release binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> into `~/.local/bin/landbridged` (or current directory) and `chmod +x` it:
-           - macOS arm64:  landbridged-osx-arm64
-           - Linux x86_64: landbridged-linux-x64
-           - Linux arm64:  landbridged-linux-arm64
-           - Windows x64:  landbridged-win-x64.exe
-        4. Start `landbridged up {{{Api.PublicServerUrl}}} --name <descriptive-machine-label>` in the background and read its initial output (the server stores the authoritative runner label; `~/.landbridge/credentials.json` stores only `runner_id`, `access_token`, and `server_url`).
+        3. Download the matching release binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> to an OS-appropriate path:
+           - macOS arm64:  download `landbridged-osx-arm64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)
+           - Linux x86_64: download `landbridged-linux-x64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)
+           - Linux arm64:  download `landbridged-linux-arm64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)
+           - Windows x64:  download `landbridged-win-x64.exe` to `"$env:LOCALAPPDATA\Programs\landbridge\landbridged.exe"` (`New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\landbridge"`)
+        4. Start the exact binary path you just downloaded in the background and read its initial output:
+           - macOS / Linux: `"$HOME/.local/bin/landbridged" up {{{Api.PublicServerUrl}}} --name <descriptive-machine-label>`
+           - Windows:       `& "$env:LOCALAPPDATA\Programs\landbridge\landbridged.exe" up {{{Api.PublicServerUrl}}} --name <descriptive-machine-label>`
+           (The server is authoritative on runner ID and label; `credentials.json` stores only `access_token` and `server_url`.)
         5. Show me the printed verification code and `verification_uri_complete` URL so I can approve it in my browser.
         6. Wait until `landbridged` prints `landbridged online` and confirm the runner ID, server-authoritative label, and configured harnesses from `runner.json`.
         """;
