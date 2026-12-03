@@ -43,6 +43,8 @@ static void PrintHelp()
         Commands:
           landbridged up [server-url] [--name <label>] [--state-dir <dir>]
               Enroll via OAuth Device Flow (if needed) and start the modular runner daemon.
+              ACP harnesses are read from <state-dir>/runner.json (~/.landbridge/runner.json on Unix,
+              %USERPROFILE%\.landbridge\runner.json on Windows) and are never auto-detected from PATH.
               (--name sets the initial enrollment label or updates it once; omit --name in steady-state service units so server-side renames stick.)
 
           landbridged forward --relay <ws-url> --tunnel <uuid> --grant <token> [--listen <port>]
@@ -60,12 +62,28 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
 {
     var options = RunnerStateStore.ParseUpArgs(args);
     var stateDir = RunnerStateStore.ResolveStateDir(options.StateDirArg);
-    var overrides = RunnerStateStore.TryLoadHarnessOverrides(stateDir);
-    var detectedHarnesses = HarnessDetector.DetectInstalled(overrides);
 
     using var loggerFactory = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
-    var transport = new CompositeAcpTransport(h => detectedHarnesses.GetValueOrDefault(h));
-    await using var acpModule = new AcpRunnerModule(transport, detectedHarnesses.Keys, loggerFactory.CreateLogger<AcpRunnerModule>());
+    var runnerLogger = loggerFactory.CreateLogger("Landbridge.Runner");
+
+    RunnerHarnessReloader reloader;
+    try
+    {
+        reloader = RunnerHarnessReloader.LoadInitial(
+            stateDir,
+            msg => runnerLogger.LogWarning("{RunnerConfigWarning}", msg));
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"Failed to parse {Path.Combine(stateDir, "runner.json")}: {ex.Message}");
+        return 2;
+    }
+
+    var transport = new CompositeAcpTransport(h => reloader.ReloadSafe().GetValueOrDefault(h));
+    await using var acpModule = new AcpRunnerModule(
+        transport,
+        () => reloader.ReloadSafe().Keys,
+        loggerFactory.CreateLogger<AcpRunnerModule>());
     await using var tunnelModule = new TunnelRunnerModule(loggerFactory.CreateLogger<TunnelRunnerModule>());
     IRunnerModule[] modules = [acpModule, tunnelModule];
 
@@ -110,7 +128,8 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
 
     var serverLabel = await busClient.SyncInitialStateAsync(ct);
     var resolvedRunnerId = busClient.AuthoritativeRunnerId?.ToString() ?? "unknown";
-    Console.WriteLine($"landbridged online: id={resolvedRunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
+    var activeHarnesses = reloader.Current.Keys;
+    Console.WriteLine($"landbridged online: id={resolvedRunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", activeHarnesses)}]");
     await busClient.RunAsync(ct, skipInitialSync: true);
     return 0;
 }

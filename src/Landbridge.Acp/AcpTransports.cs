@@ -41,7 +41,7 @@ public sealed class CompositeAcpTransport(
         }
 
         var argv = target.CommandArgv ?? resolveHarnessArgv(target.Harness)
-            ?? throw new InvalidOperationException($"No ACP command configured or detected for harness '{target.Harness}'.");
+            ?? throw new InvalidOperationException($"No ACP command configured in runner.json for harness '{target.Harness}'.");
         return StdioAcpSessionStream.Start(argv, target.Cwd);
     }
 }
