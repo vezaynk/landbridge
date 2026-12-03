@@ -83,7 +83,7 @@ public static class RunnerTransportEndpoints
 
             var authoritativeLabel = await bus.ProcessOutboxBatchAsync(runnerId, batch, ct);
             return Results.Json(
-                new RunnerOutboxResponse(authoritativeLabel),
+                new RunnerOutboxResponse(authoritativeLabel, runnerId),
                 LandbridgeJsonContext.Default.RunnerOutboxResponse);
         });
     }
