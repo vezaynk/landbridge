@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Landbridge.Acp;
 using Landbridge.Contracts;
 
 namespace Landbridge.Runner;
@@ -36,138 +37,26 @@ public sealed record RunnerUpOptions(
         string.IsNullOrWhiteSpace(ExplicitNameArg) ? null : ExplicitNameArg.Trim();
 }
 
+public sealed record RunnerHarnessProfileDto(
+    [property: JsonPropertyName("command")] List<string>? Command = null,
+    [property: JsonPropertyName("env")] Dictionary<string, string?>? Env = null,
+    [property: JsonPropertyName("auth_method")] string? AuthMethod = null,
+    [property: JsonPropertyName("config_options")] Dictionary<string, string>? ConfigOptions = null,
+    [property: JsonPropertyName("session_mode")] string? SessionMode = null);
+
 public sealed record RunnerLocalConfig(
-    [property: JsonPropertyName("harnesses")] Dictionary<string, List<string>>? Harnesses = null);
+    [property: JsonPropertyName("env")] Dictionary<string, string?>? Env = null,
+    [property: JsonPropertyName("harnesses")] Dictionary<string, RunnerHarnessProfileDto?>? Harnesses = null);
 
 [JsonSourceGenerationOptions(
     WriteIndented = true,
     AllowTrailingCommas = true,
-    ReadCommentHandling = JsonCommentHandling.Skip)]
+    ReadCommentHandling = JsonCommentHandling.Skip,
+    UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)]
 [JsonSerializable(typeof(StoredRunnerCredentials))]
 [JsonSerializable(typeof(RunnerLocalConfig))]
+[JsonSerializable(typeof(RunnerHarnessProfileDto))]
 internal partial class RunnerLocalJsonContext : JsonSerializerContext;
-
-public sealed class RunnerHarnessReloader
-{
-    private readonly string _stateDir;
-    private readonly Action<string>? _onWarning;
-    private readonly string? _pathEnvOverride;
-    private Dictionary<string, IReadOnlyList<string>> _current;
-    private string _lastWarningSignature;
-
-    private RunnerHarnessReloader(
-        string stateDir,
-        Dictionary<string, IReadOnlyList<string>> initial,
-        string initialWarningSignature,
-        Action<string>? onWarning,
-        string? pathEnvOverride)
-    {
-        _stateDir = stateDir;
-        _current = initial;
-        _lastWarningSignature = initialWarningSignature;
-        _onWarning = onWarning;
-        _pathEnvOverride = pathEnvOverride;
-    }
-
-    public static RunnerHarnessReloader LoadInitial(
-        string stateDir,
-        Action<string>? onWarning = null,
-        string? pathEnvOverride = null)
-    {
-        var configPath = Path.Combine(stateDir, "runner.json");
-        var collected = new List<string>();
-        var initial = RunnerStateStore.LoadConfiguredHarnesses(
-            stateDir,
-            out bool hasExplicitHarnesses,
-            collected.Add,
-            pathEnvOverride);
-
-        if (!File.Exists(configPath))
-        {
-            collected.Add(
-                $"No runner.json found at {configPath}; landbridged does not auto-detect PATH, so zero ACP harnesses will be advertised until runner.json is created.");
-        }
-        else if (!hasExplicitHarnesses)
-        {
-            collected.Add(
-                $"runner.json at {configPath} has no 'harnesses' object; zero ACP harnesses are configured.");
-        }
-        else if (initial.Count == 0)
-        {
-            collected.Add(
-                $"runner.json at {configPath} declared zero valid ACP harnesses.");
-        }
-
-        foreach (var msg in collected)
-        {
-            onWarning?.Invoke(msg);
-        }
-
-        return new RunnerHarnessReloader(
-            stateDir,
-            initial,
-            string.Join("\n", collected),
-            onWarning,
-            pathEnvOverride);
-    }
-
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> Current => Volatile.Read(ref _current);
-
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> ReloadSafe()
-    {
-        try
-        {
-            var collected = new List<string>();
-            var fresh = RunnerStateStore.LoadConfiguredHarnesses(
-                _stateDir,
-                out bool hasExplicitHarnesses,
-                collected.Add,
-                _pathEnvOverride);
-
-            if (!hasExplicitHarnesses)
-            {
-                var kept = Volatile.Read(ref _current);
-                if (kept.Count > 0)
-                {
-                    collected.Add(
-                        "runner.json is missing or omits 'harnesses' during reload; keeping last valid harness configuration.");
-                }
-
-                EmitIfChanged(collected);
-                return kept;
-            }
-
-            var previous = Interlocked.Exchange(ref _current, fresh);
-            if (previous.Count > 0 && fresh.Count == 0)
-            {
-                collected.Add(
-                    "runner.json reload resulted in zero valid harnesses; runner now advertises harnesses=[].");
-            }
-
-            EmitIfChanged(collected);
-            return fresh;
-        }
-        catch (Exception ex)
-        {
-            var err = $"Failed to reload runner.json ({ex.Message}); keeping last valid harness configuration.";
-            EmitIfChanged([err]);
-            return Volatile.Read(ref _current);
-        }
-    }
-
-    private void EmitIfChanged(List<string> warnings)
-    {
-        var signature = string.Join("\n", warnings);
-        var prev = Interlocked.Exchange(ref _lastWarningSignature, signature);
-        if (!string.Equals(prev, signature, StringComparison.Ordinal) && _onWarning is not null)
-        {
-            foreach (var w in warnings)
-            {
-                _onWarning(w);
-            }
-        }
-    }
-}
 
 public static class RunnerStateStore
 {
@@ -252,37 +141,42 @@ public static class RunnerStateStore
         }
     }
 
-    public static Dictionary<string, IReadOnlyList<string>> LoadConfiguredHarnesses(
+    public static IReadOnlyDictionary<string, AcpHarnessProfile> LoadProfiles(
         string stateDir,
         Action<string>? onWarning = null,
-        string? pathEnvOverride = null) =>
-        LoadConfiguredHarnesses(stateDir, out _, onWarning, pathEnvOverride);
-
-    public static Dictionary<string, IReadOnlyList<string>> LoadConfiguredHarnesses(
-        string stateDir,
-        out bool hasExplicitHarnessesObject,
-        Action<string>? onWarning = null,
-        string? pathEnvOverride = null)
+        string? pathEnvOverride = null,
+        Func<string, string?>? getHostEnv = null)
     {
-        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        var profiles = new Dictionary<string, AcpHarnessProfile>(StringComparer.OrdinalIgnoreCase);
         var path = Path.Combine(stateDir, "runner.json");
         if (!File.Exists(path))
         {
-            hasExplicitHarnessesObject = false;
-            return result;
+            onWarning?.Invoke(
+                $"No runner.json found at {path}; landbridged does not auto-detect PATH, so zero ACP harnesses will be advertised until runner.json is created and landbridged is restarted.");
+            return profiles;
         }
 
         var raw = File.ReadAllText(path);
         var cfg = JsonSerializer.Deserialize(raw, RunnerLocalJsonContext.Default.RunnerLocalConfig)
             ?? throw new JsonException("runner.json root cannot be null.");
+
+        ValidateEnvKeys("runner.json env", cfg.Env?.Keys);
+
         if (cfg.Harnesses is null)
         {
-            hasExplicitHarnessesObject = false;
-            return result;
+            onWarning?.Invoke($"runner.json at {path} has no 'harnesses' object; zero ACP harnesses are configured.");
+            return profiles;
         }
 
-        hasExplicitHarnessesObject = true;
-        foreach (var (name, argv) in cfg.Harnesses)
+        var baseEnvReader = getHostEnv ?? Environment.GetEnvironmentVariable;
+        Func<string, string?> effectiveHostEnv = varName =>
+            string.Equals(varName, "PATH", StringComparison.OrdinalIgnoreCase) && pathEnvOverride is not null
+                ? pathEnvOverride
+                : baseEnvReader(varName);
+
+        var scratchRoot = Path.GetFullPath(Path.Combine(stateDir, "work"));
+
+        foreach (var (name, dto) in cfg.Harnesses)
         {
             if (string.IsNullOrWhiteSpace(name))
             {
@@ -291,135 +185,156 @@ public static class RunnerStateStore
             }
 
             var trimmedName = name.Trim();
+            if (dto is null)
+            {
+                throw new JsonException($"Harness '{trimmedName}' in runner.json cannot be null.");
+            }
+
+            ValidateProfileDto(trimmedName, dto);
+
+            var argv = dto.Command;
             if (argv is not { Count: > 0 } || string.IsNullOrWhiteSpace(argv[0]))
             {
                 onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because its command argv is empty.");
                 continue;
             }
 
-            if (!TryNormalizeLaunchableArgv(argv, out var normalizedArgv, pathEnvOverride))
+            var mergedEnv = MergeEnvironments(cfg.Env, dto.Env);
+            var effectivePath = ResolveEffectiveSearchPath(mergedEnv, pathEnvOverride, effectiveHostEnv);
+            var expandedArgv = new string[argv.Count];
+            for (int i = 0; i < argv.Count; i++)
             {
-                onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because executable '{argv[0]}' was not found.");
+                expandedArgv[i] = AcpSpawnEnvironment.ExpandHostEnvTokens(argv[i], effectiveHostEnv);
+            }
+
+            if (!TryNormalizeLaunchableArgv(expandedArgv, out var normalizedArgv, effectivePath))
+            {
+                onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because executable '{expandedArgv[0]}' was not found.");
                 continue;
             }
 
-            result[trimmedName] = normalizedArgv;
+            profiles[trimmedName] = new AcpHarnessProfile(
+                Name: trimmedName,
+                Command: normalizedArgv,
+                Env: mergedEnv,
+                AuthMethod: string.IsNullOrWhiteSpace(dto.AuthMethod) ? null : dto.AuthMethod.Trim(),
+                ConfigOptions: dto.ConfigOptions,
+                SessionMode: string.IsNullOrWhiteSpace(dto.SessionMode) ? null : dto.SessionMode.Trim(),
+                ScratchRoot: scratchRoot);
         }
 
-        return result;
+        if (profiles.Count == 0)
+        {
+            onWarning?.Invoke($"runner.json at {path} declared zero valid ACP harnesses.");
+        }
+
+        return profiles;
+    }
+
+    private static void ValidateProfileDto(string name, RunnerHarnessProfileDto dto)
+    {
+        ValidateEnvKeys($"harness '{name}' env", dto.Env?.Keys);
+
+        if (dto.SessionMode is { Length: 0 })
+        {
+            throw new JsonException($"Harness '{name}' session_mode in runner.json cannot be empty.");
+        }
+
+        if (dto.ConfigOptions is { Count: > 0 })
+        {
+            foreach (var (key, val) in dto.ConfigOptions)
+            {
+                if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(val))
+                {
+                    throw new JsonException(
+                        $"Harness '{name}' config_options in runner.json cannot contain blank keys or values.");
+                }
+            }
+        }
+    }
+
+    private static void ValidateEnvKeys(string scope, IEnumerable<string>? keys)
+    {
+        if (keys is null)
+        {
+            return;
+        }
+
+        foreach (var key in keys)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                throw new JsonException($"{scope} in runner.json contains an empty variable name.");
+            }
+
+            if (key.Contains('=', StringComparison.Ordinal) || key.Contains('\0'))
+            {
+                throw new JsonException($"{scope} key '{key}' in runner.json cannot contain '=' or NUL.");
+            }
+
+            if (AcpSpawnEnvironment.IsReservedVariable(key))
+            {
+                throw new JsonException(
+                    $"{scope} cannot set reserved variable '{key}' — landbridged stamps it automatically on every worker spawn.");
+            }
+        }
+    }
+
+    private static Dictionary<string, string?>? MergeEnvironments(
+        Dictionary<string, string?>? machineEnv,
+        Dictionary<string, string?>? profileEnv)
+    {
+        if (machineEnv is not { Count: > 0 } && profileEnv is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var merged = new Dictionary<string, string?>(comparer);
+        if (machineEnv is not null)
+        {
+            foreach (var (k, v) in machineEnv)
+            {
+                merged[k] = v;
+            }
+        }
+
+        if (profileEnv is not null)
+        {
+            foreach (var (k, v) in profileEnv)
+            {
+                merged[k] = v;
+            }
+        }
+
+        return merged;
+    }
+
+    private static string? ResolveEffectiveSearchPath(
+        Dictionary<string, string?>? mergedEnv,
+        string? pathEnvOverride,
+        Func<string, string?> effectiveHostEnv)
+    {
+        if (mergedEnv is not null)
+        {
+            foreach (var (key, value) in mergedEnv)
+            {
+                if (string.Equals(key, "PATH", StringComparison.OrdinalIgnoreCase))
+                {
+                    return value is null ? string.Empty : AcpSpawnEnvironment.ExpandHostEnvTokens(value, effectiveHostEnv);
+                }
+            }
+        }
+
+        return pathEnvOverride ?? effectiveHostEnv("PATH");
     }
 
     public static bool TryNormalizeLaunchableArgv(
         IReadOnlyList<string> argv,
         out IReadOnlyList<string> launchableArgv,
         string? pathEnvOverride = null,
-        bool? isWindowsOverride = null)
-    {
-        launchableArgv = [];
-        if (argv is not { Count: > 0 } || string.IsNullOrWhiteSpace(argv[0]))
-        {
-            return false;
-        }
-
-        bool isWindows = isWindowsOverride ?? OperatingSystem.IsWindows();
-        var executable = argv[0];
-        var resolvedFile = ResolveExecutableFile(executable, pathEnvOverride, isWindows);
-        if (resolvedFile is null)
-        {
-            return false;
-        }
-
-        if (isWindows &&
-            (resolvedFile.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
-             resolvedFile.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)))
-        {
-            var cmdExe = isWindowsOverride == true && !OperatingSystem.IsWindows()
-                ? "cmd.exe"
-                : (Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe");
-            var wrapped = new List<string>(argv.Count + 3) { cmdExe, "/d", "/c", resolvedFile };
-            for (int i = 1; i < argv.Count; i++)
-            {
-                wrapped.Add(argv[i]);
-            }
-
-            launchableArgv = wrapped;
-            return true;
-        }
-
-        var normalized = new List<string>(argv.Count) { resolvedFile };
-        for (int i = 1; i < argv.Count; i++)
-        {
-            normalized.Add(argv[i]);
-        }
-
-        launchableArgv = normalized;
-        return true;
-    }
-
-    private static string? ResolveExecutableFile(string executable, string? pathEnvOverride, bool isWindows)
-    {
-        if (Path.IsPathRooted(executable) ||
-            executable.Contains(Path.DirectorySeparatorChar) ||
-            executable.Contains(Path.AltDirectorySeparatorChar) ||
-            (isWindows && executable.Contains('\\', StringComparison.Ordinal)))
-        {
-            return MatchExecutableOnDisk(executable, isWindows);
-        }
-
-        var pathEnv = pathEnvOverride ?? Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(pathEnv))
-        {
-            return null;
-        }
-
-        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            try
-            {
-                var hit = MatchExecutableOnDisk(Path.Combine(dir, executable), isWindows);
-                if (hit is not null)
-                {
-                    return hit;
-                }
-            }
-            catch
-            {
-                // Ignore malformed PATH segments
-            }
-        }
-
-        return null;
-    }
-
-    private static string? MatchExecutableOnDisk(string candidate, bool isWindows)
-    {
-        if (!isWindows)
-        {
-            return File.Exists(candidate) ? candidate : null;
-        }
-
-        if (!Path.HasExtension(candidate))
-        {
-            if (File.Exists(candidate + ".exe"))
-            {
-                return candidate + ".exe";
-            }
-
-            if (File.Exists(candidate + ".cmd"))
-            {
-                return candidate + ".cmd";
-            }
-
-            if (File.Exists(candidate + ".bat"))
-            {
-                return candidate + ".bat";
-            }
-
-            return null;
-        }
-
-        return File.Exists(candidate) ? candidate : null;
-    }
+        bool? isWindowsOverride = null) =>
+        AcpSpawnEnvironment.TryNormalizeLaunchableArgv(argv, out launchableArgv, pathEnvOverride, isWindowsOverride);
 
     public static string CurrentOsString()
     {

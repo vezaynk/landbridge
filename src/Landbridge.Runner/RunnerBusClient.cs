@@ -248,32 +248,22 @@ public sealed class RunnerBusClient : IAsyncDisposable
         using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
 
-        if (resp.Content.Headers.ContentLength is null or > 0)
+        var outboxResp = await resp.Content.ReadFromJsonAsync(
+            LandbridgeJsonContext.Default.RunnerOutboxResponse, ct);
+        if (outboxResp is not null)
         {
-            try
+            if (outboxResp.RunnerId != Guid.Empty)
             {
-                var outboxResp = await resp.Content.ReadFromJsonAsync(
-                    LandbridgeJsonContext.Default.RunnerOutboxResponse, ct);
-                if (outboxResp is not null)
-                {
-                    if (outboxResp.RunnerId is { } rid && rid != Guid.Empty)
-                    {
-                        Volatile.Write(ref _authoritativeRunnerId, rid.ToString());
-                    }
-
-                    if (!string.IsNullOrEmpty(outboxResp.Label))
-                    {
-                        Volatile.Write(ref _authoritativeLabel, outboxResp.Label);
-                        if (labelOverride is not null)
-                        {
-                            Interlocked.CompareExchange(ref _pendingLabelUpdate, null, labelOverride);
-                        }
-                    }
-                }
+                Volatile.Write(ref _authoritativeRunnerId, outboxResp.RunnerId.ToString());
             }
-            catch (JsonException)
+
+            if (!string.IsNullOrEmpty(outboxResp.Label))
             {
-                // Ignore empty or legacy responses; retain _pendingLabelUpdate so next capability post retries
+                Volatile.Write(ref _authoritativeLabel, outboxResp.Label);
+                if (labelOverride is not null)
+                {
+                    Interlocked.CompareExchange(ref _pendingLabelUpdate, null, labelOverride);
+                }
             }
         }
     }

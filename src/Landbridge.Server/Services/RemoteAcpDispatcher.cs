@@ -14,8 +14,12 @@ public sealed class RemoteAcpDispatcher : IRemoteAcpDispatcher, IAsyncDisposable
     public RemoteAcpDispatcher(IServiceProvider services, ILogger<AcpRunnerModule> logger)
     {
         _services = services;
-        var transport = new CompositeAcpTransport(_ => null);
-        _acpModule = new AcpRunnerModule(transport, ["remote"], logger);
+        var remoteProfiles = new Dictionary<string, AcpHarnessProfile>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["remote"] = new("remote", []),
+        };
+        var transport = new CompositeAcpTransport(remoteProfiles);
+        _acpModule = new AcpRunnerModule(transport, remoteProfiles, logger);
     }
 
     public Task DispatchToRemoteRunnerAsync(RunnerEnvelope envelope, CancellationToken ct)
