@@ -23,6 +23,7 @@ var compose = builder.AddDockerComposeEnvironment("compose")
 
 var registryEndpoint = builder.Configuration["REGISTRY_ENDPOINT"] ?? "ghcr.io";
 var registryRepository = builder.Configuration["REGISTRY_REPOSITORY"] ?? "vezaynk/landbridge";
+var imageTag = builder.Configuration["IMAGE_TAG"] ?? "latest";
 var registry = builder.AddContainerRegistry("ghcr", registryEndpoint, registryRepository);
 _ = compose;
 
@@ -66,6 +67,7 @@ var electric = builder.AddContainer("electric", "electricsql/electric", "latest"
 
 var classifier = builder.AddProject<Projects.Landbridge_Classifier>("classifier", o => o.ExcludeLaunchProfile = true)
     .WithContainerRegistry(registry)
+    .WithRemoteImageTag(imageTag)
     .WithHttpEndpoint(port: classifierPort, targetPort: classifierPort, name: "http", isProxied: false)
     .WithEnvironment("ASPNETCORE_URLS", classifierListenUrl)
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", aspNetEnvironment)
@@ -73,6 +75,7 @@ var classifier = builder.AddProject<Projects.Landbridge_Classifier>("classifier"
 
 var server = builder.AddProject<Projects.Landbridge_Server>("server", o => o.ExcludeLaunchProfile = true)
     .WithContainerRegistry(registry)
+    .WithRemoteImageTag(imageTag)
     .WithReference(landbridgeDb)
     .WaitFor(landbridgeDb)
     .WaitFor(electric)
@@ -83,6 +86,7 @@ var server = builder.AddProject<Projects.Landbridge_Server>("server", o => o.Exc
 
 var relay = builder.AddProject<Projects.Landbridge_Relay>("relay", o => o.ExcludeLaunchProfile = true)
     .WithContainerRegistry(registry)
+    .WithRemoteImageTag(imageTag)
     .WaitFor(server)
     .WithHttpEndpoint(port: relayPort, targetPort: relayPort, name: "http", isProxied: false)
     .WithEnvironment("ASPNETCORE_URLS", relayListenUrl)
@@ -90,6 +94,7 @@ var relay = builder.AddProject<Projects.Landbridge_Relay>("relay", o => o.Exclud
 
 var preview = builder.AddProject<Projects.Landbridge_Preview>("preview", o => o.ExcludeLaunchProfile = true)
     .WithContainerRegistry(registry)
+    .WithRemoteImageTag(imageTag)
     .WaitFor(server)
     .WaitFor(relay)
     .WithEndpoint(port: previewPort, targetPort: previewPort, scheme: "http", name: "gateway", isExternal: isPublish, isProxied: false)
@@ -100,6 +105,7 @@ var preview = builder.AddProject<Projects.Landbridge_Preview>("preview", o => o.
 
 var dashboard = builder.AddProject<Projects.Landbridge_Dashboard>("dashboard", o => o.ExcludeLaunchProfile = true)
     .WithContainerRegistry(registry)
+    .WithRemoteImageTag(imageTag)
     .WaitFor(server)
     .WaitFor(electric)
     .WithHttpEndpoint(port: dashboardPort, targetPort: dashboardPort, name: "http", isProxied: false)

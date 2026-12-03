@@ -165,9 +165,9 @@ dotnet run --project src/Landbridge.Runner -- up http://127.0.0.1:5050
 # MCP URL: http://127.0.0.1:5050/mcp/lead (or see http://127.0.0.1:5080/setup)
 ```
 
-## Container Publishing
+## Container Publishing & Deployment
 
-`Landbridge.AppHost` models both **OCI image pushes to GHCR** (`AddContainerRegistry`) and **Docker Compose artifact generation** (`AddDockerComposeEnvironment`):
+`Landbridge.AppHost` models both **OCI image pushes to GHCR** (`AddContainerRegistry`) and **Docker Compose artifact generation** (`AddDockerComposeEnvironment`), automated in `.github/workflows/deploy-dokku.yml` (which uploads Compose artifacts and rolls out `@sha256` image digests to Dokku via `dokku git:from-image`):
 
 ```bash
 # Generate production Docker Compose + .env template in ./aspire-output
