@@ -73,24 +73,32 @@ public static class RunnerStateStore
         }
     }
 
-    public static Dictionary<string, IReadOnlyList<string>>? TryLoadHarnessOverrides(string stateDir)
+    public static Dictionary<string, IReadOnlyList<string>> LoadConfiguredHarnesses(string stateDir)
     {
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
         var path = Path.Combine(stateDir, "runner.json");
         if (!File.Exists(path))
         {
-            return null;
+            return result;
         }
 
         var cfg = JsonSerializer.Deserialize(File.ReadAllText(path), RunnerLocalJsonContext.Default.RunnerLocalConfig);
         if (cfg?.Harnesses is null)
         {
-            return null;
+            return result;
         }
 
-        return cfg.Harnesses.ToDictionary(
-            kv => kv.Key,
-            kv => (IReadOnlyList<string>)kv.Value,
-            StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, argv) in cfg.Harnesses)
+        {
+            if (!string.IsNullOrWhiteSpace(name) &&
+                argv is { Count: > 0 } &&
+                !string.IsNullOrWhiteSpace(argv[0]))
+            {
+                result[name.Trim()] = argv;
+            }
+        }
+
+        return result;
     }
 
     public static string CurrentOsString()

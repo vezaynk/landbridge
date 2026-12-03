@@ -144,7 +144,7 @@ sequenceDiagram
 | `src/Landbridge.Contracts` | Shared AOT-clean wire envelopes, shape row DTOs, Device OAuth DTOs, and `IRunnerModule` plugin contract. |
 | `src/Landbridge.Acp` | Isolated `IRunnerModule` driving ACP v1 agents over either local stdio (`StdioAcpTransport`) or concurrent outbound WebSockets (`WebSocketAcpTransport`, e.g. `grok-bot-acp`). |
 | `src/Landbridge.Runner.Tunnel` | Isolated `IRunnerModule` splicing local runner TCP ports through `Landbridge.Relay`. |
-| `src/Landbridge.Runner` | Self-contained `landbridged` worker daemon & local TCP forwarder (`up`, `forward`) — RFC 8628 Device Auth onboarding, capability detection, and envelope bus router. |
+| `src/Landbridge.Runner` | Self-contained `landbridged` worker daemon & local TCP forwarder (`up`, `forward`) — RFC 8628 Device Auth onboarding, explicit `runner.json` harness configuration, and envelope bus router. |
 | `src/Landbridge.Server` | Headless ASP.NET Core control plane: Postgres ACID store, OpenIddict OAuth 2.1 + RFC 8628 Device Flow (`/oauth/*`), `/mcp/lead` + `/mcp/worker` + `/mcp/connect` (pull-is-receipt), `/runner/*` SSE/HTTP bus, in-process `remote_acp` runner host, and `/otlp/v1/traces` telemetry sink. |
 | `src/Landbridge.Dashboard` | Standalone `DbContext`-free Blazor Interactive Server UI powered 100% by `ElectricSql` observables (System Topology, Fleet Capabilities, Attention Queue, Session OTel Waterfall, Settings) + Static SSR login view. |
 | `src/Landbridge.Classifier` | Optional standalone permission webhook (`POST /classify`), defaulting to `ApproveAll` and runtime-togglable between `ApproveAll` and `DenyAll` (`Deny` or unhandled bubbles up as an `Ask`). |

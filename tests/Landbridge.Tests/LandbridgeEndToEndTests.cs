@@ -1674,6 +1674,56 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         }
     }
 
+    [Fact]
+    public async Task RunnerHarnessConfig_NeverAutoDetectsPath_AndReloadsExplicitRunnerJsonLive()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-harnesses-").FullName;
+        try
+        {
+            // 1. Without runner.json, zero harnesses are advertised even when ACP binaries exist on PATH
+            var empty = Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir);
+            Assert.Empty(empty);
+
+            var transport = new Landbridge.Acp.CompositeAcpTransport(
+                h => Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir).GetValueOrDefault(h));
+            await using var acpModule = new Landbridge.Acp.AcpRunnerModule(
+                transport,
+                () => Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir).Keys);
+
+            var initialCaps = acpModule.GetCapabilities();
+            Assert.Equal(0, initialCaps.GetProperty("harnesses").GetArrayLength());
+
+            // 2. Writing runner.json dynamically updates advertised capabilities & resolves exact argv (ignoring empty entries)
+            await File.WriteAllTextAsync(
+                Path.Combine(tempDir, "runner.json"),
+                """
+                {
+                  "harnesses": {
+                    "claude": ["/opt/bin/claude-agent-acp", "--model", "claude-opus-4-6"],
+                    "opencode": ["/opt/bin/opencode", "acp"],
+                    "ignored_empty": [],
+                    "ignored_blank": ["   "]
+                  }
+                }
+                """);
+
+            var loaded = Landbridge.Runner.RunnerStateStore.LoadConfiguredHarnesses(tempDir);
+            Assert.Equal(2, loaded.Count);
+            Assert.Equal(["/opt/bin/claude-agent-acp", "--model", "claude-opus-4-6"], loaded["claude"]);
+            Assert.Equal(["/opt/bin/opencode", "acp"], loaded["opencode"]);
+
+            var liveCaps = acpModule.GetCapabilities();
+            var advertised = liveCaps.GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
+            Assert.Contains("claude", advertised);
+            Assert.Contains("opencode", advertised);
+            Assert.Equal(2, advertised.Length);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

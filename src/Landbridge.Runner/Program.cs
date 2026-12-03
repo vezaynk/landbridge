@@ -81,12 +81,40 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
     }
 
     var stateDir = RunnerStateStore.ResolveStateDir(stateDirArg);
-    var overrides = RunnerStateStore.TryLoadHarnessOverrides(stateDir);
-    var detectedHarnesses = HarnessDetector.DetectInstalled(overrides);
-
     using var loggerFactory = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
-    var transport = new CompositeAcpTransport(h => detectedHarnesses.GetValueOrDefault(h));
-    await using var acpModule = new AcpRunnerModule(transport, detectedHarnesses.Keys, loggerFactory.CreateLogger<AcpRunnerModule>());
+    var runnerLogger = loggerFactory.CreateLogger("Landbridge.Runner");
+
+    Dictionary<string, IReadOnlyList<string>> configuredHarnesses;
+    try
+    {
+        configuredHarnesses = RunnerStateStore.LoadConfiguredHarnesses(stateDir);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"Failed to parse {Path.Combine(stateDir, "runner.json")}: {ex.Message}");
+        return 2;
+    }
+
+    Dictionary<string, IReadOnlyList<string>> ReloadHarnessesSafe()
+    {
+        try
+        {
+            var fresh = RunnerStateStore.LoadConfiguredHarnesses(stateDir);
+            Volatile.Write(ref configuredHarnesses, fresh);
+            return fresh;
+        }
+        catch (Exception ex)
+        {
+            runnerLogger.LogWarning(ex, "Failed to reload runner.json; keeping last valid harness configuration");
+            return Volatile.Read(ref configuredHarnesses);
+        }
+    }
+
+    var transport = new CompositeAcpTransport(h => ReloadHarnessesSafe().GetValueOrDefault(h));
+    await using var acpModule = new AcpRunnerModule(
+        transport,
+        () => ReloadHarnessesSafe().Keys,
+        loggerFactory.CreateLogger<AcpRunnerModule>());
     await using var tunnelModule = new TunnelRunnerModule(loggerFactory.CreateLogger<TunnelRunnerModule>());
     IRunnerModule[] modules = [acpModule, tunnelModule];
 
@@ -131,7 +159,8 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
         initialLabelOverride: explicitLabelUpdate);
 
     var serverLabel = await busClient.SyncInitialStateAsync(ct);
-    Console.WriteLine($"landbridged online: id={stored.RunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
+    var activeHarnesses = ReloadHarnessesSafe().Keys;
+    Console.WriteLine($"landbridged online: id={stored.RunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", activeHarnesses)}]");
     await busClient.RunAsync(ct, skipInitialSync: true);
     return 0;
 }

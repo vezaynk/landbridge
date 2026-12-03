@@ -82,19 +82,39 @@
 <div class="card">
     <h3>3. Manual Worker Binary Install (<code class="mono">landbridged</code>)</h3>
     <p class="muted-text">
-        Prebuilt single-file binaries are published on <a href="https://github.com/vezaynk/landbridge/releases/latest" target="_blank">GitHub Releases</a>:
+        Prebuilt single-file binaries are published on <a href="https://github.com/vezaynk/landbridge/releases/latest" target="_blank">GitHub Releases</a>.
+        <code class="mono">landbridged</code> does not auto-detect harnesses on <code class="mono">PATH</code> — list your ACP harness executables explicitly in <code class="mono">~/.landbridge/runner.json</code>:
     </p>
     <div class="grid-2">
         <div>
             <div class="muted-text">macOS (Apple Silicon) / Linux:</div>
-            <pre># Pick asset: landbridged-osx-arm64 | landbridged-linux-x64 | landbridged-linux-arm64
+            <pre>mkdir -p ~/.landbridge &amp;&amp; chmod 700 ~/.landbridge
+cat &gt; ~/.landbridge/runner.json &lt;&lt;'EOF'
+{
+  "harnesses": {
+    "claude": ["/full/path/to/claude-agent-acp"],
+    "codex": ["/full/path/to/codex-acp"],
+    "opencode": ["/full/path/to/opencode", "acp"]
+  }
+}
+EOF
+# Pick asset: landbridged-osx-arm64 | landbridged-linux-x64 | landbridged-linux-arm64
 curl -fsSL https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-osx-arm64 -o landbridged
 chmod +x ./landbridged
 ./landbridged up @Api.PublicServerUrl</pre>
         </div>
         <div>
             <div class="muted-text">Windows (PowerShell x64):</div>
-            <pre>Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-win-x64.exe -OutFile landbridged.exe
+            <pre>New-Item -ItemType Directory -Force "$HOME\.landbridge" | Out-Null
+@@'
+{
+  "harnesses": {
+    "claude": ["C:\\path\\to\\claude-agent-acp.exe"],
+    "codex": ["C:\\path\\to\\codex-acp.exe"]
+  }
+}
+'@@ | Set-Content "$HOME\.landbridge\runner.json"
+Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-win-x64.exe -OutFile landbridged.exe
 .\landbridged.exe up @Api.PublicServerUrl</pre>
         </div>
     </div>
@@ -111,17 +131,29 @@ chmod +x ./landbridged
     private string WorkerAgentPrompt => $$$"""
         Please enroll and start this machine as a Landbridge Worker Runner connected to {{{Api.PublicServerUrl}}}.
 
+        `landbridged` does NOT auto-detect harnesses on PATH — you must discover what is installed on this machine and write `~/.landbridge/runner.json` explicitly.
+
         Follow these exact steps:
-        1. Detect this machine's OS and CPU architecture and choose the matching release asset:
-           - macOS arm64: landbridged-osx-arm64
+        1. Inspect this machine (check PATH, ~/.volta/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin, npm/cargo/pipx globals, etc.) to find all installed ACP-compatible coding harnesses and verify their exact CLI subcommands/flags, such as:
+           - claude:   ["/full/path/to/claude-agent-acp"]
+           - codex:    ["/full/path/to/codex-acp"]
+           - opencode: ["/full/path/to/opencode", "acp"]
+           - goose:    ["/full/path/to/goose", "acp"]
+           - grok:     ["/full/path/to/grok", "agent", "stdio"]
+        2. Create `~/.landbridge` (mode 0700 on Unix) and write `~/.landbridge/runner.json` with the full resolved executable paths and arguments for every harness you found on this machine:
+           {
+             "harnesses": {
+               "<name>": ["/absolute/path/to/binary", "...optional-args"]
+             }
+           }
+        3. Detect this machine's OS and CPU architecture and download the matching release binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> into `~/.local/bin/landbridged` (or current directory) and `chmod +x` it:
+           - macOS arm64:  landbridged-osx-arm64
            - Linux x86_64: landbridged-linux-x64
-           - Linux arm64: landbridged-linux-arm64
-           - Windows x64: landbridged-win-x64.exe
-        2. Download the binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> into ~/.local/bin/landbridged (or current directory) and chmod +x it.
-        3. Check which ACP coding harnesses are available on PATH (e.g., claude-agent-acp, codex-acp, opencode, goose). If you need custom command overrides, write ~/.landbridge/runner.json as {"harnesses":{"name":["binary","arg"]}}.
-        4. Start `landbridged up {{{Api.PublicServerUrl}}}` in the background and read its initial output.
+           - Linux arm64:  landbridged-linux-arm64
+           - Windows x64:  landbridged-win-x64.exe
+        4. Start `landbridged up {{{Api.PublicServerUrl}}} --name <descriptive-machine-label>` in the background and read its initial output (the server stores the authoritative runner label; `~/.landbridge/credentials.json` stores only `runner_id`, `access_token`, and `server_url`).
         5. Show me the printed verification code and `verification_uri_complete` URL so I can approve it in my browser.
-        6. Wait until `landbridged` prints `landbridged online` and confirm the runner ID and detected harnesses.
+        6. Wait until `landbridged` prints `landbridged online` and confirm the runner ID, server-authoritative label, and configured harnesses from `runner.json`.
         """;
 
     private string LeadAgentPrompt => $$$"""
