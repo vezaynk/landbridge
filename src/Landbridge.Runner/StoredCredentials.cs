@@ -53,15 +53,18 @@ public sealed class RunnerHarnessReloader
     private readonly Action<string>? _onWarning;
     private readonly string? _pathEnvOverride;
     private Dictionary<string, IReadOnlyList<string>> _current;
+    private string _lastWarningSignature;
 
     private RunnerHarnessReloader(
         string stateDir,
         Dictionary<string, IReadOnlyList<string>> initial,
+        string initialWarningSignature,
         Action<string>? onWarning,
         string? pathEnvOverride)
     {
         _stateDir = stateDir;
         _current = initial;
+        _lastWarningSignature = initialWarningSignature;
         _onWarning = onWarning;
         _pathEnvOverride = pathEnvOverride;
     }
@@ -72,29 +75,40 @@ public sealed class RunnerHarnessReloader
         string? pathEnvOverride = null)
     {
         var configPath = Path.Combine(stateDir, "runner.json");
+        var collected = new List<string>();
         var initial = RunnerStateStore.LoadConfiguredHarnesses(
             stateDir,
             out bool hasExplicitHarnesses,
-            onWarning,
+            collected.Add,
             pathEnvOverride);
 
         if (!File.Exists(configPath))
         {
-            onWarning?.Invoke(
+            collected.Add(
                 $"No runner.json found at {configPath}; landbridged does not auto-detect PATH, so zero ACP harnesses will be advertised until runner.json is created.");
         }
         else if (!hasExplicitHarnesses)
         {
-            onWarning?.Invoke(
+            collected.Add(
                 $"runner.json at {configPath} has no 'harnesses' object; zero ACP harnesses are configured.");
         }
         else if (initial.Count == 0)
         {
-            onWarning?.Invoke(
+            collected.Add(
                 $"runner.json at {configPath} declared zero valid ACP harnesses.");
         }
 
-        return new RunnerHarnessReloader(stateDir, initial, onWarning, pathEnvOverride);
+        foreach (var msg in collected)
+        {
+            onWarning?.Invoke(msg);
+        }
+
+        return new RunnerHarnessReloader(
+            stateDir,
+            initial,
+            string.Join("\n", collected),
+            onWarning,
+            pathEnvOverride);
     }
 
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Current => Volatile.Read(ref _current);
@@ -103,10 +117,11 @@ public sealed class RunnerHarnessReloader
     {
         try
         {
+            var collected = new List<string>();
             var fresh = RunnerStateStore.LoadConfiguredHarnesses(
                 _stateDir,
                 out bool hasExplicitHarnesses,
-                _onWarning,
+                collected.Add,
                 _pathEnvOverride);
 
             if (!hasExplicitHarnesses)
@@ -114,27 +129,42 @@ public sealed class RunnerHarnessReloader
                 var kept = Volatile.Read(ref _current);
                 if (kept.Count > 0)
                 {
-                    _onWarning?.Invoke(
+                    collected.Add(
                         "runner.json is missing or omits 'harnesses' during reload; keeping last valid harness configuration.");
                 }
 
+                EmitIfChanged(collected);
                 return kept;
             }
 
             var previous = Interlocked.Exchange(ref _current, fresh);
             if (previous.Count > 0 && fresh.Count == 0)
             {
-                _onWarning?.Invoke(
+                collected.Add(
                     "runner.json reload resulted in zero valid harnesses; runner now advertises harnesses=[].");
             }
 
+            EmitIfChanged(collected);
             return fresh;
         }
         catch (Exception ex)
         {
-            _onWarning?.Invoke(
-                $"Failed to reload runner.json ({ex.Message}); keeping last valid harness configuration.");
+            var err = $"Failed to reload runner.json ({ex.Message}); keeping last valid harness configuration.";
+            EmitIfChanged([err]);
             return Volatile.Read(ref _current);
+        }
+    }
+
+    private void EmitIfChanged(List<string> warnings)
+    {
+        var signature = string.Join("\n", warnings);
+        var prev = Interlocked.Exchange(ref _lastWarningSignature, signature);
+        if (!string.Equals(prev, signature, StringComparison.Ordinal) && _onWarning is not null)
+        {
+            foreach (var w in warnings)
+            {
+                _onWarning(w);
+            }
         }
     }
 }
@@ -267,45 +297,89 @@ public static class RunnerStateStore
                 continue;
             }
 
-            if (!IsExecutableResolvable(argv[0], pathEnvOverride))
+            if (!TryNormalizeLaunchableArgv(argv, out var normalizedArgv, pathEnvOverride))
             {
                 onWarning?.Invoke($"Skipping harness '{trimmedName}' in runner.json because executable '{argv[0]}' was not found.");
                 continue;
             }
 
-            result[trimmedName] = argv;
+            result[trimmedName] = normalizedArgv;
         }
 
         return result;
     }
 
-    public static bool IsExecutableResolvable(string executable, string? pathEnvOverride = null)
+    public static bool TryNormalizeLaunchableArgv(
+        IReadOnlyList<string> argv,
+        out IReadOnlyList<string> launchableArgv,
+        string? pathEnvOverride = null,
+        bool? isWindowsOverride = null)
     {
-        if (string.IsNullOrWhiteSpace(executable))
+        launchableArgv = [];
+        if (argv is not { Count: > 0 } || string.IsNullOrWhiteSpace(argv[0]))
         {
             return false;
         }
 
+        bool isWindows = isWindowsOverride ?? OperatingSystem.IsWindows();
+        var executable = argv[0];
+        var resolvedFile = ResolveExecutableFile(executable, pathEnvOverride, isWindows);
+        if (resolvedFile is null)
+        {
+            return false;
+        }
+
+        if (isWindows &&
+            (resolvedFile.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+             resolvedFile.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)))
+        {
+            var cmdExe = isWindowsOverride == true && !OperatingSystem.IsWindows()
+                ? "cmd.exe"
+                : (Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe");
+            var wrapped = new List<string>(argv.Count + 3) { cmdExe, "/d", "/c", resolvedFile };
+            for (int i = 1; i < argv.Count; i++)
+            {
+                wrapped.Add(argv[i]);
+            }
+
+            launchableArgv = wrapped;
+            return true;
+        }
+
+        var normalized = new List<string>(argv.Count) { resolvedFile };
+        for (int i = 1; i < argv.Count; i++)
+        {
+            normalized.Add(argv[i]);
+        }
+
+        launchableArgv = normalized;
+        return true;
+    }
+
+    private static string? ResolveExecutableFile(string executable, string? pathEnvOverride, bool isWindows)
+    {
         if (Path.IsPathRooted(executable) ||
             executable.Contains(Path.DirectorySeparatorChar) ||
-            executable.Contains(Path.AltDirectorySeparatorChar))
+            executable.Contains(Path.AltDirectorySeparatorChar) ||
+            (isWindows && executable.Contains('\\', StringComparison.Ordinal)))
         {
-            return FileExistsWithPlatformExtensions(executable);
+            return MatchExecutableOnDisk(executable, isWindows);
         }
 
         var pathEnv = pathEnvOverride ?? Environment.GetEnvironmentVariable("PATH");
         if (string.IsNullOrWhiteSpace(pathEnv))
         {
-            return false;
+            return null;
         }
 
         foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             try
             {
-                if (FileExistsWithPlatformExtensions(Path.Combine(dir, executable)))
+                var hit = MatchExecutableOnDisk(Path.Combine(dir, executable), isWindows);
+                if (hit is not null)
                 {
-                    return true;
+                    return hit;
                 }
             }
             catch
@@ -314,24 +388,37 @@ public static class RunnerStateStore
             }
         }
 
-        return false;
+        return null;
     }
 
-    private static bool FileExistsWithPlatformExtensions(string candidate)
+    private static string? MatchExecutableOnDisk(string candidate, bool isWindows)
     {
-        if (File.Exists(candidate))
+        if (!isWindows)
         {
-            return true;
+            return File.Exists(candidate) ? candidate : null;
         }
 
-        if (OperatingSystem.IsWindows() && !Path.HasExtension(candidate))
+        if (!Path.HasExtension(candidate))
         {
-            return File.Exists(candidate + ".exe") ||
-                   File.Exists(candidate + ".cmd") ||
-                   File.Exists(candidate + ".bat");
+            if (File.Exists(candidate + ".exe"))
+            {
+                return candidate + ".exe";
+            }
+
+            if (File.Exists(candidate + ".cmd"))
+            {
+                return candidate + ".cmd";
+            }
+
+            if (File.Exists(candidate + ".bat"))
+            {
+                return candidate + ".bat";
+            }
+
+            return null;
         }
 
-        return false;
+        return File.Exists(candidate) ? candidate : null;
     }
 
     public static string CurrentOsString()

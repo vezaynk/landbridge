@@ -1805,16 +1805,43 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             var loaded = reloader.ReloadSafe();
             Assert.Equal(2, loaded.Count);
             Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"]);
-            Assert.Equal(["opencode", "acp"], loaded["opencode"]);
+            Assert.Equal([pathOpencode, "acp"], loaded["opencode"]);
             Assert.Contains(warnings, w => w.Contains("placeholder_broken", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_empty", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_blank", StringComparison.Ordinal));
 
+            // Subsequent capability heartbeats against an unchanged runner.json do NOT re-spam skip warnings!
+            var warningCountAfterFirstLoad = warnings.Count;
             var liveCaps = acpModule.GetCapabilities();
+            Assert.Equal(warningCountAfterFirstLoad, warnings.Count);
+
             var advertised = liveCaps.GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
             Assert.Contains("claude", advertised);
             Assert.Contains("opencode", advertised);
             Assert.Equal(2, advertised.Length);
+
+            // Windows CreateProcessW normalization:
+            // - Extensionless rooted path rewrites to .exe so CreateProcessW launches it directly
+            // - npm .cmd shim rewrites to ["cmd.exe", "/d", "/c", "<shim.cmd>", ...args]
+            var winExe = Path.Combine(localBinDir, "win-agent.exe");
+            var winExtensionless = Path.Combine(localBinDir, "win-agent");
+            var winCmdShim = Path.Combine(localBinDir, "opencode.cmd");
+            await File.WriteAllTextAsync(winExe, "MZ");
+            await File.WriteAllTextAsync(winCmdShim, "@echo off\r\n");
+
+            Assert.True(Landbridge.Runner.RunnerStateStore.TryNormalizeLaunchableArgv(
+                [winExtensionless, "--stdio"],
+                out var normalizedWinExe,
+                isWindowsOverride: true));
+            Assert.Equal([winExe, "--stdio"], normalizedWinExe);
+
+            Assert.True(Landbridge.Runner.RunnerStateStore.TryNormalizeLaunchableArgv(
+                [winCmdShim, "acp"],
+                out var normalizedWinCmd,
+                isWindowsOverride: true));
+            Assert.Equal(4 + 1, normalizedWinCmd.Count);
+            Assert.EndsWith("cmd.exe", normalizedWinCmd[0], StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(["/d", "/c", winCmdShim, "acp"], normalizedWinCmd.Skip(1).ToArray());
 
             // 4. Reload resilience: malformed JSON, missing file (atomic delete-and-replace), {}, and {"harnesses": null}
             //    all preserve the last valid harness configuration instead of dropping capabilities!
