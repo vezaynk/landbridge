@@ -43,6 +43,7 @@ static void PrintHelp()
         Commands:
           landbridged up [server-url] [--name <label>] [--state-dir <dir>]
               Enroll via OAuth Device Flow (if needed) and start the modular runner daemon.
+              (--name sets the initial enrollment label or updates it once; omit --name in steady-state service units so server-side renames stick.)
 
           landbridged forward --relay <ws-url> --tunnel <uuid> --grant <token> [--listen <port>]
               Connect a local TCP port to an open Landbridge tunnel via Relay.
@@ -57,30 +58,8 @@ static int UnknownCommand(string cmd)
 
 static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
 {
-    string? serverUrl = Environment.GetEnvironmentVariable("LANDBRIDGE_SERVER_URL");
-    string? name = Environment.GetEnvironmentVariable("LANDBRIDGE_RUNNER_NAME");
-    string? stateDirArg = null;
-
-    for (int i = 0; i < args.Length; i++)
-    {
-        switch (args[i])
-        {
-            case "--name" when i + 1 < args.Length:
-                name = args[++i];
-                break;
-            case "--state-dir" when i + 1 < args.Length:
-                stateDirArg = args[++i];
-                break;
-            default:
-                if (!args[i].StartsWith('-'))
-                {
-                    serverUrl = args[i];
-                }
-                break;
-        }
-    }
-
-    var stateDir = RunnerStateStore.ResolveStateDir(stateDirArg);
+    var options = RunnerStateStore.ParseUpArgs(args);
+    var stateDir = RunnerStateStore.ResolveStateDir(options.StateDirArg);
     var overrides = RunnerStateStore.TryLoadHarnessOverrides(stateDir);
     var detectedHarnesses = HarnessDetector.DetectInstalled(overrides);
 
@@ -91,43 +70,48 @@ static async Task<int> RunUpAsync(string[] args, CancellationToken ct)
     IRunnerModule[] modules = [acpModule, tunnelModule];
 
     var stored = RunnerStateStore.TryLoadCredentials(stateDir);
+    bool enrolledNow = false;
     if (stored is null)
     {
-        if (string.IsNullOrWhiteSpace(serverUrl))
+        if (string.IsNullOrWhiteSpace(options.ServerUrl))
         {
             Console.Error.WriteLine("First run requires <server-url>: landbridged up http://127.0.0.1:5050");
             return 2;
         }
 
-        var label = string.IsNullOrWhiteSpace(name) ? Environment.MachineName : name;
+        var initialLabel = options.ResolveEnrollmentLabel(Environment.MachineName);
         var capsDict = modules.ToDictionary(m => m.ModuleName, m => m.GetCapabilities());
         var capsJson = JsonSerializer.SerializeToElement(capsDict, LandbridgeJsonContext.Default.DictionaryStringJsonElement);
 
         using var enrollHttp = new HttpClient();
         var (runnerId, accessToken, resolvedServerUrl) = await DeviceAuthCli.AuthorizeInteractiveAsync(
-            enrollHttp, serverUrl, "runner", label, capsJson, Console.Out, ct);
+            enrollHttp, options.ServerUrl, "runner", initialLabel, capsJson, Console.Out, ct);
 
-        stored = new StoredRunnerCredentials(runnerId, accessToken, resolvedServerUrl, label);
+        stored = new StoredRunnerCredentials(accessToken, resolvedServerUrl);
         RunnerStateStore.SaveCredentials(stateDir, stored);
-        Console.WriteLine($"Enrolled runner '{label}' ({runnerId}). Credentials saved to {stateDir}.");
+        enrolledNow = true;
+        Console.WriteLine($"Enrolled runner '{initialLabel}' ({runnerId}). Credentials saved to {stateDir}.");
     }
 
-    var activeServerUrl = (serverUrl ?? stored.ServerUrl).TrimEnd('/') + "/";
+    var activeServerUrl = (options.ServerUrl ?? stored.ServerUrl).TrimEnd('/') + "/";
     using var busHttp = new HttpClient
     {
         BaseAddress = new Uri(activeServerUrl),
         Timeout = Timeout.InfiniteTimeSpan,
     };
 
+    var explicitLabelUpdate = enrolledNow ? null : options.ResolvePostEnrollmentLabelOverride();
     await using var busClient = new RunnerBusClient(
         busHttp,
-        stored.RunnerId,
         stored.AccessToken,
         modules,
-        loggerFactory.CreateLogger<RunnerBusClient>());
+        loggerFactory.CreateLogger<RunnerBusClient>(),
+        initialLabelOverride: explicitLabelUpdate);
 
-    Console.WriteLine($"landbridged online: id={stored.RunnerId} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
-    await busClient.RunAsync(ct);
+    var serverLabel = await busClient.SyncInitialStateAsync(ct);
+    var resolvedRunnerId = busClient.AuthoritativeRunnerId?.ToString() ?? "unknown";
+    Console.WriteLine($"landbridged online: id={resolvedRunnerId} label={serverLabel ?? "unknown"} server={activeServerUrl} harnesses=[{string.Join(", ", detectedHarnesses.Keys)}]");
+    await busClient.RunAsync(ct, skipInitialSync: true);
     return 0;
 }
 

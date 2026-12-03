@@ -43,7 +43,12 @@ public sealed record RunnerOutboxBatch(
     [property: JsonPropertyName("os")] string? Os,
     [property: JsonPropertyName("arch")] string? Arch,
     [property: JsonPropertyName("capabilities")] Dictionary<string, JsonElement>? Capabilities,
-    [property: JsonPropertyName("events")] IReadOnlyList<RunnerOutboundEvent> Events);
+    [property: JsonPropertyName("events")] IReadOnlyList<RunnerOutboundEvent> Events,
+    [property: JsonPropertyName("label")] string? Label = null);
+
+public sealed record RunnerOutboxResponse(
+    [property: JsonPropertyName("label")] string? Label,
+    [property: JsonPropertyName("runner_id")] Guid? RunnerId = null);
 
 // --- ACP Module Payloads ---
 
@@ -219,6 +224,9 @@ public sealed record RegisterRemoteAcpRequest(
     [property: JsonPropertyName("label")] string Label,
     [property: JsonPropertyName("endpoint_url")] string EndpointUrl,
     [property: JsonPropertyName("auth_header")] string? AuthHeader = null);
+
+public sealed record UpdateRunnerLabelRequest(
+    [property: JsonPropertyName("label")] string Label);
 
 public sealed record UpdateClassifierWebhookRequest(
     [property: JsonPropertyName("webhook_url")] string? WebhookUrl,
