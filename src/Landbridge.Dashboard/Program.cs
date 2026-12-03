@@ -1,16 +1,35 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.RateLimiting;
 using ElectricSql;
 using Landbridge.Contracts;
 using Landbridge.Dashboard.Components;
 using Landbridge.Dashboard.Components.Pages;
 using Landbridge.Dashboard.Services;
+using Landbridge.ServiceDefaults;
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.HttpResults;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
+
+var dpBuilder = builder.Services.AddDataProtection()
+    .SetApplicationName("Landbridge.Dashboard");
+if (builder.Configuration["Landbridge:DataProtectionKeysDir"] is { Length: > 0 } dashKeysDir)
+{
+    var dir = Directory.CreateDirectory(dashKeysDir);
+    if (!OperatingSystem.IsWindows())
+    {
+        File.SetUnixFileMode(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    dpBuilder.PersistKeysToFileSystem(dir);
+}
 
 var electricUrl = builder.Configuration["Electric:Url"]
     ?? builder.Configuration["services:electric:http:0"]
@@ -35,30 +54,76 @@ builder.Services.AddHttpClient<ServerApiClient>(client =>
 
 builder.Services.AddSingleton<DashboardReactiveQueries>();
 
+var loginPermitLimit = builder.Configuration.GetValue("Landbridge:LoginRateLimitPerMinute", 20);
+builder.Services.AddRateLimiter(opts =>
+{
+    opts.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    opts.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(http =>
+    {
+        if (!http.Request.Path.StartsWithSegments("/login", StringComparison.OrdinalIgnoreCase) ||
+            !HttpMethods.IsPost(http.Request.Method))
+        {
+            return RateLimitPartition.GetNoLimiter("non_login");
+        }
+
+        var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(ip, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = loginPermitLimit,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+        });
+    });
+});
+
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(opts =>
     {
         opts.Cookie.Name = "landbridge_dashboard";
+        opts.Cookie.SameSite = SameSiteMode.Lax;
         opts.LoginPath = "/login";
         opts.ExpireTimeSpan = TimeSpan.FromHours(24);
     });
 builder.Services.AddAuthorization();
+builder.Services.AddAntiforgery(opts =>
+{
+    opts.Cookie.Name = "landbridge_dashboard_csrf";
+    opts.Cookie.SameSite = SameSiteMode.Strict;
+});
 builder.Services.AddCascadingAuthenticationState();
 
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
 
+var configuredPassphrase = builder.Configuration["Landbridge:OperatorPassphrase"];
+var configuredApiKey = builder.Configuration["Landbridge:OperatorApiKey"];
+var effectiveOperatorSecret = !string.IsNullOrEmpty(configuredPassphrase)
+    ? configuredPassphrase
+    : !builder.Environment.IsDevelopment()
+        ? configuredApiKey
+        : null;
+
+if (!builder.Environment.IsDevelopment() && string.IsNullOrEmpty(effectiveOperatorSecret))
+{
+    throw new InvalidOperationException(
+        "Landbridge.Dashboard requires Landbridge:OperatorPassphrase or Landbridge:OperatorApiKey when running outside Development.");
+}
+
 var app = builder.Build();
+
+app.UseHardenedForwardedHeaders();
 
 app.MapDefaultEndpoints();
 app.UseStaticFiles();
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseAntiforgery();
 
-var requiredPassphrase = app.Configuration["Landbridge:OperatorPassphrase"];
-if (!string.IsNullOrEmpty(requiredPassphrase))
+if (!string.IsNullOrEmpty(effectiveOperatorSecret))
 {
+    var expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes(effectiveOperatorSecret));
+
     app.Use(async (ctx, next) =>
     {
         var path = ctx.Request.Path.Value ?? "";
@@ -76,14 +141,32 @@ if (!string.IsNullOrEmpty(requiredPassphrase))
         ctx.Response.Redirect("/login");
     });
 
-    app.MapGet("/login", (HttpContext ctx) =>
-        new RazorComponentResult<OperatorLoginView>(new { ShowError = ctx.Request.Query.ContainsKey("error") }));
-
-    app.MapPost("/login", async (HttpContext ctx) =>
+    app.MapGet("/login", (HttpContext ctx, IAntiforgery antiforgery) =>
     {
+        var tokens = antiforgery.GetAndStoreTokens(ctx);
+        return new RazorComponentResult<OperatorLoginView>(new
+        {
+            ShowError = ctx.Request.Query.ContainsKey("error"),
+            AntiforgeryFieldName = tokens.FormFieldName,
+            AntiforgeryRequestToken = tokens.RequestToken,
+        });
+    });
+
+    app.MapPost("/login", async (HttpContext ctx, IAntiforgery antiforgery) =>
+    {
+        try
+        {
+            await antiforgery.ValidateRequestAsync(ctx);
+        }
+        catch (AntiforgeryValidationException)
+        {
+            return Results.Redirect("/login?error=1");
+        }
+
         var form = await ctx.Request.ReadFormAsync();
         var entered = form["passphrase"].ToString();
-        if (!string.Equals(entered, requiredPassphrase, StringComparison.Ordinal))
+        var enteredHash = SHA256.HashData(Encoding.UTF8.GetBytes(entered));
+        if (!CryptographicOperations.FixedTimeEquals(enteredHash, expectedHash))
         {
             return Results.Redirect("/login?error=1");
         }
@@ -92,7 +175,7 @@ if (!string.IsNullOrEmpty(requiredPassphrase))
         var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme));
         await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, principal);
         return Results.Redirect("/");
-    });
+    }).DisableAntiforgery();
 }
 
 app.MapRazorComponents<App>()
@@ -101,3 +184,4 @@ app.MapRazorComponents<App>()
 app.Run();
 
 public partial class Program;
+public sealed class DashboardHost;

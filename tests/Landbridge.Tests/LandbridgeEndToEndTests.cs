@@ -692,6 +692,215 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [SkippableFact]
+    public async Task DatabaseUrl_DataProtectionKeys0700_AndTrustForwardedHeadersSpoofProtection()
+    {
+        // 1. Unit-verify DATABASE_URL sslmode mapping (including hyphenated verify-full / verify-ca and fail-fast on invalid values)
+        var verifyFullCsb = new Npgsql.NpgsqlConnectionStringBuilder(
+            PostgresConnectionString.Normalize("postgresql://u%40ser:p%3Ass@db.example:5433/landbridge?sslmode=verify-full"));
+        Assert.Equal("db.example", verifyFullCsb.Host);
+        Assert.Equal(5433, verifyFullCsb.Port);
+        Assert.Equal("u@ser", verifyFullCsb.Username);
+        Assert.Equal("p:ss", verifyFullCsb.Password);
+        Assert.Equal("landbridge", verifyFullCsb.Database);
+        Assert.Equal(Npgsql.SslMode.VerifyFull, verifyFullCsb.SslMode);
+
+        var verifyCaCsb = new Npgsql.NpgsqlConnectionStringBuilder(
+            PostgresConnectionString.Normalize("postgres://postgres@db.example/landbridge?sslmode=verify-ca"));
+        Assert.Equal(Npgsql.SslMode.VerifyCA, verifyCaCsb.SslMode);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            PostgresConnectionString.Normalize("postgres://postgres@db.example/landbridge?sslmode=bogus"));
+        Assert.Throws<InvalidOperationException>(() =>
+            PostgresConnectionString.Normalize("postgres://postgres@db.example/landbridge?sslmode="));
+
+        // 2. Unit-verify ForwardedHeadersSecurity default loopback-only allowlist & fail-closed validation
+        var (defaultNetworks, defaultProxies) = Landbridge.ServiceDefaults.ForwardedHeadersSecurity.ParseTrustedProxies(null);
+        Assert.Empty(defaultProxies);
+        Assert.Equal(2, defaultNetworks.Count);
+        Assert.Contains(defaultNetworks, n => n.Contains(IPAddress.Loopback));
+        Assert.DoesNotContain(defaultNetworks, n => n.Contains(IPAddress.Parse("172.17.0.5")));
+        Assert.Throws<InvalidOperationException>(() => Landbridge.ServiceDefaults.ForwardedHeadersSecurity.ParseTrustedProxies(""));
+        Assert.Throws<InvalidOperationException>(() => Landbridge.ServiceDefaults.ForwardedHeadersSecurity.ParseTrustedProxies(" , "));
+        Assert.Throws<InvalidOperationException>(() => Landbridge.ServiceDefaults.ForwardedHeadersSecurity.ParseTrustedProxies("not-a-cidr"));
+
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        var keysDir = Directory.CreateTempSubdirectory("landbridge-keys-test-").FullName;
+        try
+        {
+            var csb = new Npgsql.NpgsqlConnectionStringBuilder(pg.ConnectionString);
+            var userInfo = string.IsNullOrEmpty(csb.Password)
+                ? Uri.EscapeDataString(csb.Username ?? "postgres")
+                : $"{Uri.EscapeDataString(csb.Username ?? "postgres")}:{Uri.EscapeDataString(csb.Password)}";
+            var databaseUrl = $"postgres://{userInfo}@{csb.Host}:{csb.Port}/{Uri.EscapeDataString(csb.Database ?? "postgres")}?sslmode=disable";
+
+            // 3. Start ServerHost with DATABASE_URL, DataProtectionKeysDir, TrustForwardedHeaders=true, and NO OperatorApiKey / OperatorPassphrase
+            await using (var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+            {
+                ["DATABASE_URL"] = databaseUrl,
+                ["Landbridge:DataProtectionKeysDir"] = keysDir,
+                ["Landbridge:TrustForwardedHeaders"] = "true",
+            }))
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    var mode = File.GetUnixFileMode(keysDir);
+                    Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
+                }
+
+                Assert.True(File.Exists(Path.Combine(keysDir, "openiddict-encryption.pfx")));
+                Assert.True(File.Exists(Path.Combine(keysDir, "openiddict-signing.pfx")));
+
+                using var spoofClient = new HttpClient(new HostOverrideHandler("localhost", allowAutoRedirect: false))
+                {
+                    BaseAddress = new Uri(server.BaseUrl),
+                };
+                spoofClient.DefaultRequestHeaders.Add("X-Forwarded-For", "127.0.0.1");
+
+                using var verifyResp = await spoofClient.GetAsync("/oauth/verify");
+                Assert.Equal(HttpStatusCode.Redirect, verifyResp.StatusCode);
+                Assert.StartsWith("/oauth/login?", verifyResp.Headers.Location?.ToString());
+
+                using var directLocalClient = new HttpClient(new HostOverrideHandler("localhost", allowAutoRedirect: false))
+                {
+                    BaseAddress = new Uri(server.BaseUrl),
+                };
+                using var directResp = await directLocalClient.GetAsync("/oauth/verify");
+                Assert.Equal(HttpStatusCode.Redirect, directResp.StatusCode);
+                Assert.StartsWith("/oauth/login?", directResp.Headers.Location?.ToString());
+            }
+
+            // 4. Aspire's ASPNETCORE_FORWARDEDHEADERS_ENABLED=true env var with Landbridge:TrustForwardedHeaders left false:
+            //    - Rejects unauthenticated loopback shortcut on /oauth/verify
+            //    - Does NOT fail open on non-proxy peers (127.0.0.1 is NOT in TrustedProxyCidrs=198.51.100.10/32), so rotating X-Forwarded-For still hits 429!
+            await using (var aspireEnvServer = await StartRealHostAsync<ServerHost>(
+                new Dictionary<string, string?>
+                {
+                    ["DATABASE_URL"] = databaseUrl,
+                    ["Landbridge:TrustedProxyCidrs"] = "198.51.100.10/32",
+                    ["Landbridge:OAuthRateLimitPerMinute"] = "3",
+                },
+                env: new Dictionary<string, string?>
+                {
+                    ["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] = "true",
+                }))
+            {
+                using var aspireLocalClient = new HttpClient(new HostOverrideHandler("localhost", allowAutoRedirect: false))
+                {
+                    BaseAddress = new Uri(aspireEnvServer.BaseUrl),
+                };
+                using var verifyRedirect = await aspireLocalClient.GetAsync("/oauth/verify");
+                Assert.Equal(HttpStatusCode.Redirect, verifyRedirect.StatusCode);
+                Assert.StartsWith("/oauth/login?", verifyRedirect.Headers.Location?.ToString());
+
+                for (int i = 1; i <= 3; i++)
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Post, "/oauth/device")
+                    {
+                        Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["label"] = $"probe-{i}" }),
+                    };
+                    req.Headers.TryAddWithoutValidation("X-Forwarded-For", $"203.0.113.{i}");
+                    using var resp = await aspireLocalClient.SendAsync(req);
+                    Assert.Equal(i <= 2 ? HttpStatusCode.OK : HttpStatusCode.TooManyRequests, resp.StatusCode);
+                }
+            }
+
+            // 5. X-Original-For while BOTH TrustForwardedHeaders and ASPNETCORE_FORWARDEDHEADERS_ENABLED are false still blocks loopback shortcut
+            await using (var unproxiedServer = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+            {
+                ["DATABASE_URL"] = databaseUrl,
+            }))
+            {
+                using var origClient = new HttpClient(new HostOverrideHandler("localhost", allowAutoRedirect: false))
+                {
+                    BaseAddress = new Uri(unproxiedServer.BaseUrl),
+                };
+                origClient.DefaultRequestHeaders.TryAddWithoutValidation("X-Original-For", "203.0.113.99");
+                using var origResp = await origClient.GetAsync("/oauth/verify");
+                Assert.Equal(HttpStatusCode.Redirect, origResp.StatusCode);
+                Assert.StartsWith("/oauth/login?", origResp.Headers.Location?.ToString());
+            }
+
+            // 6. Dashboard in Production refuses to start when BOTH OperatorPassphrase and OperatorApiKey are unset,
+            //    and gates routes on OperatorApiKey (with CSRF) when OperatorPassphrase is unset
+            var dashDll = typeof(DashboardHost).Assembly.Location;
+            var failPort = PostgresTestFixture.FreePort();
+            using (var failProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("dotnet")
+            {
+                ArgumentList = { dashDll, $"--urls=http://127.0.0.1:{failPort}", "--environment=Production", "--Electric:Url=http://127.0.0.1:5320" },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            })!)
+            {
+                var stderr = await failProc.StandardError.ReadToEndAsync();
+                await failProc.WaitForExitAsync();
+                Assert.NotEqual(0, failProc.ExitCode);
+                Assert.Contains("OperatorPassphrase or Landbridge:OperatorApiKey", stderr, StringComparison.Ordinal);
+            }
+
+            await using (var prodDash = await StartRealHostAsync<DashboardHost>(
+                new Dictionary<string, string?>
+                {
+                    ["Electric:Url"] = "http://127.0.0.1:5320",
+                    ["Landbridge:OperatorApiKey"] = "prod-fallback-api-key-123",
+                },
+                environment: "Production"))
+            {
+                var dashCookies = new CookieContainer();
+                using var dashClient = new HttpClient(new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    CookieContainer = dashCookies,
+                    UseCookies = true,
+                })
+                {
+                    BaseAddress = new Uri(prodDash.BaseUrl),
+                };
+
+                using var rootRedirect = await dashClient.GetAsync("/");
+                Assert.Equal(HttpStatusCode.Redirect, rootRedirect.StatusCode);
+                Assert.Equal("/login", rootRedirect.Headers.Location?.ToString());
+
+                using var loginGet = await dashClient.GetAsync("/login");
+                Assert.Equal(HttpStatusCode.OK, loginGet.StatusCode);
+                var loginHtml = await loginGet.Content.ReadAsStringAsync();
+                var csrf = Regex.Match(loginHtml, """name="(__RequestVerificationToken)"\s+value="([^"]+)""");
+                Assert.True(csrf.Success);
+
+                // POST without CSRF token fails closed
+                using (var noCsrfPost = await dashClient.PostAsync("/login", new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["passphrase"] = "prod-fallback-api-key-123",
+                })))
+                {
+                    Assert.Equal(HttpStatusCode.Redirect, noCsrfPost.StatusCode);
+                    Assert.Equal("/login?error=1", noCsrfPost.Headers.Location?.ToString());
+                }
+
+                // POST with valid CSRF token + OperatorApiKey fallback signs in and redirects to /
+                using (var okPost = await dashClient.PostAsync("/login", new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    [csrf.Groups[1].Value] = csrf.Groups[2].Value,
+                    ["passphrase"] = "prod-fallback-api-key-123",
+                })))
+                {
+                    Assert.Equal(HttpStatusCode.Redirect, okPost.StatusCode);
+                    Assert.Equal("/", okPost.Headers.Location?.ToString());
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(keysDir))
+            {
+                Directory.Delete(keysDir, recursive: true);
+            }
+        }
+    }
+
+    [SkippableFact]
     public async Task OAuthSecurityAndEdgeCases_EnforcesOpenIddictClientBinding_Pkce_Csrf_PinnedNativeSchemes_Punycode_AndRevocation()
     {
         Skip.IfNot(pg.Available, pg.SkipReason);
@@ -1467,13 +1676,15 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
     private static async Task<RunningKestrelHost> StartRealHostAsync<TEntryPoint>(
         Dictionary<string, string?> config,
-        int? fixedPort = null)
+        int? fixedPort = null,
+        IReadOnlyDictionary<string, string?>? env = null,
+        string environment = "Development")
         where TEntryPoint : class
     {
         var port = fixedPort ?? PostgresTestFixture.FreePort();
         var baseUrl = $"http://127.0.0.1:{port}";
 
-        var args = new List<string> { $"--urls={baseUrl}", "--environment=Development" };
+        var args = new List<string> { $"--urls={baseUrl}", $"--environment={environment}" };
         foreach (var (k, v) in config)
         {
             if (v is not null)
@@ -1488,12 +1699,15 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             ?? throw new InvalidOperationException($"No entry point on {typeof(TEntryPoint).Assembly.FullName}");
 
         var cts = new CancellationTokenSource();
-        var hostTask = LaunchWithGracefulStopAsync<TEntryPoint>(args.ToArray(), baseUrl, cts.Token);
+        var hostTask = LaunchWithGracefulStopAsync<TEntryPoint>(args.ToArray(), env, cts.Token);
         await WaitForHealthAsync(baseUrl);
         return new RunningKestrelHost(baseUrl, cts, hostTask);
     }
 
-    private static async Task LaunchWithGracefulStopAsync<TEntryPoint>(string[] args, string baseUrl, CancellationToken stopToken)
+    private static async Task LaunchWithGracefulStopAsync<TEntryPoint>(
+        string[] args,
+        IReadOnlyDictionary<string, string?>? env,
+        CancellationToken stopToken)
     {
         // Host via dotnet process of the compiled assembly so static builders/ports never collide!
         var dllPath = typeof(TEntryPoint).Assembly.Location;
@@ -1503,6 +1717,20 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+        if (env is not null)
+        {
+            foreach (var (k, v) in env)
+            {
+                if (v is null)
+                {
+                    psi.Environment.Remove(k);
+                }
+                else
+                {
+                    psi.Environment[k] = v;
+                }
+            }
+        }
         psi.ArgumentList.Add(dllPath);
         foreach (var a in args)
         {

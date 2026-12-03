@@ -7,6 +7,10 @@
 </head>
 <body style="display:flex;align-items:center;justify-content:center;min-height:100vh;">
     <form method="post" action="/login" class="card" style="width:340px;">
+        @if (!string.IsNullOrEmpty(AntiforgeryFieldName) && !string.IsNullOrEmpty(AntiforgeryRequestToken))
+        {
+            <input type="hidden" name="@AntiforgeryFieldName" value="@AntiforgeryRequestToken" />
+        }
         <h3>Operator Passphrase</h3>
         @if (ShowError)
         {
@@ -21,4 +25,10 @@
 @code {
     [Parameter]
     public bool ShowError { get; set; }
+
+    [Parameter]
+    public string? AntiforgeryFieldName { get; set; }
+
+    [Parameter]
+    public string? AntiforgeryRequestToken { get; set; }
 }
