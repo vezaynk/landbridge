@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <RootNamespace>Landbridge.AppHost</RootNamespace>
-    <NoWarn>$(NoWarn);ASPIRE010;ASPIRECOMPUTE003</NoWarn>
+    <NoWarn>$(NoWarn);ASPIRE010;ASPIRECOMPUTE003;ASPIREPIPELINES003</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.Docker" Version="13.6.5" />
