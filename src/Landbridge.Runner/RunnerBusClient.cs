@@ -21,6 +21,8 @@ public sealed class RunnerBusClient : IAsyncDisposable
     private readonly Dictionary<string, IRunnerModule> _modules;
     private readonly ILogger<RunnerBusClient> _logger;
     private readonly Channel<RunnerOutboundEvent> _outbound = Channel.CreateUnbounded<RunnerOutboundEvent>();
+    private string? _pendingLabelUpdate;
+    private string? _authoritativeLabel;
     private long _ackedSeq;
 
     public RunnerBusClient(
@@ -28,14 +30,18 @@ public sealed class RunnerBusClient : IAsyncDisposable
         Guid runnerId,
         string accessToken,
         IEnumerable<IRunnerModule> modules,
-        ILogger<RunnerBusClient>? logger = null)
+        ILogger<RunnerBusClient>? logger = null,
+        string? initialLabelOverride = null)
     {
         _http = http;
         _runnerId = runnerId;
         _accessToken = accessToken;
         _modules = modules.ToDictionary(m => m.ModuleName, StringComparer.OrdinalIgnoreCase);
         _logger = logger ?? NullLogger<RunnerBusClient>.Instance;
+        _pendingLabelUpdate = string.IsNullOrWhiteSpace(initialLabelOverride) ? null : initialLabelOverride.Trim();
     }
+
+    public string? AuthoritativeLabel => Volatile.Read(ref _authoritativeLabel);
 
     public Dictionary<string, JsonElement> CollectCapabilities()
     {
@@ -48,13 +54,22 @@ public sealed class RunnerBusClient : IAsyncDisposable
         return dict;
     }
 
-    public async Task RunAsync(CancellationToken ct)
+    public async Task<string?> SyncInitialStateAsync(CancellationToken ct)
+    {
+        await PostOutboxBatchAsync([], includeCapabilities: true, ct);
+        return AuthoritativeLabel;
+    }
+
+    public async Task RunAsync(CancellationToken ct, bool skipInitialSync = false)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = linked.Token;
 
         // Immediately send initial capability heartbeat so Fleet UI shows capabilities right away.
-        await PostOutboxBatchAsync([], includeCapabilities: true, token);
+        if (!skipInitialSync)
+        {
+            await PostOutboxBatchAsync([], includeCapabilities: true, token);
+        }
 
         var flushLoop = FlushOutboxLoopAsync(token);
         var inboxLoop = ReadInboxLoopAsync(token);
@@ -209,12 +224,14 @@ public sealed class RunnerBusClient : IAsyncDisposable
 
     private async Task PostOutboxBatchAsync(IReadOnlyList<RunnerOutboundEvent> events, bool includeCapabilities, CancellationToken ct)
     {
+        var labelOverride = includeCapabilities ? Volatile.Read(ref _pendingLabelUpdate) : null;
         var batch = new RunnerOutboxBatch(
             AckUpToSeq: Interlocked.Read(ref _ackedSeq),
             Os: includeCapabilities ? RunnerStateStore.CurrentOsString() : null,
             Arch: includeCapabilities ? RunnerStateStore.CurrentArchString() : null,
             Capabilities: includeCapabilities ? CollectCapabilities() : null,
-            Events: events);
+            Events: events,
+            Label: labelOverride);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, "runner/outbox")
         {
@@ -223,6 +240,28 @@ public sealed class RunnerBusClient : IAsyncDisposable
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
         using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+
+        if (labelOverride is not null)
+        {
+            Interlocked.CompareExchange(ref _pendingLabelUpdate, null, labelOverride);
+        }
+
+        if (resp.Content.Headers.ContentLength is null or > 0)
+        {
+            try
+            {
+                var outboxResp = await resp.Content.ReadFromJsonAsync(
+                    LandbridgeJsonContext.Default.RunnerOutboxResponse, ct);
+                if (!string.IsNullOrEmpty(outboxResp?.Label))
+                {
+                    Volatile.Write(ref _authoritativeLabel, outboxResp.Label);
+                }
+            }
+            catch (JsonException)
+            {
+                // Ignore empty or legacy responses
+            }
+        }
     }
 
     private async Task ShipSpanBestEffortAsync(Activity activity)

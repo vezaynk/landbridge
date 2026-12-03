@@ -50,6 +50,14 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
         resp.EnsureSuccessStatusCode();
     }
 
+    public async Task UpdateRunnerLabelAsync(Guid runnerId, string label, CancellationToken ct = default)
+    {
+        var payload = new UpdateRunnerLabelRequest(label);
+        using var req = CreateAuthorizedPost($"/api/operator/runners/{runnerId}/label", payload, LandbridgeJsonContext.Default.UpdateRunnerLabelRequest);
+        using var resp = await http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+    }
+
     public async Task RevokeScopeAsync(Guid scopeId, CancellationToken ct = default)
     {
         using var req = CreateAuthorizedEmptyPost($"/api/operator/scopes/{scopeId}/revoke");

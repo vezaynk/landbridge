@@ -1601,6 +1601,85 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
     }
 
+    [SkippableFact]
+    public async Task RunnerLabel_IsServerAuthoritative_AndOmittedFromStoredCredentials()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-creds-").FullName;
+        try
+        {
+            var expectedId = Guid.NewGuid();
+            Landbridge.Runner.RunnerStateStore.SaveCredentials(
+                tempDir,
+                new Landbridge.Runner.StoredRunnerCredentials(expectedId, "tok_abc", "https://api.example"));
+
+            var rawCredsJson = await File.ReadAllTextAsync(Path.Combine(tempDir, "credentials.json"));
+            using (var doc = JsonDocument.Parse(rawCredsJson))
+            {
+                Assert.False(doc.RootElement.TryGetProperty("label", out _));
+                Assert.Equal(expectedId, doc.RootElement.GetProperty("runner_id").GetGuid());
+                Assert.Equal("tok_abc", doc.RootElement.GetProperty("access_token").GetString());
+                Assert.Equal("https://api.example", doc.RootElement.GetProperty("server_url").GetString());
+            }
+
+            // Backwards compatibility: existing credentials.json files that still contain "label" deserialize cleanly
+            await File.WriteAllTextAsync(
+                Path.Combine(tempDir, "credentials.json"),
+                $$$"""{"runner_id":"{{{expectedId}}}","access_token":"tok_legacy","server_url":"https://api.example","label":"old-local-label"}""");
+            var loaded = Landbridge.Runner.RunnerStateStore.TryLoadCredentials(tempDir);
+            Assert.NotNull(loaded);
+            Assert.Equal("tok_legacy", loaded!.AccessToken);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+        });
+
+        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+        using var anonHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+
+        var (runnerId, runnerToken) = await CompleteDeviceFlowAsync(anonHttp, "runner", "initial-box", opHttp);
+
+        using var busHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl.TrimEnd('/') + "/") };
+
+        // 1. Connecting without --name reads the server's authoritative label
+        await using (var readOnlyBus = new Landbridge.Runner.RunnerBusClient(busHttp, runnerId, runnerToken, []))
+        {
+            var initialServerLabel = await readOnlyBus.SyncInitialStateAsync(CancellationToken.None);
+            Assert.Equal("initial-box", initialServerLabel);
+        }
+
+        // 2. Connecting with initialLabelOverride (--name) updates the server once, and later server-side operator renames win!
+        await using (var namedBus = new Landbridge.Runner.RunnerBusClient(
+            busHttp, runnerId, runnerToken, [], initialLabelOverride: "cli-renamed-box"))
+        {
+            var updatedLabel = await namedBus.SyncInitialStateAsync(CancellationToken.None);
+            Assert.Equal("cli-renamed-box", updatedLabel);
+
+            using (var renameResp = await opHttp.PostAsJsonAsync(
+                $"/api/operator/runners/{runnerId}/label",
+                new UpdateRunnerLabelRequest("operator-authoritative-box"),
+                LandbridgeJsonContext.Default.UpdateRunnerLabelRequest))
+            {
+                renameResp.EnsureSuccessStatusCode();
+            }
+
+            // Subsequent sync from the same running client must NOT overwrite the operator's server-side rename!
+            var postOperatorRename = await namedBus.SyncInitialStateAsync(CancellationToken.None);
+            Assert.Equal("operator-authoritative-box", postOperatorRename);
+            Assert.Equal("operator-authoritative-box", namedBus.AuthoritativeLabel);
+        }
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
