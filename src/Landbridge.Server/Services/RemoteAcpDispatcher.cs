@@ -18,8 +18,8 @@ public sealed class RemoteAcpDispatcher : IRemoteAcpDispatcher, IAsyncDisposable
         {
             ["remote"] = new("remote", []),
         };
-        var transport = new CompositeAcpTransport(_ => null);
-        _acpModule = new AcpRunnerModule(transport, () => remoteProfiles, logger);
+        var transport = new CompositeAcpTransport(remoteProfiles);
+        _acpModule = new AcpRunnerModule(transport, remoteProfiles, logger);
     }
 
     public Task DispatchToRemoteRunnerAsync(RunnerEnvelope envelope, CancellationToken ct)

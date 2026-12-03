@@ -22,8 +22,7 @@ public sealed class AcpRunnerModule : IRunnerModule
         "Carry out the work and call `landbridge_send_message` to report results, plans, or questions.";
 
     private readonly IAcpTransport _transport;
-    private readonly Func<IReadOnlyList<string>> _resolveAdvertisedHarnesses;
-    private readonly Func<string, AcpHarnessProfile?>? _resolveProfile;
+    private readonly IReadOnlyDictionary<string, AcpHarnessProfile> _profiles;
     private readonly ILogger<AcpRunnerModule> _logger;
     private readonly ConcurrentDictionary<Guid, ManagedSession> _sessions = new();
     private readonly ConcurrentDictionary<Guid, Task> _stoppingTasks = new();
@@ -31,13 +30,12 @@ public sealed class AcpRunnerModule : IRunnerModule
 
     public AcpRunnerModule(
         IAcpTransport transport,
-        Func<IReadOnlyDictionary<string, AcpHarnessProfile>> resolveProfiles,
+        IReadOnlyDictionary<string, AcpHarnessProfile> profiles,
         ILogger<AcpRunnerModule>? logger = null)
     {
-        ArgumentNullException.ThrowIfNull(resolveProfiles);
+        ArgumentNullException.ThrowIfNull(profiles);
         _transport = transport;
-        _resolveAdvertisedHarnesses = () => resolveProfiles().Keys.ToList();
-        _resolveProfile = harness => resolveProfiles().GetValueOrDefault(harness);
+        _profiles = profiles;
         _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
     }
 
@@ -45,7 +43,7 @@ public sealed class AcpRunnerModule : IRunnerModule
 
     public JsonElement GetCapabilities()
     {
-        var harnesses = _resolveAdvertisedHarnesses().ToList();
+        var harnesses = _profiles.Keys.ToList();
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {
@@ -323,22 +321,18 @@ public sealed class AcpRunnerModule : IRunnerModule
                     await _priorStopTask.WaitAsync(ct);
                 }
 
-                var profile = _owner._resolveProfile?.Invoke(_harness);
+                var profile = _owner._profiles.GetValueOrDefault(_harness);
                 var isRemoteWs = !string.IsNullOrWhiteSpace(_remoteEndpointUrl) ||
                     _harness.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
                     _harness.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
 
                 var effectiveCwd = isRemoteWs
                     ? _cwd
-                    : AcpSpawnEnvironment.ResolveWorkDir(_cwd, profile?.WorkRoot, _sessionId);
+                    : AcpSpawnEnvironment.ResolveWorkDir(_cwd, _sessionId, profile?.ScratchRoot);
 
                 var spawnContext = new AcpSpawnContext(
                     _sessionId,
                     _context.RunnerId,
-                    effectiveCwd,
-                    _workerMcpUrl,
-                    Volatile.Read(ref _workerToken),
-                    _resumeRef,
                     _initialTraceparent);
 
                 var target = new AcpTransportTarget(
@@ -399,24 +393,14 @@ public sealed class AcpRunnerModule : IRunnerModule
 
                 await EmitStateAsync(_context, _sessionId, "idle", _acpSessionId, null, _initialTraceparent);
 
-                int turnsSent = 0;
                 await foreach (var wakeTraceparent in _wakeQueue.Reader.ReadAllAsync(ct))
                 {
                     await EmitStateAsync(_context, _sessionId, "busy", _acpSessionId, null, wakeTraceparent);
 
-                    var turnContext = spawnContext with
-                    {
-                        WorkerToken = Volatile.Read(ref _workerToken),
-                        Traceparent = wakeTraceparent,
-                    };
-                    var isInitialColdTurn = turnsSent == 0 && !canResume;
-                    var doorbellText = SelectDoorbellPrompt(profile, turnContext, isInitialColdTurn);
-                    turnsSent++;
-
                     var promptReq = new PromptRequest
                     {
                         SessionId = new SessionId(_acpSessionId),
-                        Prompt = [new ContentBlockText { Value = new TextContent { Text = doorbellText } }],
+                        Prompt = [new ContentBlockText { Value = new TextContent { Text = BuildDoorbellPrompt(_sessionId) } }],
                     };
                     var payload = AcpPayload.Serialize(promptReq, AcpJsonContext.Default.PromptRequest);
                     using var promptResult = await connection.Peer.SendRawRequestAsync(AcpMethods.SessionPrompt, payload, ct);
@@ -445,26 +429,6 @@ public sealed class AcpRunnerModule : IRunnerModule
                     await _stream.DisposeAsync();
                 }
             }
-        }
-
-        private string SelectDoorbellPrompt(AcpHarnessProfile? profile, AcpSpawnContext context, bool isInitialColdTurn)
-        {
-            if (isInitialColdTurn && !string.IsNullOrWhiteSpace(profile?.Prompt))
-            {
-                return AcpSpawnEnvironment.Substitute(profile.Prompt, context);
-            }
-
-            if (!isInitialColdTurn && !string.IsNullOrWhiteSpace(profile?.FollowUp))
-            {
-                return AcpSpawnEnvironment.Substitute(profile.FollowUp, context);
-            }
-
-            if (!string.IsNullOrWhiteSpace(profile?.Prompt))
-            {
-                return AcpSpawnEnvironment.Substitute(profile.Prompt, context);
-            }
-
-            return BuildDoorbellPrompt(_sessionId);
         }
 
         private async Task<(string SessionId, SessionConfigOption[]? ConfigOptions, SessionModeState? Modes)> OpenOrLoadSessionAsync(

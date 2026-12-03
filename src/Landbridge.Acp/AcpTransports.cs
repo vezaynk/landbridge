@@ -27,19 +27,16 @@ public sealed record AcpTransportTarget(
 
 public sealed class CompositeAcpTransport : IAcpTransport
 {
-    private readonly Func<string, AcpHarnessProfile?> _resolveProfile;
+    private readonly IReadOnlyDictionary<string, AcpHarnessProfile> _profiles;
     private readonly Func<string, string?>? _getHostEnv;
-    private readonly Action<string>? _onWarning;
 
     public CompositeAcpTransport(
-        Func<string, AcpHarnessProfile?> resolveHarnessProfile,
-        Func<string, string?>? getHostEnv = null,
-        Action<string>? onWarning = null)
+        IReadOnlyDictionary<string, AcpHarnessProfile> profiles,
+        Func<string, string?>? getHostEnv = null)
     {
-        ArgumentNullException.ThrowIfNull(resolveHarnessProfile);
-        _resolveProfile = resolveHarnessProfile;
+        ArgumentNullException.ThrowIfNull(profiles);
+        _profiles = profiles;
         _getHostEnv = getHostEnv;
-        _onWarning = onWarning;
     }
 
     public async Task<IAcpSessionStream> ConnectAsync(AcpTransportTarget target, CancellationToken ct)
@@ -55,7 +52,7 @@ public sealed class CompositeAcpTransport : IAcpTransport
             return await WebSocketAcpSessionStream.ConnectAsync(target.Harness, target.AuthHeader, ct);
         }
 
-        var profile = target.Profile ?? _resolveProfile(target.Harness);
+        var profile = target.Profile ?? _profiles.GetValueOrDefault(target.Harness);
         var argv = profile?.Command
             ?? throw new InvalidOperationException($"No ACP command configured in runner.json for harness '{target.Harness}'.");
         return StdioAcpSessionStream.Start(
@@ -63,21 +60,17 @@ public sealed class CompositeAcpTransport : IAcpTransport
             target.Cwd,
             profile,
             target.SpawnContext,
-            profile.WindDown,
-            _getHostEnv,
-            _onWarning);
+            _getHostEnv);
     }
 }
 
 public sealed class StdioAcpSessionStream : IAcpSessionStream
 {
     private readonly Process _process;
-    private readonly TimeSpan _windDown;
 
-    private StdioAcpSessionStream(Process process, TimeSpan windDown)
+    private StdioAcpSessionStream(Process process)
     {
         _process = process;
-        _windDown = windDown;
         Incoming = process.StandardOutput.BaseStream;
         Outgoing = process.StandardInput.BaseStream;
     }
@@ -90,9 +83,7 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
         string cwd,
         AcpHarnessProfile? profile = null,
         AcpSpawnContext? spawnContext = null,
-        TimeSpan? windDown = null,
-        Func<string, string?>? getHostEnv = null,
-        Action<string>? onWarning = null)
+        Func<string, string?>? getHostEnv = null)
     {
         if (argv.Count == 0)
         {
@@ -101,17 +92,14 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
 
         var workDir = AcpSpawnEnvironment.ResolveWorkDir(
             cwd,
-            profile?.WorkRoot,
             spawnContext?.SessionId ?? Guid.Empty,
+            profile?.ScratchRoot,
             getHostEnv);
-        var effectiveContext = spawnContext is null
-            ? null
-            : spawnContext with { ResolvedWorkDir = workDir };
 
         var resolvedArgv = new string[argv.Count];
         for (int i = 0; i < argv.Count; i++)
         {
-            resolvedArgv[i] = AcpSpawnEnvironment.Substitute(argv[i], effectiveContext, getHostEnv);
+            resolvedArgv[i] = AcpSpawnEnvironment.ExpandHostEnvTokens(argv[i], getHostEnv);
         }
 
         var psi = new ProcessStartInfo(resolvedArgv[0])
@@ -124,7 +112,7 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
             CreateNoWindow = true,
         };
 
-        AcpSpawnEnvironment.ApplyToProcessStartInfo(psi, profile, effectiveContext, getHostEnv, onWarning);
+        AcpSpawnEnvironment.ApplyToProcessStartInfo(psi, profile, spawnContext, getHostEnv);
 
         psi.Environment.TryGetValue("PATH", out var effectivePath);
         IReadOnlyList<string> launchArgv = AcpSpawnEnvironment.TryNormalizeLaunchableArgv(
@@ -159,8 +147,7 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
             }
         });
 
-        var effectiveWindDown = windDown is { } w && w > TimeSpan.Zero ? w : TimeSpan.FromSeconds(3);
-        return new StdioAcpSessionStream(proc, effectiveWindDown);
+        return new StdioAcpSessionStream(proc);
     }
 
     public async ValueTask DisposeAsync()
@@ -177,7 +164,7 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
 
         try
         {
-            using var cts = new CancellationTokenSource(_windDown);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             await _process.WaitForExitAsync(cts.Token);
         }
         catch

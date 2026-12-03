@@ -88,17 +88,13 @@
     <div style="margin-bottom: 0.85rem;">
         <div class="muted-text" style="font-size: 12px;">Example <code class="mono">runner.json</code> schema:</div>
         <pre>{
-  "work_root": "/var/tmp/landbridge-work",
-  "heartbeat_seconds": 25,
   "env": {
     "PATH": "/opt/homebrew/bin:/usr/local/bin:{env:PATH}"
   },
   "harnesses": {
     "claude": {
       "command": ["/opt/homebrew/bin/claude-agent-acp"],
-      "env": { "ANTHROPIC_MODEL": "claude-sonnet-4-5" },
-      "telemetry": { "otel": true, "env": { "CLAUDE_CODE_ENABLE_TELEMETRY": "1" } },
-      "wind_down_seconds": 30
+      "env": { "ANTHROPIC_MODEL": "claude-sonnet-4-5" }
     },
     "codex": {
       "command": ["/usr/local/bin/codex-acp"],
@@ -121,7 +117,7 @@
             <div class="muted-text">macOS (Apple Silicon) / Linux:</div>
             <pre>mkdir -p "$HOME/.landbridge" &amp;&amp; chmod 700 "$HOME/.landbridge"
 [ -f "$HOME/.landbridge/runner.json" ] || printf '%s\n' '{"harnesses":{}}' &gt; "$HOME/.landbridge/runner.json"
-# Edit $HOME/.landbridge/runner.json to add your installed ACP harness paths before or after starting.
+# Populate $HOME/.landbridge/runner.json with your installed ACP harness paths before starting (or restart landbridged after editing).
 # Pick asset: landbridged-osx-arm64 | landbridged-linux-x64 | landbridged-linux-arm64
 curl -fsSL https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-osx-arm64 -o landbridged
 chmod +x ./landbridged
@@ -133,7 +129,7 @@ chmod +x ./landbridged
 if (-not (Test-Path "$env:USERPROFILE\.landbridge\runner.json")) {
   '{"harnesses":{}}' | Set-Content "$env:USERPROFILE\.landbridge\runner.json"
 }
-# Edit $env:USERPROFILE\.landbridge\runner.json to add your installed ACP harness paths.
+# Populate $env:USERPROFILE\.landbridge\runner.json with your installed ACP harness paths before starting.
 Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download/landbridged-win-x64.exe -OutFile landbridged.exe
 .\landbridged.exe up @Api.PublicServerUrl</pre>
         </div>
@@ -164,9 +160,8 @@ Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download
         2. Resolve the OS-specific state directory to a real absolute path (do NOT pass an unexpanded `~` to file-write tools):
            - macOS / Linux: `"$HOME/.landbridge"` (create with mode `0700`) → write `"$HOME/.landbridge/runner.json"`
            - Windows:       `"$env:USERPROFILE\.landbridge"` → write `"$env:USERPROFILE\.landbridge\runner.json"`
-           Write `runner.json` with `work_root`, any needed machine/per-harness `env` variables (using `{env:VAR}` for host pass-through and `null` to unset inherited vars), and each verified harness profile:
+           Write `runner.json` BEFORE starting `landbridged` with any needed machine/per-harness `env` variables (using `{env:VAR}` for host pass-through and `null` to unset inherited vars) and each verified harness profile:
            {
-             "work_root": "<resolved-state-dir>/work",
              "env": {
                "PATH": "<toolchain-dirs-if-needed>:{env:PATH}"
              },
@@ -176,12 +171,11 @@ Invoke-WebRequest https://github.com/vezaynk/landbridge/releases/latest/download
                  "env": {},
                  "auth_method": "<optional: e.g. 'api-key' for unattended codex-acp>",
                  "config_options": {},
-                 "session_mode": "<optional: e.g. 'approve' for goose acp>",
-                 "wind_down_seconds": 30
+                 "session_mode": "<optional: e.g. 'approve' for goose acp>"
                }
              }
            }
-           (Omit optional keys like `auth_method`, `config_options`, `session_mode`, or `telemetry` when a harness does not need them.)
+           (Omit optional keys like `env`, `auth_method`, `config_options`, or `session_mode` when a harness does not need them.)
         3. Download the matching release binary from https://github.com/vezaynk/landbridge/releases/latest/download/<asset> to an OS-appropriate path:
            - macOS arm64:  download `landbridged-osx-arm64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)
            - Linux x86_64: download `landbridged-linux-x64` to `"$HOME/.local/bin/landbridged"` (`mkdir -p "$HOME/.local/bin"` and `chmod +x "$HOME/.local/bin/landbridged"`)

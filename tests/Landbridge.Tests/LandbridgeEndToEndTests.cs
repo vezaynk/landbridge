@@ -1689,13 +1689,12 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [Fact]
-    public async Task RunnerHarnessConfig_NeverAutoDetectsPath_ValidatesExecutables_AndPreservesLastValidMapOnReloadErrors()
+    public async Task RunnerHarnessConfig_NeverAutoDetectsPath_AndValidatesLaunchableExecutablesAtStartup()
     {
         var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-harnesses-").FullName;
         var fakePathDir = Directory.CreateTempSubdirectory("landbridge-fake-path-").FullName;
         try
         {
-            // Place real executable files in fakePathDir ("claude-agent-acp", "opencode") and in tempDir/bin
             var pathClaude = Path.Combine(fakePathDir, OperatingSystem.IsWindows() ? "claude-agent-acp.exe" : "claude-agent-acp");
             var pathOpencode = Path.Combine(fakePathDir, OperatingSystem.IsWindows() ? "opencode.exe" : "opencode");
             await File.WriteAllTextAsync(pathClaude, "#!/bin/sh\nexit 0\n");
@@ -1705,35 +1704,33 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             var explicitClaude = Path.Combine(localBinDir, OperatingSystem.IsWindows() ? "claude-agent-acp.exe" : "claude-agent-acp");
             await File.WriteAllTextAsync(explicitClaude, "#!/bin/sh\nexit 0\n");
 
+            // 1. Without runner.json, LoadProfiles warns and advertises ZERO harnesses even though claude-agent-acp & opencode exist on PATH!
             var warnings = new List<string>();
-            var reloader = Landbridge.Runner.RunnerHarnessReloader.LoadInitial(
+            var emptyProfiles = Landbridge.Runner.RunnerStateStore.LoadProfiles(
                 tempDir,
                 warnings.Add,
                 pathEnvOverride: fakePathDir);
-
-            // 1. Without runner.json, LoadInitial warns and advertises ZERO harnesses even though claude-agent-acp & opencode exist on PATH!
-            Assert.Empty(reloader.Current);
+            Assert.Empty(emptyProfiles);
             Assert.Contains(warnings, w => w.Contains("No runner.json found", StringComparison.Ordinal));
 
-            var transport = new Landbridge.Acp.CompositeAcpTransport(h => reloader.ReloadSafe().GetValueOrDefault(h));
-            await using var acpModule = new Landbridge.Acp.AcpRunnerModule(
-                transport,
-                () => reloader.ReloadSafe());
-
-            var initialCaps = acpModule.GetCapabilities();
-            Assert.Equal(0, initialCaps.GetProperty("harnesses").GetArrayLength());
+            var emptyTransport = new Landbridge.Acp.CompositeAcpTransport(emptyProfiles);
+            await using var emptyModule = new Landbridge.Acp.AcpRunnerModule(emptyTransport, emptyProfiles);
+            Assert.Equal(0, emptyModule.GetCapabilities().GetProperty("harnesses").GetArrayLength());
 
             var missingEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                transport.ConnectAsync(new Landbridge.Acp.AcpTransportTarget("claude", tempDir), CancellationToken.None));
+                emptyTransport.ConnectAsync(new Landbridge.Acp.AcpTransportTarget("claude", tempDir), CancellationToken.None));
             Assert.Contains("configured in runner.json", missingEx.Message, StringComparison.Ordinal);
 
-            // 2. Malformed JSON throws JsonException on direct/startup load
+            // 2. Malformed JSON or unknown unmapped properties throw JsonException at startup
             await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{ broken json");
             Assert.ThrowsAny<JsonException>(() =>
-                Landbridge.Runner.RunnerHarnessReloader.LoadInitial(tempDir, pathEnvOverride: fakePathDir));
+                Landbridge.Runner.RunnerStateStore.LoadProfiles(tempDir, pathEnvOverride: fakePathDir));
 
-            // 3. Valid runner.json with comments + trailing commas loads real executables (both rooted path & bare command resolved on PATH)
-            //    while warning & skipping placeholder paths ("/full/path/to/codex-acp") and blank argv entries!
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"unknown_key": true, "harnesses": {}}""");
+            Assert.ThrowsAny<JsonException>(() =>
+                Landbridge.Runner.RunnerStateStore.LoadProfiles(tempDir, pathEnvOverride: fakePathDir));
+
+            // 3. Valid runner.json with comments + trailing commas loads real executables & skips broken placeholders
             warnings.Clear();
             var escapedClaude = explicitClaude.Replace("\\", "\\\\", StringComparison.Ordinal);
             await File.WriteAllTextAsync(
@@ -1751,7 +1748,10 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 }
                 """);
 
-            var loaded = reloader.ReloadSafe();
+            var loaded = Landbridge.Runner.RunnerStateStore.LoadProfiles(
+                tempDir,
+                warnings.Add,
+                pathEnvOverride: fakePathDir);
             Assert.Equal(2, loaded.Count);
             Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"].Command);
             Assert.Equal([pathOpencode, "acp"], loaded["opencode"].Command);
@@ -1759,19 +1759,14 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Contains(warnings, w => w.Contains("ignored_empty", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_blank", StringComparison.Ordinal));
 
-            // Subsequent capability heartbeats against an unchanged runner.json do NOT re-spam skip warnings!
-            var warningCountAfterFirstLoad = warnings.Count;
-            var liveCaps = acpModule.GetCapabilities();
-            Assert.Equal(warningCountAfterFirstLoad, warnings.Count);
-
-            var advertised = liveCaps.GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
+            var transport = new Landbridge.Acp.CompositeAcpTransport(loaded);
+            await using var acpModule = new Landbridge.Acp.AcpRunnerModule(transport, loaded);
+            var advertised = acpModule.GetCapabilities().GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
             Assert.Contains("claude", advertised);
             Assert.Contains("opencode", advertised);
             Assert.Equal(2, advertised.Length);
 
-            // Windows CreateProcessW normalization:
-            // - Extensionless rooted path rewrites to .exe so CreateProcessW launches it directly
-            // - npm .cmd shim rewrites to ["cmd.exe", "/d", "/c", "<shim.cmd>", ...args]
+            // 4. Windows CreateProcessW normalization (.exe extensionless resolution + npm .cmd shim wrapping)
             var winExe = Path.Combine(localBinDir, "win-agent.exe");
             var winExtensionless = Path.Combine(localBinDir, "win-agent");
             var winCmdShim = Path.Combine(localBinDir, "opencode.cmd");
@@ -1788,29 +1783,8 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 [winCmdShim, "acp"],
                 out var normalizedWinCmd,
                 isWindowsOverride: true));
-            Assert.Equal(4 + 1, normalizedWinCmd.Count);
             Assert.EndsWith("cmd.exe", normalizedWinCmd[0], StringComparison.OrdinalIgnoreCase);
             Assert.Equal(["/d", "/c", winCmdShim, "acp"], normalizedWinCmd.Skip(1).ToArray());
-
-            // 4. Reload resilience: malformed JSON, missing file (atomic delete-and-replace), {}, and {"harnesses": null}
-            //    all preserve the last valid harness configuration instead of dropping capabilities!
-            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{ truncated");
-            Assert.Equal(2, reloader.ReloadSafe().Count);
-
-            File.Delete(Path.Combine(tempDir, "runner.json"));
-            Assert.Equal(2, reloader.ReloadSafe().Count);
-
-            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{}");
-            Assert.Equal(2, reloader.ReloadSafe().Count);
-
-            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"harnesses": null}""");
-            Assert.Equal(2, reloader.ReloadSafe().Count);
-
-            // 5. Explicitly writing {"harnesses": {}} clears the live set intentionally and logs a warning
-            warnings.Clear();
-            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"harnesses": {}}""");
-            Assert.Empty(reloader.ReloadSafe());
-            Assert.Contains(warnings, w => w.Contains("zero valid harnesses", StringComparison.Ordinal));
         }
         finally
         {
@@ -1820,18 +1794,16 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [Fact]
-    public async Task RunnerProfileConfig_InjectsEnvSubstitutionsTelemetryWorkRoot_AndRejectsReservedVariables()
+    public async Task RunnerProfileConfig_InjectsEnvExpansionsDefaultScratchDir_AndRejectsReservedVariables()
     {
         var tempDir = Directory.CreateTempSubdirectory("landbridge-profile-cfg-").FullName;
         var customBinDir = Directory.CreateTempSubdirectory("landbridge-custom-bin-").FullName;
         var workParentDir = Directory.CreateTempSubdirectory("landbridge-work-parent-").FullName;
-        var workRootDir = Path.Combine(workParentDir, "scratch");
         var namedTargetDir = Path.Combine(workParentDir, "explicit-target-dir");
         var priorScrubbedVar = Environment.GetEnvironmentVariable("SCRUBBED_HOST_KEY");
         Environment.SetEnvironmentVariable("SCRUBBED_HOST_KEY", "inherited-from-parent-process");
         try
         {
-            // Create a real cross-platform script in customBinDir (NOT in base PATH — resolved ONLY via runner.json env.PATH!)
             var scriptName = OperatingSystem.IsWindows() ? "dump-acp-env.cmd" : "dump-acp-env";
             var scriptPath = Path.Combine(customBinDir, scriptName);
             if (OperatingSystem.IsWindows())
@@ -1850,71 +1822,44 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
 
-            // 1. Validation: attempting to set reserved LANDBRIDGE_* variables in machine env, profile env, or telemetry.env fails load
+            // 1. Validation: attempting to set reserved LANDBRIDGE_* variables fails load
             foreach (var reserved in new[]
             {
-                "LANDBRIDGE_WORKER_TOKEN",
                 "LANDBRIDGE_SESSION_ID",
                 "LANDBRIDGE_RUNNER_ID",
-                "LANDBRIDGE_MCP_URL",
                 "LANDBRIDGE_TRACEPARENT",
             })
             {
                 await File.WriteAllTextAsync(
                     Path.Combine(tempDir, "runner.json"),
                     $$$"""{"env":{"{{{reserved}}}":"spoof"},"harnesses":{}}""");
-                Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
+                Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadProfiles(tempDir));
             }
-
-            // Invalid heartbeat_seconds / wind_down_seconds / unmapped keys also fail load
-            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"heartbeat_seconds":0,"harnesses":{}}""");
-            Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
-            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"unknown_field":123,"harnesses":{}}""");
-            Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
 
             var escapedBinDir = customBinDir.Replace("\\", "\\\\", StringComparison.Ordinal);
             var sep = Path.PathSeparator;
 
-            // 2. Canonical v2 runner.json:
-            //    - work_root using {env:TEST_WORK_PARENT}/scratch
-            //    - deferred {work_dir} spawn token in command[0] is NOT falsely rejected at load time
-            //    - omitted wind_down_seconds leaves WindDown null (keeps fast 3s default)
-            //    - SCRUBBED_HOST_KEY: null genuinely removes a variable inherited from the parent OS process
+            // 2. Lean canonical runner.json: top-level env + per-harness command/env/auth_method/config_options/session_mode
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "runner.json"),
                 $$$"""
                 {
-                  "work_root": "{env:TEST_WORK_PARENT}/scratch",
-                  "heartbeat_seconds": 12.5,
                   "env": {
                     "PATH": "{{{escapedBinDir}}}{{{sep}}}{env:PATH}",
                     "MACHINE_SHARED": "from-machine",
                     "OVERRIDDEN_KEY": "machine-default"
                   },
                   "harnesses": {
-                    "minimal": {
-                      "command": ["{{{scriptName}}}"]
-                    },
-                    "deferred_spawn": {
-                      "command": ["{work_dir}/custom-agent", "--stdio"]
-                    },
                     "dumper": {
-                      "command": ["{{{scriptName}}}", "--session={session_id}"],
+                      "command": ["{{{scriptName}}}", "--provider={env:TEST_PROVIDER_SLUG}"],
                       "env": {
                         "OVERRIDDEN_KEY": "profile-winner",
                         "SCRUBBED_HOST_KEY": null,
-                        "API_PASSTHROUGH": "{env:TEST_HOST_API_KEY}",
-                        "TEMPLATE_CHECK": "{runner_id}|{mcp_url}|{worker_token}|{work_dir}"
+                        "API_PASSTHROUGH": "{env:TEST_HOST_API_KEY}"
                       },
                       "auth_method": "api-key",
                       "config_options": { "model": "anthropic/claude-sonnet-4-5" },
-                      "session_mode": "approve",
-                      "wind_down_seconds": 18,
-                      "telemetry": {
-                        "otel": true,
-                        "endpoint": "http://127.0.0.1:4318",
-                        "env": { "CLAUDE_CODE_ENABLE_TELEMETRY": "1" }
-                      }
+                      "session_mode": "approve"
                     }
                   }
                 }
@@ -1923,43 +1868,31 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             var hostEnv = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["PATH"] = Environment.GetEnvironmentVariable("PATH"),
-                ["TEST_WORK_PARENT"] = workParentDir,
+                ["TEST_PROVIDER_SLUG"] = "anthropic-prod",
                 ["TEST_HOST_API_KEY"] = "sk-live-secret-999",
-                ["OTEL_RESOURCE_ATTRIBUTES"] = "deployment.environment=staging",
             };
 
-            var runtime = Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(
+            var profiles = Landbridge.Runner.RunnerStateStore.LoadProfiles(
                 tempDir,
-                out bool hasExplicit,
                 pathEnvOverride: Environment.GetEnvironmentVariable("PATH"),
                 getHostEnv: k => hostEnv.GetValueOrDefault(k));
 
-            Assert.True(hasExplicit);
-            Assert.Equal(TimeSpan.FromSeconds(12.5), runtime.HeartbeatInterval);
-            Assert.Equal(3, runtime.Profiles.Count);
-            Assert.Null(runtime.Profiles["minimal"].WindDown);
-            Assert.Equal(["{work_dir}/custom-agent", "--stdio"], runtime.Profiles["deferred_spawn"].Command);
-
-            var profile = runtime.Profiles["dumper"];
+            Assert.Single(profiles);
+            var profile = profiles["dumper"];
             Assert.Equal("api-key", profile.AuthMethod);
             Assert.Equal("approve", profile.SessionMode);
-            Assert.Equal(TimeSpan.FromSeconds(18), profile.WindDown);
             Assert.Equal("anthropic/claude-sonnet-4-5", profile.ConfigOptions!["model"]);
 
-            // 3. Spawn child process via CompositeAcpTransport with Cwd: "/" (matching SessionOrchestratorService's default placeholder!)
+            // 3. Spawn child process via CompositeAcpTransport with Cwd: "/" (falls back automatically to <state-dir>/work/<session_id>!)
             var sessionId = Guid.NewGuid();
             var runnerId = Guid.NewGuid();
             var spawnCtx = new Landbridge.Acp.AcpSpawnContext(
                 SessionId: sessionId,
                 RunnerId: runnerId,
-                ResolvedWorkDir: string.Empty,
-                WorkerMcpUrl: "https://plane.example/mcp/worker",
-                WorkerToken: "lbr_w_token_xyz",
-                ResumeRef: "res_1",
                 Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
 
             var transport = new Landbridge.Acp.CompositeAcpTransport(
-                h => runtime.Profiles.GetValueOrDefault(h),
+                profiles,
                 getHostEnv: k => hostEnv.GetValueOrDefault(k));
 
             await using var stream = await transport.ConnectAsync(
@@ -1978,7 +1911,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 .Where(parts => parts.Length == 2)
                 .ToDictionary(parts => parts[0], parts => parts[1], StringComparer.OrdinalIgnoreCase);
 
-            var expectedSessionWorkDir = Path.GetFullPath(Path.Combine(workRootDir, sessionId.ToString("D")));
+            var expectedSessionWorkDir = Path.GetFullPath(Path.Combine(tempDir, "work", sessionId.ToString("D")));
             Assert.True(Directory.Exists(expectedSessionWorkDir));
             Assert.True(File.Exists(Path.Combine(expectedSessionWorkDir, "spawned-here.marker")));
             if (!OperatingSystem.IsWindows())
@@ -1987,55 +1920,27 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                 Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
             }
 
-            Assert.Equal($"--session={sessionId:D}", lines["ARG1"]);
+            Assert.Equal("--provider=anthropic-prod", lines["ARG1"]);
             Assert.Equal("from-machine", lines["MACHINE_SHARED"]);
             Assert.Equal("profile-winner", lines["OVERRIDDEN_KEY"]);
             Assert.False(lines.ContainsKey("SCRUBBED_HOST_KEY"));
             Assert.Equal("sk-live-secret-999", lines["API_PASSTHROUGH"]);
-            Assert.Equal($"{runnerId:D}|https://plane.example/mcp/worker|lbr_w_token_xyz|{expectedSessionWorkDir}", lines["TEMPLATE_CHECK"]);
 
-            // Authoritative LANDBRIDGE_* stamps
+            // Authoritative LANDBRIDGE_* stamps (and NO LANDBRIDGE_WORKER_TOKEN leaked into OS env!)
             Assert.Equal(sessionId.ToString("D"), lines["LANDBRIDGE_SESSION_ID"]);
             Assert.Equal(runnerId.ToString("D"), lines["LANDBRIDGE_RUNNER_ID"]);
-            Assert.Equal("lbr_w_token_xyz", lines["LANDBRIDGE_WORKER_TOKEN"]);
-            Assert.Equal("https://plane.example/mcp/worker", lines["LANDBRIDGE_MCP_URL"]);
             Assert.Equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", lines["LANDBRIDGE_TRACEPARENT"]);
+            Assert.False(lines.ContainsKey("LANDBRIDGE_WORKER_TOKEN"));
 
-            // Vendor-neutral OTel + harness opt-in + preserved operator OTEL_RESOURCE_ATTRIBUTES
-            Assert.Equal("http://127.0.0.1:4318", lines["OTEL_EXPORTER_OTLP_ENDPOINT"]);
-            Assert.Equal("http/protobuf", lines["OTEL_EXPORTER_OTLP_PROTOCOL"]);
-            Assert.Equal("otlp", lines["OTEL_METRICS_EXPORTER"]);
-            Assert.Equal("otlp", lines["OTEL_LOGS_EXPORTER"]);
-            Assert.Equal("1", lines["CLAUDE_CODE_ENABLE_TELEMETRY"]);
-            Assert.Contains("deployment.environment=staging", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
-            Assert.Contains($"landbridge.session_id={sessionId:D},landbridge.runner_id={runnerId:D}", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
-
-            // 4. Explicit named absolute Cwd that does not exist yet is created and used (not replaced by scratch dir),
-            //    and relative work_root always returns an absolute path and stays idempotent on second resolution!
+            // 4. Explicit named absolute Cwd that does not exist yet is created and used (not replaced by scratch dir)
             Assert.False(Directory.Exists(namedTargetDir));
             var resolvedExplicit = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir(
                 namedTargetDir,
-                profile.WorkRoot,
                 sessionId,
+                profile.ScratchRoot,
                 k => hostEnv.GetValueOrDefault(k));
             Assert.Equal(Path.GetFullPath(namedTargetDir), resolvedExplicit);
             Assert.True(Directory.Exists(namedTargetDir));
-
-            var prevCwd = Environment.CurrentDirectory;
-            try
-            {
-                Environment.CurrentDirectory = workParentDir;
-                var canonicalParent = Environment.CurrentDirectory;
-                var firstRel = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir("/", "rel-work", sessionId);
-                Assert.True(Path.IsPathRooted(firstRel));
-                Assert.Equal(Path.GetFullPath(Path.Combine(canonicalParent, "rel-work", sessionId.ToString("D"))), firstRel);
-                var secondRel = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir(firstRel, "rel-work", sessionId);
-                Assert.Equal(firstRel, secondRel);
-            }
-            finally
-            {
-                Environment.CurrentDirectory = prevCwd;
-            }
         }
         finally
         {
@@ -2047,7 +1952,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [Fact]
-    public async Task AcpRunnerModule_AppliesLazyAuthConfigOptionsSessionModeAndPromptOverrides()
+    public async Task AcpRunnerModule_AppliesLazyAuthConfigOptionsSessionMode_AndSerializesStopAgainstWake()
     {
         await using var fakeAcp = await FakeRemoteAcpServer.StartAsync();
         fakeAcp.RequiredAuthMethod = "api-key";
@@ -2074,13 +1979,11 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
                     ["model"] = "anthropic/claude-sonnet-4-5",
                     ["unadvertised_option"] = "ignored-safely",
                 },
-                SessionMode: "approve",
-                Prompt: "Opening turn for {session_id} on {runner_id}",
-                FollowUp: "Wake-up turn for {session_id}"),
+                SessionMode: "approve"),
         };
 
-        var transport = new Landbridge.Acp.CompositeAcpTransport(h => profiles.GetValueOrDefault(h));
-        await using var acpModule = new Landbridge.Acp.AcpRunnerModule(transport, () => profiles);
+        var transport = new Landbridge.Acp.CompositeAcpTransport(profiles);
+        await using var acpModule = new Landbridge.Acp.AcpRunnerModule(transport, profiles);
 
         // 1. Missing auth_method when agent refuses session/new with -32000 faults with clear error naming declared methods
         var unauthSessionId = Guid.NewGuid();
@@ -2115,7 +2018,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         Assert.Contains("auth_method", faultEvent!.Error, StringComparison.Ordinal);
         Assert.Contains("api-key, chat-gpt", faultEvent.Error, StringComparison.Ordinal);
 
-        // 2. Profile with auth_method + config_options + session_mode + prompt/follow_up overrides completes handshake & both turns!
+        // 2. Profile with auth_method + config_options + session_mode completes handshake & turns!
         var okSessionId = Guid.NewGuid();
         var wakePayload = new AcpWakePayload(
             okSessionId,
@@ -2141,36 +2044,23 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         Assert.False(fakeAcp.PinnedConfigOptions.ContainsKey("unadvertised_option"));
         Assert.Equal("approve", fakeAcp.AppliedSessionMode);
 
-        // Second wake uses follow_up override instead of opening prompt!
-        await acpModule.HandleEnvelopeAsync(
-            new RunnerEnvelope(3, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.wake", wakeJson, null, DateTimeOffset.UtcNow),
-            moduleCtx,
-            CancellationToken.None);
-
-        var prompts = await WaitForAsync(
-            () => Task.FromResult(fakeAcp.ReceivedDoorbellPrompts.ToArray()),
-            arr => arr.Length >= 2);
-
-        Assert.Equal($"Opening turn for {okSessionId:D} on {runnerId:D}", prompts[0]);
-        Assert.Equal($"Wake-up turn for {okSessionId:D}", prompts[1]);
-
         // 3. Stop followed immediately by a new wake on the same sessionId awaits predecessor teardown
         //    and does NOT emit a stale "stopped" state over the live replacement session!
         var stopJson = JsonSerializer.SerializeToElement(
             new AcpStopPayload(okSessionId),
             LandbridgeJsonContext.Default.AcpStopPayload);
         await acpModule.HandleEnvelopeAsync(
-            new RunnerEnvelope(4, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.stop", stopJson, null, DateTimeOffset.UtcNow),
+            new RunnerEnvelope(3, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.stop", stopJson, null, DateTimeOffset.UtcNow),
             moduleCtx,
             CancellationToken.None);
         await acpModule.HandleEnvelopeAsync(
-            new RunnerEnvelope(5, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.wake", wakeJson, null, DateTimeOffset.UtcNow),
+            new RunnerEnvelope(4, Guid.NewGuid(), runnerId, "to_runner", "acp", "acp.wake", wakeJson, null, DateTimeOffset.UtcNow),
             moduleCtx,
             CancellationToken.None);
 
         await WaitForAsync(
             () => Task.FromResult(fakeAcp.ReceivedDoorbellPrompts.Count),
-            count => count >= 3);
+            count => count >= 2);
 
         var okSessionStates = emittedEvents
             .Where(e => e.Type == "acp.state")
