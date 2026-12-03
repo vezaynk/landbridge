@@ -26,6 +26,7 @@ public sealed class AcpRunnerModule : IRunnerModule
     private readonly Func<string, AcpHarnessProfile?>? _resolveProfile;
     private readonly ILogger<AcpRunnerModule> _logger;
     private readonly ConcurrentDictionary<Guid, ManagedSession> _sessions = new();
+    private readonly ConcurrentDictionary<Guid, Task> _stoppingTasks = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<AcpPermissionVerdictPayload>> _permissionWaiters = new();
 
     public AcpRunnerModule(
@@ -142,11 +143,34 @@ public sealed class AcpRunnerModule : IRunnerModule
                     var stop = JsonSerializer.Deserialize(envelope.Payload, LandbridgeJsonContext.Default.AcpStopPayload);
                     if (stop is not null && _sessions.TryRemove(stop.SessionId, out var session))
                     {
-                        await session.StopAndDisposeAsync();
-                        await EmitStateAsync(context, stop.SessionId, "stopped", null, null, envelope.Traceparent);
+                        var stopId = Guid.NewGuid();
+                        var stopTask = StopAndEmitInBackgroundAsync(stopId, context, stop.SessionId, session, envelope.Traceparent);
+                        _stoppingTasks[stopId] = stopTask;
                     }
                     break;
                 }
+        }
+    }
+
+    private async Task StopAndEmitInBackgroundAsync(
+        Guid stopId,
+        IModuleContext context,
+        Guid sessionId,
+        ManagedSession session,
+        string? traceparent)
+    {
+        try
+        {
+            await session.StopAndDisposeAsync();
+            await EmitStateAsync(context, sessionId, "stopped", null, null, traceparent);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error while stopping ACP session {SessionId}", sessionId);
+        }
+        finally
+        {
+            _stoppingTasks.TryRemove(stopId, out _);
         }
     }
 
@@ -209,12 +233,18 @@ public sealed class AcpRunnerModule : IRunnerModule
 
         _permissionWaiters.Clear();
 
+        var shutdownTasks = new List<Task>(_stoppingTasks.Values);
         foreach (var (id, session) in _sessions)
         {
             if (_sessions.TryRemove(id, out _))
             {
-                await session.StopAndDisposeAsync();
+                shutdownTasks.Add(session.StopAndDisposeAsync());
             }
+        }
+
+        if (shutdownTasks.Count > 0)
+        {
+            await Task.WhenAll(shutdownTasks);
         }
     }
 

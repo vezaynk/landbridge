@@ -49,36 +49,112 @@ public static partial class AcpSpawnEnvironment
         "LANDBRIDGE_TRACEPARENT",
     };
 
+    private static readonly string[] DeferredSpawnTokens =
+    [
+        "{session_id}",
+        "{isolation_key}",
+        "{runner_id}",
+        "{machine_id}",
+        "{work_dir}",
+        "{mcp_url}",
+        "{worker_token}",
+        "{harness_session_ref}",
+    ];
+
     [GeneratedRegex(@"\{env:([A-Za-z_][A-Za-z0-9_]*)\}", RegexOptions.CultureInvariant)]
     private static partial Regex HostEnvTokenRegex();
 
     public static bool IsReservedVariable(string name) =>
         !string.IsNullOrWhiteSpace(name) && ReservedNames.Contains(name.Trim());
 
-    public static string ResolveWorkDir(string requestedCwd, string? workRoot, Guid sessionId)
+    public static string ExpandHostEnvTokens(
+        string template,
+        Func<string, string?>? getHostEnv = null)
     {
-        if (!string.IsNullOrWhiteSpace(requestedCwd) &&
-            requestedCwd != "." &&
-            Path.IsPathRooted(requestedCwd) &&
-            Directory.Exists(requestedCwd))
+        if (string.IsNullOrEmpty(template) || !template.Contains("{env:", StringComparison.Ordinal))
         {
-            return requestedCwd;
+            return template;
         }
 
-        if (!string.IsNullOrWhiteSpace(workRoot))
+        var envReader = getHostEnv ?? Environment.GetEnvironmentVariable;
+        return HostEnvTokenRegex().Replace(
+            template,
+            m => envReader(m.Groups[1].Value) ?? string.Empty);
+    }
+
+    public static bool ContainsUnresolvedSpawnTokens(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || !value.Contains('{', StringComparison.Ordinal))
         {
-            var leaf = sessionId != Guid.Empty ? sessionId.ToString("D") : "default";
-            var sessionDir = Path.Combine(workRoot, leaf);
-            Directory.CreateDirectory(sessionDir);
-            return sessionDir;
+            return false;
         }
 
-        if (!string.IsNullOrWhiteSpace(requestedCwd) && Directory.Exists(requestedCwd))
+        foreach (var token in DeferredSpawnTokens)
         {
-            return Path.GetFullPath(requestedCwd);
+            if (value.Contains(token, StringComparison.Ordinal))
+            {
+                return true;
+            }
         }
 
-        return Environment.CurrentDirectory;
+        return false;
+    }
+
+    public static string ResolveWorkDir(
+        string requestedCwd,
+        string? workRoot,
+        Guid sessionId,
+        Func<string, string?>? getHostEnv = null)
+    {
+        var trimmedCwd = requestedCwd?.Trim() ?? string.Empty;
+        bool isUnspecifiedCwd = trimmedCwd.Length == 0 || trimmedCwd is "." or "/" or "\\";
+
+        if (isUnspecifiedCwd)
+        {
+            if (!string.IsNullOrWhiteSpace(workRoot))
+            {
+                return CreateSessionScratchDir(workRoot, sessionId, getHostEnv);
+            }
+
+            return Environment.CurrentDirectory;
+        }
+
+        var expandedCwd = ExpandHostEnvTokens(trimmedCwd, getHostEnv);
+        if (Path.IsPathRooted(expandedCwd))
+        {
+            Directory.CreateDirectory(expandedCwd);
+            return expandedCwd;
+        }
+
+        var baseDir = !string.IsNullOrWhiteSpace(workRoot)
+            ? CreateSessionScratchDir(workRoot, sessionId, getHostEnv)
+            : Environment.CurrentDirectory;
+        var combined = Path.GetFullPath(Path.Combine(baseDir, expandedCwd));
+        Directory.CreateDirectory(combined);
+        return combined;
+    }
+
+    private static string CreateSessionScratchDir(
+        string workRoot,
+        Guid sessionId,
+        Func<string, string?>? getHostEnv)
+    {
+        var expandedRoot = ExpandHostEnvTokens(workRoot.Trim(), getHostEnv);
+        CreateOwnerOnlyDirectory(expandedRoot);
+
+        var leaf = sessionId != Guid.Empty ? sessionId.ToString("D") : "default";
+        var sessionDir = Path.Combine(expandedRoot, leaf);
+        CreateOwnerOnlyDirectory(sessionDir);
+        return sessionDir;
+    }
+
+    private static void CreateOwnerOnlyDirectory(string path)
+    {
+        Directory.CreateDirectory(path);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     public static string Substitute(
@@ -91,11 +167,7 @@ public static partial class AcpSpawnEnvironment
             return template;
         }
 
-        var envReader = getHostEnv ?? Environment.GetEnvironmentVariable;
-        var expanded = HostEnvTokenRegex().Replace(
-            template,
-            m => envReader(m.Groups[1].Value) ?? string.Empty);
-
+        var expanded = ExpandHostEnvTokens(template, getHostEnv);
         if (!expanded.Contains('{', StringComparison.Ordinal))
         {
             return expanded;
@@ -113,6 +185,118 @@ public static partial class AcpSpawnEnvironment
             .Replace("{mcp_url}", context?.WorkerMcpUrl ?? string.Empty, StringComparison.Ordinal)
             .Replace("{worker_token}", context?.WorkerToken ?? string.Empty, StringComparison.Ordinal)
             .Replace("{harness_session_ref}", context?.ResumeRef ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    public static bool TryNormalizeLaunchableArgv(
+        IReadOnlyList<string> argv,
+        out IReadOnlyList<string> launchableArgv,
+        string? pathEnvOverride = null,
+        bool? isWindowsOverride = null)
+    {
+        launchableArgv = [];
+        if (argv is not { Count: > 0 } || string.IsNullOrWhiteSpace(argv[0]))
+        {
+            return false;
+        }
+
+        bool isWindows = isWindowsOverride ?? OperatingSystem.IsWindows();
+        var executable = argv[0];
+        var resolvedFile = ResolveExecutableFile(executable, pathEnvOverride, isWindows);
+        if (resolvedFile is null)
+        {
+            return false;
+        }
+
+        if (isWindows &&
+            (resolvedFile.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+             resolvedFile.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)))
+        {
+            var cmdExe = isWindowsOverride == true && !OperatingSystem.IsWindows()
+                ? "cmd.exe"
+                : (Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe");
+            var wrapped = new List<string>(argv.Count + 3) { cmdExe, "/d", "/c", resolvedFile };
+            for (int i = 1; i < argv.Count; i++)
+            {
+                wrapped.Add(argv[i]);
+            }
+
+            launchableArgv = wrapped;
+            return true;
+        }
+
+        var normalized = new List<string>(argv.Count) { resolvedFile };
+        for (int i = 1; i < argv.Count; i++)
+        {
+            normalized.Add(argv[i]);
+        }
+
+        launchableArgv = normalized;
+        return true;
+    }
+
+    private static string? ResolveExecutableFile(string executable, string? pathEnvOverride, bool isWindows)
+    {
+        if (Path.IsPathRooted(executable) ||
+            executable.Contains(Path.DirectorySeparatorChar) ||
+            executable.Contains(Path.AltDirectorySeparatorChar) ||
+            (isWindows && executable.Contains('\\', StringComparison.Ordinal)))
+        {
+            return MatchExecutableOnDisk(executable, isWindows);
+        }
+
+        var pathEnv = pathEnvOverride ?? Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathEnv))
+        {
+            return null;
+        }
+
+        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                var hit = MatchExecutableOnDisk(Path.Combine(dir, executable), isWindows);
+                if (hit is not null)
+                {
+                    return hit;
+                }
+            }
+            catch
+            {
+                // Ignore malformed PATH segments
+            }
+        }
+
+        return null;
+    }
+
+    private static string? MatchExecutableOnDisk(string candidate, bool isWindows)
+    {
+        if (!isWindows)
+        {
+            return File.Exists(candidate) ? candidate : null;
+        }
+
+        if (!Path.HasExtension(candidate))
+        {
+            if (File.Exists(candidate + ".exe"))
+            {
+                return candidate + ".exe";
+            }
+
+            if (File.Exists(candidate + ".cmd"))
+            {
+                return candidate + ".cmd";
+            }
+
+            if (File.Exists(candidate + ".bat"))
+            {
+                return candidate + ".bat";
+            }
+
+            return null;
+        }
+
+        return File.Exists(candidate) ? candidate : null;
     }
 
     public static void ApplyToProcessStartInfo(
@@ -229,7 +413,7 @@ public static partial class AcpSpawnEnvironment
         var runnerAttr = context.RunnerId != Guid.Empty ? SanitizeOtelValue(context.RunnerId.ToString("D")) : "unknown";
         var attribution = string.Create(
             CultureInfo.InvariantCulture,
-            $"landbridge.session_id={sessionAttr},landbridge.runner_id={runnerAttr}");
+            $"landbridge.session_id={sessionAttr},landbridge.runner_id={runnerAttr},landbridge.machine_id={runnerAttr}");
         psi.Environment[OtlpResourceAttributesVar] = existingAttrs is null
             ? attribution
             : $"{existingAttrs.TrimEnd(',')},{attribution}";

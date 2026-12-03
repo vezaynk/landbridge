@@ -113,7 +113,8 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
         var workDir = AcpSpawnEnvironment.ResolveWorkDir(
             cwd,
             profile?.WorkRoot,
-            spawnContext?.SessionId ?? Guid.Empty);
+            spawnContext?.SessionId ?? Guid.Empty,
+            getHostEnv);
         var effectiveContext = spawnContext is null
             ? null
             : spawnContext with { ResolvedWorkDir = workDir };
@@ -134,13 +135,21 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
             CreateNoWindow = true,
         };
 
-        for (int i = 1; i < resolvedArgv.Length; i++)
-        {
-            psi.ArgumentList.Add(resolvedArgv[i]);
-        }
-
         AcpSpawnEnvironment.ApplyToProcessStartInfo(psi, profile, effectiveContext, getHostEnv, onWarning);
-        psi.FileName = ResolveExecutableFromEffectivePath(psi.FileName, psi);
+
+        psi.Environment.TryGetValue("PATH", out var effectivePath);
+        IReadOnlyList<string> launchArgv = AcpSpawnEnvironment.TryNormalizeLaunchableArgv(
+            resolvedArgv,
+            out var normalizedLaunchArgv,
+            effectivePath)
+            ? normalizedLaunchArgv
+            : resolvedArgv;
+
+        psi.FileName = launchArgv[0];
+        for (int i = 1; i < launchArgv.Count; i++)
+        {
+            psi.ArgumentList.Add(launchArgv[i]);
+        }
 
         var proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to spawn ACP process '{psi.FileName}'.");
@@ -163,51 +172,6 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
 
         var effectiveWindDown = windDown is { } w && w > TimeSpan.Zero ? w : TimeSpan.FromSeconds(3);
         return new StdioAcpSessionStream(proc, effectiveWindDown);
-    }
-
-    private static string ResolveExecutableFromEffectivePath(string executable, ProcessStartInfo psi)
-    {
-        if (string.IsNullOrWhiteSpace(executable) ||
-            Path.IsPathRooted(executable) ||
-            executable.Contains(Path.DirectorySeparatorChar) ||
-            executable.Contains(Path.AltDirectorySeparatorChar))
-        {
-            return executable;
-        }
-
-        if (!psi.Environment.TryGetValue("PATH", out var pathVal) || string.IsNullOrWhiteSpace(pathVal))
-        {
-            return executable;
-        }
-
-        foreach (var dir in pathVal.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            try
-            {
-                var candidate = Path.Combine(dir, executable);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-
-                if (OperatingSystem.IsWindows() && !Path.HasExtension(candidate))
-                {
-                    foreach (var ext in new[] { ".exe", ".cmd", ".bat" })
-                    {
-                        if (File.Exists(candidate + ext))
-                        {
-                            return candidate + ext;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore invalid PATH segment
-            }
-        }
-
-        return executable;
     }
 
     public async ValueTask DisposeAsync()

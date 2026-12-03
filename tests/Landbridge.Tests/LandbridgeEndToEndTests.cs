@@ -1799,16 +1799,43 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             var loaded = reloader.ReloadSafe();
             Assert.Equal(2, loaded.Count);
             Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"]);
-            Assert.Equal(["opencode", "acp"], loaded["opencode"]);
+            Assert.Equal([pathOpencode, "acp"], loaded["opencode"]);
             Assert.Contains(warnings, w => w.Contains("placeholder_broken", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_empty", StringComparison.Ordinal));
             Assert.Contains(warnings, w => w.Contains("ignored_blank", StringComparison.Ordinal));
 
+            // Subsequent capability heartbeats against an unchanged runner.json do NOT re-spam skip warnings!
+            var warningCountAfterFirstLoad = warnings.Count;
             var liveCaps = acpModule.GetCapabilities();
+            Assert.Equal(warningCountAfterFirstLoad, warnings.Count);
+
             var advertised = liveCaps.GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
             Assert.Contains("claude", advertised);
             Assert.Contains("opencode", advertised);
             Assert.Equal(2, advertised.Length);
+
+            // Windows CreateProcessW normalization:
+            // - Extensionless rooted path rewrites to .exe so CreateProcessW launches it directly
+            // - npm .cmd shim rewrites to ["cmd.exe", "/d", "/c", "<shim.cmd>", ...args]
+            var winExe = Path.Combine(localBinDir, "win-agent.exe");
+            var winExtensionless = Path.Combine(localBinDir, "win-agent");
+            var winCmdShim = Path.Combine(localBinDir, "opencode.cmd");
+            await File.WriteAllTextAsync(winExe, "MZ");
+            await File.WriteAllTextAsync(winCmdShim, "@echo off\r\n");
+
+            Assert.True(Landbridge.Runner.RunnerStateStore.TryNormalizeLaunchableArgv(
+                [winExtensionless, "--stdio"],
+                out var normalizedWinExe,
+                isWindowsOverride: true));
+            Assert.Equal([winExe, "--stdio"], normalizedWinExe);
+
+            Assert.True(Landbridge.Runner.RunnerStateStore.TryNormalizeLaunchableArgv(
+                [winCmdShim, "acp"],
+                out var normalizedWinCmd,
+                isWindowsOverride: true));
+            Assert.Equal(4 + 1, normalizedWinCmd.Count);
+            Assert.EndsWith("cmd.exe", normalizedWinCmd[0], StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(["/d", "/c", winCmdShim, "acp"], normalizedWinCmd.Skip(1).ToArray());
 
             // 4. Reload resilience: malformed JSON, missing file (atomic delete-and-replace), {}, and {"harnesses": null}
             //    all preserve the last valid harness configuration instead of dropping capabilities!
@@ -1842,7 +1869,11 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     {
         var tempDir = Directory.CreateTempSubdirectory("landbridge-profile-cfg-").FullName;
         var customBinDir = Directory.CreateTempSubdirectory("landbridge-custom-bin-").FullName;
-        var workRootDir = Directory.CreateTempSubdirectory("landbridge-work-root-").FullName;
+        var workParentDir = Directory.CreateTempSubdirectory("landbridge-work-parent-").FullName;
+        var workRootDir = Path.Combine(workParentDir, "scratch");
+        var namedTargetDir = Path.Combine(workParentDir, "explicit-target-dir");
+        var priorScrubbedVar = Environment.GetEnvironmentVariable("SCRUBBED_HOST_KEY");
+        Environment.SetEnvironmentVariable("SCRUBBED_HOST_KEY", "inherited-from-parent-process");
         try
         {
             // Create a real cross-platform script in customBinDir (NOT in base PATH — resolved ONLY via runner.json env.PATH!)
@@ -1852,13 +1883,13 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             {
                 await File.WriteAllTextAsync(
                     scriptPath,
-                    "@echo off\r\necho CWD=%CD%\r\necho ARG1=%~1\r\nset\r\n");
+                    "@echo off\r\ntype nul > spawned-here.marker\r\necho ARG1=%~1\r\nset\r\n");
             }
             else
             {
                 await File.WriteAllTextAsync(
                     scriptPath,
-                    "#!/bin/sh\nprintf 'CWD=%s\\n' \"$(pwd)\"\nprintf 'ARG1=%s\\n' \"$1\"\nenv\n");
+                    "#!/bin/sh\n: > spawned-here.marker\nprintf 'ARG1=%s\\n' \"$1\"\nenv\n");
                 File.SetUnixFileMode(
                     scriptPath,
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -1886,23 +1917,27 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.ThrowsAny<JsonException>(() => Landbridge.Runner.RunnerStateStore.LoadRuntimeConfig(tempDir, out _));
 
             var escapedBinDir = customBinDir.Replace("\\", "\\\\", StringComparison.Ordinal);
-            var escapedWorkRoot = workRootDir.Replace("\\", "\\\\", StringComparison.Ordinal);
             var sep = Path.PathSeparator;
 
-            // 2. Full v1-parity runner.json: top-level work_root, heartbeat_seconds, machine-wide env + per-harness profile object
+            // 2. Full v1-parity runner.json:
+            //    - work_root using {env:TEST_WORK_PARENT}/scratch
+            //    - deferred {work_dir} spawn token in argv[0] is NOT falsely rejected at load time
+            //    - shorthand entry leaves WindDown null (keeps fast 3s default)
+            //    - SCRUBBED_HOST_KEY: null genuinely removes a variable inherited from the parent OS process
             await File.WriteAllTextAsync(
                 Path.Combine(tempDir, "runner.json"),
                 $$$"""
                 {
-                  "work_root": "{{{escapedWorkRoot}}}",
+                  "work_root": "{env:TEST_WORK_PARENT}/scratch",
                   "heartbeat_seconds": 12.5,
                   "env": {
                     "PATH": "{{{escapedBinDir}}}{{{sep}}}{env:PATH}",
                     "MACHINE_SHARED": "from-machine",
-                    "OVERRIDDEN_KEY": "machine-default",
-                    "SCRUBBED_HOST_KEY": "should-be-unset-by-profile"
+                    "OVERRIDDEN_KEY": "machine-default"
                   },
                   "harnesses": {
+                    "shorthand": ["{{{scriptName}}}"],
+                    "deferred_spawn": ["{work_dir}/custom-agent", "--stdio"],
                     "dumper": {
                       "spawn": ["{{{scriptName}}}", "--session={session_id}"],
                       "env": {
@@ -1928,6 +1963,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             var hostEnv = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["PATH"] = Environment.GetEnvironmentVariable("PATH"),
+                ["TEST_WORK_PARENT"] = workParentDir,
                 ["TEST_HOST_API_KEY"] = "sk-live-secret-999",
                 ["OTEL_RESOURCE_ATTRIBUTES"] = "deployment.environment=staging",
             };
@@ -1940,8 +1976,9 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
             Assert.True(hasExplicit);
             Assert.Equal(TimeSpan.FromSeconds(12.5), runtime.HeartbeatInterval);
-            Assert.Equal(workRootDir, runtime.WorkRoot);
-            Assert.Single(runtime.Profiles);
+            Assert.Equal(3, runtime.Profiles.Count);
+            Assert.Null(runtime.Profiles["shorthand"].WindDown);
+            Assert.Equal(["{work_dir}/custom-agent", "--stdio"], runtime.Profiles["deferred_spawn"].Command);
 
             var profile = runtime.Profiles["dumper"];
             Assert.Equal("api-key", profile.AuthMethod);
@@ -1949,7 +1986,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Equal(TimeSpan.FromSeconds(18), profile.WindDown);
             Assert.Equal("anthropic/claude-sonnet-4-5", profile.ConfigOptions!["model"]);
 
-            // 3. Spawn child process via CompositeAcpTransport with empty Cwd (triggers work_root/<session_id> scratch creation!)
+            // 3. Spawn child process via CompositeAcpTransport with Cwd: "/" (matching SessionOrchestratorService's default placeholder!)
             var sessionId = Guid.NewGuid();
             var runnerId = Guid.NewGuid();
             var spawnCtx = new Landbridge.Acp.AcpSpawnContext(
@@ -1968,7 +2005,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             await using var stream = await transport.ConnectAsync(
                 new Landbridge.Acp.AcpTransportTarget(
                     "dumper",
-                    Cwd: string.Empty,
+                    Cwd: "/",
                     Profile: profile,
                     SpawnContext: spawnCtx),
                 CancellationToken.None);
@@ -1983,12 +2020,19 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
 
             var expectedSessionWorkDir = Path.Combine(workRootDir, sessionId.ToString("D"));
             Assert.True(Directory.Exists(expectedSessionWorkDir));
+            Assert.True(File.Exists(Path.Combine(expectedSessionWorkDir, "spawned-here.marker")));
+            if (!OperatingSystem.IsWindows())
+            {
+                var mode = File.GetUnixFileMode(expectedSessionWorkDir);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
+            }
+
             Assert.Equal($"--session={sessionId:D}", lines["ARG1"]);
             Assert.Equal("from-machine", lines["MACHINE_SHARED"]);
             Assert.Equal("profile-winner", lines["OVERRIDDEN_KEY"]);
             Assert.False(lines.ContainsKey("SCRUBBED_HOST_KEY"));
             Assert.Equal("sk-live-secret-999", lines["API_PASSTHROUGH"]);
-            Assert.Equal($"{runnerId:D}|https://plane.example/mcp/worker|lbr_w_token_xyz|{expectedSessionWorkDir}", lines["TEMPLATE_CHECK"]);
+            Assert.Equal($"{runnerId:D}|https://plane.example/mcp/worker|lbr_w_token_xyz|{Path.Combine(workRootDir, sessionId.ToString("D"))}", lines["TEMPLATE_CHECK"]);
 
             // Authoritative LANDBRIDGE_* stamps
             Assert.Equal(sessionId.ToString("D"), lines["LANDBRIDGE_SESSION_ID"]);
@@ -1998,20 +2042,31 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             Assert.Equal("https://plane.example/mcp/worker", lines["LANDBRIDGE_MCP_URL"]);
             Assert.Equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", lines["LANDBRIDGE_TRACEPARENT"]);
 
-            // Vendor-neutral OTel + harness opt-in + preserved operator OTEL_RESOURCE_ATTRIBUTES
+            // Vendor-neutral OTel + harness opt-in + preserved operator OTEL_RESOURCE_ATTRIBUTES (with both runner_id and v1 machine_id)
             Assert.Equal("http://127.0.0.1:4318", lines["OTEL_EXPORTER_OTLP_ENDPOINT"]);
             Assert.Equal("http/protobuf", lines["OTEL_EXPORTER_OTLP_PROTOCOL"]);
             Assert.Equal("otlp", lines["OTEL_METRICS_EXPORTER"]);
             Assert.Equal("otlp", lines["OTEL_LOGS_EXPORTER"]);
             Assert.Equal("1", lines["CLAUDE_CODE_ENABLE_TELEMETRY"]);
             Assert.Contains("deployment.environment=staging", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
-            Assert.Contains($"landbridge.session_id={sessionId:D},landbridge.runner_id={runnerId:D}", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
+            Assert.Contains($"landbridge.session_id={sessionId:D},landbridge.runner_id={runnerId:D},landbridge.machine_id={runnerId:D}", lines["OTEL_RESOURCE_ATTRIBUTES"], StringComparison.Ordinal);
+
+            // 4. Explicit named absolute Cwd that does not exist yet is created and used (not replaced by scratch dir)
+            Assert.False(Directory.Exists(namedTargetDir));
+            var resolvedExplicit = Landbridge.Acp.AcpSpawnEnvironment.ResolveWorkDir(
+                namedTargetDir,
+                profile.WorkRoot,
+                sessionId,
+                k => hostEnv.GetValueOrDefault(k));
+            Assert.Equal(namedTargetDir, resolvedExplicit);
+            Assert.True(Directory.Exists(namedTargetDir));
         }
         finally
         {
+            Environment.SetEnvironmentVariable("SCRUBBED_HOST_KEY", priorScrubbedVar);
             Directory.Delete(tempDir, recursive: true);
             Directory.Delete(customBinDir, recursive: true);
-            Directory.Delete(workRootDir, recursive: true);
+            Directory.Delete(workParentDir, recursive: true);
         }
     }
 
