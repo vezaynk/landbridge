@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Package.props" />
+  <PropertyGroup>
+    <RootNamespace>ElectricSql.AspNetCore</RootNamespace>
+    <PackageId>ElectricSql.AspNetCore</PackageId>
+    <Description>ASP.NET Core shape proxy for ElectricSQL: serves an allow-list of server-defined shapes to browsers, adds the Electric secret, and builds the upstream query with the same code as the ElectricSql client.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageTags>electric;electricsql;postgres;sync;realtime;shapes;local-first;aspnetcore;proxy</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <InternalsVisibleTo Include="ElectricSql.AspNetCore.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Shares ElectricSql internals (the request builder), so both packages ship together from this repo. -->
+    <ProjectReference Include="..\ElectricSql\ElectricSql.csproj" />
+  </ItemGroup>
+</Project>
