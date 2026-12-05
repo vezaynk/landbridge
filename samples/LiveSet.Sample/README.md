@@ -27,8 +27,12 @@ Postgres 16 (logical replication) and Electric are resources in `LiveSet.Sample.
 from `src/Landbridge.AppHost`. `schema.sql` is applied once, when the `liveset-sample-pgdata` volume is created.
 
 ```sh
-aspire run --apphost samples/LiveSet.Sample/LiveSet.Sample.AppHost/LiveSet.Sample.AppHost.csproj
+cd samples/LiveSet.Sample
+aspire run
 ```
+
+Run it from this folder: its `aspire.config.json` selects the sample's AppHost. Starting it from the repository root
+with `--apphost` makes the Aspire CLI rewrite the root `aspire.config.json`, which belongs to the Landbridge AppHost.
 
 If the Landbridge AppHost is already running, add `--isolated` so the two do not share one resource-service port.
 
