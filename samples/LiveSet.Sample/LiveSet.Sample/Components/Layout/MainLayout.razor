@@ -1,0 +1,25 @@
+@inherits LayoutComponentBase
+
+<header>
+    <a class="brand" href="/">LiveSet sample</a>
+    <nav>
+        <a href="/todos/server">Blazor Server</a>
+        <a href="/todos/wasm">WebAssembly</a>
+        <a href="/todos/auto">Auto</a>
+    </nav>
+    <AuthorizeView>
+        <Authorized>
+            <span>Signed in as <strong>@context.User.Identity?.Name</strong></span>
+            <a href="/account/signout">Sign out</a>
+        </Authorized>
+        <NotAuthorized>
+            <span>Sign in as</span>
+            <a href="/account/signin/alice">alice</a>
+            <a href="/account/signin/bob">bob</a>
+        </NotAuthorized>
+    </AuthorizeView>
+</header>
+
+<main>
+    @Body
+</main>

@@ -1,0 +1,162 @@
+@inherits LiveComponentBase
+@inject ILiveTable<Todo, Guid> Todos
+@inject ILiveTable<Project, Guid> Projects
+<section class="board">
+    <p class="meta">
+        Signed in as <strong>@UserName</strong> ·
+        renderer <code>@RendererInfo.Name</code>@(RendererInfo.IsInteractive ? "" : " (prerendering)") ·
+        todos <span class="@(Todos.IsSynced ? "ok" : "syncing")">@(Todos.IsSynced ? "synced" : "syncing")</span> ·
+        projects <span class="@(Projects.IsSynced ? "ok" : "syncing")">@(Projects.IsSynced ? "synced" : "syncing")</span> ·
+        pending <span data-testid="pending-count">@Todos.PendingCount</span>
+    </p>
+
+    @if ((Todos.Error ?? Projects.Error) is { } syncError)
+    {
+        <p class="error">Sync error: @syncError.Message</p>
+    }
+
+    @if (_lastError is not null)
+    {
+        <p class="error">Last mutation rolled back: @_lastError</p>
+    }
+
+    <div class="toolbar">
+        <input class="search" placeholder="Search todos…" value="@_search.Value"
+               @oninput="e => _search.Value = e.Value as string ?? string.Empty" />
+    </div>
+
+    <div class="toolbar">
+        <input class="new-title" placeholder="New todo" @bind="_newTitle" @bind:event="oninput" />
+        <select @bind="_newProject">
+            <option value="">(no project)</option>
+            @foreach (var project in _projects!.Items)
+            {
+                <option value="@project.Id">@project.Name</option>
+            }
+        </select>
+        <button disabled="@(!RendererInfo.IsInteractive || string.IsNullOrWhiteSpace(_newTitle))" @onclick="AddAsync">Add</button>
+    </div>
+
+    @if (_todos!.IsLoading)
+    {
+        <p>Loading…</p>
+    }
+    else if (_todos.Count == 0)
+    {
+        <p class="empty">No todos@(string.IsNullOrEmpty(_search.Value) ? "" : " match the search").</p>
+    }
+    else
+    {
+        <ul class="todos">
+            @foreach (var item in _todos.Items)
+            {
+                <li @key="item.Todo.Id" class="@(item.IsPending ? "pending" : "")" data-todo-id="@item.Todo.Id">
+                    <input type="checkbox" checked="@item.Todo.Done" disabled="@(!RendererInfo.IsInteractive)"
+                           @onchange="() => ToggleAsync(item.Todo.Id)" />
+                    <span class="title @(item.Todo.Done ? "done" : "")">@item.Todo.Title</span>
+                    <span class="project">@(item.ProjectName ?? "—")</span>
+                    @if (item.IsPending)
+                    {
+                        <span class="badge">saving…</span>
+                    }
+                    <button class="delete" title="Delete" disabled="@(!RendererInfo.IsInteractive)" @onclick="() => DeleteAsync(item.Todo.Id)">×</button>
+                </li>
+            }
+        </ul>
+    }
+</section>
+
+@code {
+    private readonly ReactiveVar<string> _search = new("");
+    private LiveQuery<TodoView>? _todos;
+    private LiveQuery<Project>? _projects;
+    private string _newTitle = "";
+    private string _newProject = "";
+    private string? _lastError;
+
+    [CascadingParameter]
+    private Task<AuthenticationState>? AuthState { get; set; }
+
+    private string UserName { get; set; } = "";
+
+    protected override async Task OnInitializedAsync()
+    {
+        // Prerender seeding (spec §8.3), before any query so the interactive side is seeded before it connects.
+        UsePersistedTable(Projects);
+        UsePersistedTable(Todos);
+
+        // Search (ReactiveVar + Filter), then the many-to-one join todo → project (spec §7.3: RightJoinMany +
+        // TransformMany), carrying the optimistic flag from ConnectWithMetadata() for pending styling. Sorted by `order`.
+        _todos = UseLiveQuery(
+            () => Projects.Connect()
+                .RightJoinMany(
+                    Todos.ConnectWithMetadata()
+                        .Filter(_search, (item, text) => text.Length == 0 || item.Value.Title.Contains(text, StringComparison.OrdinalIgnoreCase)),
+                    item => item.Value.ProjectId ?? Guid.Empty,
+                    (_, project, group) => (Name: project.HasValue ? project.Value.Name : null, Group: group))
+                .TransformMany(g => g.Group.Items.Select(item => new TodoView(item.Value, g.Name, item.IsOptimistic)), view => view.Todo.Id),
+            waitFor: [Todos, Projects],
+            order: TodoView.Order);
+        _projects = UseLiveQuery(() => Projects.Connect(), order: Comparer<Project>.Create((a, b) => string.CompareOrdinal(a.Name, b.Name)));
+        ObserveStatus(Todos, Projects);
+
+        if (AuthState is not null)
+        {
+            UserName = (await AuthState).User.Identity?.Name ?? "(anonymous)";
+        }
+
+        if (!RendererInfo.IsInteractive)
+        {
+            // Prerender synced content (and give LiveSeedState something to persist).
+            try
+            {
+                await _todos.WaitForLoadAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (TimeoutException)
+            {
+                // Render "Loading…"; the interactive side syncs on its own.
+            }
+        }
+    }
+
+    private Task AddAsync()
+    {
+        var title = _newTitle.Trim();
+        if (title.Length == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        Guid? projectId = Guid.TryParse(_newProject, out var p) ? p : null;
+        _newTitle = "";
+        return Track(Todos.Insert(new Todo(Guid.NewGuid(), UserName, projectId, title, false, DateTimeOffset.UtcNow)));
+    }
+
+    private Task ToggleAsync(Guid id) => Track(Todos.Update(id, todo => todo with { Done = !todo.Done }));
+
+    private Task DeleteAsync(Guid id) => Track(Todos.Delete(id));
+
+    // The optimistic change is already visible; this only reports a rollback.
+    private async Task Track(LiveTransaction transaction)
+    {
+        _lastError = null;
+        try
+        {
+            await transaction.IsPersisted;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _lastError = ex.Message;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _search.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+}
