@@ -41,6 +41,23 @@ public sealed record SnapshotMetadata(long SnapshotMark, string DatabaseLsn, ulo
     /// in the snapshot. The TypeScript <c>isVisibleInSnapshot</c>.
     /// </summary>
     public bool IsVisible(ulong txid) => txid < Xmin || (txid < Xmax && !XipList.Contains(txid));
+
+    /// <summary>Reads a snapshot's metadata from a response body or <c>snapshot-end</c> headers. Missing fields read as 0.</summary>
+    internal static SnapshotMetadata Parse(System.Text.Json.Nodes.JsonObject node)
+    {
+        static ulong U64(System.Text.Json.Nodes.JsonNode? n) => n switch
+        {
+            System.Text.Json.Nodes.JsonValue v when v.TryGetValue<ulong>(out var u) => u,
+            System.Text.Json.Nodes.JsonValue v when v.TryGetValue<string>(out var s)
+                && ulong.TryParse(s, System.Globalization.CultureInfo.InvariantCulture, out var p) => p,
+            _ => 0,
+        };
+
+        var xip = node["xip_list"] is System.Text.Json.Nodes.JsonArray list ? list.Select(U64).ToList() : [];
+        var mark = node["snapshot_mark"] is System.Text.Json.Nodes.JsonValue m && m.TryGetValue<long>(out var mv) ? mv : 0;
+        var lsn = node["database_lsn"] is System.Text.Json.Nodes.JsonValue l ? l.ToString() : "0";
+        return new SnapshotMetadata(mark, lsn, U64(node["xmin"]), U64(node["xmax"]), xip);
+    }
 }
 
 /// <summary>The result of a subset snapshot request.</summary>

@@ -139,6 +139,12 @@ public sealed class ControlMessage : ShapeMessage
     /// <summary>The control code.</summary>
     public string Control { get; }
 
+    /// <summary>
+    /// True for the <c>snapshot-end</c> the client emits after a subset snapshot. Its visibility only covers the subset's
+    /// rows, so it is not evidence that a transaction's other writes have arrived.
+    /// </summary>
+    internal bool IsSubsetSnapshot { get; init; }
+
     /// <summary>The <c>global_last_seen_lsn</c> header on <c>up-to-date</c> messages in SSE mode.</summary>
     public string? GlobalLastSeenLsn =>
         Headers["global_last_seen_lsn"] is JsonValue v

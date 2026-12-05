@@ -571,7 +571,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
                 _snapshots.Add(result.Metadata, [.. result.Data.Select(m => m.Key)]);
                 var messages = new List<ShapeMessage>(result.Data.Count + 2);
                 messages.AddRange(result.Data);
-                messages.Add(new ControlMessage(ControlMessage.SnapshotEnd, SnapshotEndHeaders(result.Metadata)));
+                messages.Add(new ControlMessage(ControlMessage.SnapshotEnd, SnapshotEndHeaders(result.Metadata)) { IsSubsetSnapshot = true });
                 messages.Add(new ControlMessage(ControlMessage.SubsetEnd, SubsetEndHeaders(subset)));
                 await PublishAsync(messages, cancellationToken).ConfigureAwait(false);
 
@@ -1109,7 +1109,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     private async Task RequestSseAsync(Uri url, BuiltRequest request, CancellationTokenSource requestCts, CancellationToken ct)
     {
         using var message = CreateRequestMessage(HttpMethod.Get, url, request.Headers, sse: true);
-        using var response = await _httpFactory().SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCts.Token).ConfigureAwait(false);
+        using var response = await SendMessageAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCts.Token).ConfigureAwait(false);
 
         if (response.StatusCode == HttpStatusCode.Conflict)
         {
@@ -1706,7 +1706,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
                 ? CreateRequestMessage(HttpMethod.Post, url, request.Headers, sse: false, new StringContent(BuildSubsetBody(subset).ToJsonString(), Encoding.UTF8, "application/json"))
                 : CreateRequestMessage(HttpMethod.Get, url, request.Headers, sse: false);
 
-            using var response = await _httpFactory().SendAsync(message, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
+            using var response = await SendMessageAsync(message, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
             if (response.StatusCode == HttpStatusCode.Conflict)
             {
                 if (attempt + 1 > MaxSnapshotRetries)
@@ -2021,10 +2021,24 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         return TimeSpan.Zero;
     }
 
+    /// <summary>
+    /// Sends through the configured client, applying its <see cref="HttpClient.DefaultRequestVersion"/> and
+    /// <see cref="HttpClient.DefaultVersionPolicy"/>. Those defaults only apply to HttpClient's convenience methods,
+    /// not to <see cref="HttpClient.SendAsync(HttpRequestMessage, HttpCompletionOption, CancellationToken)"/>, so without
+    /// this a client configured for HTTP/2 would still send HTTP/1.1.
+    /// </summary>
+    private Task<HttpResponseMessage> SendMessageAsync(HttpRequestMessage message, HttpCompletionOption completion, CancellationToken ct)
+    {
+        var http = _httpFactory();
+        message.Version = http.DefaultRequestVersion;
+        message.VersionPolicy = http.DefaultVersionPolicy;
+        return http.SendAsync(message, completion, ct);
+    }
+
     private async Task<HttpResponseMessage> SendAsync(Uri url, Dictionary<string, string> headers, HttpCompletionOption completion, CancellationToken ct)
     {
         using var message = CreateRequestMessage(HttpMethod.Get, url, headers, sse: false);
-        return await _httpFactory().SendAsync(message, completion, ct).ConfigureAwait(false);
+        return await SendMessageAsync(message, completion, ct).ConfigureAwait(false);
     }
 
     private async Task<HttpResponseMessage> SendPrefetchAsync(Uri url, Dictionary<string, string> headers, CancellationToken ct)
@@ -2251,20 +2265,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         return body;
     }
 
-    private static SnapshotMetadata ParseSnapshotMetadata(JsonObject node)
-    {
-        static ulong U64(JsonNode? n) => n switch
-        {
-            JsonValue v when v.TryGetValue<ulong>(out var u) => u,
-            JsonValue v when v.TryGetValue<string>(out var s) && ulong.TryParse(s, CultureInfo.InvariantCulture, out var p) => p,
-            _ => 0,
-        };
-
-        var xip = node["xip_list"] is JsonArray list ? list.Select(U64).ToList() : [];
-        var mark = node["snapshot_mark"] is JsonValue m && m.TryGetValue<long>(out var mv) ? mv : 0;
-        var lsn = node["database_lsn"] is JsonValue l ? l.ToString() : "0";
-        return new SnapshotMetadata(mark, lsn, U64(node["xmin"]), U64(node["xmax"]), xip);
-    }
+    private static SnapshotMetadata ParseSnapshotMetadata(JsonObject node) => SnapshotMetadata.Parse(node);
 
     private static JsonObject SnapshotEndHeaders(SnapshotMetadata metadata) => new()
     {

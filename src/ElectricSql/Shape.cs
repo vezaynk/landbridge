@@ -47,11 +47,11 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     /// <param name="typeInfo">The row contract.</param>
     /// <param name="logger">Receives warnings about rows that could not be deserialized (they are skipped).</param>
     public Shape(ShapeStream stream, JsonTypeInfo<TRow> typeInfo, ILogger? logger = null)
-        : this(stream, typeInfo, logger, awaitingInitialReplay: false)
+        : this(stream, typeInfo, logger, awaitingInitialReplay: false, seed: null)
     {
     }
 
-    internal Shape(ShapeStream stream, JsonTypeInfo<TRow> typeInfo, ILogger? logger, bool awaitingInitialReplay)
+    internal Shape(ShapeStream stream, JsonTypeInfo<TRow> typeInfo, ILogger? logger, bool awaitingInitialReplay, ShapeSeed<TRow>? seed = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(typeInfo);
@@ -59,6 +59,15 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
         _typeInfo = typeInfo;
         _logger = logger ?? NullLogger.Instance;
         _awaitingInitialReplay = awaitingInitialReplay;
+        if (seed is not null)
+        {
+            // Rows the resumed stream builds on. Not published: the first published state comes after the catch-up.
+            foreach (var (key, row) in seed.Rows)
+            {
+                _rows[key] = row;
+            }
+        }
+
         _current = CreateState(0, [], isReset: false);
         _subscription = stream.Subscribe(ProcessAsync, OnStreamError, OnStreamCompleted, isInternal: true);
     }
@@ -77,6 +86,20 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
 
     /// <summary>True when the rows reflect everything in the log so far.</summary>
     public bool IsUpToDate => Current.IsUpToDate;
+
+    /// <summary>
+    /// Captures the current rows with the handle and offset they correspond to, so another process (for example the
+    /// WebAssembly side after server prerendering) can resume with
+    /// <see cref="IElectricClient.GetShape{TRow}(ShapeStreamOptions, JsonTypeInfo{TRow}?, ShapeSeed{TRow}?)"/> instead of
+    /// refetching. Returns <see langword="null"/> unless the shape is up to date and uses the full log.
+    /// </summary>
+    public ShapeSeed<TRow>? CreateSeed()
+    {
+        var state = Current;
+        return state.IsUpToDate && state.Error is null && state.Handle is { } handle && Stream.Mode == LogMode.Full
+            ? new ShapeSeed<TRow>(handle, state.LastOffset, state.Value)
+            : null;
+    }
 
     /// <summary>True until the first sync completes.</summary>
     public bool IsLoading => Stream.IsLoading;
@@ -210,7 +233,7 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
 
     /// <summary>
     /// Stops listening to the stream and completes observers. Does not dispose the stream.
-    /// Shapes from <see cref="IElectricClient.GetShape{TRow}"/> are owned by the client and shared, so this does nothing
+    /// Shapes from <see cref="IElectricClient.GetShape{TRow}(ShapeStreamOptions, System.Text.Json.Serialization.Metadata.JsonTypeInfo{TRow})"/> are owned by the client and shared, so this does nothing
     /// for them; the client disposes them when it evicts them.
     /// </summary>
     public void Dispose()
@@ -340,6 +363,12 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
                         _isUpToDate = false;
                         _reexecuteSnapshotsPending = true;
                         Volatile.Write(ref _current, CreateState(_current.Version, [], isReset: true));
+                        break;
+
+                    case ControlMessage { Control: ControlMessage.SnapshotEnd, IsSubsetSnapshot: false } snapshotEnd:
+                        // Rows in the shape's snapshot carry no txids; its visibility is the evidence that earlier writes
+                        // are in. A subset snapshot covers only its subset, so it doesn't count.
+                        _txIds.RecordSnapshot(SnapshotMetadata.Parse(snapshotEnd.Headers));
                         break;
 
                     case ControlMessage { Control: ControlMessage.IdleStale }:
