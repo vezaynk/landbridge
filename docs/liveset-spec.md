@@ -1,0 +1,598 @@
+# LiveSet: Architecture & Implementation Specification
+
+Status: draft v4. v4 replaces v3's in-memory partition router with a pool of collections keyed by shape: the unit of
+sharing is the upstream shape, and the same shape definition drives Blazor Server and WebAssembly. Settled items are
+listed in §13.
+
+## 1. Vision
+
+`LiveSet` is a reactive, in-memory relational state layer for .NET and Blazor, modelled on TanStack DB and built on
+`DynamicData` and `System.Reactive`. It keeps normalized tables in sync with an external source, lets components run
+incremental relational queries over them with the full DynamicData operator set, applies optimistic mutations with
+TanStack DB's semantics, and re-renders a component only when the final output of its query changes.
+
+The first sync source is the `ElectricSql` package in this repository. `ElectricSql.Blazor` stays for now; whether it is
+removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is undecided (§11).
+
+## 2. Principles
+
+1. **Sync-agnostic core.** The core knows nothing about HTTP, Postgres or Electric. Sources plug in through a small
+   delta contract (§5).
+2. **Plain DynamicData and Rx.** Tables expose `IObservable<IChangeSet<TRow, TKey>>`. No query DSL, no wrapper types.
+   LiveSet adds extension methods only where DynamicData has a real gap, and documents the DynamicData pattern
+   everywhere else (joins: §7.3).
+3. **Shared truth, scoped intent.** Synced data lives in collections shared by every scope that uses the same source.
+   What belongs to one circuit or tab (optimistic changes, queries, subscriptions) lives in a scoped table on top (§4).
+4. **The source decides visibility.** What a user may see is expressed in the source definition (for Electric, the
+   shape's `where`), not reconstructed in memory. An in-memory predicate exists only as a fallback (§4.3).
+5. **Isomorphic components.** Component code and table registrations are identical on Blazor Server, Blazor
+   WebAssembly and Auto render mode (§9.3).
+6. **No phantom renders.** A component re-renders only when its final projected output changes, or when a table status
+   it observes (`IsSynced`, `Error`, `PendingCount`) changes.
+7. **AOT and trimming clean.** Target `net8.0` and `net10.0`, mark packages `IsAotCompatible`. No reflection, no
+   expression-tree compilation; serialization through source-generated `JsonSerializerContext`.
+
+## 3. Packages
+
+| Package | Depends on | Contents |
+| --- | --- | --- |
+| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 6.1.0, DynamicData 9.5's own floor) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
+| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (8.0 / 10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
+| `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
+
+Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
+implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/ElectricSql.Package.props`
+(generalized to a shared package props file) for multi-targeting, package validation, SourceLink and the MIT license.
+The repo does not use Central Package Management; versions are set per project as today.
+
+AOT check (done): a Native AOT publish using `SourceCache`, `RightJoin`, `Filter(IObservable<Func<T,bool>>)`,
+`IgnoreUpdateWhen` and `SortAndBind` with DynamicData 9.5.0 produced no trim or AOT warnings, with per-member warnings
+enabled, on both `net8.0` and `net10.0` and with both System.Reactive 6.1.0 and 7.0.0. The `net10.0` native binary ran
+and produced the same output as the JIT build. Each package's test run repeats this with the real code (§12.6).
+
+## 4. Architecture
+
+```
+          process-wide pool (singleton), keyed by source         per circuit / per tab (scoped)
+ ┌──────────────┐  SyncBatch  ┌───────────────────────┐        ┌───────────────────────────────────────┐
+ │ ILiveSync    │ ──────────▶ │ LiveCollection        │ ─────▶ │ LiveTable                             │
+ │ (one shape)  │             │ synced rows           │        │  (optional VisibleWhen predicate)     │
+ └──────────────┘             │ SourceCache, refcount │        │  + optimistic overlay (§6)            │
+        ▲                     └───────────────────────┘        │  = effective rows ──▶ Connect()       │
+        │ ITxFence                                             └───────────────────────────────────────┘
+        └────────────────────────────────────────────────────────── transactions await the fence ──┘
+```
+
+### 4.1 Collections and the pool
+
+- **`LiveCollection<TRow, TKey>`**: the synced truth for exactly one source (for Electric, one shape). Owns one
+  `SourceCache<TRow, TKey>`, connects to its `ILiveSync` lazily on first subscriber, and exposes status. Rows are
+  immutable records shared by reference; scoped tables hold references, never copies.
+- **Pool.** Collections live in a singleton `LiveCollectionPool`, keyed by the source's identity (for Electric,
+  value-equal `ShapeStreamOptions`). Every scope that resolves an equal key gets the same collection:
+  - a shared shape (`table = projects`) → one collection for the whole process;
+  - a team shape (`team_id = $1`) → one collection per active team, shared by its members' circuits;
+  - a per-user shape (`owner_id = $1`) → one collection per active user, shared by that user's tabs and circuits.
+
+  Users, teams or tenants with no active scope hold no rows in the process.
+- **Lifetime.** A pooled collection is reference-counted by its active subscriptions (`Connect()`, status streams),
+  not by lookups. When the count reaches zero it stops observing its source; the Electric connector's idle policy then
+  disconnects the stream and later evicts the shape (`ElectricClientOptions.Cache`: 30 s / 10 min). The pool drops a
+  collection when its source is evicted, so a later lookup builds a fresh one.
+- **Invariant: one table, one collection, one shape.** A scoped `LiveTable` reads from exactly one collection at a time;
+  LiveSet never merges several sources into one table. Merging would deliver a row that moves between sources as a
+  remove from one and an add from another (a flash, or a lost row if the add lands first). When a user's view of a
+  table spans several owners, express it as one shape (§9.3).
+
+### 4.2 `LiveTable` and injection
+
+Every registered table is resolvable two ways:
+
+- **`ILiveTable<TRow, TKey>` (scoped):** for components and per-request code. Its effective view is its current
+  collection, restricted by the optional `VisibleWhen` predicate (§4.3), with this scope's optimistic overlay (§6) on
+  top. Per-scope memory is the overlay plus the reference indexes that DynamicData operators keep.
+- **Singleton access, read-only** (`Connect()`, `Lookup(TKey)`, `IsSynced`, `Error`; no mutations, no visibility
+  filter):
+  - `ILiveCollection<TRow, TKey>` for tables registered with a fixed source (`.Shape(ShapeDefinition)`);
+  - `ILiveCollectionSource<TRow, TKey>` for tables whose source depends on the user
+    (`.Shape(Func<ClaimsPrincipal, ShapeDefinition>)`): `ILiveCollectionLease<TRow, TKey> Acquire(ClaimsPrincipal user)`
+    or `Acquire(ShapeDefinition<TRow> shape)`. A lease holds one reference on the pooled collection until disposed,
+    and exposes the read-only surface. Background code must dispose leases; an undisposed lease pins the collection
+    against idle eviction, which the docs call out.
+
+  Singleton access is for trusted server code (hosted services, background jobs, cross-user aggregates). It bypasses
+  `VisibleWhen` and must never render a user's view.
+
+Scoped and singleton access compose freely in queries (they are all change streams), but a singleton service must not
+take an `ILiveTable` dependency; DI scope validation rejects that as a captive dependency.
+
+### 4.3 Visibility
+
+Visibility comes from the source: a user-dependent shape (§9.3) syncs only what that user may see, enforced by
+Electric on the server and by the app's auth proxy in the browser.
+
+`VisibleWhen((user, row) => bool)` is an optional, additional in-memory restriction for rules a shape's `where` can't
+express, or to narrow a shared shape. It applies to every way of reaching a row, not only `Connect()`: `Lookup` returns
+`Optional.None` for an invisible row; `Update`/`Delete` throw `KeyNotFoundException` before any optimistic change or
+handler runs; `Insert` of a row the user couldn't see is rejected the same way. Each scope filters its whole
+collection: O(N) on connect and every write evaluated per scope. Documented as such.
+
+### 4.4 Identity
+
+The current user comes from `AuthenticationStateProvider`, consumed as a stream (`GetAuthenticationStateAsync()` then
+`AuthenticationStateChanged`); tables never block on it during DI resolution.
+
+- Until the first state resolves, a table with a user-dependent shape or a `VisibleWhen` predicate is empty and
+  `IsSynced = false`.
+- On each new principal, the table re-evaluates its shape factory:
+  - **Equal `ShapeDefinition`** (a token refresh with unchanged claims): nothing happens. `VisibleWhen` is
+    re-evaluated with the new principal and its result applied as one diff, if it changed.
+  - **Different `ShapeDefinition`** (sign-in, sign-out, a different user, changed team claims): the table releases its
+    old collection, acquires the new one from the pool, reconciles its visible rows with `EditDiff` (old rows → new
+    rows, no empty flash), and fails every pending transaction with `LiveIdentityChangedException`, so no optimistic
+    change survives into another identity's view.
+- On WebAssembly, "shared" and "scoped" are the same lifetime; the model holds unchanged.
+
+## 5. Core contracts (`LiveSet`)
+
+```csharp
+public sealed record SyncBatch<TRow, TKey>(
+    IReadOnlyList<TRow> Upserts,     // a key appears at most once across Upserts and Deletes
+    IReadOnlyList<TKey> Deletes,
+    bool IsReset,      // replace everything: the batch is the complete new state
+    bool IsSynced);    // caught up with the source (Electric: up-to-date)
+
+public interface ILiveSync<TRow, TKey> : IAsyncDisposable where TKey : notnull
+{
+    // Hot stream; connects on first subscription, disconnects when the last unsubscribes.
+    // OnError means the source stopped; the collection surfaces it as Error.
+    IObservable<SyncBatch<TRow, TKey>> Batches { get; }
+}
+
+public interface ITxFence<in TTxToken>
+{
+    // Completes after the batch containing the token has been applied to the LiveCollection.
+    Task WaitForTxAsync(TTxToken token, TimeSpan timeout, CancellationToken cancellationToken = default);
+}
+```
+
+Rules:
+
+- **Reset is atomic.** A `LiveCollection` applies an `IsReset` batch with `SourceCache.EditDiff`, so subscribers see only
+  the rows that actually changed, never a clear-then-refill. It always passes the table's row comparer (§7.1) to
+  `EditDiff`: a reset delivers freshly deserialized instances for unchanged rows, and only structural comparison keeps
+  them from surfacing as updates. The collection-member caveat in §7.1 applies with more force here: without a suitable
+  comparer, every row with an array or `jsonb` member updates on every reset.
+- **Fence ordering.** `WaitForTxAsync` must complete *after* the collection has applied the batch carrying the token.
+  This is what makes the optimistic handoff glitch-free (§6.4). Connectors guarantee it.
+- **Timeout.** A fence wait that exceeds `timeout` throws `TimeoutException`. Default 15 s (TanStack's default),
+  configurable per table.
+- **`InMemoryLiveSync<TRow, TKey>`** ships in the core: tests and samples seed rows, push upserts/deletes, trigger
+  resets, flip `IsSynced`, fail the stream, and complete fence tokens deterministically. It also implements
+  `ITxFence<long>`. An `InMemoryLiveSource` keyed by an arbitrary value lets tests exercise the pool and identity
+  switches without Electric.
+
+## 6. Tables and optimistic mutations (`LiveSet`)
+
+Transaction ordering, rollback scope and the handoff follow TanStack DB (`@tanstack/db` 1.0 RC, `transactions.ts` and
+`collection/state.ts`); how an overlaid row is computed deliberately differs (§6.3).
+
+### 6.1 Status
+
+`LiveCollection` and `LiveTable` expose:
+
+- `bool IsSynced` / `IObservable<bool> IsSyncedChanged`
+- `Exception? Error` / `IObservable<Exception?> ErrorChanged`
+- `LiveTable` only: `int PendingCount` / `IObservable<int> PendingCountChanged`, and `IObservable<IReadOnlySet<TKey>> PendingKeys`
+
+Status changes notify even when no rows change (an empty table becoming synced must clear a loading state). All status
+observables replay their current value on subscribe and emit only on change. A table's status follows its current
+collection, and resets to not synced while it switches collections (§4.4).
+
+### 6.2 Transactions
+
+```csharp
+public interface ILiveTable<TRow, TKey> where TKey : notnull
+{
+    IObservable<IChangeSet<TRow, TKey>> Connect();
+    IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata();
+    Optional<TRow> Lookup(TKey key);
+
+    LiveTransaction Insert(TRow row);
+    LiveTransaction Update(TKey key, Func<TRow, TRow> change);   // must be pure; replayed on recompute (§6.3)
+    LiveTransaction Delete(TKey key);
+}
+
+public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
+```
+
+- **Persistence handlers** are configured on the table (`OnInsert`, `OnUpdate`, `OnDelete`), as in TanStack. A handler
+  receives a `MutationContext<TRow, TKey>` with the key, `Original` (the effective row the mutation was made against),
+  `Modified` (the result at that moment) and the table's fence, performs the write and, when the source supports it,
+  awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. Returning without awaiting drops the optimistic row
+  as soon as the handler completes (documented, same as TanStack).
+- **Persist the intent, not the row.** Because updates stack (§6.3), `Modified` can include another pending
+  transaction's change that later fails. Handlers write only the fields their own mutation changes (for example
+  `api.SetDone(ctx.Key, ctx.Modified.Done)`), never `Modified` as a whole row. Documented prominently; a
+  source-generated change diff that makes this automatic is a v1.1 candidate.
+- **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Task IsPersisted` (faults with the
+  handler's exception) and an id. v1 transactions auto-commit: `Insert`/`Update`/`Delete` apply the optimistic change
+  and start persisting immediately. Manual multi-mutation transactions are v1.1 (§10).
+
+### 6.3 Overlay rules
+
+TanStack overlays a stored full row; LiveSet replays the pending mutations, so a rollback in the middle of a stack is
+exact.
+
+- **Stored intent.** An insert stores its row; an update stores its `change` lambda; a delete stores a tombstone. Each
+  also records `Modified` at creation time for the handler (§6.2).
+- **Recompute.** The effective row for a key with active transactions is computed from the synced row (or none) by
+  applying the active transactions in order (creation time, then sequence number):
+  - insert → its row (replacing whatever is there);
+  - update → `change(current)`; skipped if there is no current row (the row was deleted upstream or by an earlier
+    tombstone);
+  - delete → no row.
+
+  A key is recomputed whenever its synced row changes or a transaction on it is added, completes or fails, and the
+  result is published only if it differs (row comparer).
+- **Consequence.** Synced changes to columns a pending update doesn't touch become visible immediately (TanStack hides
+  them until the overlay drops). Update lambdas must be pure and cheap; they run on every recompute of their key.
+- **Example.** Synced `{ Title = "A", Done = false }`; Tx1 sets `Done = true`; Tx2 sets `Title = "B"`; Tx1 fails. The
+  overlay replays only Tx2 over the synced row: `{ Title = "B", Done = false }`.
+- **Rollback.** When a transaction fails (handler throws, fence times out, identity changes), it is removed, and so is
+  every other transaction still in `Pending` state that touches any of its keys (one level, no cascade). In v1 every
+  transaction is persisting immediately, so in practice only the failing one rolls back; the rule exists for v1.1
+  manual transactions. Affected keys are then recomputed.
+- **Stacking.** Several transactions on one key coexist; each drops independently when it completes or fails.
+
+### 6.4 Handoff
+
+When a transaction completes, it is removed and each affected key is recomputed (§6.3) in one `SourceCache` edit.
+Because the fence completes only after the synced batch has been applied, the recomputed value is already the synced
+one:
+
+- If the synced row equals the optimistic row (`EqualityComparer<TRow>.Default`, or the table's comparer), `Connect()`
+  emits nothing for that key; `ConnectWithMetadata()` emits one update flipping `IsOptimistic` to `false`.
+- Otherwise `Connect()` emits a single update to the synced value.
+
+Overlays are per scope: two circuits of the same user share a collection but not each other's pending changes.
+
+## 7. Query extensions (`LiveSet`)
+
+### 7.1 `DistinctRecords`
+
+```csharp
+public static IObservable<IChangeSet<T, TKey>> DistinctRecords<T, TKey>(
+    this IObservable<IChangeSet<T, TKey>> source, IEqualityComparer<T>? comparer = null)
+    => source.IgnoreUpdateWhen((current, previous) => (comparer ?? EqualityComparer<T>.Default).Equals(current, previous));
+```
+
+Applied inside `LiveTable.Connect()` (so every pipeline benefits, not only Blazor) and again by `UseLiveQuery` after
+the user's projection, so updates to unprojected columns never reach a component. Documented caveat: records compare
+collection members by reference; a row with an array or `jsonb` member deserialized afresh on every update always
+counts as changed. Pass a comparer for such types.
+
+### 7.2 `ReactiveVar<T>`
+
+A reactive value for component-local query parameters: `T Value { get; set; }` (usable with `@bind`),
+`IObservable<T>` that replays the current value and emits on change (gated by `EqualityComparer<T>.Default`).
+Extensions:
+
+```csharp
+source.Filter(search, (row, text) => row.Title.Contains(text, StringComparison.OrdinalIgnoreCase));
+source.Filter((status, owner), (row, s, o) => row.Status == s && row.OwnerId == o);   // 2- and 3-var overloads
+```
+
+implemented on DynamicData's `Filter(IObservable<Func<T, bool>>)`.
+
+### 7.3 Joins
+
+No custom join operators. Documented patterns, verified against DynamicData 9.5.0 (child arriving before its parent,
+parent rename, parent delete, several children per parent):
+
+```csharp
+// Many-to-one, keyed by the child. Parent is optional (left lookup).
+parents.Connect()
+    .RightJoinMany(children.Connect(), c => c.ParentId,
+        (parentKey, parent, group) => (Parent: parent.HasValue ? parent.Value : null, Group: group))
+    .TransformMany(g => g.Group.Items.Select(child => new TodoView(child, g.Parent)), v => v.Child.Id);
+
+// Inner lookup: the same, then .Filter(v => v.Project is not null).
+// One-to-many from the parent side: LeftJoinMany / InnerJoinMany.
+```
+
+Don't use `RightJoin` for many-to-one: in DynamicData 9.5.0 a parent rename or delete reaches only one of the parent's
+children (reproduced with plain `SourceCache`s). `tests/LiveSet.Tests/DynamicDataJoinTests.cs` keeps the repro as a skipped
+test; unskip it when upgrading DynamicData.
+
+Joins between tables are unaffected by the one-shape-per-table invariant (§4.1): each side is its own table.
+
+## 8. Blazor (`LiveSet.Blazor`)
+
+### 8.1 Hooks
+
+`LiveComponentBase : ComponentBase, IDisposable` provides hooks keyed by call site (`[CallerFilePath]` +
+`[CallerLineNumber]`, with an explicit `key` override for loops), carried over from `ElectricComponentBase`. Components
+that cannot inherit use `LiveBinder`, a disposable helper constructed with the component's `InvokeAsync` and
+`StateHasChanged`.
+
+```csharp
+LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
+                                           IComparer<TView>? order = null, object? dependencies = null);
+LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
+                                           IReadOnlyList<ILiveStatus> waitFor,
+                                           IComparer<TView>? order = null, object? dependencies = null);
+LiveValue<T> UseLiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
+void ObserveStatus(params ILiveStatus[] tables);
+```
+
+- The pipeline factory runs once per call site; it is rebuilt only when `dependencies` changes. Reactive parameters go
+  through `ReactiveVar<T>`, not dependencies.
+- `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items` and `Exception? Error` (a pipeline error or an error of a
+  `waitFor` table).
+- Every overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`
+  (§7.1). Projections usually produce a view type the table's row comparer doesn't cover, so the comparer is per query;
+  the table's comparer still governs the table itself (`Connect()`, resets, the handoff).
+- Loading is explicit. A pipeline can't report that its sources finished syncing with no rows (an empty sync emits no
+  changeset), so `IsLoading` exists only on the `waitFor` overload: `true` until every listed table reports
+  `IsSynced`, driven by their status streams, so it clears for empty tables too:
+  `UseLiveQuery(() => …, waitFor: [Db.Todos, Db.Projects])`. No ambient capture of the tables a pipeline touches. `IsLoading` latches: once every
+  listed table has synced it stays `false`, so an identity switch (which briefly resets status) doesn't flash a loading
+  state; use `ObserveStatus` for live status.
+- `UseLiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)
+  and status streams.
+- `ObserveStatus` re-renders on `IsSynced`, `Error` and `PendingCount` changes of the given tables, including an empty
+  table becoming synced.
+
+### 8.2 Threading and rendering
+
+- **Snapshot swap.** The pipeline maintains its list off the render thread; `Items` is an immutable snapshot replaced on
+  the renderer's dispatcher, so `@foreach (var item in query.Items)` never observes a mutation.
+- **Synchronous fast path.** A change raised on the dispatcher during an event handler or an initial render (an
+  optimistic mutation, a `ReactiveVar` set from `@oninput`, a synchronously replaying subscription) is applied inline
+  with no extra dispatch, so it shows in the same render. Ported from `LiveValue` in `ElectricSql.Blazor`.
+- **Coalescing.** Background changes set a "render queued" flag and post one `InvokeAsync(StateHasChanged)`; further
+  changes before it runs only replace the pending snapshot. No timers.
+- **Circuit loss.** Dispatching to a disposed renderer is swallowed (`ObjectDisposedException`), dispatch faults are
+  observed.
+- **Teardown.** Component disposal disposes every subscription synchronously, so pooled collections see their
+  reference count drop immediately and idle eviction can start (§4.1).
+
+### 8.3 Prerender seeding
+
+`LiveSet.Blazor` persists table snapshots across prerendering with `PersistentComponentState` (.NET 8) /
+`[PersistentState]` (.NET 10), serialized through a `JsonTypeInfo<TRow>` the app supplies.
+
+- The snapshot holds the table's visible synced rows, the source key, and an opaque connector resume token (for
+  Electric: shape handle and offset).
+- On the interactive side, a table seeded from a snapshot shows the rows immediately and reports `IsSynced = false`
+  until its own source catches up.
+- **Resume.** Because the prerender and the interactive side build the source from the same registration (§9.3), the
+  source keys match for shared and per-user tables alike. When they match, the interactive side resumes from the
+  token instead of resyncing. Resume requires seeded shapes (§9.5) and, in the browser, an auth proxy that forwards to
+  the same Electric and produces the same shape. If the token is rejected (409, rotated or unknown handle) or the keys
+  differ (the user changed in between), the source syncs from scratch and its first reset replaces the seed via
+  `EditDiff` (no flash).
+- On Blazor Server no seeding is needed: prerender and circuit share the same pooled collection.
+- **Trimming/AOT.** `PersistentComponentState` only offers reflection-based JSON (its byte API is internal), so the
+  seeding entry points (`LiveSeedState.Persist`, `LiveComponentBase.UsePersistedTable`) carry
+  `[RequiresUnreferencedCode]`/`[RequiresDynamicCode]`. Seeds themselves are written with the app's
+  `JsonTypeInfo<TRow>`; only the outer string goes through the framework. Blazor Server and WebAssembly support this;
+  Native AOT hosts don't use seeding.
+
+## 9. Electric connector (`LiveSet.ElectricSql`)
+
+### 9.1 Reading deltas without O(N) scans
+
+`Shape<TRow>` already publishes per-version deltas: `ShapeState<TRow>.Changes` (`ShapeChange<TRow>`: operation, key,
+row, previous row), `IsReset`, `IsUpToDate` and `Version`. The connector subscribes with `client.ObserveShape(...)` and:
+
+- treats the first state of every subscription as a rebuild (version numbers are only comparable within one
+  subscription: a re-created shape restarts at version 1);
+- after that, applies `Changes` when `state.Version == last + 1`, collapsed per key: a key can appear several times in
+  one version (insert then update during a catch-up, delete then re-insert), so for each distinct key the batch carries
+  an upsert of `state.Value[key]` if present, otherwise a delete (key from `PreviousRow ?? Row`). If the table's key
+  selector gives a different `TKey` for `PreviousRow` than for the new row (a table keyed by a mutable column rather
+  than the primary key), the batch also deletes the old `TKey`. O(changes);
+- emits a reset batch built from `state.Value` on the first state, on any other version, and on `IsReset`; the
+  collection applies it with `EditDiff`. O(N) work happens only there;
+- maps `IsUpToDate` to `IsSynced` and the shape's error to `OnError`.
+
+Confirmed in `docs/liveset-design-note.md` §1.
+
+### 9.2 Fence
+
+`ITxFence<ulong>` delegates to `shape.WaitForTxIdAsync(txid, ct)` with the timeout applied. The fence-ordering rule in
+§5 holds because the shape notifies observers before it resolves txid waits, and waiter continuations run
+asynchronously (design note §2.1). The connector must therefore apply each batch to its collection synchronously
+inside `OnNext`, with no `ObserveOn`, scheduler or queue in between; a test pins this down (§12.5).
+
+Txid waits must also resolve from snapshot visibility, not only from change messages: snapshot rows carry no txids, so
+a write committed before a shape's snapshot (cold shape, 409 rotation, re-created shape) would otherwise time out and
+report a false failure. Requires the `ElectricSql` change in §9.5 (design note §2.2).
+
+Limitation (documented): a txid resolves only if the write touched a row in the shape. Writes that move a row out of
+the shape's `where`, or touch only other tables, never resolve and roll back on timeout; handlers for such writes
+should not await the fence.
+
+### 9.3 Shapes and visibility
+
+Each table is registered with one of two `.Shape(...)` overloads; the same registration runs on both hosts.
+
+```csharp
+.Shape(ShapeDefinition<Project> shape)                                  // fixed: shared by every scope
+.Shape(Func<ClaimsPrincipal, ShapeDefinition<Todo>> shapeFactory)       // user-dependent
+```
+
+- **Blazor Server.** The trusted server evaluates `shapeFactory(user)` from the circuit's identity stream (§4.4) and
+  acquires the matching collection from the pool, which observes the shape through the singleton `IElectricClient`.
+  Electric applies the `where`, so the process only holds rows some active scope may see.
+- **WebAssembly.** The tab evaluates the same factory and syncs through the app's auth proxy, which must enforce (or
+  overwrite) the same restriction server-side; the browser is not trusted. Including the user's parameters in the
+  shape keeps the client-side cache key distinct per identity, so a user switch never reuses the previous user's
+  cached shape.
+- **One shape per table per scope** (§4.1). Two patterns:
+  - *Combined view:* one shape with a compound `where` (`owner_id = $1 OR team_id = ANY($2)`), so a row moving between
+    teams stays on one stream (verified: a team change arrives as one `update`). Each user's shape is unique, so
+    teammates don't share it. Use `= ANY($n)` with an array-literal parameter for variable-length lists, so the
+    `where` text is identical for every user; `ElectricSql` provides `PgArray.Literal(IEnumerable<string?>)` to
+    quote elements correctly. Electric 1.8.1 also accepts `IN ($1, $2)`, `IN ('a','b')` and `ANY($1::text[])`
+    (design note §3).
+  - *Shared team view:* register the table at team or workspace scope (`team_id = $1`) when sharing one shape across
+    teammates matters more than a unified cross-team list. A user in several teams then uses one table registration
+    per scope (for example the selected workspace), never one table merging several shapes.
+
+**Operational notes.**
+
+- *Transport.* On Blazor Server every active user-dependent shape is a live long-poll (or SSE stream) from the server
+  to Electric: 1,000 active users × 3 per-user tables is about 3,000 concurrent requests. Use HTTP/2 to Electric
+  (TLS with ALPN `h2`, or `h2c` with prior knowledge on a trusted internal network: Electric 1.8.1 serves prior-knowledge
+  HTTP/2 but doesn't upgrade from 1.1, so set `DefaultRequestVersion = HttpVersion.Version20` and
+  `DefaultVersionPolicy = RequestVersionExact` on the named client) and set
+  `SocketsHttpHandler.EnableMultipleHttp2Connections = true`. HTTP/2 servers cap concurrent streams per connection
+  (commonly 100–250); with multiple connections enabled .NET opens additional connections as streams fill, so
+  thousands of polls run over a handful of sockets instead of thousands of HTTP/1.1 connections. The idle disconnect
+  (§4.1) bounds active streams to online users. Requires the `ElectricSql` change in §9.5.
+- *Cold shapes.* A shape no one has requested recently costs Electric an initial Postgres snapshot query plus shape-log
+  storage, which is standard Electric behavior; a burst of sign-ins becomes a burst of snapshot queries. Tables with
+  heavy cross-user overlap should prefer team or tenant shapes.
+- *Credentials.* A per-scope header value must never come from a singleton delegate reading scoped state. The browser
+  builds shape options inside the scope; the server needs no per-user credentials toward Electric, since it is
+  trusted. `RequestValue` factories compare by reference, so per-scope factories also defeat pooling; the registration
+  API does not accept them. Pool keys omit credential values (`secret`, `api_secret`, `token`, `access_token`,
+  `api_key`, `password`), whether they arrive in `Params` or the URL query string; other query values appear only as
+  a truncated SHA-256. Two shapes that differ only by a credential therefore share one collection. Put identity in
+  `where` / `whereParams`. A proxy that shows each user a different slice by a per-user token would pool those users
+  together, and each would see the other's rows. The prerender seed embeds the key, so a raw secret in it would also
+  land in WebAssembly HTML.
+
+### 9.4 Registration
+
+```csharp
+builder.Services.AddLiveSet()
+    .AddElectricTable<Project, Guid>(project => project.Id, t => t
+        .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed, shared
+    .AddElectricTable<Todo, Guid>(todo => todo.Id, t => t
+        .Shape(user => ShapeDefinition.ForTable(
+            "todos", where: "owner_id = $1", whereParams: [user.GetUserId().ToString()], AppJson.Default.Todo))
+        .OnUpdate(async ctx =>
+        {
+            var result = await api.SetDone(ctx.Key, ctx.Modified.Done);                         // persist the intent
+            await ctx.WaitForTxAsync(result.TxId);
+        }));
+```
+
+`.VisibleWhen((user, row) => …)` adds the optional in-memory restriction (§4.3) to either overload.
+
+Each registration adds a scoped `ILiveTable<TRow, TKey>` and either a singleton `ILiveCollection<TRow, TKey>` (fixed
+shape) or a singleton `ILiveCollectionSource<TRow, TKey>` (user-dependent shape) (§4.2). An app can group tables in a
+typed scoped context class (`AppDb.Todos`, `AppDb.Projects`). The host is detected at registration
+(`OperatingSystem.IsBrowser()`), overridable for tests; it only selects where the identity stream comes from and
+whether the Electric base URL is the proxy.
+
+### 9.5 `ElectricSql` changes
+
+Done (2026-12-05), with tests in `tests/ElectricSql.Tests/LiveSetPrepTests.cs` and the live Docker test:
+
+- **Seeded shapes.** `Shape<TRow>.CreateSeed()` returns a `ShapeSeed<TRow>` (handle, offset, rows) once the shape is
+  up to date; `IElectricClient.GetShape(options, typeInfo, seed)` starts a new cached stream from it, so the shape
+  begins with the seed's rows and catches up from its offset. If a stream is already cached for the options, the seed
+  is ignored. An expired handle gets a 409 and a normal refetch, which replaces the seeded rows. Full-log shapes only.
+  Used by §8.3 resume.
+- **HTTP version.** Every request `ShapeStream` sends (including prefetch and snapshot requests) carries the
+  `HttpClient`'s `DefaultRequestVersion` and `DefaultVersionPolicy`. Verified live over h2c with prior knowledge.
+- **Snapshot evidence for txid waits.** A shape's `snapshot-end` (`xmin`/`xmax`/`xip_list`) commits with its batch as
+  evidence: waiters whose txid is visible in it resolve, and later waits check the last 8 snapshots. Subset snapshots
+  (`RequestSnapshotAsync`) don't count, since they cover only their subset. Must-refetch clears the evidence until the
+  new shape's snapshot arrives. Verified live: a write committed before the shape existed resolves its wait.
+- **`PgArray.Literal`** lives in `ElectricSql` (it is useful without LiveSet): every element is double-quoted with `\`
+  and `"` escaped, so `NULL`, `""`, whitespace, braces and commas stay literal; a `null` element is SQL `NULL`; an
+  empty sequence is `{}`.
+
+Not needed: a pool eviction signal. The pool drops a collection as soon as its lease count reaches zero. The client
+keeps the `Shape` (with its rows) cached for its idle window, so re-acquiring rebuilds from the shape's current rows
+without a network fetch.
+
+`ElectricSql.Blazor` is unchanged; its future is open (§11).
+
+## 10. Non-goals for v1
+
+- Manual and multi-mutation transactions, including multi-table transactions (v1.1; §6.3 keeps the rollback rule ready).
+- Mutation pacing and debouncing.
+- On-demand subset sync (`RequestSnapshotAsync` pushdown).
+- Local persistence (IndexedDB, SQLite WASM).
+- Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
+  `IRuntimeVisibility` hook remain available).
+- Merging several sources into one table (§4.1).
+
+## 11. `ElectricSql.Blazor`
+
+`ElectricSql.Blazor` stays in the repository, unchanged, while LiveSet is built. Two outcomes are open, to decide once
+`LiveSet.Blazor` and the connector exist:
+
+- **Remove it.** Apps use `LiveSet.Blazor` with the Electric connector directly.
+- **Rebuild it on top of LiveSet.** Keep the package as a thin Electric-flavoured layer (`ShapeView`, `ObserveShape`
+  conveniences, `BrowserVisibility`) that wires `LiveSet.Blazor` and `LiveSet.ElectricSql` together.
+
+Either way, `LiveSet.Blazor` ports (copies, without removing) call-site keyed hooks, the dispatcher fast path and
+circuit-loss handling from `LiveValue`, and the deferred first-render wait used by `ShapeView` (as the `waitFor`
+overload's `IsLoading`). Moving the dashboard (`src/Landbridge.Dashboard`) from `ObservableView` / `ObserveShape` to
+LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
+
+## 12. Verification
+
+1. **Design note** (`docs/liveset-design-note.md`, done 2026-12-05): delta extraction, fence ordering, `where` forms
+   and transport, verified against the current `ElectricSql` and a live Electric 1.8.1. Its findings are folded into
+   §5, §9.1–§9.3 and §9.5.
+2. **Unit tests (`LiveSet.Tests`).**
+   - `InMemoryLiveSync` → table → `Filter(ReactiveVar)` + `RightJoinMany`/`TransformMany` (parent late, rename, delete, several children) + sort.
+   - Unprojected column update emits 0 downstream changes.
+   - Handoff: `Connect()` emits 0 changes when synced equals optimistic; `ConnectWithMetadata()` flips `IsOptimistic`.
+   - Stacked transactions on one key; failure rolls back only its own entry and replays the survivors (the §6.3
+     example); fence timeout rolls back; an upstream change to an untouched column shows through a pending update.
+   - `VisibleWhen`: `Lookup`/`Update`/`Delete`/`Insert` against an invisible row behave as a missing key and never
+     reach a handler.
+   - Identity: an equal shape after a token refresh changes nothing; a different shape switches collections via
+     `EditDiff` with no empty intermediate state and fails pending transactions with `LiveIdentityChangedException`.
+   - Pool: two scopes with equal source keys share one collection (reference count 2) with independent overlays;
+     different keys get different collections and never observe each other's rows or overlays; disposing the last
+     scope drops the count to 0 and stops the source; a lease pins the collection until disposed and an `Acquire`
+     without subscriptions or a lease does not.
+   - Singleton access: `ILiveCollection`/leases expose no mutation API and are unaffected by any scope's overlay; a
+     singleton depending on `ILiveTable` fails DI scope validation.
+   - Reset with unchanged rows (fresh instances) emits no updates; reset applies via `EditDiff` with no empty
+     intermediate state.
+   - Empty table `IsSynced` false → true notifies.
+3. **Oracle fuzz suite.** A naive reference model (dictionaries plus LINQ `Where`/`Join`/`OrderBy`/`Select` from scratch
+   every step) implementing §6.3 exactly. 100+ seeds × 200 operations interleaving upserts, deletes, resets,
+   `ReactiveVar` changes, identity switches between sources, stacked mutations on one key, out-of-order fence
+   completions, handler failures and timeouts. After every step, the materialized output must `SequenceEqual` the
+   model's. Seeds are logged for replay.
+4. **Blazor tests (`LiveSet.Blazor.Tests`, bUnit, net10.0).**
+   - Render counts: filtered-out or unprojected change → 0 renders; visible change → 1; empty table synced → 1.
+   - `waitFor`: `IsLoading` clears when an empty table syncs.
+   - Concurrent background updates during rendering: no `Collection was modified`.
+   - Disposal releases all subscriptions synchronously.
+   - Prerender seed round trip, with and without a matching source key.
+5. **Electric connector tests.** Against `FakeElectric` fixtures: initial snapshot, partial updates, up-to-date, 409
+   rotation, version gap, a key changed several times in one version (collapsed correctly), re-subscription to a
+   re-created shape, fence ordering and timeout, a txid resolved by snapshot visibility (write committed before the
+   snapshot, and before a 409), pool sharing by equal `ShapeStreamOptions`, re-acquiring a released collection from the cached shape,
+   identity isolation (two users, two shapes, neither ever observes the other's rows through `Connect()`, `Lookup`,
+   mutations, optimistic or seeded paths), and requests sent with the client's configured HTTP version. One live test
+   against the Docker Electric container.
+6. **AOT.** `tests/LiveSet.AotCheck`: a Native AOT publish of a console app using all three packages (everything but
+   prerender seeding, which is marked as requiring dynamic code, §8.3), failing on any IL2xxx/IL3xxx warning. Passes;
+   the binary runs.
+7. **Sample.** Todos + Projects page: a fixed `Projects` shape, a per-user `Todos` shape, `Filter(search)`,
+   the §7.3 join, `ConnectWithMetadata()` for pending styling, txid-fenced mutations, running on both hosts.
+
+## 13. Resolved items
+
+- **Name.** `LiveSet`, `LiveSet.Blazor` and `LiveSet.ElectricSql` have no packages on nuget.org (checked 2026-12-05);
+  nothing in search uses the name. Reserving the `LiveSet` ID prefix on nuget.org at first publish is recommended.
+- **System.Reactive floor.** 6.1.0, which is DynamicData 9.5.0's own minimum, so a lower floor isn't possible anyway.
+  Verified on 6.1.0 and 7.0.0 (§3).
+- **Comparers.** Per table for the table (§7.1) and per query for projected views (§8.1).
+- **Visibility model (v4).** Shape-keyed collection pool instead of an in-memory partition router; `VisibleWhen` as the
+  fallback; one shape per table per scope.
