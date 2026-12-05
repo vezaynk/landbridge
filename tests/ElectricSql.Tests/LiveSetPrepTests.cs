@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace ElectricSql.Tests;
 
@@ -36,6 +38,45 @@ public sealed class LiveSetPrepTests
         // In progress at snapshot time, or not yet started: must keep waiting.
         var inProgress = shape.WaitForTxIdAsync(748);
         var future = shape.WaitForTxIdAsync(750);
+        await Task.Delay(100);
+        Assert.False(inProgress.IsCompleted);
+        Assert.False(future.IsCompleted);
+    }
+
+    [Fact]
+    public async Task ShapeStreamWaitForTxId_ResolvesFromSnapshotVisibility_WhenSnapshotRowsCarryNoTxIds()
+    {
+        var r1 = Guid.NewGuid();
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            if (i == 0)
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha")},{SnapshotEnd747},{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient();
+        var stream = client.GetShapeStream(new ShapeStreamOptions { Table = "runners" });
+        var upToDate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = stream.Subscribe((messages, _) =>
+        {
+            if (messages.Any(m => m is ControlMessage { Control: ControlMessage.UpToDate }))
+            {
+                upToDate.TrySetResult();
+            }
+
+            return ValueTask.CompletedTask;
+        });
+        await upToDate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await stream.WaitForTxIdAsync(700).WaitAsync(TimeSpan.FromSeconds(5));
+        await stream.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+
+        var inProgress = stream.WaitForTxIdAsync(748);
+        var future = stream.WaitForTxIdAsync(750);
         await Task.Delay(100);
         Assert.False(inProgress.IsCompleted);
         Assert.False(future.IsCompleted);
@@ -203,6 +244,77 @@ public sealed class LiveSetPrepTests
     {
         Assert.Equal("{\"a\",NULL}", PgArray.Literal(new[] { "a", null }));
         Assert.Equal("{\"1\",\"2.5\"}", PgArray.Literal(new[] { 1m, 2.5m }));
+    }
+
+    [Fact]
+    public async Task AddElectricSql_DoesNotLogTheQueryStringSecret()
+    {
+        const string secret = "s3cr3t-query-value";
+        await using var server = await FakeElectric.StartAsync(async (ctx, i) =>
+        {
+            if (i == 0)
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        var logs = new CapturingLoggerProvider();
+        var services = new ServiceCollection();
+        services.AddLogging(b =>
+        {
+            b.SetMinimumLevel(LogLevel.Trace);
+            b.AddProvider(logs);
+        });
+        services.AddElectricSql(o =>
+        {
+            o.BaseUri = new Uri("http://localhost");
+            o.Secret = secret;
+        }).ConfigurePrimaryHttpMessageHandler(server.CreateHandler);
+
+        await using var provider = services.BuildServiceProvider();
+        var client = provider.GetRequiredService<IElectricClient>();
+        var stream = client.GetShapeStream(new ShapeStreamOptions { Table = "runners" });
+        using var sub = stream.Subscribe((_, _) => ValueTask.CompletedTask);
+
+        await TestExtensions.WaitUntilAsync(() => server.Requests.Count >= 2);
+        Assert.Equal(secret, server.Requests.First()["secret"]);
+        Assert.NotEmpty(logs.Lines);
+        Assert.DoesNotContain(logs.Lines, line => line.Contains(secret, StringComparison.Ordinal));
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new Logger(this, categoryName);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class Logger(CapturingLoggerProvider owner, string category) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                var structured = state is IEnumerable<KeyValuePair<string, object?>> pairs
+                    ? string.Join(' ', pairs.Select(p => $"{p.Key}={p.Value}"))
+                    : string.Empty;
+                owner.Lines.Enqueue($"{category} {formatter(state, exception)} {structured} {exception}");
+            }
+        }
     }
 
     private sealed class RecordingHandler : HttpMessageHandler
