@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/ElectricSql/ElectricSql.csproj" />
+    <Project Path="src/ElectricSql.AspNetCore/ElectricSql.AspNetCore.csproj" />
     <Project Path="src/ElectricSql.Blazor/ElectricSql.Blazor.csproj" />
     <Project Path="src/LiveSet/LiveSet.csproj" />
     <Project Path="src/LiveSet.ElectricSql/LiveSet.ElectricSql.csproj" />
@@ -18,6 +19,7 @@
     <Project Path="src/Landbridge.AppHost/Landbridge.AppHost.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/ElectricSql.AspNetCore.Tests/ElectricSql.AspNetCore.Tests.csproj" />
     <Project Path="tests/ElectricSql.Tests/ElectricSql.Tests.csproj" />
     <Project Path="tests/LiveSet.Tests/LiveSet.Tests.csproj" />
     <Project Path="tests/LiveSet.ElectricSql.Tests/LiveSet.ElectricSql.Tests.csproj" />
