@@ -1330,6 +1330,12 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             {
                 _txIds.RecordPending(change);
             }
+            else if (message is ControlMessage { Control: ControlMessage.SnapshotEnd, IsSubsetSnapshot: false } snapshotEnd)
+            {
+                // A full snapshot's visibility is evidence for every transaction it already contains, even though
+                // its rows carry no txids. A subset snapshot covers only its subset, so it doesn't count.
+                _txIds.RecordSnapshot(SnapshotMetadata.Parse(snapshotEnd.Headers));
+            }
         }
 
         if (reachedUpToDate)
