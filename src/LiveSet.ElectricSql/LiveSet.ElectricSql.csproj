@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Package.props" />
+  <PropertyGroup>
+    <RootNamespace>LiveSet.ElectricSql</RootNamespace>
+    <PackageId>LiveSet.ElectricSql</PackageId>
+    <Description>ElectricSQL connector for LiveSet: shapes as synced collections, txid fences for optimistic mutations, per-user shapes.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageTags>electric;electricsql;postgres;sync;local-first;liveset;dynamicdata</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\ElectricSql\ElectricSql.csproj" />
+  </ItemGroup>
+</Project>
