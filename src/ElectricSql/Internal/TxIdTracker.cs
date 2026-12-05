@@ -5,12 +5,18 @@ using System.Text.Json.Nodes;
 namespace ElectricSql.Internal;
 
 /// <summary>
-/// Tracks committed Postgres transaction ids observed on <see cref="ChangeMessage"/>s at completed batch boundaries
-/// (matching <c>@electric-sql/client</c>'s <c>matchStream</c> txid check).
+/// Tracks committed Postgres transaction ids at completed batch boundaries. Evidence comes from the <c>txids</c> of
+/// <see cref="ChangeMessage"/>s and from <c>snapshot-end</c> visibility (<c>xmin</c>/<c>xmax</c>/<c>xip_list</c>): rows
+/// delivered in a snapshot carry no txids, so a write committed before the snapshot is only known through it. Matches
+/// TanStack DB's Electric collection.
 /// </summary>
 internal sealed class TxIdTracker
 {
     private const int MaxRememberedTxIds = 256;
+    private const int MaxRememberedSnapshots = 8;
+
+    private readonly List<SnapshotMetadata> _pendingSnapshots = [];
+    private readonly Queue<SnapshotMetadata> _snapshots = new(MaxRememberedSnapshots);
 
     private readonly object _gate = new();
     private readonly Queue<ulong> _ring = new(MaxRememberedTxIds);
@@ -38,6 +44,15 @@ internal sealed class TxIdTracker
         }
     }
 
+    /// <summary>Records a <c>snapshot-end</c> seen in the current batch; it counts as evidence once the batch commits.</summary>
+    public void RecordSnapshot(SnapshotMetadata snapshot)
+    {
+        lock (_gate)
+        {
+            _pendingSnapshots.Add(snapshot);
+        }
+    }
+
     public void ResetAll()
     {
         lock (_gate)
@@ -45,6 +60,8 @@ internal sealed class TxIdTracker
             _pending.Clear();
             _seen.Clear();
             _ring.Clear();
+            _pendingSnapshots.Clear();
+            _snapshots.Clear();
         }
     }
 
@@ -59,6 +76,17 @@ internal sealed class TxIdTracker
             }
 
             _pending.Clear();
+            foreach (var snapshot in _pendingSnapshots)
+            {
+                if (_snapshots.Count >= MaxRememberedSnapshots)
+                {
+                    _snapshots.Dequeue();
+                }
+
+                _snapshots.Enqueue(snapshot);
+            }
+
+            _pendingSnapshots.Clear();
             if (_waiters.Count == 0)
             {
                 return;
@@ -67,7 +95,7 @@ internal sealed class TxIdTracker
             for (var i = _waiters.Count - 1; i >= 0; i--)
             {
                 var waiter = _waiters[i];
-                if (_seen.Contains(waiter.TxId))
+                if (IsCommitted(waiter.TxId))
                 {
                     _waiters.RemoveAt(i);
                     (resolved ??= []).Add(waiter.Tcs);
@@ -130,7 +158,7 @@ internal sealed class TxIdTracker
                 ExceptionDispatchInfo.Capture(_error).Throw();
             }
 
-            if (_seen.Contains(txid))
+            if (IsCommitted(txid))
             {
                 return;
             }
@@ -149,7 +177,7 @@ internal sealed class TxIdTracker
                 ExceptionDispatchInfo.Capture(_error).Throw();
             }
 
-            if (_seen.Contains(txid))
+            if (IsCommitted(txid))
             {
                 _waiters.Remove(waiter);
                 return;
@@ -171,6 +199,25 @@ internal sealed class TxIdTracker
         });
 
         await tcs.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>Call under <c>_gate</c>.</summary>
+    private bool IsCommitted(ulong txid)
+    {
+        if (_seen.Contains(txid))
+        {
+            return true;
+        }
+
+        foreach (var snapshot in _snapshots)
+        {
+            if (snapshot.IsVisible(txid))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void Remember(ulong txid)
