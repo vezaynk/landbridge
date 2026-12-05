@@ -1,0 +1,255 @@
+using DynamicData;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace LiveSet.Tests;
+
+public sealed class TransactionTests
+{
+    [Fact]
+    public async Task Handoff_EqualSyncedRow_ConnectEmitsNothing_MetadataFlips()
+    {
+        using var host = Host.Create(t => t.OnUpdate(async ctx => await ctx.WaitForTxAsync(7L)));
+        using var scope = host.CreateScope();
+        var sync = host.Todos.Default;
+        sync.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        using var meta = new Recorder<LiveItem<Todo>, int>(scope.Todos.ConnectWithMetadata());
+        rows.Clear();
+        meta.Clear();
+
+        var tx = scope.Todos.Update(1, t => t with { Done = true });
+        Assert.Equal(LiveTransactionState.Persisting, tx.State);
+        Assert.Equal(new Todo(1, "A", Done: true), rows.Items[1]);
+        Assert.True(meta.Items[1].IsOptimistic);
+        Assert.Equal(1, rows.Changes);
+        Assert.Equal(1, meta.Changes);
+        rows.Clear();
+        meta.Clear();
+
+        // The write syncs back (fresh instance, equal value) and the fence completes after the batch is applied.
+        sync.Upsert([new Todo(1, "A", Done: true)], 7L);
+        await AsyncAssert.Within(tx.IsPersisted);
+
+        Assert.Equal(LiveTransactionState.Completed, tx.State);
+        Assert.Equal(0, rows.Changes);
+        Assert.Equal(1, meta.Changes);
+        Assert.False(meta.Items[1].IsOptimistic);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task Handoff_DifferentSyncedRow_SingleUpdate()
+    {
+        using var host = Host.Create(t => t.OnUpdate(async ctx => await ctx.WaitForTxAsync(8L)));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var tx = scope.Todos.Update(1, t => t with { Title = "b " });
+        rows.Clear();
+
+        host.Todos.Default.Upsert([new Todo(1, "b")], 8L);
+        await AsyncAssert.Within(tx.IsPersisted);
+
+        var change = Assert.Single(rows.ChangeSets.SelectMany(c => c));
+        Assert.Equal(ChangeReason.Update, change.Reason);
+        Assert.Equal(new Todo(1, "b"), change.Current);
+    }
+
+    [Fact]
+    public async Task Stacked_FailureRollsBackOnlyItsOwnEntry_AndReplaysSurvivors()
+    {
+        var gates = new Queue<TaskCompletionSource>();
+        using var host = Host.Create(t => t.OnUpdate(_ =>
+        {
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            gates.Enqueue(gate);
+            return gate.Task;
+        }));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A", Done: false)]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        var tx1 = scope.Todos.Update(1, t => t with { Done = true });
+        var tx2 = scope.Todos.Update(1, t => t with { Title = "B" });
+        Assert.Equal(new Todo(1, "B", Done: true), rows.Items[1]);
+        Assert.Equal(2, scope.Todos.PendingCount);
+
+        var gate1 = gates.Dequeue();
+        var gate2 = gates.Dequeue();
+        gate1.SetException(new InvalidOperationException("nope"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx1.IsPersisted);
+
+        // The §6.3 example: only Tx2 replays over the synced row.
+        Assert.Equal(LiveTransactionState.Failed, tx1.State);
+        Assert.Equal(LiveTransactionState.Persisting, tx2.State);
+        Assert.Equal(new Todo(1, "B", Done: false), rows.Items[1]);
+        Assert.Equal(1, scope.Todos.PendingCount);
+
+        gate2.SetResult();
+        await AsyncAssert.Within(tx2.IsPersisted);
+        Assert.Equal(new Todo(1, "A", Done: false), rows.Items[1]);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task FenceTimeout_RollsBack()
+    {
+        using var host = Host.Create(t => t
+            .FenceTimeout(TimeSpan.FromSeconds(5))
+            .OnDelete(async ctx => await ctx.WaitForTxAsync(99L)));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        var tx = scope.Todos.Delete(1);
+        Assert.Empty(rows.Items);
+
+        host.Time.Advance(TimeSpan.FromSeconds(4));
+        Assert.False(tx.IsPersisted.IsCompleted);
+        host.Time.Advance(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAsync<TimeoutException>(() => tx.IsPersisted);
+
+        Assert.Equal(LiveTransactionState.Failed, tx.State);
+        Assert.Equal(new Todo(1, "A"), rows.Items[1]);
+    }
+
+    [Fact]
+    public void UpstreamChangeToUntouchedColumn_ShowsThroughPendingUpdate()
+    {
+        using var host = Host.Create(t => t.OnUpdate(_ => new TaskCompletionSource().Task));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        scope.Todos.Update(1, t => t with { Done = true });
+        host.Todos.Default.Upsert(new Todo(1, "Renamed upstream"));
+
+        Assert.Equal(new Todo(1, "Renamed upstream", Done: true), rows.Items[1]);
+    }
+
+    [Fact]
+    public void UpdateOfRowDeletedUpstream_IsSkipped_InsertReplaces()
+    {
+        using var host = Host.Create(t => t
+            .OnUpdate(_ => new TaskCompletionSource().Task)
+            .OnInsert(_ => new TaskCompletionSource().Task));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "Synced")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        scope.Todos.Update(1, t => t with { Done = true });
+        host.Todos.Default.Delete(1);
+        Assert.False(rows.Items.ContainsKey(1));
+        Assert.Equal(1, scope.Todos.PendingCount);
+
+        scope.Todos.Insert(new Todo(2, "Mine"));
+        Assert.Equal(new Todo(2, "Mine"), rows.Items[2]);
+    }
+
+    [Fact]
+    public async Task NoHandler_CompletesImmediately()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        var tx = scope.Todos.Update(1, t => t with { Done = true });
+
+        Assert.Equal(LiveTransactionState.Completed, tx.State);
+        await tx.IsPersisted;
+        Assert.Equal(new Todo(1, "A"), rows.Items[1]);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task HandlerThrowsSynchronously_FailsAndRollsBack()
+    {
+        using var host = Host.Create(t => t.OnInsert(_ => throw new InvalidOperationException("sync")));
+        using var scope = host.CreateScope();
+        host.Todos.Default.SetSynced();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        var tx = scope.Todos.Insert(new Todo(5, "New"));
+
+        Assert.Equal(LiveTransactionState.Failed, tx.State);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
+        Assert.Empty(rows.Items);
+    }
+
+    [Fact]
+    public async Task MutationContext_CarriesOriginalModifiedServicesAndUser()
+    {
+        MutationContext<Todo, int>? seen = null;
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpdate(ctx =>
+        {
+            seen = ctx;
+            return gate.Task;
+        }), userDependent: true, manualIdentity: true);
+        using var scope = host.CreateScope();
+        var alice = TestIdentity.Principal("alice");
+        scope.Identity.Set(alice);
+        host.Todos["alice"].Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        scope.Todos.Update(1, t => t with { Title = "X" });
+        var tx = scope.Todos.Update(1, t => t with { Done = true });
+
+        Assert.NotNull(seen);
+        Assert.Same(tx, seen.Transaction);
+        Assert.Equal(1, seen.Key);
+        Assert.Equal(new Todo(1, "X"), seen.Original);
+        Assert.Equal(new Todo(1, "X", Done: true), seen.Modified);
+        Assert.Same(alice, seen.User);
+        Assert.Same(scope.Todos, seen.Services.GetRequiredService<ILiveTable<Todo, int>>());
+        Assert.False(seen.CancellationToken.IsCancellationRequested);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => seen.WaitForTxAsync("not-a-long"));
+
+        gate.SetResult();
+        await AsyncAssert.Within(tx.IsPersisted);
+    }
+
+    [Fact]
+    public void PendingKeys_ReplayAndTrack()
+    {
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B")]);
+        var seen = new List<int[]>();
+        var counts = new List<int>();
+        using var keys = scope.Todos.PendingKeys.Subscribe(k => seen.Add([.. k.Order()]));
+        using var count = scope.Todos.PendingCountChanged.Subscribe(counts.Add);
+
+        scope.Todos.Update(1, t => t);
+        scope.Todos.Update(1, t => t);
+        scope.Todos.Update(2, t => t);
+
+        Assert.Equal([[], [1], [1, 2]], seen);
+        Assert.Equal([0, 1, 2, 3], counts);
+    }
+
+    [Fact]
+    public void UpdateMissingKey_Throws()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        Assert.Throws<KeyNotFoundException>(() => scope.Todos.Update(42, t => t));
+        Assert.Throws<KeyNotFoundException>(() => scope.Todos.Delete(42));
+    }
+
+    [Fact]
+    public void Lookup_ReturnsEffectiveRow_WithoutSubscribers()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+
+        Assert.Equal(new Todo(1, "A"), scope.Todos.Lookup(1).Value);
+        Assert.False(scope.Todos.Lookup(2).HasValue);
+
+        // A lookup doesn't pin the collection.
+        Assert.Equal(0, host.RefCount(Testing.InMemoryLiveSource<Todo, int>.DefaultKey));
+    }
+}

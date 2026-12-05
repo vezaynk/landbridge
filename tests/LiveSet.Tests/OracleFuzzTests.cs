@@ -1,0 +1,587 @@
+using System.Diagnostics;
+using DynamicData;
+using DynamicData.Binding;
+using Xunit.Abstractions;
+
+namespace LiveSet.Tests;
+
+/// <summary>
+/// Oracle fuzz suite (spec §12.3): random interleavings of upstream changes, resets, query parameter changes, identity
+/// switches and optimistic mutations (stacked, resolved out of order, failing, timing out), checked after every step
+/// against a naive model that recomputes the §6.3 overlay and the query with LINQ from scratch.
+/// </summary>
+public sealed class OracleFuzzTests(ITestOutputHelper output)
+{
+    private const int SeedCount = 500;
+    private const int Steps = 200;
+    private const int MaxKey = 8;
+    private static readonly TimeSpan FenceTimeout = TimeSpan.FromSeconds(10);
+    private static readonly string[] SourceKeys = ["a", "b", "c"];
+    private static readonly string[] Titles = ["alpha", "beta", "gamma", "delta"];
+
+    private static readonly (string Name, Func<Todo, Todo> Change)[] Changes =
+    [
+        ("Value+1", t => t with { Value = t.Value + 1 }),
+        ("Title+!", t => t with { Title = t.Title + "!" }),
+        ("Done!", t => t with { Done = !t.Done }),
+        ("Project+1", t => t with { ProjectId = (t.ProjectId + 1) % 4 }),
+        ("Secret!", t => t with { Secret = !t.Secret }),
+    ];
+
+    private enum Kind
+    {
+        Insert,
+        Update,
+        Delete,
+    }
+
+    private enum Plan
+    {
+        Succeed,
+        Throw,
+        Gate,
+        Fence,
+    }
+
+    [Fact]
+    public async Task Fuzz_MatchesOracle()
+    {
+        var stopwatch = Stopwatch.StartNew();
+        for (var seed = 1; seed <= SeedCount; seed++)
+        {
+            await RunSeed(seed);
+        }
+
+        output.WriteLine($"{SeedCount} seeds x {Steps} steps in {stopwatch.Elapsed.TotalSeconds:F1} s");
+        output.WriteLine(string.Join(", ", Stats.OrderBy(p => p.Key).Select(p => $"{p.Key}={p.Value}")));
+        Assert.All(["completed", "failed", "timeout", "identity-failed", "rejected", "stacked", "mirror-two-step"], k => Assert.True(Stats.GetValueOrDefault(k) > 0, k));
+    }
+
+    private static readonly Dictionary<string, int> Stats = [];
+
+    private static void Count(string what) => Stats[what] = Stats.GetValueOrDefault(what) + 1;
+
+    [Theory]
+    [InlineData(4242)]
+    public Task Fuzz_Replay(int seed) => RunSeed(seed);
+
+    private static async Task RunSeed(int seed)
+    {
+        var run = new Run(seed);
+        try
+        {
+            await run.Execute();
+        }
+        catch (Exception ex)
+        {
+            throw new Xunit.Sdk.XunitException(
+                $"Fuzz seed {seed} failed at step {run.Step} (replay with Fuzz_Replay({seed})).\nRecent ops:\n  {string.Join("\n  ", run.Log.TakeLast(20))}\n{ex}");
+        }
+    }
+
+    private sealed record View(int Id, string Title, int Value, bool Done, string? Project);
+
+    private sealed class ModelTx
+    {
+        public required long Order { get; init; }
+
+        public required int Key { get; init; }
+
+        public required Kind Kind { get; init; }
+
+        public Todo? Row { get; init; }
+
+        public Func<Todo, Todo>? Change { get; init; }
+
+        public required Plan Plan { get; init; }
+
+        public TaskCompletionSource? Gate { get; init; }
+
+        public long Token { get; init; }
+
+        public DateTimeOffset Deadline { get; init; }
+
+        public LiveTransaction? Transaction { get; set; }
+    }
+
+    private sealed class FuzzFailure() : Exception("handler failed");
+
+    private sealed class Run(int seed)
+    {
+        private readonly Random _rng = new(seed);
+        private readonly List<ModelTx> _active = [];
+        private ModelTx? _nextPlan;
+        private long _order;
+        private long _nextToken = 1;
+        private string _user = "a";
+        private bool _admin;
+        private Host _host = null!;
+        private Scope _scope = null!;
+        private ReactiveVar<int> _threshold = null!;
+        private readonly List<View> _view = [];
+        private IObservableCache<LiveItem<Todo>, int> _meta = null!;
+        private IObservableCache<Todo, int> _rows = null!;
+        private IObservableCache<Project, int> _projectRows = null!;
+        private Exception? _pipelineError;
+
+        public int Step { get; private set; }
+
+        public List<string> Log { get; } = [];
+
+        public async Task Execute()
+        {
+            _host = Host.Create(
+                t => t
+                    .VisibleWhen((user, row) => !row.Secret || user.HasClaim("admin", "1"))
+                    .FenceTimeout(FenceTimeout)
+                    .OnInsert(Handle)
+                    .OnUpdate(Handle)
+                    .OnDelete(Handle),
+                userDependent: true,
+                manualIdentity: true);
+            try
+            {
+                foreach (var key in SourceKeys)
+                {
+                    _host.Todos[key].Reset(Enumerable.Range(0, _rng.Next(0, 6)).Select(_ => RandomRow()).DistinctBy(r => r.Id));
+                }
+
+                _host.Projects.Default.Reset([new Project(1, "One"), new Project(2, "Two")]);
+                _scope = _host.CreateScope();
+                _scope.Identity.Set(TestIdentity.Principal(_user, _admin));
+                _threshold = new ReactiveVar<int>(0);
+                // Many-to-one join keyed by the child. RightJoin is avoided: in DynamicData 9.5.0 a parent change updates
+                // only one of its children (DynamicDataJoinTests); RightJoinMany + TransformMany is correct.
+                using var pipeline = _scope.Projects.Connect()
+                    .RightJoinMany(
+                        _scope.Todos.Connect().Filter(_threshold, (t, min) => t.Value >= min),
+                        t => t.ProjectId,
+                        (projectId, project, todos) => (Project: project.HasValue ? project.Value.Name : null, Todos: todos))
+                    .TransformMany(g => g.Todos.Items.Select(todo => new View(todo.Id, todo.Title, todo.Value, todo.Done, g.Project)), v => v.Id)
+                    .SortAndBind(_view, SortExpressionComparer<View>.Ascending(v => v.Id))
+                    .Subscribe(_ => { }, ex => _pipelineError = ex);
+                _meta = _scope.Todos.ConnectWithMetadata().AsObservableCache();
+                _rows = _scope.Todos.Connect().AsObservableCache();
+                _projectRows = _scope.Projects.Connect().AsObservableCache();
+                Verify("initial");
+
+                for (Step = 1; Step <= Steps; Step++)
+                {
+                    await RandomStep();
+                }
+
+                _meta.Dispose();
+                _rows.Dispose();
+                _projectRows.Dispose();
+                pipeline.Dispose();
+                _scope.Dispose();
+                Assert.Equal(0, _host.Pool.Count);
+                foreach (var key in SourceKeys)
+                {
+                    Assert.Equal(0, _host.Todos[key].SubscriberCount);
+                }
+            }
+            finally
+            {
+                _threshold?.Dispose();
+                _host.Dispose();
+            }
+        }
+
+        private Task Handle(MutationContext<Todo, int> context)
+        {
+            var plan = _nextPlan ?? throw new InvalidOperationException("Handler called without a plan (an invisible or missing key reached a handler).");
+            _nextPlan = null;
+            plan.Transaction = context.Transaction;
+            return plan.Plan switch
+            {
+                Plan.Succeed => Task.CompletedTask,
+                Plan.Throw => throw new FuzzFailure(),
+                Plan.Gate => plan.Gate!.Task,
+                _ => context.WaitForTxAsync(plan.Token),
+            };
+        }
+
+        private async Task RandomStep()
+        {
+            var roll = _rng.Next(100);
+            switch (roll)
+            {
+                case < 15:
+                    UpstreamUpsert(_user);
+                    break;
+                case < 19:
+                    UpstreamUpsert(SourceKeys[_rng.Next(SourceKeys.Length)]);
+                    break;
+                case < 26:
+                    UpstreamDelete();
+                    break;
+                case < 30:
+                    UpstreamReset();
+                    break;
+                case < 34:
+                    ProjectChange();
+                    break;
+                case < 38:
+                    _threshold.Value = _rng.Next(0, 4);
+                    Record($"threshold {_threshold.Value}");
+                    break;
+                case < 41:
+                    SwitchUser();
+                    break;
+                case < 44:
+                    _admin = !_admin;
+                    Record($"refresh {_user} admin={_admin}");
+                    _scope.Identity.Set(TestIdentity.Principal(_user, _admin));
+                    break;
+                case < 56:
+                    Mutate(Kind.Insert);
+                    break;
+                case < 70:
+                    Mutate(Kind.Update);
+                    break;
+                case < 76:
+                    Mutate(Kind.Delete);
+                    break;
+                case < 84:
+                    await ResolveGate();
+                    break;
+                case < 93:
+                    await CommitFence();
+                    break;
+                default:
+                    await AdvanceTime();
+                    break;
+            }
+
+            Verify(Log.Count > 0 ? Log[^1] : "?");
+        }
+
+        // ---- upstream -------------------------------------------------------------------------------------------
+
+        private Todo RandomRow(int? id = null) => new(
+            id ?? _rng.Next(1, MaxKey + 1),
+            Titles[_rng.Next(Titles.Length)],
+            _rng.Next(2) == 0,
+            _rng.Next(0, 4),
+            _rng.Next(10) == 0,
+            _rng.Next(0, 5));
+
+        private void UpstreamUpsert(string source)
+        {
+            var rows = Enumerable.Range(0, _rng.Next(1, 4)).Select(_ => RandomRow()).DistinctBy(r => r.Id).ToList();
+            Record($"upsert[{source}] {string.Join(", ", rows)}");
+            _host.Todos[source].Upsert(rows);
+        }
+
+        private void UpstreamDelete()
+        {
+            var keys = Enumerable.Range(0, _rng.Next(1, 3)).Select(_ => _rng.Next(1, MaxKey + 1)).Distinct().ToList();
+            Record($"delete[{_user}] {string.Join(", ", keys)}");
+            _host.Todos[_user].Delete(keys);
+        }
+
+        private void UpstreamReset()
+        {
+            var rows = new List<Todo>();
+            foreach (var row in _host.Todos[_user].Rows.Values)
+            {
+                var roll = _rng.Next(10);
+                if (roll < 6)
+                {
+                    rows.Add(row with { });
+                }
+                else if (roll < 8)
+                {
+                    rows.Add(RandomRow(row.Id));
+                }
+            }
+
+            rows.AddRange(Enumerable.Range(0, _rng.Next(0, 3)).Select(_ => RandomRow()));
+            rows = [.. rows.DistinctBy(r => r.Id)];
+            Record($"reset[{_user}] {string.Join(", ", rows)}");
+            _host.Todos[_user].Reset(rows);
+        }
+
+        private void ProjectChange()
+        {
+            var id = _rng.Next(1, 4);
+            if (_rng.Next(3) == 0)
+            {
+                Record($"project delete {id}");
+                _host.Projects.Default.Delete(id);
+            }
+            else
+            {
+                var project = new Project(id, Titles[_rng.Next(Titles.Length)]);
+                Record($"project upsert {project}");
+                _host.Projects.Default.Upsert(project);
+            }
+        }
+
+        private void SwitchUser()
+        {
+            var next = SourceKeys.Where(k => k != _user).ElementAt(_rng.Next(SourceKeys.Length - 1));
+            Record($"switch {_user} -> {next}");
+            var failed = _active.ToList();
+            _active.Clear();
+            _user = next;
+            _scope.Identity.Set(TestIdentity.Principal(_user, _admin));
+            foreach (var tx in failed)
+            {
+                Count("identity-failed");
+                Assert.Equal(LiveTransactionState.Failed, tx.Transaction!.State);
+                Assert.IsType<LiveIdentityChangedException>(tx.Transaction.IsPersisted.Exception?.InnerException);
+            }
+        }
+
+        // ---- mutations ------------------------------------------------------------------------------------------
+
+        private void Mutate(Kind kind)
+        {
+            var roll = _rng.Next(100);
+            var plan = roll switch
+            {
+                < 15 => Plan.Succeed,
+                < 25 => Plan.Throw,
+                < 65 => Plan.Gate,
+                _ => Plan.Fence,
+            };
+            var row = kind == Kind.Insert ? RandomRow() : null;
+            var key = row?.Id ?? _rng.Next(1, MaxKey + 1);
+            var change = kind == Kind.Update ? Changes[_rng.Next(Changes.Length)] : default;
+            var model = new ModelTx
+            {
+                Order = ++_order,
+                Key = key,
+                Kind = kind,
+                Row = row,
+                Change = change.Change,
+                Plan = plan,
+                Gate = plan == Plan.Gate ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null,
+                Token = plan == Plan.Fence ? _nextToken++ : 0,
+                Deadline = _host.Time.GetUtcNow() + FenceTimeout,
+            };
+            Record($"{kind} {key} {row}{change.Name} plan={plan} token={model.Token}");
+
+            var expectRejection = kind == Kind.Insert ? !IsVisible(row!) : Effective(key).Row is not { } current || !IsVisible(current);
+            _nextPlan = model;
+            if (expectRejection)
+            {
+                Assert.Throws<KeyNotFoundException>(() => kind switch
+                {
+                    Kind.Insert => _scope.Todos.Insert(row!),
+                    Kind.Update => _scope.Todos.Update(key, change.Change),
+                    _ => _scope.Todos.Delete(key),
+                });
+                Assert.Same(model, _nextPlan);
+                _nextPlan = null;
+                Count("rejected");
+                return;
+            }
+
+            var tx = kind switch
+            {
+                Kind.Insert => _scope.Todos.Insert(row!),
+                Kind.Update => _scope.Todos.Update(key, change.Change),
+                _ => _scope.Todos.Delete(key),
+            };
+            Assert.Null(_nextPlan);
+            Assert.Same(tx, model.Transaction);
+            switch (plan)
+            {
+                case Plan.Succeed:
+                    Assert.Equal(LiveTransactionState.Completed, tx.State);
+                    break;
+                case Plan.Throw:
+                    Assert.Equal(LiveTransactionState.Failed, tx.State);
+                    break;
+                default:
+                    Assert.Equal(LiveTransactionState.Persisting, tx.State);
+                    if (_active.Any(t => t.Key == key))
+                    {
+                        Count("stacked");
+                    }
+
+                    _active.Add(model);
+                    break;
+            }
+        }
+
+        private async Task ResolveGate()
+        {
+            var gates = _active.Where(t => t.Plan == Plan.Gate).ToList();
+            if (gates.Count == 0)
+            {
+                Record("resolve gate: none");
+                return;
+            }
+
+            var tx = gates[_rng.Next(gates.Count)];
+            var succeed = _rng.Next(10) < 7;
+            Record($"resolve gate #{tx.Order} key={tx.Key} {(succeed ? "ok" : "fail")}");
+            if (succeed)
+            {
+                tx.Gate!.SetResult();
+            }
+            else
+            {
+                tx.Gate!.SetException(new FuzzFailure());
+            }
+
+            await AsyncAssert.Settled(tx.Transaction!.IsPersisted);
+            Assert.Equal(succeed ? LiveTransactionState.Completed : LiveTransactionState.Failed, tx.Transaction.State);
+            Settle(tx);
+        }
+
+        private async Task CommitFence()
+        {
+            var fences = _active.Where(t => t.Plan == Plan.Fence).ToList();
+            if (fences.Count == 0)
+            {
+                Record("commit fence: none");
+                return;
+            }
+
+            var tx = fences[_rng.Next(fences.Count)];
+            var sync = _host.Todos[_user];
+            var mirror = Effective(tx.Key).Row;
+            var variant = _rng.Next(10);
+            Record($"commit fence #{tx.Order} key={tx.Key} token={tx.Token} variant={variant} mirror={mirror}");
+            if (variant < 4)
+            {
+                // The write syncs first, then its token: compare in between (the transaction is still pending).
+                WriteMirror(sync, tx.Key, mirror);
+                Verify("mirror written, fence pending");
+                Count("mirror-two-step");
+                sync.CompleteTx(tx.Token);
+            }
+            else if (variant < 8)
+            {
+                WriteMirror(sync, tx.Key, mirror, tx.Token);
+            }
+            else
+            {
+                sync.CompleteTx(tx.Token);
+            }
+
+            await AsyncAssert.Settled(tx.Transaction!.IsPersisted);
+            Assert.Equal(LiveTransactionState.Completed, tx.Transaction.State);
+            Settle(tx);
+        }
+
+        private static void WriteMirror(Testing.InMemoryLiveSync<Todo, int> sync, int key, Todo? row, params long[] tokens)
+        {
+            if (row is null)
+            {
+                sync.Delete([key], tokens);
+            }
+            else
+            {
+                sync.Upsert([row with { }], tokens);
+            }
+        }
+
+        private async Task AdvanceTime()
+        {
+            var by = TimeSpan.FromSeconds(_rng.Next(1, 7));
+            _host.Time.Advance(by);
+            var now = _host.Time.GetUtcNow();
+            var expired = _active.Where(t => t.Plan == Plan.Fence && t.Deadline <= now).ToList();
+            Record($"advance {by.TotalSeconds}s -> timeouts {string.Join(", ", expired.Select(t => $"#{t.Order}"))}");
+            foreach (var tx in expired)
+            {
+                await AsyncAssert.Settled(tx.Transaction!.IsPersisted);
+                Assert.Equal(LiveTransactionState.Failed, tx.Transaction.State);
+                Assert.IsType<TimeoutException>(tx.Transaction.IsPersisted.Exception?.InnerException);
+                Settle(tx);
+            }
+
+            foreach (var tx in _active.Where(t => t.Plan == Plan.Fence))
+            {
+                Assert.Equal(LiveTransactionState.Persisting, tx.Transaction!.State);
+            }
+        }
+
+        /// <summary>Model of completion and rollback: remove the transaction (and, on failure, other Pending ones on its key).</summary>
+        private void Settle(ModelTx tx)
+        {
+            Count(tx.Transaction!.State == LiveTransactionState.Failed ? (tx.Transaction.IsPersisted.Exception?.InnerException is TimeoutException ? "timeout" : "failed") : "completed");
+            _active.Remove(tx);
+            if (tx.Transaction!.State == LiveTransactionState.Failed)
+            {
+                _active.RemoveAll(o => o.Key == tx.Key && o.Transaction!.State == LiveTransactionState.Pending);
+            }
+        }
+
+        // ---- oracle ---------------------------------------------------------------------------------------------
+
+        private bool IsVisible(Todo row) => !row.Secret || _admin;
+
+        /// <summary>§6.3 from scratch: synced row, then the key's active transactions in creation order.</summary>
+        private (Todo? Row, bool Optimistic) Effective(int key)
+        {
+            var row = _host.Todos[_user].Rows.TryGetValue(key, out var synced) ? synced : null;
+            var optimistic = false;
+            foreach (var tx in _active.Where(t => t.Key == key).OrderBy(t => t.Order))
+            {
+                switch (tx.Kind)
+                {
+                    case Kind.Insert:
+                        row = tx.Row;
+                        optimistic = true;
+                        break;
+                    case Kind.Update when row is not null:
+                        row = tx.Change!(row);
+                        optimistic = true;
+                        break;
+                    case Kind.Delete:
+                        row = null;
+                        optimistic = true;
+                        break;
+                }
+            }
+
+            return (row, optimistic);
+        }
+
+        private void Verify(string what)
+        {
+            Assert.Null(_pipelineError);
+            var keys = _host.Todos[_user].Rows.Keys.Concat(_active.Select(t => t.Key)).Distinct();
+            var expectedMeta = keys
+                .Select(k => (Key: k, Effective: Effective(k)))
+                .Where(e => e.Effective.Row is { } row && IsVisible(row))
+                .Select(e => (e.Key, Row: e.Effective.Row!, e.Effective.Optimistic))
+                .OrderBy(e => e.Key)
+                .ToList();
+            var projects = _host.Projects.Default.Rows;
+            foreach (var id in Enumerable.Range(1, 3))
+            {
+                Assert.Equal(projects.GetValueOrDefault(id), _projectRows.Lookup(id).HasValue ? _projectRows.Lookup(id).Value : null);
+            }
+
+            var expectedView = expectedMeta
+                .Where(e => e.Row.Value >= _threshold.Value)
+                .Select(e => new View(e.Row.Id, e.Row.Title, e.Row.Value, e.Row.Done, projects.TryGetValue(e.Row.ProjectId, out var p) ? p.Name : null))
+                .OrderBy(v => v.Id)
+                .ToList();
+
+            var actualMeta = _meta.KeyValues.OrderBy(p => p.Key).Select(p => (p.Key, Row: p.Value.Value, p.Value.IsOptimistic)).ToList();
+            var actualRows = _rows.KeyValues.OrderBy(p => p.Key).Select(p => (p.Key, Row: p.Value)).ToList();
+
+            Assert.True(expectedMeta.SequenceEqual(actualMeta), $"metadata differs after '{what}'\nexpected: {string.Join("; ", expectedMeta)}\nactual:   {string.Join("; ", actualMeta)}");
+            Assert.True(expectedMeta.Select(e => (e.Key, e.Row)).SequenceEqual(actualRows), $"rows differ after '{what}'");
+            Assert.True(expectedView.SequenceEqual(_view), $"view differs after '{what}'\nexpected: {string.Join("; ", expectedView)}\nactual:   {string.Join("; ", _view)}");
+            Assert.Equal(_active.Count, _scope.Todos.PendingCount);
+            Assert.True(_scope.Todos.IsSynced);
+
+            var probe = _rng.Next(1, MaxKey + 1);
+            var expected = expectedMeta.Where(e => e.Key == probe).Select(e => e.Row).FirstOrDefault();
+            var actual = _scope.Todos.Lookup(probe);
+            Assert.Equal(expected, actual.HasValue ? actual.Value : null);
+        }
+
+        private void Record(string entry) => Log.Add($"[{Step}] {entry}");
+    }
+}

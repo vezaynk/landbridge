@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Package.props" />
+  <PropertyGroup>
+    <RootNamespace>LiveSet</RootNamespace>
+    <PackageId>LiveSet</PackageId>
+    <Description>Reactive, query-driven client tables for .NET in the spirit of TanStack DB: synced collections, optimistic transactions with exact rollback, and DynamicData change sets. Source-agnostic; see LiveSet.ElectricSql.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <!-- Error mirrors ElectricSql's Shape.Error and TanStack's naming. -->
+    <NoWarn>$(NoWarn);CA1716</NoWarn>
+    <PackageTags>reactive;dynamicdata;sync;local-first;optimistic;live-query</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiveSet.Tests" />
+    <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
+    <InternalsVisibleTo Include="LiveSet.Blazor.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="DynamicData" Version="9.5.0" />
+    <PackageReference Include="System.Reactive" Version="6.1.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
+  </ItemGroup>
+</Project>
