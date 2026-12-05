@@ -29,12 +29,8 @@ builder.Services.AddCascadingAuthenticationState();
 builder.Services.AddElectricSql(o =>
 {
     o.BaseUri = electricUrl;
+    o.Secret = builder.Configuration["Electric:Secret"]; // also used by the browser proxy (MapElectricProxy)
     o.TypeInfoResolver = AppJson.Default;
-});
-builder.Services.AddHttpClient(Endpoints.ElectricProxyClient, c =>
-{
-    c.BaseAddress = electricUrl;
-    c.Timeout = Timeout.InfiniteTimeSpan; // Electric long polls
 });
 
 builder.Services.AddSingleton(NpgsqlDataSource.Create(builder.Configuration.GetConnectionString("Postgres")

@@ -1,6 +1,6 @@
 # ElectricSql.AspNetCore: Shape Proxy Specification
 
-Status: draft v1 (2026-12-05). Replaces the hand-written `MapElectricProxy` in `samples/LiveSet.Sample` with a
+Status: implemented v1 (2026-12-05); see §14 for where the code differs from this text. Replaces the hand-written `MapElectricProxy` in `samples/LiveSet.Sample` with a
 server-only package. Related: `docs/liveset-spec.md` §8.3 (prerender resume) and §9.3 (browser proxies, credentials).
 
 ## 1. Goals and non-goals
@@ -251,7 +251,7 @@ For each GET (or allowed POST) request, after the app's auth middleware:
    definition's custom `Params` keys) against the server query, in `Reject` mode (§6.2).
 5. **Copy protocol parameters** from the request: `offset`, `handle`, `live`, `live_sse`, `experimental_live_sse`,
    `cursor`, `expired_handle`, `cache-buster`. Each value: single occurrence, at most `MaxProtocolValueLength`;
-   `offset` must be `-1`, `now` or `<digits>_<digits>`; `live`/`live_sse` must be `true`/`false`. Violation → 400.
+   `offset` must be `-1`, `now` or `<digits>_<digits|inf>` (Electric returns `0_inf` at the end of a snapshot); `live`/`live_sse` must be `true`/`false`. Violation → 400.
    `subset__*` only under the entry's policy (§6.3). Every other parameter (including `secret`) is dropped and logged
    at Debug.
 6. **Send upstream.** `GET` (or `POST` with the validated subset body) to `Upstream.ShapeUrl` + query, via the named
@@ -545,3 +545,23 @@ web app (`Electric__Secret`). The sample README's §9.3 paragraph points at the 
    for clients to handle.
 6. **Built-in per-user concurrency cap.** *Recommendation:* no; document ASP.NET Core rate limiting with a per-user
    concurrency limiter, which composes with the app's other policies.
+
+## 14. Implementation notes (v1)
+
+- **Idle timeout.** The body loop re-arms `CancellationTokenSource.CancelAfter(UpstreamIdleTimeout)` before each read
+  instead of wrapping the stream in `IdleTimeoutStream`; same behavior, no timer plumbing.
+- **Candidates by table.** A factory entry's table is learned on its first call and used to skip it for other tables,
+  so a factory must return the same table for every user (documented on `Add`).
+- **POST subset bodies** may be up to 4 × `MaxExpressionLength` (a body holds several expressions). A non-JSON
+  `Content-Type` is 415 and an oversized body 413.
+- **Cache-Control.** Besides `public` → `private`, `private` is added to any upstream `Cache-Control` without
+  `no-store`. `Date` is dropped with the other server-owned headers.
+- **Version pin.** `ElectricSql.AspNetCore` references `ElectricSql` as a project, so the package depends on
+  `ElectricSql >= x.y.z`, not `[x.y.z]`. Both ship together from this repo; an exact pin needs a pack-time nuspec
+  override and is still open.
+- **Tests.** §11.1 and the §5 compatibility matrix are in `tests/ElectricSql.AspNetCore.Tests` (54 tests, both TFMs),
+  and the AOT check publishes and exercises the proxy. The §11.2 `WebApplicationFactory` test and the §11.3 live
+  Docker test are not written; instead the sample was run against Electric with `ELECTRIC_SECRET` and checked by
+  hand: Electric without the secret is 401, alice's todos sync, another user's `params[1]` or a forged `where` is 403,
+  other tables are 403, anonymous is 401, and the WebAssembly page resumes the prerender and syncs live writes.
+
