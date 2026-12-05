@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>LiveSet.AotCheck</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- SDK 10.0.301 ships the NativeAOT runtime pack at 10.0.9 (GHSA-p3jp-9v83-76w9). Publish against the patched pack. -->
+    <RuntimeFrameworkVersion>10.0.14</RuntimeFrameworkVersion>
+    <!-- The explicit ILCompiler pin below is intentional so the compiler matches that pack. -->
+    <SuppressGenerateILCompilerExplicitPackageReferenceWarning>true</SuppressGenerateILCompilerExplicitPackageReferenceWarning>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('/opt/homebrew/opt/openssl@3/lib')">
+    <LinkerArg Include="-L/opt/homebrew/opt/openssl@3/lib" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('/opt/homebrew/opt/brotli/lib')">
+    <LinkerArg Include="-L/opt/homebrew/opt/brotli/lib" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- ILCompiler must match RuntimeFrameworkVersion. 10.0.9 is the vulnerable compiler the SDK would otherwise use. -->
+    <PackageReference Include="Microsoft.DotNet.ILCompiler" Version="10.0.14" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\..\src\LiveSet.ElectricSql\LiveSet.ElectricSql.csproj" />
+    <ProjectReference Include="..\..\src\LiveSet.Blazor\LiveSet.Blazor.csproj" />
+  </ItemGroup>
+</Project>
