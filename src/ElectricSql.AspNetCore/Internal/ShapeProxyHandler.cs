@@ -194,19 +194,21 @@ internal sealed class ShapeProxyHandler
             return Rejected(403, "ambiguous-shape", "Several shapes use this table; address one by name in the path.");
         }
 
-        if (failed)
-        {
-            return Rejected(500, "shape-unavailable", "The shape could not be built.");
-        }
-
+        // A definite answer from another candidate wins over a failing factory: a tampered or denied request must stay a
+        // 403 (clients don't retry it), not become a 500 (clients retry forever) because an unrelated factory threw.
         if (mismatched is not null)
         {
             Log.DefinitionMismatch(_logger, mismatched.Name, string.Join(", ", mismatchKeys!));
             return Rejected(403, "shape-definition-mismatch", "The requested shape does not match the server's definition.", mismatched.Name);
         }
 
-        return deniedEntry is not null
-            ? Rejected(403, "shape-denied", "This shape is not available.", deniedEntry.Name)
+        if (deniedEntry is not null)
+        {
+            return Rejected(403, "shape-denied", "This shape is not available.", deniedEntry.Name);
+        }
+
+        return failed
+            ? Rejected(500, "shape-unavailable", "The shape could not be built.")
             : Rejected(403, "unknown-shape", "This shape is not available.");
     }
 
@@ -370,7 +372,8 @@ internal sealed class ShapeProxyHandler
             message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         }
 
-        var redacted = ElectricSql.Internal.QueryString.Redact(url);
+        var path = url.GetLeftPart(UriPartial.Path);
+        Log.UpstreamRequest(_logger, entry.Name, ElectricSql.Internal.QueryString.Redact(url));
         using var upstreamCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         upstreamCts.CancelAfter(options.UpstreamResponseTimeout);
         HttpResponseMessage response;
@@ -380,13 +383,13 @@ internal sealed class ShapeProxyHandler
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            Log.UpstreamTimedOut(_logger, redacted, options.UpstreamResponseTimeout);
+            Log.UpstreamTimedOut(_logger, entry.Name, path, options.UpstreamResponseTimeout);
             await ResponseHeaders.WriteProblemAsync(context.Response, 504, "upstream-timeout", "Electric did not respond in time.").ConfigureAwait(false);
             return;
         }
         catch (HttpRequestException ex)
         {
-            Log.UpstreamFailed(_logger, redacted, ex);
+            Log.UpstreamFailed(_logger, entry.Name, path, ex);
             await ResponseHeaders.WriteProblemAsync(context.Response, 502, "upstream-unavailable", "Electric is unavailable.").ConfigureAwait(false);
             return;
         }
@@ -396,7 +399,7 @@ internal sealed class ShapeProxyHandler
             // Step 7: status and headers.
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
-                Log.UpstreamRejected(_logger, (int)response.StatusCode, redacted);
+                Log.UpstreamRejected(_logger, (int)response.StatusCode, entry.Name, path);
                 await ResponseHeaders.WriteProblemAsync(context.Response, 502, "upstream-rejected", "Electric rejected the server's credentials.").ConfigureAwait(false);
                 return;
             }
@@ -410,7 +413,7 @@ internal sealed class ShapeProxyHandler
             }
 
             // Step 8: stream, flushing every read, with an idle limit.
-            await StreamBodyAsync(context, response, upstreamCts, options.UpstreamIdleTimeout, entry.Name, redacted).ConfigureAwait(false);
+            await StreamBodyAsync(context, response, upstreamCts, options.UpstreamIdleTimeout, entry.Name, path).ConfigureAwait(false);
         }
     }
 
@@ -420,7 +423,7 @@ internal sealed class ShapeProxyHandler
         CancellationTokenSource upstreamCts,
         TimeSpan idleTimeout,
         string shape,
-        Uri url)
+        string path)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
         try
@@ -447,12 +450,12 @@ internal sealed class ShapeProxyHandler
         }
         catch (OperationCanceledException)
         {
-            Log.StreamAborted(_logger, shape, url, "no data within the idle timeout");
+            Log.StreamAborted(_logger, shape, path, "no data within the idle timeout");
             context.Abort();
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException)
         {
-            Log.StreamAborted(_logger, shape, url, ex.GetType().Name);
+            Log.StreamAborted(_logger, shape, path, ex.GetType().Name);
             context.Abort();
         }
         finally

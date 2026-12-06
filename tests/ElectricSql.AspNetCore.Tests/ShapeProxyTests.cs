@@ -263,6 +263,30 @@ public sealed class ShapeProxyTests
         Assert.Contains(fixture.Logs.Entries, e => e.Level == LogLevel.Error && e.Exception?.Message == "database is down");
     }
 
+    [Fact]
+    public async Task An_unrelated_failing_factory_does_not_turn_a_403_into_a_500()
+    {
+        await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
+            .Add("runners", user => Runners(UserId(user)))
+            .Add("broken", ShapeFactoryThatThrows));
+        using var browser = fixture.Browser("alice");
+        using var anonymous = fixture.Browser(user: null);
+
+        // "broken" hasn't produced a table yet, so it is a candidate for every table, and it throws.
+        var tampered = await browser.GetAsync(ProxyFixture.Query(Runners("bob").Options));
+        var denied = await anonymous.GetAsync(ProxyFixture.Query(Runners("alice").Options));
+        var unknown = await browser.GetAsync($"{ProxyFixture.Path}?table=secrets&offset=-1");
+
+        Assert.Equal(HttpStatusCode.Forbidden, tampered.StatusCode);
+        Assert.Contains("shape-definition-mismatch", await tampered.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Contains("shape-denied", await denied.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        // Nothing else answered: the failing factory may be the one that serves this table.
+        Assert.Equal(HttpStatusCode.InternalServerError, unknown.StatusCode);
+        Assert.Empty(fixture.Electric.Requests);
+    }
+
     private static ShapeDefinition<FakeRunnerRow> ShapeFactoryThatThrows(ClaimsPrincipal user) =>
         throw new InvalidOperationException("database is down");
 
@@ -548,6 +572,48 @@ public sealed class ShapeProxyTests
 
         Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
         Assert.Contains(fixture.Logs.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("did not respond", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Query_string_secret_and_where_values_are_never_logged_above_debug()
+    {
+        // The default: the secret goes upstream in the query string. Every category is captured, including
+        // System.Net.Http.HttpClient.ElectricSql (on .NET 8 it would log the full URI at Information).
+        await using var fixture = await ProxyFixture.StartAsync(PerUser);
+        using var browser = fixture.Browser("alice");
+
+        var ok = await browser.GetAsync(ProxyFixture.Query(Runners("alice").Options));
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        Assert.Equal(ProxyFixture.Secret, Assert.Single(fixture.UpstreamInitialRequests())["secret"]);
+
+        Assert.DoesNotContain(fixture.Logs.Entries, e => e.Message.Contains(ProxyFixture.Secret, StringComparison.Ordinal));
+        Assert.Contains(fixture.Logs.Entries, e => e.Level == LogLevel.Debug && e.Message.Contains("Sending shape 'runners'", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Upstream_failures_log_the_shape_and_path_without_where_or_params()
+    {
+        await using var fixture = await ProxyFixture.StartAsync(PerUser, upstreamHandler: () => new FailingHandler());
+        using var browser = fixture.Browser("alice");
+
+        var response = await browser.GetAsync(ProxyFixture.Query(Runners("alice").Options));
+
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        var error = Assert.Single(fixture.Logs.Entries, e => e.Level == LogLevel.Error && e.Category.StartsWith("ElectricSql", StringComparison.Ordinal));
+        Assert.Contains("'runners'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("/v1/shape", error.Message, StringComparison.Ordinal);
+        // ASP.NET Core's own request logging (Microsoft.AspNetCore.*) is the app's to configure; the proxy's and its
+        // HttpClient's logs must not carry the browser's where or params values.
+        Assert.DoesNotContain(fixture.Logs.Entries, e => e.Level >= LogLevel.Information
+            && !e.Category.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal)
+            && (e.Message.Contains("alice", StringComparison.Ordinal) || e.Message.Contains("label", StringComparison.Ordinal)));
+        Assert.DoesNotContain(fixture.Logs.Entries, e => e.Message.Contains(ProxyFixture.Secret, StringComparison.Ordinal));
+    }
+
+    private sealed class FailingHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            throw new HttpRequestException("connection refused");
     }
 
     /// <summary>Waits until cancelled, like a socket handler whose server never sends headers.</summary>
