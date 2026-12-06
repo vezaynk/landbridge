@@ -6,6 +6,15 @@
 
 <PageTitle>Blazor + LiveSet • TodoMVC</PageTitle>
 
+@{
+    // All todos (counter, toggle-all, footer), and the routed view: filtered incrementally on the model by a reactive
+    // route variable. Each query updates only when its own output changes.
+    var filter = UseReactiveVar(TodoFilterExtensions.FromRoute(Filter));
+    var all = UseLiveQuery(Todos, order: Todo.Order);
+    var visible = UseLiveQuery(() => Todos.Where(filter, static (todo, f) => f.Includes(todo)), order: Todo.Order);
+    var activeCount = all.Items.Count(t => !t.Completed);
+}
+
 @* Inert until interactive: the prerendered page has no event handlers yet, and Blazor doesn't replay input made
    before it attaches (dotnet/aspnetcore#59317), so don't accept any. *@
 <section class="todoapp" inert="@(!RendererInfo.IsInteractive)">
@@ -14,49 +23,34 @@
         <input class="new-todo" placeholder="What needs to be done?" autofocus
                @ref="_newTodo" @bind="_newTitle" @bind:event="oninput" @onkeydown="OnNewTodoKeyDown" />
     </header>
-    @if (_all!.Count > 0)
+    @if (all.Count > 0)
     {
         <section class="main">
-            <input id="toggle-all" class="toggle-all" type="checkbox" checked="@AllCompleted" @onchange="ToggleAll" />
+            <input id="toggle-all" class="toggle-all" type="checkbox"
+                   checked="@(activeCount == 0)"
+                   @onchange="e => ToggleAll(all.Items, e.Value is true)" />
             <label for="toggle-all">Mark all as complete</label>
             <ul class="todo-list">
-                @foreach (var todo in _visible!.Items)
+                @foreach (var todo in visible.Items)
                 {
                     <TodoItem @key="todo.Id" Todo="todo" OnToggle="Toggle" OnSave="Rename" OnDestroy="Destroy" />
                 }
             </ul>
         </section>
-        <TodoFooter ActiveCount="ActiveCount" CompletedCount="_all.Count - ActiveCount" OnClearCompleted="ClearCompleted" />
+        <TodoFooter ActiveCount="activeCount" CompletedCount="all.Count - activeCount"
+                    OnClearCompleted="() => ClearCompleted(all.Items)" />
     }
 </section>
 
 @code {
     private const string EnterKey = "Enter";
 
-    private readonly ReactiveVar<TodoFilter> _filter = new(TodoFilter.All);
-    private LiveQuery<Todo>? _all;
-    private LiveQuery<Todo>? _visible;
     private ElementReference _newTodo;
     private string _newTitle = "";
 
     /// <summary>The route segment: <c>active</c>, <c>completed</c>, or none (all).</summary>
     [Parameter]
     public string? Filter { get; set; }
-
-    private int ActiveCount => _all!.Items.Count(t => !t.Completed);
-
-    private bool AllCompleted => _all!.Count > 0 && ActiveCount == 0;
-
-    protected override void OnInitialized()
-    {
-        // All todos (counter, toggle-all, footer), and the routed view: the same todos, filtered on the model (not in
-        // markup) by the route's filter. Each query updates only on the changes that affect it.
-        var todos = Todos.Connect();
-        _all = UseLiveQuery(() => todos, waitFor: [Todos], order: Todo.Order);
-        _visible = UseLiveQuery(() => todos.Filter(_filter, (todo, filter) => filter.Includes(todo)), order: Todo.Order);
-    }
-
-    protected override void OnParametersSet() => _filter.Value = TodoFilterExtensions.FromRoute(Filter);
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -82,14 +76,14 @@
         }
     }
 
-    private void ToggleAll(ChangeEventArgs e)
-    {
-        var completed = e.Value is true;
-        foreach (var todo in _all!.Items.Where(t => t.Completed != completed))
+    private void ToggleAll(IReadOnlyList<Todo> todos, bool completed) =>
+        Track(Todos.Batch(batch =>
         {
-            Track(Todos.Update(todo.Id, t => t with { Completed = completed }));
-        }
-    }
+            foreach (var todo in todos.Where(t => t.Completed != completed))
+            {
+                batch.Update(todo.Id, t => t with { Completed = completed });
+            }
+        }));
 
     private void Toggle(Todo todo) => Track(Todos.Update(todo.Id, t => t with { Completed = !t.Completed }));
 
@@ -97,25 +91,15 @@
 
     private void Destroy(Todo todo) => Track(Todos.Delete(todo.Id));
 
-    private void ClearCompleted()
-    {
-        foreach (var todo in _all!.Items.Where(t => t.Completed))
+    private void ClearCompleted(IReadOnlyList<Todo> todos) =>
+        Track(Todos.Batch(batch =>
         {
-            Track(Todos.Delete(todo.Id));
-        }
-    }
+            foreach (var todo in todos.Where(t => t.Completed))
+            {
+                batch.Delete(todo.Id);
+            }
+        }));
 
-    // The change is already on screen (optimistic). If the table rejects it (e.g. the todo was already deleted), LiveSet
-    // rolls it back; log why.
-    private async void Track(LiveTransaction transaction)
-    {
-        try
-        {
-            await transaction.IsPersisted;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "A todo change was rolled back.");
-        }
-    }
+    private void Track(LiveTransaction transaction) =>
+        TrackMutation(transaction, ex => Logger.LogWarning(ex, "A todo change was rolled back."));
 }
