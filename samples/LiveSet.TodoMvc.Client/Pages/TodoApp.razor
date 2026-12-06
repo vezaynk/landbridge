@@ -2,7 +2,6 @@
 @page "/{Filter}"
 @inherits LiveComponentBase
 @inject ILiveTable<Todo, Guid> Todos
-@inject ILogger<TodoApp> Logger
 
 <PageTitle>Blazor + LiveSet • TodoMVC</PageTitle>
 
@@ -72,34 +71,31 @@
         _newTitle = "";
         if (title.Length > 0)
         {
-            Track(Todos.Insert(new Todo(Guid.NewGuid(), title, false, DateTimeOffset.UtcNow)));
+            Todos.Insert(new Todo(Guid.NewGuid(), title, false, DateTimeOffset.UtcNow));
         }
     }
 
     private void ToggleAll(IReadOnlyList<Todo> todos, bool completed) =>
-        Track(Todos.Batch(batch =>
+        Todos.Batch(batch =>
         {
             foreach (var todo in todos.Where(t => t.Completed != completed))
             {
                 batch.Update(todo.Id, t => t with { Completed = completed });
             }
-        }));
+        });
 
-    private void Toggle(Todo todo) => Track(Todos.Update(todo.Id, t => t with { Completed = !t.Completed }));
+    private void Toggle(Todo todo) => Todos.Update(todo.Id, t => t with { Completed = !t.Completed });
 
-    private void Rename((Todo Todo, string Title) edit) => Track(Todos.Update(edit.Todo.Id, t => t with { Title = edit.Title }));
+    private void Rename((Todo Todo, string Title) edit) => Todos.Update(edit.Todo.Id, t => t with { Title = edit.Title });
 
-    private void Destroy(Todo todo) => Track(Todos.Delete(todo.Id));
+    private void Destroy(Todo todo) => Todos.Delete(todo.Id);
 
     private void ClearCompleted(IReadOnlyList<Todo> todos) =>
-        Track(Todos.Batch(batch =>
+        Todos.Batch(batch =>
         {
             foreach (var todo in todos.Where(t => t.Completed))
             {
                 batch.Delete(todo.Id);
             }
-        }));
-
-    private void Track(LiveTransaction transaction) =>
-        TrackMutation(transaction, ex => Logger.LogWarning(ex, "A todo change was rolled back."));
+        });
 }
