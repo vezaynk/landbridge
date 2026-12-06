@@ -223,6 +223,40 @@ public sealed class ElectricSourceFactoryTests
         Assert.Equal("u1", request["params[1]"]);
     }
 
+    // Cursor (PR #393, ElectricLiveSync.cs:126): the resume token dropped the snapshot evidence, so a txid visible only
+    // through the prerender snapshot never resolved after resuming.
+    [Fact]
+    public async Task Seed_CarriesTheSnapshotEvidence_SoAResumedSourceResolvesTxIdsItCovers()
+    {
+        LiveSeed<FakeRunnerRow> seed;
+        var factoryFor = (ElectricClient c) => new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(c, r => r.Id, OwnedBy("u1"));
+        await using (var prerender = await ScriptedElectric.StartAsync())
+        {
+            await using var client = prerender.CreateClient();
+            var factory = factoryFor(client);
+            await using var live = factory.Create(factory.Resolve(User(null)), null);
+            var rec = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };
+            var first = rec.NextAsync();
+            using var sub = live.Sync.Batches.Subscribe(rec);
+            prerender.Respond("h1", upToDate: true, Msg.Insert("r1", Guid.NewGuid(), "alpha"), Msg.SnapshotEnd(747, 750));
+            await first;
+            seed = live.CreateSeed()!;
+        }
+
+        await using var electric = await ScriptedElectric.StartAsync();
+        await using var interactive = electric.CreateClient();
+        var resumedFactory = factoryFor(interactive);
+        await using var resumed = resumedFactory.Create(resumedFactory.Resolve(User(null)), seed);
+        var rec2 = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };
+        var reset = rec2.NextAsync();
+        using var sub2 = resumed.Sync.Batches.Subscribe(rec2);
+        electric.Respond("h1", upToDate: true);
+        await reset;
+
+        await ((ElectricLiveSync<FakeRunnerRow, Guid>)resumed.Sync).WaitForTxAsync(749, TimeSpan.FromSeconds(5));
+        Assert.Equal("0_1", electric.Server.Requests.First()["offset"]);
+    }
+
     [Theory]
     [InlineData("garbage")]
     [InlineData(null)]
