@@ -6,7 +6,9 @@
 
 <PageTitle>Blazor + LiveSet • TodoMVC</PageTitle>
 
-<section class="todoapp">
+@* Inert until interactive: the prerendered page has no event handlers yet, and Blazor doesn't replay input made
+   before it attaches (dotnet/aspnetcore#59317), so don't accept any. *@
+<section class="todoapp" inert="@(!RendererInfo.IsInteractive)">
     <header class="header">
         <h1>todos</h1>
         <input class="new-todo" placeholder="What needs to be done?" autofocus
