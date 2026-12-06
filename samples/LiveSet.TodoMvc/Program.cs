@@ -1,18 +1,31 @@
-using LiveSet;
-using LiveSet.Blazor;
+using LiveSet.TodoMvc.Client;
 using LiveSet.TodoMvc.Components;
-using LiveSet.TodoMvc.Data;
-using Microsoft.AspNetCore.Components.Web;
-using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 
-var builder = WebAssemblyHostBuilder.CreateDefault(args);
-builder.RootComponents.Add<Routes>("#app");
-builder.RootComponents.Add<HeadOutlet>("head::after");
+var builder = WebApplication.CreateBuilder(args);
 
-// One local, in-memory table. There is no server and no storage: queries and optimistic mutations all run in the
-// browser, and the todos last until the page is reloaded.
-builder.Services.AddLiveSet()
-    .AddBlazor()
-    .AddTable<Todo, Guid>(todo => todo.Id, table => table.Local());
+builder.Services.AddRazorComponents()
+    .AddInteractiveServerComponents()
+    .AddInteractiveWebAssemblyComponents();
 
-await builder.Build().RunAsync();
+// The same local table as the client registers: on Server it lives per circuit.
+builder.Services.AddTodoMvc();
+
+var app = builder.Build();
+
+if (app.Environment.IsDevelopment())
+{
+    app.UseWebAssemblyDebugging();
+}
+else
+{
+    app.UseExceptionHandler("/", createScopeForErrors: true);
+}
+
+app.UseAntiforgery();
+app.MapStaticAssets();
+app.MapRazorComponents<App>()
+    .AddInteractiveServerRenderMode()
+    .AddInteractiveWebAssemblyRenderMode()
+    .AddAdditionalAssemblies(typeof(Routes).Assembly);
+
+app.Run();

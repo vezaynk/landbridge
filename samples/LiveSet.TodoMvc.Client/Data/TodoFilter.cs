@@ -1,4 +1,4 @@
-namespace LiveSet.TodoMvc.Data;
+namespace LiveSet.TodoMvc.Client.Data;
 
 /// <summary>The three TodoMVC routes: <c>/</c>, <c>/active</c>, <c>/completed</c>.</summary>
 public enum TodoFilter
