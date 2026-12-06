@@ -255,6 +255,16 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                         case DynamicData.ChangeReason.Refresh:
                             if (order is not null && _rows.TryGetValue(change.Key, out var previous))
                             {
+                                // Same sort position: replace in place, so an edit doesn't move the row within its ties.
+                                var at = order.Compare(previous, change.Current) == 0 ? IndexOfSorted(previous) : -1;
+                                if (at >= 0)
+                                {
+                                    _sorted[at] = change.Current;
+                                    _rows[change.Key] = change.Current;
+                                    touched = true;
+                                    break;
+                                }
+
                                 RemoveSorted(previous);
                             }
 
@@ -318,6 +328,15 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
 
         private void RemoveSorted(TView item)
         {
+            var index = IndexOfSorted(item);
+            if (index >= 0)
+            {
+                _sorted.RemoveAt(index);
+            }
+        }
+
+        private int IndexOfSorted(TView item)
+        {
             // Find the run of items comparing equal, then the exact instance.
             int lo = 0, hi = _sorted.Count;
             while (lo < hi)
@@ -337,17 +356,12 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
             {
                 if (ReferenceEquals(_sorted[i], item) || EqualityComparer<TView>.Default.Equals(_sorted[i], item))
                 {
-                    _sorted.RemoveAt(i);
-                    return;
+                    return i;
                 }
             }
 
             // The comparer isn't consistent for this item (it changed under us); fall back to a linear scan.
-            var index = _sorted.IndexOf(item);
-            if (index >= 0)
-            {
-                _sorted.RemoveAt(index);
-            }
+            return _sorted.IndexOf(item);
         }
 
         private void OnPipelineError(Exception error)
