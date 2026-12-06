@@ -53,7 +53,9 @@ public sealed class LiveTransaction
 
     internal bool IsMultiTable { get; set; }
 
-    internal void ConfigureCoordinator(CancellationTokenSource abortCts, Action<Exception, object?> onAborted)
+    internal Exception? AbortError => Volatile.Read(ref _abortError);
+
+    internal void ConfigureCoordinator(CancellationTokenSource abortCts, Action<Exception, object?>? onAborted = null)
     {
         _abortCts = abortCts;
         _onAborted = onAborted;

@@ -208,9 +208,9 @@ public interface ILiveTransactions
 {
     /// <summary>
     /// Stages all mutations recorded by <paramref name="mutate"/> atomically across every touched table, then persists
-    /// them with <paramref name="persist"/> (or each table's configured <c>OnBatch</c> / item handlers when
-    /// <paramref name="persist"/> is <see langword="null"/>). If validation or persistence fails, every touched table
-    /// rolls back together.
+    /// them with <paramref name="persist"/> (or two-phase local persistence for <c>.Local()</c> / browser-storage tables,
+    /// or the single table's <c>OnBatch</c> / item handlers when only one table is mutated). Multi-table transactions
+    /// over custom non-local handlers require a <paramref name="persist"/> callback.
     /// </summary>
     LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null);
 
@@ -363,11 +363,17 @@ internal readonly record struct StagedOp<TRow, TKey>(LiveMutationKind Kind, TKey
 
 internal interface ILiveTransactionParticipant
 {
+    long ParticipantOrderId { get; }
+
+    bool SupportsAtomicCrossTableDefaultPersist { get; }
+
     void CompleteParticipant(LiveTransaction transaction);
 
     void RollBackParticipant(LiveTransaction transaction, Exception error);
 
     Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken);
+
+    Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
     Task WaitForFenceAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken);
 }
@@ -421,17 +427,36 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
             return transaction;
         }
 
+        if (persist is null && builder.Plans.Count > 1)
+        {
+            foreach (var plan in builder.Plans)
+            {
+                if (!plan.Participant.SupportsAtomicCrossTableDefaultPersist)
+                {
+                    throw new InvalidOperationException(
+                        "A multi-table transaction touching tables with custom persistence handlers requires an explicit 'persist' callback so earlier tables cannot commit before a later table fails.");
+                }
+            }
+        }
+
         transaction.IsMultiTable = true;
         transaction.SetState(LiveTransactionState.Persisting);
 
         var abortCts = CancellationTokenSource.CreateLinkedTokenSource(_scopeCts.Token);
+        var participantsGate = new object();
         var stagedParticipants = new List<ILiveTransactionParticipant>(builder.Plans.Count);
         var mutationsByTable = new Dictionary<object, object>(ReferenceEqualityComparer.Instance);
         ClaimsPrincipal? capturedUser = null;
 
         transaction.ConfigureCoordinator(abortCts, (error, initiator) =>
         {
-            foreach (var participant in stagedParticipants)
+            ILiveTransactionParticipant[] snapshot;
+            lock (participantsGate)
+            {
+                snapshot = [.. stagedParticipants];
+            }
+
+            foreach (var participant in snapshot)
             {
                 if (!ReferenceEquals(participant, initiator))
                 {
@@ -444,15 +469,35 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         {
             foreach (var plan in builder.Plans)
             {
+                if (transaction.State == LiveTransactionState.Failed || abortCts.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                lock (participantsGate)
+                {
+                    stagedParticipants.Add(plan.Participant);
+                }
+
                 var mutations = plan.Stage(transaction, abortCts.Token, out var tableUser);
                 capturedUser ??= tableUser;
                 mutationsByTable[plan.TableKey] = mutations;
-                stagedParticipants.Add(plan.Participant);
+
+                if (transaction.State == LiveTransactionState.Failed || abortCts.IsCancellationRequested)
+                {
+                    break;
+                }
             }
         }
         catch (Exception ex)
         {
-            foreach (var participant in stagedParticipants)
+            ILiveTransactionParticipant[] snapshot;
+            lock (participantsGate)
+            {
+                snapshot = [.. stagedParticipants];
+            }
+
+            foreach (var participant in snapshot)
             {
                 participant.RollBackParticipant(transaction, ex);
             }
@@ -460,6 +505,13 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
             transaction.TryFail(ex);
             abortCts.Dispose();
             throw;
+        }
+
+        if (transaction.State == LiveTransactionState.Failed || abortCts.IsCancellationRequested)
+        {
+            FailAll(stagedParticipants, transaction, transaction.AbortError ?? new LiveIdentityChangedException());
+            abortCts.Dispose();
+            return transaction;
         }
 
         capturedUser ??= ResolveCurrentUser();
@@ -526,21 +578,54 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         LiveTransaction transaction,
         CancellationToken cancellationToken)
     {
+        if (participants.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
         if (participants.Count == 1)
         {
             return participants[0].PersistParticipantDefaultAsync(transaction, cancellationToken);
         }
 
-        return RunSequentialAsync(participants, transaction, cancellationToken);
+        return RunTwoPhaseLocalAsync(participants, transaction, cancellationToken);
 
-        static async Task RunSequentialAsync(
+        static async Task RunTwoPhaseLocalAsync(
             List<ILiveTransactionParticipant> list,
             LiveTransaction tx,
             CancellationToken ct)
         {
-            foreach (var p in list)
+            var ordered = list.OrderBy(static p => p.ParticipantOrderId).ToArray();
+            var prepared = new List<ILocalPreparedBatch>(ordered.Length);
+            try
             {
-                await p.PersistParticipantDefaultAsync(tx, ct).ConfigureAwait(false);
+                foreach (var participant in ordered)
+                {
+                    var item = await participant.PrepareLocalParticipantAsync(tx, ct).ConfigureAwait(false);
+                    if (item is not null)
+                    {
+                        prepared.Add(item);
+                    }
+                }
+
+                foreach (var item in prepared)
+                {
+                    await item.SaveStoreAsync(ct).ConfigureAwait(false);
+                }
+
+                foreach (var item in prepared)
+                {
+                    item.PublishAndRelease();
+                }
+            }
+            catch
+            {
+                foreach (var item in prepared)
+                {
+                    await item.RollbackAndReleaseAsync().ConfigureAwait(false);
+                }
+
+                throw;
             }
         }
     }

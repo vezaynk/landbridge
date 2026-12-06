@@ -417,15 +417,223 @@ public sealed class BatchAndActionTests
         Assert.Equal([1, 3, 4], cache.Keys.Order());
     }
 
-    private sealed class CountingStore(IReadOnlyList<Todo> initial) : ILocalStore<Todo>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Transactions_IdentitySwitchDuringStaging_DoesNotStageLaterTablesOrInvokePersist(bool todosFirst)
     {
+        using var host = Host.Create(userDependent: true, manualIdentity: true);
+        host.Todos["alice"].Reset([new Todo(1, "Alice todo", Done: false, ProjectId: 1)]);
+        host.Todos["bob"].Reset([new Todo(9, "Bob todo", Done: false, ProjectId: 1)]);
+        host.Projects.Default.Reset([new Project(1, "Original project")]);
+
+        using var scope = host.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+
+        using var todoCache = scope.Todos.Connect().AsObservableCache();
+        using var projectCache = scope.Projects.Connect().AsObservableCache();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        var switchedOnOptimisticTodo = false;
+        using var trigger = scope.Todos.Connect().Subscribe(changes =>
+        {
+            if (!switchedOnOptimisticTodo && changes.Any(c => c.Key == 1 && c.Current.Done))
+            {
+                switchedOnOptimisticTodo = true;
+                scope.Identity.Set(TestIdentity.Principal("bob"));
+            }
+        });
+
+        var persistCalled = false;
+        var tx = transactions.Execute(
+            b =>
+            {
+                if (todosFirst)
+                {
+                    b.Update(scope.Todos, 1, t => t with { Done = true });
+                    b.Update(scope.Projects, 1, p => p with { Name = "Leaked edit" });
+                }
+                else
+                {
+                    b.Update(scope.Projects, 1, p => p with { Name = "Leaked edit" });
+                    b.Update(scope.Todos, 1, t => t with { Done = true });
+                }
+            },
+            _ =>
+            {
+                persistCalled = true;
+                return Task.CompletedTask;
+            });
+
+        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        Assert.False(persistCalled);
+        Assert.Equal("Original project", projectCache.Lookup(1).Value.Name);
+        Assert.Equal(0, scope.Projects.PendingCount);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal([new Todo(9, "Bob todo", Done: false, ProjectId: 1)], todoCache.Items);
+    }
+
+    [Fact]
+    public async Task Transactions_TwoLocalTablesWithNullPersist_RevertsEarlierTableWhenSecondStoreSaveFails()
+    {
+        var todoStore = new CountingStore<Todo>([new Todo(1, "one", Done: false)]);
+        var projectStore = new CountingStore<Project>([new Project(1, "Alpha")]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Local(_ => todoStore))
+            .AddTable<Project, int>(p => p.Id, p => p.Local(_ => projectStore));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        using var todoCache = todos.Connect().AsObservableCache();
+        using var projectCache = projects.Connect().AsObservableCache();
+
+        for (var i = 0; i < 200 && (!todos.IsSynced || !projects.IsSynced); i++)
+        {
+            await Task.Delay(10);
+        }
+
+        projectStore.FailNext = true;
+        var failedTx = transactions.Execute(b =>
+        {
+            b.Update(todos, 1, t => t with { Done = true });
+            b.Update(projects, 1, p => p with { Name = "Beta" });
+        });
+
+        await Assert.ThrowsAsync<IOException>(() => failedTx.IsPersisted);
+        Assert.False(todoCache.Lookup(1).Value.Done);
+        Assert.All(todoStore.LastSaved, t => Assert.False(t.Done));
+        Assert.Equal("Alpha", projectCache.Lookup(1).Value.Name);
+        Assert.Equal(0, todos.PendingCount);
+        Assert.Equal(0, projects.PendingCount);
+
+        // Next cross-table local transaction succeeds atomically across both stores.
+        await transactions.Execute(b =>
+        {
+            b.Update(todos, 1, t => t with { Done = true });
+            b.Update(projects, 1, p => p with { Name = "Beta" });
+        }).IsPersisted;
+
+        Assert.True(todoCache.Lookup(1).Value.Done);
+        Assert.Equal("Beta", projectCache.Lookup(1).Value.Name);
+    }
+
+    [Fact]
+    public void Transactions_MultiTableCustomHandlersWithoutPersistCallback_ThrowsClearInvalidOperationException()
+    {
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask));
+        host.Todos.Default.Reset([new Todo(1, "t")]);
+        host.Projects.Default.Reset([new Project(1, "p")]);
+
+        using var scope = host.CreateScope();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        Assert.Throws<InvalidOperationException>(() => transactions.Execute(b =>
+        {
+            b.Update(scope.Todos, 1, t => t with { Done = true });
+            b.Update(scope.Projects, 1, p => p with { Name = "P2" });
+        }));
+    }
+
+    [Fact]
+    public async Task Batch_ThrowingEarlierUpdateLambdaOnReplay_DropsPoisonedUpdateWithoutLeakingPrivateException()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
+        host.Todos.Default.Reset([new Todo(1, "initial", Done: false)]);
+
+        using var scope = host.CreateScope();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var shouldThrowOnReplay = false;
+        var poisoned = scope.Todos.Update(1, row =>
+        {
+            if (shouldThrowOnReplay)
+            {
+                throw new InvalidOperationException("poisoned on replay");
+            }
+
+            return row with { Title = "first-pass" };
+        });
+
+        Assert.Equal(1, scope.Todos.PendingCount);
+        shouldThrowOnReplay = true;
+
+        // Staging a subsequent Batch replays key 1: poisoned must be dropped and faulted cleanly, and the Batch itself succeeds!
+        var batchTx = scope.Todos.Batch(b => b.Update(1, row => row with { Done = true }), _ =>
+        {
+            host.Todos.Default.Upsert([new Todo(1, "initial", Done: true)]);
+            return Task.CompletedTask;
+        });
+
+        var poisonedEx = await Assert.ThrowsAsync<InvalidOperationException>(() => poisoned.IsPersisted);
+        Assert.Equal("poisoned on replay", poisonedEx.Message);
+        await AsyncAssert.Within(batchTx.IsPersisted);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal(new Todo(1, "initial", Done: true), cache.Lookup(1).Value);
+    }
+
+    [Fact]
+    public async Task Batch_SingleTableIdentitySwitch_CancelsBatchCancellationToken()
+    {
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = Host.Create(
+            t => t.OnBatch(async ctx =>
+            {
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ctx.CancellationToken);
+                }
+                finally
+                {
+                    if (ctx.CancellationToken.IsCancellationRequested)
+                    {
+                        cancelled.TrySetResult();
+                    }
+                }
+            }),
+            userDependent: true,
+            manualIdentity: true);
+        host.Todos["alice"].Reset([new Todo(1, "Alice")]);
+        host.Todos["bob"].Reset([new Todo(2, "Bob")]);
+
+        using var scope = host.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var tx = scope.Todos.Batch(b => b.Update(1, t => t with { Done = true }));
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+
+        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        await AsyncAssert.Within(cancelled.Task);
+    }
+
+    private sealed class CountingStore(IReadOnlyList<Todo> initial) : CountingStore<Todo>(initial);
+
+    private class CountingStore<TRow> : ILocalStore<TRow>
+        where TRow : notnull
+    {
+        private readonly IReadOnlyList<TRow> _initial;
+
+        public CountingStore(IReadOnlyList<TRow> initial)
+        {
+            _initial = initial;
+            LastSaved = initial;
+        }
+
         public int SaveCalls { get; private set; }
 
         public bool FailNext { get; set; }
 
-        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken) => new(initial);
+        public IReadOnlyList<TRow> LastSaved { get; private set; }
 
-        public async ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken)
+        public ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken) => new(_initial);
+
+        public async ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken)
         {
             await Task.Yield();
             if (FailNext)
@@ -435,6 +643,7 @@ public sealed class BatchAndActionTests
             }
 
             SaveCalls++;
+            LastSaved = [.. rows];
         }
     }
 }

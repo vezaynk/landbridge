@@ -100,6 +100,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnInsert = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -108,6 +109,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnUpdate = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -116,6 +118,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnDelete = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -128,6 +131,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnBatch = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -186,6 +190,8 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Batch mutation handler, or <see langword="null"/> (batches then fall back to per-item handlers).</summary>
     public Func<BatchMutationContext<TRow, TKey>, Task>? OnBatch { get; internal set; }
+
+    internal bool IsBuiltInLocalPersistence { get; set; }
 
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;
