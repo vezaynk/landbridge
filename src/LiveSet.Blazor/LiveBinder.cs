@@ -280,9 +280,8 @@ public sealed class LiveBinder : IDisposable
     /// becoming synced. Each table is observed once (by reference) until the binder is disposed; read the values from
     /// the tables themselves.
     /// </summary>
-    public void ObserveStatus(params ILiveStatus[] tables)
+    public void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables)
     {
-        ArgumentNullException.ThrowIfNull(tables);
         ObjectDisposedException.ThrowIf(_disposed, this);
         foreach (var table in tables)
         {

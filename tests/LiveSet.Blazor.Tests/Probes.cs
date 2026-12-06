@@ -48,7 +48,7 @@ public sealed class QueryProbe<TView> : LiveComponentBase
         UseLiveValue(value, initial, dependencies, key: "value");
 #pragma warning restore LIVESET001
 
-    public void Status(params ILiveStatus[] tables) => ObserveStatus(tables);
+    public void Status(params ReadOnlySpan<ILiveStatus> tables) => ObserveStatus(tables);
 
     protected override void BuildRenderTree(RenderTreeBuilder builder)
     {

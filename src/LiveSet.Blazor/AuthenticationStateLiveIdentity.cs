@@ -17,7 +17,7 @@ public sealed class AuthenticationStateLiveIdentity : ILiveIdentity, IDisposable
 {
     private readonly AuthenticationStateProvider? _provider;
     private readonly ReplaySubject<ClaimsPrincipal> _users = new(1);
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private int _version;
     private bool _started;
     private bool _disposed;

@@ -110,8 +110,8 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly object _gate = new();
-    private readonly object _deliveryGate = new();
+    private readonly Lock _gate = new();
+    private readonly Lock _deliveryGate = new();
     private readonly IServiceProvider _services;
     private readonly bool _createScopePerFetch;
     private readonly Func<TRow, TKey> _keySelector;

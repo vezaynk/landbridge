@@ -1,6 +1,6 @@
 # LiveSet.Blazor
 
-Blazor integration for LiveSet (spec: `docs/liveset-spec.md` §8). Blazor Server, WebAssembly and Auto; `net8.0` and `net10.0`.
+Blazor integration for LiveSet (spec: `docs/liveset-spec.md` §8). Blazor Server, WebAssembly and Auto; `net10.0`.
 
 ## Registration
 
@@ -68,4 +68,4 @@ table's seed is persisted with `PersistentComponentState`; on the interactive si
 (`TrySeed`) before the table connects. Rows are serialized through the table's `Persist(JsonTypeInfo)` contract.
 `PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON string (a built-in converter, no
 reflection over app types); hosts that disable reflection-based `System.Text.Json` entirely
-(`JsonSerializerIsReflectionEnabledByDefault=false`) can't persist component state of any kind on .NET 8/10.
+(`JsonSerializerIsReflectionEnabledByDefault=false`) can't persist component state of any kind on .NET 10.

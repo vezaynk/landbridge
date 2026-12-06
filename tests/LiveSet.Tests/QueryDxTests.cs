@@ -220,4 +220,21 @@ public sealed class QueryDxTests
             Assert.Equal(new JoinedView(1, stamp, stamp), latest);
         }
     }
+
+    [Fact]
+    public void ToLiveStream_ParamsSources_PreservesSourcesAndComposesWithLiveStreamOperators()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "alpha", ProjectId: 1)]);
+        host.Projects.Default.Reset([new Project(1, "One")]);
+
+        using var scope = host.CreateScope();
+        var stream = scope.Todos.Connect()
+            .Transform(t => t with { Title = t.Title.ToUpperInvariant() })
+            .ToLiveStream(scope.Todos, scope.Projects);
+
+        Assert.Equal([scope.Todos, scope.Projects], stream.Sources);
+        using var cache = stream.Where(t => t.Title == "ALPHA").AsObservableCache();
+        Assert.Equal(1, cache.Count);
+    }
 }

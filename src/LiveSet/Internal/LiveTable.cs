@@ -42,7 +42,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     [ThreadStatic]
     private static bool t_reportingLocalError;
 
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly LiveTableRegistration<TRow, TKey> _registration;
     private readonly LiveTableOptions<TRow, TKey> _options;
     private readonly ILiveIdentity _identity;

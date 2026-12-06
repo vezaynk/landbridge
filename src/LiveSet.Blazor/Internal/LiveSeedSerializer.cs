@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -14,7 +15,7 @@ internal static class LiveSeedSerializer
 
     public static byte[] Serialize<TRow>(LiveSeed<TRow> seed, JsonTypeInfo<TRow> typeInfo)
     {
-        using var buffer = new MemoryStream();
+        var buffer = new ArrayBufferWriter<byte>(256);
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
@@ -43,7 +44,7 @@ internal static class LiveSeedSerializer
             writer.WriteEndObject();
         }
 
-        return buffer.ToArray();
+        return buffer.WrittenSpan.ToArray();
     }
 
     /// <summary>Returns the seed, or <see langword="null"/> for an unknown format version.</summary>
@@ -53,7 +54,7 @@ internal static class LiveSeedSerializer
         var reader = new Utf8JsonReader(utf8);
         if (Read(ref reader) == JsonTokenType.String)
         {
-            // Persisted through the .NET 8 JSON API as a string; unwrap it.
+            // Persisted through PersistentComponentState's JSON API as a string; unwrap it.
             return Deserialize(System.Text.Encoding.UTF8.GetBytes(reader.GetString()!), typeInfo);
         }
 

@@ -67,7 +67,7 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
     /// </summary>
     private sealed class CreatedSync(InMemoryLiveSync<TRow, TKey> sync) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
     {
-        private readonly object _gate = new();
+        private readonly Lock _gate = new();
         private readonly HashSet<IObserver<SyncBatch<TRow, TKey>>> _observers = new(ReferenceEqualityComparer.Instance);
 
         public IObservable<SyncBatch<TRow, TKey>> Batches => this;
