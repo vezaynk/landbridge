@@ -447,9 +447,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         await typed.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task RefreshParticipantAsync(CancellationToken cancellationToken)
+    public async Task RefreshParticipantAsync(LiveFetchRefresh token, CancellationToken cancellationToken)
     {
-        var token = new LiveFetchRefresh(LiveSequence.Next());
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
@@ -672,6 +671,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             BeforeLocalPublish = () => BeginLocalHandoff(transaction),
             RegisterFenceProbe = p => AddFenceProbe(transaction, p),
+            Participant = this,
         };
     }
 
@@ -794,6 +794,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 Change = mutation.Change,
                 BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
                 RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
+                Participant = this,
             };
             var task = handler(itemCtx);
             if (task is not null)
@@ -900,6 +901,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 Change = change,
                 BeforeLocalPublish = () => BeginLocalHandoff(transaction),
                 RegisterFenceProbe = p => AddFenceProbe(transaction, p),
+                Participant = this,
             };
         }
 
