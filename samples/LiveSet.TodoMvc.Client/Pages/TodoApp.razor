@@ -9,8 +9,7 @@
 <section class="todoapp">
     <header class="header">
         <h1>todos</h1>
-        @* Read-only until interactive: text typed into the prerendered page has no handlers yet and would be lost. *@
-        <input class="new-todo" placeholder="What needs to be done?" autofocus readonly="@(!RendererInfo.IsInteractive)"
+        <input class="new-todo" placeholder="What needs to be done?" autofocus
                @ref="_newTodo" @bind="_newTitle" @bind:event="oninput" @onkeydown="OnNewTodoKeyDown" />
     </header>
     @if (_all!.Count > 0)
