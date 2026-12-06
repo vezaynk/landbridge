@@ -50,6 +50,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
 
         // Background producer, filtered out.
         await Task.Run(() => _table.Upsert(new Row(2, "hidden", Done: true)));
+        await DispatcherIdle(cut);
         Assert.Equal(1, cut.Instance.Renders);
 
         await Task.Run(() => _table.Upsert(new Row(3, "shown")));
@@ -65,6 +66,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         Assert.Equal(1, cut.Instance.Renders);
 
         await Task.Run(() => _table.Upsert(new Row(1, "a", Note: "n2")));
+        await DispatcherIdle(cut);
         Assert.Equal(1, cut.Instance.Renders);
 
         await Task.Run(() => _table.Upsert(new Row(1, "A", Note: "n2")));
@@ -203,6 +205,38 @@ public sealed class LiveQueryTests : IAsyncDisposable
 
         _table.Remove(1);
         cut.WaitForAssertion(() => Assert.Equal(["2:Bea"], cut.FindAll("span").Select(e => e.TextContent)));
+    }
+
+    // Cursor (PR #394, LiveQuery.cs:382): equal struct views have no identity, so slots must be found by key.
+    [Fact]
+    public void Order_EqualStructViewsUnderDifferentKeys_AreTrackedByKey()
+    {
+        _table.Upsert(new Row(1, "Ann"), new Row(2, "Ann"));
+        var byCity = Comparer<CityStruct>.Create((x, y) => string.CompareOrdinal(x.City, y.City));
+        var cut = Render<CityStruct>(
+            p => p.Live(() => _table.Connect().Transform(r => new CityStruct(r.Done ? "Athens" : "Paris", r.Title)), order: byCity),
+            v => $"{v.City}:{v.Name}");
+        Assert.Equal(["Paris:Ann", "Paris:Ann"], cut.FindAll("span").Select(e => e.TextContent));
+
+        _table.Upsert(new Row(2, "Bea"));
+        cut.WaitForAssertion(() => Assert.Equal(["Paris:Ann", "Paris:Bea"], cut.FindAll("span").Select(e => e.TextContent)));
+
+        _table.Upsert(new Row(1, "Ann", Done: true));
+        cut.WaitForAssertion(() => Assert.Equal(["Athens:Ann", "Paris:Bea"], cut.FindAll("span").Select(e => e.TextContent)));
+
+        _table.Remove(2);
+        cut.WaitForAssertion(() => Assert.Equal(["Athens:Ann"], cut.FindAll("span").Select(e => e.TextContent)));
+    }
+
+    public readonly record struct CityStruct(string City, string Name);
+
+    // Cursor (PR #394, LiveQueryTests.cs:53): a render the change queued may not have run yet; flush the dispatcher (it
+    // runs work in order) before asserting that none was requested.
+    internal static async Task DispatcherIdle<T>(IRenderedComponent<T> cut)
+        where T : Microsoft.AspNetCore.Components.IComponent
+    {
+        await cut.InvokeAsync(() => { });
+        await cut.InvokeAsync(() => { });
     }
 
     public sealed class Ranked(int id)
