@@ -47,23 +47,30 @@ projects.Default.Reset([new Project(1, "One")]);
 items.Default.Reset([new Item(1, "alpha", 1), new Item(2, "beta", 1), new Item(3, "hidden", 2)]);
 var search = new ReactiveVar<string>("a");
 var shown = new List<(int Id, string Title, string? Name)>();
-using var subscription = projectTable.Connect()
-    .RightJoinMany(
-        todos.Connect().Filter(search, (row, query) => row.Title.Contains(query, StringComparison.OrdinalIgnoreCase)),
-        row => row.ProjectId,
-        (_, project, group) => (Name: project.HasValue ? project.Value.Name : null, Group: group))
-    .TransformMany(
-        group => group.Group.Items.Select(row => (row.Id, row.Title, group.Name)),
-        row => row.Id)
+using var subscription = todos
+    .Where(search, (row, query) => row.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+    .LeftJoin(projectTable, row => row.ProjectId, (row, project) => (row.Id, row.Title, project?.Name))
     .SortAndBind(
         shown,
         SortExpressionComparer<(int Id, string Title, string? Name)>.Ascending(row => row.Title).ThenByAscending(row => row.Id))
     .Subscribe();
 
-var ordered = shown.OrderBy(row => row.Id).ToArray();
+var ordered = shown.Order(LiveOrder.By(((int Id, string Title, string? Name) row) => row.Id)).ToArray();
 if (ordered is not [(1, "alpha", "One"), (2, "beta", "One")])
 {
     throw new InvalidOperationException($"Join/filter produced [{string.Join(", ", ordered)}].");
+}
+
+using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => { });
+var boundVar = binder.UseReactiveVar("a");
+var boundTop = binder.UseLiveQuery(
+    () => todos.Where(boundVar, (row, q) => row.Title.Contains(q, StringComparison.OrdinalIgnoreCase)),
+    order: LiveOrder.By((Item i) => i.Id),
+    limit: 1);
+var boundRow = binder.UseLiveRow(todos, 1);
+if (boundTop.Count != 1 || !boundRow.HasValue || boundRow.Value?.Title != "alpha")
+{
+    throw new InvalidOperationException("LiveBinder DX hooks failed under AOT.");
 }
 
 // Local and browser-storage tables (scoped sources, JSON through source-generated contracts).

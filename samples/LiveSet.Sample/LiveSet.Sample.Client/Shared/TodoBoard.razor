@@ -15,9 +15,9 @@
         <p class="error">Sync error: @syncError.Message</p>
     }
 
-    @if (_lastError is not null)
+    @if (MutationError is { } mutationError)
     {
-        <p class="error">Last mutation rolled back: @_lastError</p>
+        <p class="error">Last mutation rolled back: @mutationError.Message</p>
     }
 
     <div class="toolbar">
@@ -34,7 +34,7 @@
                 <option value="@project.Id">@project.Name</option>
             }
         </select>
-        <button disabled="@(!RendererInfo.IsInteractive || string.IsNullOrWhiteSpace(_newTitle))" @onclick="AddAsync">Add</button>
+        <button disabled="@(!RendererInfo.IsInteractive || string.IsNullOrWhiteSpace(_newTitle))" @onclick="Add">Add</button>
     </div>
 
     @if (_todos!.IsLoading)
@@ -52,14 +52,14 @@
             {
                 <li @key="item.Todo.Id" class="@(item.IsPending ? "pending" : "")" data-todo-id="@item.Todo.Id">
                     <input type="checkbox" checked="@item.Todo.Done" disabled="@(!RendererInfo.IsInteractive)"
-                           @onchange="() => ToggleAsync(item.Todo.Id)" />
+                           @onchange="() => Toggle(item.Todo.Id)" />
                     <span class="title @(item.Todo.Done ? "done" : "")">@item.Todo.Title</span>
                     <span class="project">@(item.ProjectName ?? "—")</span>
                     @if (item.IsPending)
                     {
                         <span class="badge">saving…</span>
                     }
-                    <button class="delete" title="Delete" disabled="@(!RendererInfo.IsInteractive)" @onclick="() => DeleteAsync(item.Todo.Id)">×</button>
+                    <button class="delete" title="Delete" disabled="@(!RendererInfo.IsInteractive)" @onclick="() => Delete(item.Todo.Id)">×</button>
                 </li>
             }
         </ul>
@@ -72,7 +72,6 @@
     private LiveQuery<Project>? _projects;
     private string _newTitle = "";
     private string _newProject = "";
-    private string? _lastError;
 
     [CascadingParameter]
     private Task<AuthenticationState>? AuthState { get; set; }
@@ -85,19 +84,14 @@
         UsePersistedTable(Projects);
         UsePersistedTable(Todos);
 
-        // Search (ReactiveVar + Filter), then the many-to-one join todo → project (spec §7.3: RightJoinMany +
-        // TransformMany), carrying the optimistic flag from ConnectWithMetadata() for pending styling. Sorted by `order`.
+        // Search + many-to-one LeftJoin todo → project, carrying the optimistic flag from QueryWithMetadata().
+        // LiveStream tracks both tables automatically, so IsLoading and Error follow Todos and Projects with no manual waitFor.
         _todos = UseLiveQuery(
-            () => Projects.Connect()
-                .RightJoinMany(
-                    Todos.ConnectWithMetadata()
-                        .Filter(_search, (item, text) => text.Length == 0 || item.Value.Title.Contains(text, StringComparison.OrdinalIgnoreCase)),
-                    item => item.Value.ProjectId ?? Guid.Empty,
-                    (_, project, group) => (Name: project.HasValue ? project.Value.Name : null, Group: group))
-                .TransformMany(g => g.Group.Items.Select(item => new TodoView(item.Value, g.Name, item.IsOptimistic)), view => view.Todo.Id),
-            waitFor: [Todos, Projects],
+            () => Todos.QueryWithMetadata()
+                .Where(_search, static (item, text) => text.Length == 0 || item.Value.Title.Contains(text, StringComparison.OrdinalIgnoreCase))
+                .LeftJoin(Projects, static item => item.Value.ProjectId, static (item, project) => new TodoView(item.Value, project?.Name, item.IsOptimistic)),
             order: TodoView.Order);
-        _projects = UseLiveQuery(() => Projects.Connect(), order: Comparer<Project>.Create((a, b) => string.CompareOrdinal(a.Name, b.Name)));
+        _projects = UseLiveQuery(Projects, order: LiveOrder.By((Project p) => p.Name, StringComparer.Ordinal));
         ObserveStatus(Todos, Projects);
 
         if (AuthState is not null)
@@ -119,44 +113,20 @@
         }
     }
 
-    private Task AddAsync()
+    private void Add()
     {
         var title = _newTitle.Trim();
         if (title.Length == 0)
         {
-            return Task.CompletedTask;
+            return;
         }
 
         Guid? projectId = Guid.TryParse(_newProject, out var p) ? p : null;
         _newTitle = "";
-        return Track(Todos.Insert(new Todo(Guid.NewGuid(), UserName, projectId, title, false, DateTimeOffset.UtcNow)));
+        TrackMutation(Todos.Insert(new Todo(Guid.NewGuid(), UserName, projectId, title, false, DateTimeOffset.UtcNow)));
     }
 
-    private Task ToggleAsync(Guid id) => Track(Todos.Update(id, todo => todo with { Done = !todo.Done }));
+    private void Toggle(Guid id) => TrackMutation(Todos.Update(id, todo => todo with { Done = !todo.Done }));
 
-    private Task DeleteAsync(Guid id) => Track(Todos.Delete(id));
-
-    // The optimistic change is already visible; this only reports a rollback.
-    private async Task Track(LiveTransaction transaction)
-    {
-        _lastError = null;
-        try
-        {
-            await transaction.IsPersisted;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _lastError = ex.Message;
-        }
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            _search.Dispose();
-        }
-
-        base.Dispose(disposing);
-    }
+    private void Delete(Guid id) => TrackMutation(Todos.Delete(id));
 }

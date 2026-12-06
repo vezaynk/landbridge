@@ -36,6 +36,13 @@ public sealed class QueryProbe<TView> : LiveComponentBase
             ? UseLiveQuery(pipeline, order, dependencies, comparer, key: "probe")
             : UseLiveQuery(pipeline, waitFor, order, dependencies, comparer, key: "probe");
 
+    public LiveQuery<TView> Stream<TKey>(
+        Func<LiveStream<TView, TKey>> query,
+        IComparer<TView>? order = null,
+        int? limit = null)
+        where TKey : notnull =>
+        UseLiveQuery(query, order, limit, key: "probe");
+
     public LiveValue<T> Value<T>(Func<IObservable<T>> value, T initial, object? dependencies = null) =>
         UseLiveValue(value, initial, dependencies, key: "value");
 
