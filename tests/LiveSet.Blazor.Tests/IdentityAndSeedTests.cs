@@ -3,7 +3,9 @@ using System.Text.Json;
 using Bunit;
 using Bunit.TestDoubles;
 using LiveSet.Blazor.Internal;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Blazor.Tests;
@@ -123,6 +125,27 @@ public sealed class IdentityTests
         auth.SetNotAuthorized();
         Assert.Equal(["frank", null], names);
         sub.Dispose();
+    }
+
+    // Cursor (PR #394, AuthenticationStateLiveIdentity.cs:140): mutating claims on the cached ClaimsPrincipal instance
+    // and raising AuthenticationStateChanged was ignored by ReferenceEquals(user, _current).
+    [Fact]
+    public void MutatedCachedPrincipalInstance_IsDeliveredOnAuthenticationStateChanged()
+    {
+        var identityClaim = new ClaimsIdentity([new Claim(ClaimTypes.Name, "grace")], "test");
+        var principal = new ClaimsPrincipal(identityClaim);
+        var state = Task.FromResult(new AuthenticationState(principal));
+        var provider = new ManualAuthStateProvider(state);
+        using var identity = new AuthenticationStateLiveIdentity(provider);
+
+        var teams = new List<string?>();
+        using var sub = identity.User.Subscribe(u => teams.Add(u.FindFirst("team")?.Value));
+        Assert.Equal([null], teams);
+
+        identityClaim.AddClaim(new Claim("team", "ops"));
+        provider.Change(state);
+
+        Assert.Equal([null, "ops"], teams);
     }
 }
 
@@ -286,6 +309,272 @@ public sealed class SeedTests
         state.TriggerOnPersisting();
         Assert.True(state.TryTake<JsonElement>(Key, out _));
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MultiModeHost_ServerOnlyTableNeverLeaksIntoWebAssemblyHtml(bool autoSibling)
+    {
+        using var publicTable = SyncedTable("public:todos");
+        using var secretTable = new FakeLiveTable<SecretRow, int>(r => r.Id, "server:secrets");
+        secretTable.Upsert(new SecretRow(1, "TOP_SECRET_VALUE"));
+        secretTable.SetSynced();
+
+        var html = await RenderEndpointHtmlAsync<MixedTablesHostPage>(
+            autoSibling ? "/mixed" : "/mixed-wasm",
+            multiMode: true,
+            publicTable,
+            secretTable);
+
+        Assert.Contains("Blazor-Server-Component-State:", html);
+        var wasmPayload = DecodeWasmPersistedState(html);
+        Assert.Contains("public:todos", wasmPayload);
+        Assert.DoesNotContain("TOP_SECRET_VALUE", html);
+        Assert.DoesNotContain("TOP_SECRET_VALUE", wasmPayload);
+        Assert.DoesNotContain("server:secrets", wasmPayload);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MultiModeHost_AutoAndSiblingModeArmingSameTable_PrerenderWithoutDuplicateKeyCollision(bool serverSibling)
+    {
+        using var sharedTable = SyncedTable("shared:todos");
+        var html = serverSibling
+            ? await RenderEndpointHtmlAsync<ServerAndAutoSameTablePage>("/server-auto", multiMode: true, sharedTable)
+            : await RenderEndpointHtmlAsync<WasmAndAutoSameTablePage>("/wasm-auto", multiMode: true, sharedTable);
+
+        Assert.Contains("Blazor-Server-Component-State:", html);
+        var wasmPayload = DecodeWasmPersistedState(html);
+        Assert.Contains("shared:todos", wasmPayload);
+    }
+
+    [Fact]
+    public async Task StaticComponent_ReportsFalseOnMultiModeHost_AndTrueOnSingleModeHost()
+    {
+        using var multiTable = SyncedTable("multi:todos");
+        var multiHtml = await RenderEndpointHtmlAsync<StaticWithInteractiveFallbackPage>("/static-fallback", multiMode: true, multiTable);
+        Assert.Contains("static-enabled:False", multiHtml);
+        Assert.Contains("auto-enabled:True", multiHtml);
+        Assert.Contains("multi:todos", DecodeWasmPersistedState(multiHtml));
+
+        using var singleTable = SyncedTable("single:todos");
+        var singleHtml = await RenderEndpointHtmlAsync<StaticOnlySeedPage>("/static-only", multiMode: false, singleTable);
+        Assert.Contains("static-enabled:True", singleHtml);
+        Assert.Contains("single:todos", DecodeWasmPersistedState(singleHtml));
+    }
+
+    private static string DecodeWasmPersistedState(string html)
+    {
+        const string prefix = "<!--Blazor-WebAssembly-Component-State:";
+        var start = html.IndexOf(prefix, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"Expected {prefix} in HTML:\n{html}");
+        start += prefix.Length;
+        var end = html.IndexOf("-->", start, StringComparison.Ordinal);
+        var b64 = html[start..end];
+        var bytes = Convert.FromBase64String(b64);
+        using var doc = JsonDocument.Parse(bytes);
+        var sb = new System.Text.StringBuilder();
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            sb.Append(prop.Name).Append('=');
+            sb.Append(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(prop.Value.GetString()!)));
+            sb.Append('\n');
+        }
+
+        return sb.ToString();
+    }
+
+    private static async Task<string> RenderEndpointHtmlAsync<TPage>(
+        string route,
+        bool multiMode,
+        FakeLiveTable<Row, int> rowTable,
+        FakeLiveTable<SecretRow, int>? secretTable = null)
+        where TPage : Microsoft.AspNetCore.Components.IComponent
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        var razor = builder.Services.AddRazorComponents();
+        if (multiMode)
+        {
+            razor.AddInteractiveServerComponents();
+        }
+
+        razor.AddInteractiveWebAssemblyComponents();
+
+        builder.Services.AddScoped<ILiveTable<Row, int>>(_ => rowTable);
+        builder.Services.AddSingleton(new LiveTableOptions<Row, int>(r => r.Id) { PersistTypeInfo = TestJson.Default.Row });
+        if (secretTable is not null)
+        {
+            builder.Services.AddScoped<ILiveTable<SecretRow, int>>(_ => secretTable);
+            builder.Services.AddSingleton(new LiveTableOptions<SecretRow, int>(r => r.Id) { PersistTypeInfo = TestJson.Default.SecretRow });
+        }
+
+        new LiveSetBuilder(builder.Services).AddBlazor();
+
+        await using var app = builder.Build();
+        app.UseAntiforgery();
+        var endpoints = app.MapRazorComponents<SeedEndpointApp>();
+        if (multiMode)
+        {
+            endpoints.AddInteractiveServerRenderMode();
+        }
+
+        endpoints.AddInteractiveWebAssemblyRenderMode();
+
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        using var response = await client.GetAsync(route);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, $"HTTP {(int)response.StatusCode}:\n{body}");
+        return body;
+    }
+}
+
+public sealed class SeedEndpointApp : Microsoft.AspNetCore.Components.ComponentBase
+{
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.OpenComponent<Microsoft.AspNetCore.Components.Routing.Router>(0);
+        builder.AddComponentParameter(1, nameof(Microsoft.AspNetCore.Components.Routing.Router.AppAssembly), typeof(SeedEndpointApp).Assembly);
+        builder.AddComponentParameter(2, nameof(Microsoft.AspNetCore.Components.Routing.Router.Found), (Microsoft.AspNetCore.Components.RenderFragment<Microsoft.AspNetCore.Components.RouteData>)(routeData => b =>
+        {
+            b.OpenComponent<Microsoft.AspNetCore.Components.RouteView>(0);
+            b.AddComponentParameter(1, nameof(Microsoft.AspNetCore.Components.RouteView.RouteData), routeData);
+            b.CloseComponent();
+        }));
+        builder.CloseComponent();
+    }
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/mixed")]
+public sealed class MixedTablesHostPage : Microsoft.AspNetCore.Components.ComponentBase
+{
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.OpenComponent<ServerSecretChild>(0);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveServer);
+        builder.CloseComponent();
+
+        builder.OpenComponent<AutoRowChild>(1);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveAuto);
+        builder.CloseComponent();
+    }
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/mixed-wasm")]
+public sealed class MixedServerAndWasmTablesPage : Microsoft.AspNetCore.Components.ComponentBase
+{
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.OpenComponent<ServerSecretChild>(0);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveServer);
+        builder.CloseComponent();
+
+        builder.OpenComponent<WasmRowChild>(1);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveWebAssembly);
+        builder.CloseComponent();
+    }
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/server-auto")]
+public sealed class ServerAndAutoSameTablePage : Microsoft.AspNetCore.Components.ComponentBase
+{
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.OpenComponent<ServerRowChild>(0);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveServer);
+        builder.CloseComponent();
+
+        builder.OpenComponent<AutoRowChild>(1);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveAuto);
+        builder.CloseComponent();
+    }
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/wasm-auto")]
+public sealed class WasmAndAutoSameTablePage : Microsoft.AspNetCore.Components.ComponentBase
+{
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.OpenComponent<AutoRowChild>(0);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveAuto);
+        builder.CloseComponent();
+
+        builder.OpenComponent<WasmRowChild>(1);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveWebAssembly);
+        builder.CloseComponent();
+    }
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/static-fallback")]
+public sealed class StaticWithInteractiveFallbackPage : LiveComponentBase
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    private bool _enabled;
+
+    protected override void OnInitialized() => _enabled = UsePersistedTable(Table);
+
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.AddContent(0, $"static-enabled:{_enabled};");
+        builder.OpenComponent<AutoRowChild>(1);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveAuto);
+        builder.CloseComponent();
+    }
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/static-only")]
+public sealed class StaticOnlySeedPage : LiveComponentBase
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    private bool _enabled;
+
+    protected override void OnInitialized() => _enabled = UsePersistedTable(Table);
+
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder) =>
+        builder.AddContent(0, $"static-enabled:{_enabled}");
+}
+
+public sealed class ServerSecretChild : LiveComponentBase
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<SecretRow, int> Secrets { get; set; } = default!;
+
+    protected override void OnInitialized() => UsePersistedTable(Secrets);
+}
+
+public sealed class ServerRowChild : LiveComponentBase
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    protected override void OnInitialized() => UsePersistedTable(Table);
+}
+
+public sealed class WasmRowChild : LiveComponentBase
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    protected override void OnInitialized() => UsePersistedTable(Table);
+}
+
+public sealed class AutoRowChild : LiveComponentBase
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    private bool _enabled;
+
+    protected override void OnInitialized() => _enabled = UsePersistedTable(Table);
+
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder) =>
+        builder.AddContent(0, $"auto-enabled:{_enabled}");
 }
 
 [System.Text.Json.Serialization.JsonSerializable(typeof(string))]
