@@ -27,7 +27,12 @@ services.AddLiveSet()
     .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
-    .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")));
+    .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
+    .AddAction<string>((label, tx) =>
+    {
+        var draftTable = tx.Table<Draft, int>();
+        tx.Insert(draftTable, new Draft(99, label));
+    });
 
 var storage = new MemoryStorage();
 services.AddSingleton<IJSRuntime>(storage);
@@ -79,10 +84,17 @@ using var draftCache = drafts.Connect().AsObservableCache();
 await drafts.Insert(new Draft(2, "second")).IsPersisted;
 var notes = scope.ServiceProvider.GetRequiredService<ILiveTable<Note, int>>();
 using var noteCache = notes.Connect().AsObservableCache();
-await notes.Insert(new Note(7, "saved")).IsPersisted;
-if (draftCache.Count != 2 || !storage.Items.TryGetValue("notes", out var savedNotes) || !savedNotes.Contains("\"saved\"", StringComparison.Ordinal))
+await notes.Batch(b =>
 {
-    throw new InvalidOperationException("Local or browser-storage table did not persist.");
+    b.Insert(new Note(7, "saved"));
+    b.Insert(new Note(8, "second-note"));
+    b.Delete(8);
+}).IsPersisted;
+var addDraft = scope.ServiceProvider.GetRequiredService<LiveAction<string>>();
+await addDraft.ExecuteAsync("from-action");
+if (draftCache.Count != 3 || !storage.Items.TryGetValue("notes", out var savedNotes) || !savedNotes.Contains("\"saved\"", StringComparison.Ordinal))
+{
+    throw new InvalidOperationException("Local, action, or browser-storage batch did not persist.");
 }
 
 var transaction = todos.Update(1, row => row with { Title = "ALPHA" });

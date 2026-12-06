@@ -29,12 +29,11 @@ namespace LiveSet;
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
-internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, IDisposable
+internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, IDisposable
     where TRow : notnull
     where TKey : notnull
 {
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
-    private static long s_sequence;
 
     [ThreadStatic]
     private static bool t_reportingLocalError;
@@ -53,10 +52,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly StatusValue<int> _pendingCount = new(0);
     private readonly StatusValue<IReadOnlySet<TKey>> _pendingKeys = new(new HashSet<TKey>(), SetComparer.Instance);
     private readonly Dictionary<TKey, List<TxEntry>> _transactions = [];
+    private readonly Dictionary<LiveTransaction, List<TxEntry>> _byTransaction = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LiveTransaction, BatchMutationContext<TRow, TKey>> _stagedBatchContexts = new(ReferenceEqualityComparer.Instance);
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _identitySubscription = new();
 
-    private int _transactionCount;
     private int _holders;
     private bool _initialized;
     private TableLife _life;
@@ -84,7 +84,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
     private int _recomputeDepth;
     private bool _recomputeDirty;
-    private List<(TxEntry Entry, Exception Error)>? _failed;
+    private List<(LiveTransaction Transaction, Exception Error)>? _failed;
+    private List<(LiveTransaction Transaction, Exception Error)>? _multiTableAborts;
     private ClaimsPrincipal? _principal;
     private LiveSourceRef? _resolved;
     private Attachment? _attachment;
@@ -236,6 +237,381 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public LiveTransaction Delete(TKey key) => Mutate(MutationKind.Delete, key, default, null);
 
+    Func<TRow, TKey> ILiveTableBatchTarget<TRow, TKey>.KeySelector => _options.KeySelector;
+
+    public IReadOnlyList<TRow> ReadSnapshot()
+    {
+        lock (_gate)
+        {
+            if (_life != TableLife.Live)
+            {
+                return [];
+            }
+
+            if (_attachment is not null)
+            {
+                return IsCurrent(_attachment) ? [.. _rows.Items] : [];
+            }
+        }
+
+        using var hold = Hold();
+        lock (_gate)
+        {
+            return _life == TableLife.Live && IsCurrent(_attachment) ? [.. _rows.Items] : [];
+        }
+    }
+
+    public LiveTransaction ExecuteBatch(
+        IReadOnlyList<StagedOp<TRow, TKey>> operations,
+        Func<BatchMutationContext<TRow, TKey>, Task>? persist)
+    {
+        var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
+        if (operations.Count == 0 && persist is null)
+        {
+            transaction.TryComplete();
+            return transaction;
+        }
+
+        transaction.SetState(LiveTransactionState.Persisting);
+        BatchMutationContext<TRow, TKey> context;
+        var hold = Hold();
+        var keepHoldForEmptyBatch = operations.Count == 0;
+        try
+        {
+            lock (_gate)
+            {
+                context = StageCoreUnderGate(transaction, operations, _cts.Token, out _);
+                if (persist is null && operations.Count > 0)
+                {
+                    _stagedBatchContexts[transaction] = context;
+                }
+            }
+        }
+        catch
+        {
+            DrainMultiTableAborts();
+            hold.Dispose();
+            throw;
+        }
+
+        DrainMultiTableAborts();
+        if (!keepHoldForEmptyBatch)
+        {
+            hold.Dispose();
+            RunBatch(transaction, persist, context, extraHold: null);
+        }
+        else
+        {
+            RunBatch(transaction, persist, context, extraHold: hold);
+        }
+
+        return transaction;
+    }
+
+    public IReadOnlyList<TableMutation<TRow, TKey>> StageParticipant(
+        LiveTransaction transaction,
+        IReadOnlyList<StagedOp<TRow, TKey>> operations,
+        CancellationToken cancellationToken,
+        out ClaimsPrincipal? principal)
+    {
+        if (operations.Count == 0)
+        {
+            lock (_gate)
+            {
+                principal = _principal;
+            }
+
+            return [];
+        }
+
+        using (Hold())
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    var context = StageCoreUnderGate(transaction, operations, cancellationToken, out principal);
+                    _stagedBatchContexts[transaction] = context;
+                    return context.Mutations;
+                }
+            }
+            finally
+            {
+                DrainMultiTableAborts();
+            }
+        }
+    }
+
+    public void CompleteParticipant(LiveTransaction transaction) =>
+        CompleteTransaction(transaction, finishTransaction: false);
+
+    public void RollBackParticipant(LiveTransaction transaction, Exception error) =>
+        FailTransaction(transaction, error, finishTransaction: false);
+
+    public Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken)
+    {
+        BatchMutationContext<TRow, TKey>? context;
+        lock (_gate)
+        {
+            _stagedBatchContexts.TryGetValue(transaction, out context);
+        }
+
+        return context is null ? Task.CompletedTask : RunDefaultBatchPersistenceAsync(context, cancellationToken);
+    }
+
+    public async Task WaitForFenceAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken)
+    {
+        using var hold = Hold();
+        object? fence;
+        TimeSpan timeout;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+            fence = IsCurrent(_attachment) ? _attachment!.Collection.Source.Fence : null;
+            timeout = _options.FenceTimeout;
+        }
+
+        if (fence is not ITxFence<TTxToken> typed)
+        {
+            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+        }
+
+        await typed.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    private BatchMutationContext<TRow, TKey> StageCoreUnderGate(
+        LiveTransaction transaction,
+        IReadOnlyList<StagedOp<TRow, TKey>> operations,
+        CancellationToken cancellationToken,
+        out ClaimsPrincipal? principal)
+    {
+        ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+        var attachment = _attachment;
+        if (attachment is not null && !IsCurrent(attachment))
+        {
+            throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is switching to another user's source; retry.");
+        }
+
+        if (attachment is null)
+        {
+            if (operations.Count > 0 && operations[0].Kind != LiveMutationKind.Insert)
+            {
+                throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{operations[0].Key}'.");
+            }
+
+            throw new InvalidOperationException(
+                $"The LiveSet table for {typeof(TRow).Name} has no source (the user is not known yet, or attaching failed: see Error).",
+                _identityError ?? _attachError);
+        }
+
+        var mutations = new List<TableMutation<TRow, TKey>>(operations.Count);
+        var touchedKeys = new HashSet<TKey>(_keyComparer);
+        try
+        {
+            foreach (var op in operations)
+            {
+                var rawBefore = ComputeRaw(op.Key, out _);
+                var visibleBefore = rawBefore.HasValue && IsVisible(rawBefore.Value)
+                    ? Optional.Some(rawBefore.Value)
+                    : Optional<TRow>.None;
+
+                MutationKind internalKind;
+                switch (op.Kind)
+                {
+                    case LiveMutationKind.Insert:
+                        if (!IsVisible(op.Row!))
+                        {
+                            throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{op.Key}' would not be visible to the current user.");
+                        }
+
+                        internalKind = MutationKind.Insert;
+                        break;
+
+                    case LiveMutationKind.Update:
+                        if (!visibleBefore.HasValue)
+                        {
+                            throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
+                        }
+
+                        var probe = op.Change!(visibleBefore.Value);
+                        if (!_keyComparer.Equals(_options.KeySelector(probe), op.Key))
+                        {
+                            throw new ArgumentException("An update must not change the row's key.", nameof(operations));
+                        }
+
+                        internalKind = MutationKind.Update;
+                        break;
+
+                    default:
+                        if (!visibleBefore.HasValue)
+                        {
+                            throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
+                        }
+
+                        internalKind = MutationKind.Delete;
+                        break;
+                }
+
+                var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change);
+                AddTransaction(entry);
+                touchedKeys.Add(op.Key);
+
+                var rawAfter = ComputeRaw(op.Key, out _);
+                var modified = op.Kind == LiveMutationKind.Insert
+                    ? op.Row
+                    : (rawAfter.HasValue && IsVisible(rawAfter.Value) ? rawAfter.Value : default);
+                mutations.Add(new TableMutation<TRow, TKey>(
+                    op.Kind,
+                    op.Key,
+                    visibleBefore.HasValue ? visibleBefore.Value : default,
+                    modified,
+                    op.Change));
+            }
+        }
+        catch
+        {
+            RemoveAllForTransaction(transaction, out _);
+            throw;
+        }
+
+        if (touchedKeys.Count > 0)
+        {
+            Recompute(touchedKeys);
+            PublishPending();
+        }
+
+        principal = _principal;
+        return new BatchMutationContext<TRow, TKey>(
+            transaction,
+            mutations,
+            _services,
+            _principal ?? Anonymous,
+            attachment.Collection.Source.Fence,
+            _options.FenceTimeout,
+            cancellationToken);
+    }
+
+    private void RunBatch(
+        LiveTransaction transaction,
+        Func<BatchMutationContext<TRow, TKey>, Task>? persist,
+        BatchMutationContext<TRow, TKey> context,
+        IDisposable? extraHold)
+    {
+        Task task;
+        try
+        {
+            task = persist is not null
+                ? (persist(context) ?? Task.CompletedTask)
+                : RunDefaultBatchPersistenceAsync(context, context.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            FailTransaction(transaction, ex, finishTransaction: true);
+            extraHold?.Dispose();
+            return;
+        }
+
+        if (task.IsCompletedSuccessfully)
+        {
+            CompleteTransaction(transaction, finishTransaction: true);
+            extraHold?.Dispose();
+        }
+        else
+        {
+            _ = AwaitBatchAsync(transaction, task, extraHold);
+        }
+    }
+
+    private async Task AwaitBatchAsync(LiveTransaction transaction, Task task, IDisposable? extraHold)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            FailTransaction(transaction, ex, finishTransaction: true);
+            extraHold?.Dispose();
+            return;
+        }
+
+        CompleteTransaction(transaction, finishTransaction: true);
+        extraHold?.Dispose();
+    }
+
+    private Task RunDefaultBatchPersistenceAsync(BatchMutationContext<TRow, TKey> context, CancellationToken cancellationToken)
+    {
+        if (context.Mutations.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (_options.OnBatch is { } onBatch)
+        {
+            return onBatch(context) ?? Task.CompletedTask;
+        }
+
+        var hasAnyItemHandler = false;
+        foreach (var m in context.Mutations)
+        {
+            var handler = m.Kind switch
+            {
+                LiveMutationKind.Insert => _options.OnInsert,
+                LiveMutationKind.Update => _options.OnUpdate,
+                _ => _options.OnDelete,
+            };
+            if (handler is not null)
+            {
+                hasAnyItemHandler = true;
+                break;
+            }
+        }
+
+        return !hasAnyItemHandler ? Task.CompletedTask : RunSequentialItemHandlersAsync(context, cancellationToken);
+    }
+
+    private async Task RunSequentialItemHandlersAsync(BatchMutationContext<TRow, TKey> batch, CancellationToken cancellationToken)
+    {
+        object? fence;
+        lock (_gate)
+        {
+            fence = IsCurrent(_attachment) ? _attachment!.Collection.Source.Fence : null;
+        }
+
+        foreach (var mutation in batch.Mutations)
+        {
+            var handler = mutation.Kind switch
+            {
+                LiveMutationKind.Insert => _options.OnInsert,
+                LiveMutationKind.Update => _options.OnUpdate,
+                _ => _options.OnDelete,
+            };
+            if (handler is null)
+            {
+                continue;
+            }
+
+            var itemCtx = new MutationContext<TRow, TKey>(
+                batch.Transaction,
+                mutation.Key,
+                mutation.Original,
+                mutation.Modified,
+                batch.Services,
+                batch.User,
+                fence,
+                _options.FenceTimeout,
+                cancellationToken)
+            {
+                Change = mutation.Change,
+            };
+            var task = handler(itemCtx);
+            if (task is not null)
+            {
+                await task.ConfigureAwait(false);
+            }
+        }
+    }
+
     private LiveTransaction Mutate(MutationKind kind, TKey key, TRow? row, Func<TRow, TRow>? change)
     {
         using var hold = Hold();
@@ -294,7 +670,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     break;
             }
 
-            var transaction = new LiveTransaction(Interlocked.Increment(ref s_sequence), _time.GetUtcNow());
+            var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
             transaction.SetState(LiveTransactionState.Persisting);
             entry = new TxEntry(transaction, key, kind, row, change);
             AddTransaction(entry);
@@ -312,6 +688,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             };
         }
 
+        DrainMultiTableAborts();
         var handler = kind switch
         {
             MutationKind.Insert => _options.OnInsert,
@@ -367,76 +744,131 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>Handoff (spec §6.4): remove the transaction and recompute its key in one edit.</summary>
-    private void Complete(TxEntry entry)
+    private void Complete(TxEntry entry) => CompleteTransaction(entry.Transaction, finishTransaction: true);
+
+    private void CompleteTransaction(LiveTransaction transaction, bool finishTransaction)
     {
         lock (_gate)
         {
-            if (RemoveTransaction(entry))
+            _stagedBatchContexts.Remove(transaction);
+            if (RemoveAllForTransaction(transaction, out var keys))
             {
-                Recompute([entry.Key]);
+                Recompute(keys);
                 PublishPending();
-                entry.Transaction.TryComplete();
+                if (finishTransaction)
+                {
+                    transaction.TryComplete();
+                }
             }
-            else if (!IsQueuedFailure(entry))
+            else if (finishTransaction && !IsQueuedFailure(transaction))
             {
                 // Not tracked any more (the table was disposed): nothing shows it, so it can complete now. One already
                 // dropped by an identity switch or a rollback stays failed.
-                entry.Transaction.TryComplete();
+                transaction.TryComplete();
             }
         }
 
+        DrainMultiTableAborts();
         UpdateAttachment();
     }
 
     /// <summary>Rollback (spec §6.3).</summary>
-    private void Fail(TxEntry entry, Exception error)
+    private void Fail(TxEntry entry, Exception error) => FailTransaction(entry.Transaction, error, finishTransaction: true);
+
+    private void FailTransaction(LiveTransaction transaction, Exception error, bool finishTransaction)
     {
         lock (_gate)
         {
-            if (RollBack(entry, error))
+            _stagedBatchContexts.Remove(transaction);
+            if (RollBackTransaction(transaction, error, finishTransaction, out var keys))
             {
-                Recompute([entry.Key]);
+                Recompute(keys);
             }
-            else if (!IsQueuedFailure(entry))
+            else if (finishTransaction && !IsQueuedFailure(transaction))
             {
                 // No longer tracked (the table was disposed, or already failed): nothing is shown for it, but IsPersisted
                 // must still resolve. One queued by a rollback or an identity switch keeps that error.
-                entry.Transaction.TryFail(error);
+                transaction.TryFail(error);
             }
         }
 
+        DrainMultiTableAborts();
         UpdateAttachment();
     }
 
     /// <summary>
-    /// Removes a failed transaction and every other <c>Pending</c> one on its key (one level) and publishes the pending
+    /// Removes a failed transaction and every other <c>Pending</c> one on its keys (one level) and publishes the pending
     /// state. The task is failed only after the caches show the rollback (<see cref="FlushFailures"/>), so a continuation
     /// never observes the dropped overlay. Returns whether the transaction was still active.
     /// </summary>
-    private bool RollBack(TxEntry entry, Exception error)
+    private bool RollBackTransaction(LiveTransaction transaction, Exception error, bool queueFailure, out List<TKey> affectedKeys)
     {
-        var removed = RemoveTransaction(entry);
-        if (removed && _transactions.TryGetValue(entry.Key, out var list))
+        if (!RemoveAllForTransaction(transaction, out affectedKeys))
         {
-            foreach (var other in list.Where(e => e.Transaction.State == LiveTransactionState.Pending).ToList())
+            return false;
+        }
+
+        var initialKeys = affectedKeys.ToList();
+        foreach (var key in initialKeys)
+        {
+            if (_transactions.TryGetValue(key, out var list))
             {
-                RemoveTransaction(other);
-                (_failed ??= []).Add((other, error));
+                var pending = list
+                    .Select(e => e.Transaction)
+                    .Where(t => t.State == LiveTransactionState.Pending)
+                    .Distinct()
+                    .ToList();
+                foreach (var other in pending)
+                {
+                    if (RemoveAllForTransaction(other, out var otherKeys))
+                    {
+                        _stagedBatchContexts.Remove(other);
+                        affectedKeys.AddRange(otherKeys);
+                        (_failed ??= []).Add((other, error));
+                    }
+                }
             }
         }
 
-        if (removed)
+        PublishPending();
+        if (queueFailure)
         {
-            PublishPending();
-            (_failed ??= []).Add((entry, error));
+            (_failed ??= []).Add((transaction, error));
         }
 
-        return removed;
+        if (affectedKeys.Count > 1 && _recomputeDepth > 0)
+        {
+            _recomputeDirty = true;
+        }
+
+        return true;
     }
 
-    private bool IsQueuedFailure(TxEntry entry) => _failed?.Exists(f => ReferenceEquals(f.Entry, entry)) == true;
+    private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
+    {
+        if (!_byTransaction.Remove(transaction, out var entries))
+        {
+            keys = [];
+            return false;
+        }
 
-    /// <summary>Fails the transactions <see cref="RollBack"/> removed. Call after the rollback is visible in the caches.</summary>
+        keys = new List<TKey>(entries.Count);
+        foreach (var entry in entries)
+        {
+            keys.Add(entry.Key);
+            if (_transactions.TryGetValue(entry.Key, out var list) && list.Remove(entry) && list.Count == 0)
+            {
+                _transactions.Remove(entry.Key);
+            }
+        }
+
+        return true;
+    }
+
+    private bool IsQueuedFailure(LiveTransaction transaction) =>
+        _failed?.Exists(f => ReferenceEquals(f.Transaction, transaction)) == true;
+
+    /// <summary>Fails the transactions <see cref="RollBackTransaction"/> removed. Call after the rollback is visible in the caches.</summary>
     private void FlushFailures()
     {
         if (_failed is not { Count: > 0 } failed)
@@ -445,9 +877,37 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         _failed = null;
-        foreach (var (entry, error) in failed)
+        foreach (var (tx, error) in failed)
         {
-            entry.Transaction.TryFail(error);
+            if (tx.IsMultiTable)
+            {
+                tx.BeginAbort(error);
+                (_multiTableAborts ??= []).Add((tx, error));
+            }
+            else
+            {
+                tx.TryFail(error);
+            }
+        }
+    }
+
+    private void DrainMultiTableAborts()
+    {
+        List<(LiveTransaction Transaction, Exception Error)>? aborts;
+        lock (_gate)
+        {
+            if (_multiTableAborts is not { Count: > 0 })
+            {
+                return;
+            }
+
+            aborts = _multiTableAborts;
+            _multiTableAborts = null;
+        }
+
+        foreach (var (tx, error) in aborts)
+        {
+            tx.NotifyAborted(error, this);
         }
     }
 
@@ -458,18 +918,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </summary>
     private void FailAllTransactions()
     {
-        var all = _transactions.Values.SelectMany(l => l).ToList();
+        var allKeys = _transactions.Keys.ToList();
+        var allTxs = _byTransaction.Keys.ToList();
         _transactions.Clear();
-        _transactionCount = 0;
+        _byTransaction.Clear();
+        _stagedBatchContexts.Clear();
         PublishPending();
-        foreach (var entry in all)
+        foreach (var tx in allTxs)
         {
-            (_failed ??= []).Add((entry, new LiveIdentityChangedException()));
+            (_failed ??= []).Add((tx, new LiveIdentityChangedException()));
         }
 
         // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
         // the keys that had transactions: everything else is reconciled by the switch.
-        Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
+        Recompute(allKeys);
     }
 
     private void AddTransaction(TxEntry entry)
@@ -488,29 +950,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         list.Insert(index, entry);
-        _transactionCount++;
+        if (!_byTransaction.TryGetValue(entry.Transaction, out var txList))
+        {
+            txList = [];
+            _byTransaction.Add(entry.Transaction, txList);
+        }
+
+        txList.Add(entry);
 
         static int Compare(TxEntry a, TxEntry b)
         {
             var c = a.Transaction.CreatedAt.CompareTo(b.Transaction.CreatedAt);
             return c != 0 ? c : a.Transaction.Sequence.CompareTo(b.Transaction.Sequence);
         }
-    }
-
-    private bool RemoveTransaction(TxEntry entry)
-    {
-        if (!_transactions.TryGetValue(entry.Key, out var list) || !list.Remove(entry))
-        {
-            return false;
-        }
-
-        if (list.Count == 0)
-        {
-            _transactions.Remove(entry.Key);
-        }
-
-        _transactionCount--;
-        return true;
     }
 
     private void PublishPending()
@@ -520,7 +972,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        _pendingCount.Set(_transactionCount);
+        _pendingCount.Set(_byTransaction.Count);
         _pendingKeys.Set(new HashSet<TKey>(_transactions.Keys, _keyComparer));
     }
 
@@ -590,8 +1042,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             catch (PoisonedTransactionException poisoned)
             {
-                RollBack(poisoned.Entry, poisoned.InnerException!);
-                if (_transactionCount == 0)
+                _stagedBatchContexts.Remove(poisoned.Entry.Transaction);
+                RollBackTransaction(poisoned.Entry.Transaction, poisoned.InnerException!, queueFailure: true, out _);
+                if (_byTransaction.Count == 0)
                 {
                     QueueAttachmentCheck();
                 }
@@ -889,6 +1342,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             PublishStatus();
         }
 
+        DrainMultiTableAborts();
         UpdateAttachment();
     }
 
@@ -960,6 +1414,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             PublishStatus();
         }
 
+        DrainMultiTableAborts();
         UpdateAttachment();
     }
 
@@ -982,7 +1437,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     return;
                 }
 
-                desired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                desired = _life == TableLife.Live && (_holders > 0 || _byTransaction.Count > 0) ? _resolved : null;
                 previous = _attachment;
                 if (Equals(desired, previous?.Source))
                 {
@@ -1024,7 +1479,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var stale = false;
             lock (_gate)
             {
-                var nowDesired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                var nowDesired = _life == TableLife.Live && (_holders > 0 || _byTransaction.Count > 0) ? _resolved : null;
                 if (desired is not null && nowDesired is not null && !Equals(desired, nowDesired))
                 {
                     // Another user became current while attaching (whether Attach returned a collection or threw):
@@ -1091,6 +1546,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
         }
 
+        DrainMultiTableAborts();
         TryTearDown();
     }
 
@@ -1161,6 +1617,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             catch (Exception ex)
             {
                 SetLocalError(ex);
+            }
+
+            if (_multiTableAborts is { Count: > 0 })
+            {
+                ThreadPool.QueueUserWorkItem(static t => t.DrainMultiTableAborts(), this, preferLocal: false);
             }
         }
     }
@@ -1290,10 +1751,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             // In-flight transactions keep running; their outcome only resolves IsPersisted now.
             _transactions.Clear();
-            _transactionCount = 0;
+            _byTransaction.Clear();
+            _stagedBatchContexts.Clear();
             FlushFailures();
         }
 
+        DrainMultiTableAborts();
         _identitySubscription.Dispose();
         try
         {

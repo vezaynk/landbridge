@@ -119,6 +119,18 @@ public sealed class LiveTableBuilder<TRow, TKey>
         return this;
     }
 
+    /// <summary>
+    /// Persists multi-mutation batches (<c>table.Batch</c> and default-persisted <see cref="ILiveTransactions"/>) in a
+    /// single call. When unset, batches run <see cref="OnInsert"/>, <see cref="OnUpdate"/> and <see cref="OnDelete"/>
+    /// sequentially and roll the entire batch back if any fails.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        Options.OnBatch = handler;
+        return this;
+    }
+
     /// <summary>Row equality for resets, the handoff and <c>DistinctRecords</c> (spec §7.1). Default: <see cref="EqualityComparer{T}.Default"/>.</summary>
     public LiveTableBuilder<TRow, TKey> Comparer(IEqualityComparer<TRow> comparer)
     {
@@ -171,6 +183,9 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Delete handler, or <see langword="null"/>.</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnDelete { get; internal set; }
+
+    /// <summary>Batch mutation handler, or <see langword="null"/> (batches then fall back to per-item handlers).</summary>
+    public Func<BatchMutationContext<TRow, TKey>, Task>? OnBatch { get; internal set; }
 
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;

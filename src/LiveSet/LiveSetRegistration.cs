@@ -10,6 +10,7 @@ internal static class LiveSetRegistration
         services.TryAddSingleton<LiveCollectionPool>();
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddScoped<ILiveIdentity>(_ => new FixedLiveIdentity());
+        services.TryAddScoped<ILiveTransactions>(sp => new LiveTransactionRunner(sp, sp.GetRequiredService<ILiveIdentity>(), sp.GetRequiredService<TimeProvider>()));
     }
 
     public static void AddTable<TRow, TKey>(IServiceCollection services, LiveTableOptions<TRow, TKey> options)

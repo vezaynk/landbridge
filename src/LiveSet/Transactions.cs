@@ -23,6 +23,10 @@ public sealed class LiveTransaction
 {
     private readonly TaskCompletionSource _persisted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _state;
+    private int _abortPropagated;
+    private Exception? _abortError;
+    private CancellationTokenSource? _abortCts;
+    private Action<Exception, object?>? _onAborted;
 
     internal LiveTransaction(long sequence, DateTimeOffset createdAt)
     {
@@ -47,11 +51,61 @@ public sealed class LiveTransaction
 
     internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
 
+    internal bool IsMultiTable { get; set; }
+
+    internal void ConfigureCoordinator(CancellationTokenSource abortCts, Action<Exception, object?> onAborted)
+    {
+        _abortCts = abortCts;
+        _onAborted = onAborted;
+    }
+
+    internal void CancelPersistence()
+    {
+        if (_abortCts is { } cts)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+    }
+
+    internal void BeginAbort(Exception error)
+    {
+        Interlocked.CompareExchange(ref _abortError, error, null);
+        TryFinish(LiveTransactionState.Failed);
+        CancelPersistence();
+    }
+
+    internal void NotifyAborted(Exception error, object? initiatingParticipant)
+    {
+        BeginAbort(error);
+        var effective = Volatile.Read(ref _abortError) ?? error;
+        if (Interlocked.Exchange(ref _abortPropagated, 1) == 0)
+        {
+            _onAborted?.Invoke(effective, initiatingParticipant);
+        }
+
+        _persisted.TrySetException(effective);
+    }
+
     /// <summary>Moves to <see cref="LiveTransactionState.Completed"/> unless already completed or failed.</summary>
     internal bool TryComplete() => TryFinish(LiveTransactionState.Completed) && _persisted.TrySetResult();
 
     /// <summary>Moves to <see cref="LiveTransactionState.Failed"/> unless already completed or failed.</summary>
-    internal bool TryFail(Exception error) => TryFinish(LiveTransactionState.Failed) && _persisted.TrySetException(error);
+    internal bool TryFail(Exception error)
+    {
+        Interlocked.CompareExchange(ref _abortError, error, null);
+        var transitioned = TryFinish(LiveTransactionState.Failed);
+        var effective = Volatile.Read(ref _abortError) ?? error;
+        return (transitioned || State == LiveTransactionState.Failed) && _persisted.TrySetException(effective);
+    }
 
     private bool TryFinish(LiveTransactionState final)
     {

@@ -78,6 +78,75 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     public Task DeleteAsync(TKey key, CancellationToken cancellationToken) => WriteAsync(rows =>
         rows.Remove(key) ? new SyncBatch<TRow, TKey>([], [key], IsReset: false, IsSynced: true) : null, cancellationToken);
 
+    /// <summary>
+    /// Applies a sequence of mutations atomically, calling <see cref="ILocalStore{TRow}.SaveAsync"/> once and publishing
+    /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
+    /// </summary>
+    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken) =>
+        WriteAsync(rows =>
+        {
+            var before = new HashSet<TKey>(rows.Keys);
+            var touched = new HashSet<TKey>();
+            foreach (var mutation in mutations)
+            {
+                switch (mutation.Kind)
+                {
+                    case LiveMutationKind.Insert:
+                        var inserted = mutation.Modified!;
+                        var insertKey = _keySelector(inserted);
+                        if (!rows.TryAdd(insertKey, inserted))
+                        {
+                            throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{insertKey}' already exists.");
+                        }
+
+                        touched.Add(insertKey);
+                        break;
+
+                    case LiveMutationKind.Update:
+                        if (!rows.TryGetValue(mutation.Key, out var current))
+                        {
+                            throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{mutation.Key}' no longer exists.");
+                        }
+
+                        var updated = (mutation.Change ?? (_ => mutation.Modified!))(current);
+                        rows[mutation.Key] = updated;
+                        touched.Add(mutation.Key);
+                        break;
+
+                    case LiveMutationKind.Delete:
+                        if (rows.Remove(mutation.Key))
+                        {
+                            touched.Add(mutation.Key);
+                        }
+
+                        break;
+                }
+            }
+
+            if (touched.Count == 0)
+            {
+                return null;
+            }
+
+            var upserts = new List<TRow>();
+            var deletes = new List<TKey>();
+            foreach (var key in touched)
+            {
+                if (rows.TryGetValue(key, out var finalRow))
+                {
+                    upserts.Add(finalRow);
+                }
+                else if (before.Contains(key))
+                {
+                    deletes.Add(key);
+                }
+            }
+
+            return upserts.Count == 0 && deletes.Count == 0
+                ? null
+                : new SyncBatch<TRow, TKey>(upserts, deletes, IsReset: false, IsSynced: true);
+        }, cancellationToken);
+
     // Applies the change to a copy, saves the copy, and only then publishes it, so a failed save leaves the rows as they
     // were and LiveSet rolls the optimistic change back. Writes are serialized so saves land in mutation order.
     private async Task WriteAsync(Func<Dictionary<TKey, TRow>, SyncBatch<TRow, TKey>?> change, CancellationToken cancellationToken)

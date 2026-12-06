@@ -1,0 +1,440 @@
+using System.Reactive.Linq;
+using DynamicData;
+using LiveSet.Testing;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace LiveSet.Tests;
+
+public sealed class BatchAndActionTests
+{
+    private sealed record ArchiveProjectInput(int ProjectId, IReadOnlyList<int> TodoIds);
+
+    [Fact]
+    public async Task Batch_AppliesMultipleMutationsInSingleChangeSet_AndCountsAsOnePendingTransaction()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        IReadOnlyList<TableMutation<Todo, int>>? captured = null;
+
+        using var host = Host.Create(t => t.OnBatch(async ctx =>
+        {
+            captured = ctx.Mutations;
+            await gate.Task;
+            await ctx.WaitForTxAsync(77L, ctx.CancellationToken);
+        }));
+        host.Todos.Default.Reset([
+            new Todo(1, "keep-and-complete", Done: false),
+            new Todo(2, "remove-me", Done: true),
+            new Todo(3, "untouched", Done: false),
+        ]);
+
+        using var scope = host.CreateScope();
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Connect());
+        var pendingCounts = new List<int>();
+        var pendingKeySets = new List<IReadOnlySet<int>>();
+        using var subCount = scope.Todos.PendingCountChanged.Subscribe(pendingCounts.Add);
+        using var subKeys = scope.Todos.PendingKeys.Subscribe(pendingKeySets.Add);
+
+        recorder.Clear();
+
+        var tx = scope.Todos.Batch(b =>
+        {
+            b.Update(1, row => row with { Done = true });
+            b.Delete(2);
+            b.Insert(new Todo(4, "added", Done: false));
+        });
+
+        // All 3 row changes landed in one atomic ChangeSet diff.
+        var singleDiff = Assert.Single(recorder.ChangeSets);
+        Assert.Equal(3, singleDiff.Count);
+        Assert.True(recorder.Items[1].Done);
+        Assert.False(recorder.Items.ContainsKey(2));
+        Assert.Equal("added", recorder.Items[4].Title);
+
+        // Counted as 1 pending transaction touching 3 keys.
+        Assert.Equal(1, scope.Todos.PendingCount);
+        Assert.Equal([1, 2, 4], pendingKeySets[^1].Order());
+        Assert.NotNull(captured);
+        Assert.Equal(3, captured!.Count);
+
+        // Complete persistence + handoff via SyncBatch at txid 77 with zero extra flicker.
+        recorder.Clear();
+        gate.SetResult();
+        host.Todos.Default.Push(
+            new SyncBatch<Todo, int>(
+                Upserts: [new Todo(1, "keep-and-complete", Done: true), new Todo(4, "added", Done: false)],
+                Deletes: [2],
+                IsReset: false,
+                IsSynced: true),
+            77L);
+
+        await AsyncAssert.Within(tx.IsPersisted);
+        Assert.Equal(LiveTransactionState.Completed, tx.State);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Empty(pendingKeySets[^1]);
+        Assert.Empty(recorder.ChangeSets);
+    }
+
+    [Fact]
+    public async Task Batch_SameKeyInsertThenUpdate_ComposesOptimisticallyAndPersists()
+    {
+        IReadOnlyList<TableMutation<Todo, int>>? captured = null;
+        Host? hostRef = null;
+        using var host = Host.Create(t => t.OnBatch(ctx =>
+        {
+            captured = ctx.Mutations;
+            hostRef!.Todos.Default.Upsert([new Todo(10, "draft", Done: true)]);
+            return Task.CompletedTask;
+        }));
+        hostRef = host;
+        host.Todos.Default.Reset([]);
+
+        using var scope = host.CreateScope();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var tx = scope.Todos.Batch(b =>
+        {
+            b.Insert(new Todo(10, "draft", Done: false));
+            b.Update(10, row => row with { Done = true });
+        });
+
+        await AsyncAssert.Within(tx.IsPersisted);
+        Assert.Equal(new Todo(10, "draft", Done: true), Assert.Single(cache.Items));
+        Assert.NotNull(captured);
+        Assert.Equal(2, captured!.Count);
+        Assert.Equal(LiveMutationKind.Insert, captured[0].Kind);
+        Assert.Equal(LiveMutationKind.Update, captured[1].Kind);
+        Assert.Equal(new Todo(10, "draft", Done: false), captured[1].Original);
+        Assert.Equal(new Todo(10, "draft", Done: true), captured[1].Modified);
+    }
+
+    [Fact]
+    public void Batch_ValidationFailureMidBatch_LeavesTableUnchanged()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "one")]);
+
+        using var scope = host.CreateScope();
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Connect());
+        recorder.Clear();
+
+        Assert.Throws<KeyNotFoundException>(() => scope.Todos.Batch(b =>
+        {
+            b.Insert(new Todo(2, "two"));
+            b.Update(1, r => r with { Done = true });
+            b.Delete(999); // missing key -> whole batch rejected before publishing
+        }));
+
+        Assert.Empty(recorder.ChangeSets);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal([new Todo(1, "one")], scope.Todos.Snapshot());
+    }
+
+    [Fact]
+    public async Task Batch_PersistenceFailure_RollsBackAllRowsAtomically()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = Host.Create(t => t.OnBatch(async _ =>
+        {
+            await gate.Task;
+            throw new InvalidOperationException("server rejected batch");
+        }));
+        host.Todos.Default.Reset([new Todo(1, "one", Done: false), new Todo(2, "two", Done: true)]);
+
+        using var scope = host.CreateScope();
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        var tx = scope.Todos.Batch(b =>
+        {
+            b.Update(1, r => r with { Done = true });
+            b.Delete(2);
+            b.Insert(new Todo(3, "three"));
+        });
+
+        Assert.Equal(2, recorder.Items.Count);
+        recorder.Clear();
+
+        gate.SetResult();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
+
+        // Rollback emitted a single atomic ChangeSet restoring all 3 keys.
+        var rollbackDiff = Assert.Single(recorder.ChangeSets);
+        Assert.Equal(3, rollbackDiff.Count);
+        Assert.False(recorder.Items[1].Done);
+        Assert.True(recorder.Items.ContainsKey(2));
+        Assert.False(recorder.Items.ContainsKey(3));
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task Batch_FallsBackToSequentialItemHandlers_WhenOnBatchUnset_AndRollsBackAllIfOneThrows()
+    {
+        var calls = new List<string>();
+        using var host = Host.Create(t => t
+            .OnInsert(ctx =>
+            {
+                calls.Add($"insert:{ctx.Key}");
+                return Task.CompletedTask;
+            })
+            .OnDelete(ctx =>
+            {
+                calls.Add($"delete:{ctx.Key}");
+                throw new IOException("delete failed");
+            }));
+        host.Todos.Default.Reset([new Todo(1, "existing")]);
+
+        using var scope = host.CreateScope();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var tx = scope.Todos.Batch(b =>
+        {
+            b.Insert(new Todo(2, "optimistic"));
+            b.Delete(1);
+        });
+
+        await Assert.ThrowsAsync<IOException>(() => tx.IsPersisted);
+        Assert.Equal(["insert:2", "delete:1"], calls);
+        Assert.Equal([new Todo(1, "existing")], cache.Items);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task Transactions_CrossTableAtomicStageHandoffAndRollback()
+    {
+        using var host = Host.Create();
+        host.Projects.Default.Reset([new Todo(0, "unused") is var _ ? new Project(1, "Alpha") : default!]);
+        host.Todos.Default.Reset([new Todo(10, "Ship v1", Done: false, ProjectId: 1)]);
+
+        using var scope = host.CreateScope();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+        using var projectCache = scope.Projects.Connect().AsObservableCache();
+        using var todoCache = scope.Todos.Connect().AsObservableCache();
+
+        // 1. Successful cross-table transaction with dual fence handoff.
+        var okGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var okTx = transactions.Execute(
+            tx =>
+            {
+                tx.Update(scope.Projects, 1, p => p with { Name = "Alpha (Done)" });
+                tx.Update(scope.Todos, 10, t => t with { Done = true });
+            },
+            async ctx =>
+            {
+                Assert.Single(ctx.MutationsFor(scope.Projects));
+                Assert.Single(ctx.MutationsFor(scope.Todos));
+                await okGate.Task;
+                await Task.WhenAll(
+                    ctx.WaitForTxAsync(scope.Projects, 100L, ctx.CancellationToken),
+                    ctx.WaitForTxAsync(scope.Todos, 200L, ctx.CancellationToken));
+            });
+
+        Assert.Equal("Alpha (Done)", projectCache.Lookup(1).Value.Name);
+        Assert.True(todoCache.Lookup(10).Value.Done);
+        Assert.Equal(1, scope.Projects.PendingCount);
+        Assert.Equal(1, scope.Todos.PendingCount);
+
+        okGate.SetResult();
+        host.Projects.Default.Upsert([new Project(1, "Alpha (Done)")], 100L);
+        host.Todos.Default.Upsert([new Todo(10, "Ship v1", Done: true, ProjectId: 1)], 200L);
+
+        await AsyncAssert.Within(okTx.IsPersisted);
+        Assert.Equal(0, scope.Projects.PendingCount);
+        Assert.Equal(0, scope.Todos.PendingCount);
+
+        // 2. Failing cross-table transaction rolls back BOTH tables atomically.
+        var failTx = transactions.Execute(
+            tx =>
+            {
+                tx.Insert(scope.Projects, new Project(2, "Beta"));
+                tx.Insert(scope.Todos, new Todo(20, "Beta task", ProjectId: 2));
+            },
+            _ => Task.FromException(new InvalidOperationException("cross-table backend failure")));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failTx.IsPersisted);
+        Assert.False(projectCache.Lookup(2).HasValue);
+        Assert.False(todoCache.Lookup(20).HasValue);
+        Assert.Equal(0, scope.Projects.PendingCount);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task Transactions_IdentitySwitchOnOneTable_CancelsAndRollsBackAllParticipatingTables()
+    {
+        using var host = Host.Create(userDependent: true, manualIdentity: true);
+        host.Todos["alice"].Reset([new Todo(1, "Alice todo", ProjectId: 1)]);
+        host.Todos["bob"].Reset([new Todo(9, "Bob todo", ProjectId: 1)]);
+        host.Projects.Default.Reset([new Project(1, "Shared project")]);
+
+        using var scope = host.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+
+        using var todoCache = scope.Todos.Connect().AsObservableCache();
+        using var projectCache = scope.Projects.Connect().AsObservableCache();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        var persistCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tx = transactions.Execute(
+            b =>
+            {
+                b.Update(scope.Todos, 1, t => t with { Done = true });
+                b.Update(scope.Projects, 1, p => p with { Name = "Edited by Alice" });
+            },
+            async ctx =>
+            {
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ctx.CancellationToken);
+                }
+                finally
+                {
+                    if (ctx.CancellationToken.IsCancellationRequested)
+                    {
+                        persistCancelled.TrySetResult();
+                    }
+                }
+            });
+
+        Assert.Equal("Edited by Alice", projectCache.Lookup(1).Value.Name);
+        Assert.True(todoCache.Lookup(1).Value.Done);
+
+        // Switch user on Todos (user-dependent). Projects is NOT user-dependent, yet must ALSO roll back!
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+
+        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        await AsyncAssert.Within(persistCancelled.Task);
+
+        Assert.Equal("Shared project", projectCache.Lookup(1).Value.Name);
+        Assert.Equal(0, scope.Projects.PendingCount);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal([new Todo(9, "Bob todo", ProjectId: 1)], todoCache.Items);
+    }
+
+    [Fact]
+    public async Task AddAction_ExecuteOptimisticDomainCommandAndRollBackOnFailure()
+    {
+        var shouldFail = false;
+        var persistedInputs = new List<ArchiveProjectInput>();
+
+        var todosSource = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        var projectsSource = new InMemoryLiveSource<Project, int>(p => p.Id);
+        todosSource.Default.Reset([
+            new Todo(1, "t1", Done: false, ProjectId: 5),
+            new Todo(2, "t2", Done: false, ProjectId: 5),
+        ]);
+        projectsSource.Default.Reset([new Project(5, "Active")]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(todosSource))
+            .AddTable<Project, int>(p => p.Id, t => t.InMemory(projectsSource))
+            .AddAction<ArchiveProjectInput>(
+                (input, tx) =>
+                {
+                    var projects = tx.Table<Project, int>();
+                    var todos = tx.Table<Todo, int>();
+                    tx.Update(projects, input.ProjectId, p => p with { Name = $"{p.Name} (Archived)" });
+                    foreach (var id in input.TodoIds)
+                    {
+                        tx.Update(todos, id, t => t with { Done = true });
+                    }
+                },
+                (input, _) =>
+                {
+                    if (shouldFail)
+                    {
+                        return Task.FromException(new InvalidOperationException("archive denied"));
+                    }
+
+                    persistedInputs.Add(input);
+                    projectsSource.Default.Upsert([new Project(input.ProjectId, "Active (Archived)")]);
+                    todosSource.Default.Upsert(input.TodoIds.Select((id, idx) => new Todo(id, $"t{idx + 1}", Done: true, ProjectId: input.ProjectId)).ToArray());
+                    return Task.CompletedTask;
+                });
+
+        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+        using var scope = root.CreateScope();
+        var archive = scope.ServiceProvider.GetRequiredService<LiveAction<ArchiveProjectInput>>();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        using var todoCache = todos.Connect().AsObservableCache();
+        using var projectCache = projects.Connect().AsObservableCache();
+
+        shouldFail = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => archive.ExecuteAsync(new ArchiveProjectInput(5, [1, 2])));
+        Assert.Equal("Active", projectCache.Lookup(5).Value.Name);
+        Assert.All(todoCache.Items, t => Assert.False(t.Done));
+
+        shouldFail = false;
+        await archive.ExecuteAsync(new ArchiveProjectInput(5, [1, 2]));
+        Assert.Single(persistedInputs);
+        Assert.Equal("Active (Archived)", projectCache.Lookup(5).Value.Name);
+        Assert.All(todoCache.Items, t => Assert.True(t.Done));
+    }
+
+    [Fact]
+    public async Task Local_Store_BatchSavesOnceAndRollsBackAtomicallyOnSaveFailure()
+    {
+        var store = new CountingStore([
+            new Todo(1, "one", Done: false),
+            new Todo(2, "two", Done: true),
+            new Todo(3, "three", Done: false),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Local(_ => store));
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+
+        for (var i = 0; i < 200 && !table.IsSynced; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(table.IsSynced);
+
+        // 3 mutations in 1 batch -> exactly 1 SaveAsync call!
+        await table.Batch(b =>
+        {
+            b.Update(1, t => t with { Done = true });
+            b.Delete(2);
+            b.Insert(new Todo(4, "four", Done: true));
+        }).IsPersisted;
+
+        Assert.Equal(1, store.SaveCalls);
+        Assert.Equal([1, 3, 4], cache.Keys.Order());
+
+        // Failing batch save rolls back all 3 mutations and performs no partial save.
+        store.FailNext = true;
+        var failed = table.Batch(b =>
+        {
+            b.Delete(1);
+            b.Delete(3);
+            b.Delete(4);
+        });
+        await Assert.ThrowsAsync<IOException>(() => failed.IsPersisted);
+        Assert.Equal(1, store.SaveCalls);
+        Assert.Equal([1, 3, 4], cache.Keys.Order());
+    }
+
+    private sealed class CountingStore(IReadOnlyList<Todo> initial) : ILocalStore<Todo>
+    {
+        public int SaveCalls { get; private set; }
+
+        public bool FailNext { get; set; }
+
+        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken) => new(initial);
+
+        public async ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            if (FailNext)
+            {
+                FailNext = false;
+                throw new IOException("save failed");
+            }
+
+            SaveCalls++;
+        }
+    }
+}
