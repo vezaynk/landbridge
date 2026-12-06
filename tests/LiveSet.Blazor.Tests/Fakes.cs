@@ -11,9 +11,12 @@ namespace LiveSet.Blazor.Tests;
 
 public sealed record Row(int Id, string Title, bool Done = false, string Note = "");
 
+public sealed record SecretRow(int Id, string Secret);
+
 public sealed record RowView(int Id, string Title);
 
 [JsonSerializable(typeof(Row))]
+[JsonSerializable(typeof(SecretRow))]
 public sealed partial class TestJson : JsonSerializerContext;
 
 /// <summary>Counts live subscriptions to an observable.</summary>
