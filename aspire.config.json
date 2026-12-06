@@ -1,0 +1,5 @@
+{
+  "appHost": {
+    "path": "src/Landbridge.AppHost/Landbridge.AppHost.csproj"
+  }
+}
