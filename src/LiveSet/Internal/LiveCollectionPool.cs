@@ -64,23 +64,26 @@ internal sealed class LiveCollectionPool
             // Starting may deliver the first batch (or a still-active source failure) synchronously; do it outside the
             // pool lock so we know before swapping _entries whether the replacement died immediately.
             collection.Start();
-            var candidate = new Entry(key, collection, collection.Dispose, () => collection.IsTerminated);
+            var candidate = new Entry(key, collection, collection.Dispose, () => collection.IsTerminated, () => collection.Error);
             bool won;
             lock (_gate)
             {
                 if (collection.IsTerminated
+                    && !collection.HasBatch
+                    && collection.Error is { } error
                     && _entries.TryGetValue(key, out var previousHeld)
-                    && previousHeld.References > 0)
+                    && previousHeld.References > 0
+                    && ReferenceEquals(error, previousHeld.Error()))
                 {
-                    // Starting failed immediately while holders still hold the previous collection (with its rows and
-                    // error): hand out that entry and discard this empty shell.
+                    // Starting failed immediately with the same error and no snapshot while holders still hold the
+                    // previous collection (with its rows and error): hand out that entry and discard this empty shell.
                     entry = previousHeld;
                     entry.References++;
                     won = false;
                 }
                 else if (!_entries.TryGetValue(key, out var current) || current.IsTerminated())
                 {
-                    candidate.Previous = current is { References: > 0 } ? current : current?.Previous;
+                    candidate.Previous = FirstHeld(current);
                     entry = candidate;
                     _entries[key] = entry;
                     entry.References++;
@@ -147,12 +150,7 @@ internal sealed class LiveCollectionPool
     {
         if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
         {
-            var fallback = entry.Previous;
-            while (fallback is not null && fallback.References <= 0)
-            {
-                fallback = fallback.Previous;
-            }
-
+            var fallback = FirstHeld(entry.Previous);
             if (fallback is not null)
             {
                 _entries[entry.Key] = fallback;
@@ -164,9 +162,39 @@ internal sealed class LiveCollectionPool
         }
     }
 
-    internal sealed class Entry((object Registration, LiveSourceRef Source) key, object collection, Action stop, Func<bool> isTerminated)
+    private static Entry? FirstHeld(Entry? entry)
+    {
+        while (entry is not null && entry.References <= 0)
+        {
+            entry = entry.Previous;
+        }
+
+        var cursor = entry;
+        while (cursor?.Previous is { } next)
+        {
+            if (next.References <= 0)
+            {
+                cursor.Previous = next.Previous;
+            }
+            else
+            {
+                cursor = next;
+            }
+        }
+
+        return entry;
+    }
+
+    internal sealed class Entry(
+        (object Registration, LiveSourceRef Source) key,
+        object collection,
+        Action stop,
+        Func<bool> isTerminated,
+        Func<Exception?> error)
     {
         public Func<bool> IsTerminated { get; } = isTerminated;
+
+        public Func<Exception?> Error { get; } = error;
 
         public (object Registration, LiveSourceRef Source) Key { get; } = key;
 

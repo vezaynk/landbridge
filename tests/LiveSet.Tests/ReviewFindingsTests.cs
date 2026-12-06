@@ -918,6 +918,243 @@ public sealed class ReviewFindingsTests
         Assert.Equal(0, host.Pool.Count);
     }
 
+    // Cursor (PR #392, LiveTable.cs:918): after fail-closed set _resolved = null while _attachment was still alice's
+    // source (bob's Create blocked), the next principal took the !switching token-refresh branch and applied its
+    // VisibleWhen to alice's rows.
+    [Fact]
+    public async Task NextPrincipalAfterFailClosedDuringBlockedSwitch_NeverAppliesVisibleWhenToPreviousSource()
+    {
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        using var carolEntered = new ManualResetEventSlim();
+        using var carolRelease = new ManualResetEventSlim();
+        var fault = new InvalidOperationException("identity failed");
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(
+            u => u.Identity?.Name == "bad" ? throw fault : u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+                else if (key == "carol")
+                {
+                    carolEntered.Set();
+                    carolRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            },
+            configure: t => t.VisibleWhen((user, todo) =>
+                user.Identity?.Name is { } name && todo.Title.StartsWith(name, StringComparison.Ordinal)));
+
+        rig.Source["alice"].Reset([new Todo(1, "alice"), new Todo(2, "carol planted")]);
+        rig.Source["carol"].Reset([new Todo(3, "carol real")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            identity,
+            scope.ServiceProvider,
+            TimeProvider.System);
+
+        identity.Emit(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([1], rows.Items.Keys);
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        identity.Emit(TestIdentity.Principal("bad"));
+        Assert.Empty(rows.Items);
+        Assert.Same(fault, table.Error);
+
+        // Carol arrives (and even refreshes claims) before bob's Create returns: alice's "carol planted" row must stay hidden.
+        identity.Emit(TestIdentity.Principal("carol"));
+        identity.Emit(TestIdentity.Principal("carol", admin: true));
+        Assert.Empty(rows.Items);
+        Assert.False(table.Lookup(2).HasValue);
+        Assert.Null(table.Error);
+
+        bobRelease.Set();
+        Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Empty(rows.Items);
+
+        carolRelease.Set();
+        await switchToBob;
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("carol real", rows.Items[3].Title);
+    }
+
+    // Cursor (PR #392, LiveTable.cs:951): fail-closed cleared the view without setting _deferredRecompute, so swinging
+    // back to the still-attached source (no VisibleWhen) left an empty synced view.
+    [Fact]
+    public async Task ReturningToAttachedSourceAfterFailClosedDuringBlockedSwitch_RestoresViewAndSync()
+    {
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        var fault = new InvalidOperationException("identity failed");
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(
+            u => u.Identity?.Name == "bad" ? throw fault : u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+
+        rig.Source["alice"].Reset([new Todo(1, "alice one"), new Todo(2, "alice two")]);
+        rig.Source["bob"].Reset([new Todo(3, "bob")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            identity,
+            scope.ServiceProvider,
+            TimeProvider.System);
+
+        identity.Emit(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        identity.Emit(TestIdentity.Principal("bad"));
+        Assert.Empty(rows.Items);
+
+        identity.Emit(TestIdentity.Principal("alice"));
+        Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
+        Assert.Equal("alice one", table.Lookup(1).Value.Title);
+        Assert.Null(table.Error);
+
+        bobRelease.Set();
+        await switchToBob;
+
+        Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
+        Assert.Equal("alice one", table.Lookup(1).Value.Title);
+        Assert.Equal("alice two", table.Lookup(2).Value.Title);
+        Assert.True(table.IsSynced);
+        Assert.Null(table.Error);
+        Assert.Equal(1, rig.RefCount("alice"));
+        Assert.Equal(0, rig.RefCount("bob"));
+
+        rig.Source["alice"].Upsert(new Todo(1, "alice one edited"));
+        Assert.Equal("alice one edited", rows.Items[1].Title);
+        Assert.Equal("alice two", rows.Items[2].Title);
+    }
+
+    [Fact]
+    public async Task ReturningToAttachedSourceWithChangedClaimsDuringBlockedSwitch_RecomputesVisibility()
+    {
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(
+            u => u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            },
+            configure: t => t.VisibleWhen((user, _) => user.HasClaim("admin", "1")));
+
+        rig.Source["alice"].Reset([new Todo(1, "admin secret")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            identity,
+            scope.ServiceProvider,
+            TimeProvider.System);
+
+        identity.Emit(TestIdentity.Principal("alice", admin: true));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([1], rows.Items.Keys);
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob", admin: true)));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        identity.Emit(TestIdentity.Principal("alice"));
+        Assert.Empty(rows.Items);
+        Assert.False(table.Lookup(1).HasValue);
+
+        bobRelease.Set();
+        await switchToBob;
+
+        Assert.Empty(rows.Items);
+        Assert.False(table.Lookup(1).HasValue);
+        Assert.True(table.IsSynced);
+    }
+
+    // Cursor (PR #392, LiveCollectionPool.cs:71): after Recover + Reset + a new Fail, Acquire reused the previous
+    // failed entry, hiding the later failure and restoring stale rows on the new subscription.
+    [Fact]
+    public void RecoverResetAndLaterFailureWhileHolderRemains_SurfacesNewFailureAndRestoresPreviousOnRelease()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        var first = new Recorder<Todo, int>(collection.Connect());
+        var firstFault = new InvalidOperationException("first failure");
+        host.Todos.Default.Fail(firstFault);
+
+        host.Todos.Default.Recover();
+        host.Todos.Default.Reset([new Todo(2, "B")]);
+        var secondFault = new InvalidOperationException("second failure");
+        host.Todos.Default.Fail(secondFault);
+
+        var second = new Recorder<Todo, int>(collection.Connect());
+        Assert.Same(secondFault, collection.Error);
+        Assert.False(collection.Lookup(1).HasValue);
+        Assert.Empty(second.Items);
+
+        second.Dispose();
+        Assert.Equal(1, host.Pool.Count);
+        Assert.Same(firstFault, collection.Error);
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+
+        first.Dispose();
+        Assert.Equal(0, host.Pool.Count);
+    }
+
+    [Fact]
+    public void ReplacementThatEmitsSnapshotBeforeSameFailure_ReplacesHeldEntryInsteadOfDiscardingSnapshot()
+    {
+        var sharedFault = new InvalidOperationException("same cached fault");
+        var attempt = 0;
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ => new InlineSyncFactory(() =>
+        {
+            attempt++;
+            return System.Reactive.Linq.Observable.Create<SyncBatch<Todo, int>>(obs =>
+            {
+                var row = attempt == 1 ? new Todo(1, "A") : new Todo(2, "B");
+                obs.OnNext(new SyncBatch<Todo, int>([row], [], IsReset: true, IsSynced: true));
+                obs.OnError(sharedFault);
+                return System.Reactive.Disposables.Disposable.Empty;
+            });
+        })));
+        using var root = services.BuildServiceProvider();
+        var collection = root.GetRequiredService<ILiveCollection<Todo, int>>();
+
+        var first = new Recorder<Todo, int>(collection.Connect());
+        Assert.Equal([1], first.Items.Keys);
+        Assert.Same(sharedFault, collection.Error);
+
+        var second = new Recorder<Todo, int>(collection.Connect());
+        Assert.Equal([2], second.Items.Keys);
+        Assert.Equal("B", collection.Lookup(2).Value.Title);
+        Assert.False(collection.Lookup(1).HasValue);
+
+        second.Dispose();
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        first.Dispose();
+    }
+
     // Cursor (PR #392, LiveTableRegistration.cs:66): a failed source evicted the collection while a Connect still held
     // it, so the singleton's Lookup and Error read nothing.
     [Fact]
@@ -1133,5 +1370,22 @@ public sealed class ReviewFindingsTests
             await inner.DisposeAsync();
             onDispose();
         }
+    }
+
+    private sealed class InlineSyncFactory(Func<IObservable<SyncBatch<Todo, int>>> batches) : ILiveSourceFactory<Todo, int>
+    {
+        public bool IsUserDependent => false;
+
+        public LiveSourceRef Resolve(ClaimsPrincipal user) => new("inline");
+
+        public LiveSource<Todo, int> Create(LiveSourceRef source, LiveSeed<Todo>? seed) =>
+            new(new InlineSync(batches()));
+    }
+
+    private sealed class InlineSync(IObservable<SyncBatch<Todo, int>> batches) : ILiveSync<Todo, int>
+    {
+        public IObservable<SyncBatch<Todo, int>> Batches => batches;
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
