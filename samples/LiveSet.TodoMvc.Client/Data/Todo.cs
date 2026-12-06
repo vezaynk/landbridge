@@ -1,4 +1,4 @@
-namespace LiveSet.TodoMvc.Data;
+namespace LiveSet.TodoMvc.Client.Data;
 
 /// <summary>A todo as the UI sees it: an immutable LiveSet row. TodoMVC's keys are <c>id</c>, <c>title</c>, <c>completed</c>.</summary>
 public sealed record Todo(Guid Id, string Title, bool Completed, DateTimeOffset CreatedAt)
