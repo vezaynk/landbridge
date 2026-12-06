@@ -306,12 +306,17 @@ public sealed class SourceLifetimeTests
         using var root = services.BuildServiceProvider();
         var scope = root.CreateScope();
         var registration = scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
-        using var sub = scope.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>().Connect().Subscribe(_ => { });
+        var collection = scope.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>();
+        var sub = collection.Connect().Subscribe(_ => { });
         Assert.Equal(1, registration.Pool.Count);
+        Assert.True(collection.IsSynced);
 
         scope.Dispose();
 
-        // The local source ended, so its collection terminated and left the scope's pool.
+        // The local source ended, so its collection terminated: no longer synced, and gone from the scope's pool once
+        // the last holder lets go (a held collection stays readable until then).
+        Assert.False(collection.IsSynced);
+        sub.Dispose();
         Assert.Equal(0, registration.Pool.Count);
     }
 }
