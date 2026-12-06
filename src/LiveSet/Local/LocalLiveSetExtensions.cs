@@ -1,0 +1,55 @@
+using Microsoft.Extensions.DependencyInjection;
+
+namespace LiveSet;
+
+/// <summary>
+/// Local tables: rows that live in the app, not on a server (TanStack DB's <c>localOnlyCollectionOptions</c>). Queries,
+/// optimistic mutations and rollback work as for any table; mutations apply to the local rows (and the optional
+/// <see cref="ILocalStore{TRow}"/>) instead of calling a backend. The source is
+/// <see cref="ServiceLifetime.Scoped"/>: one set of rows per WebAssembly app, per Server circuit, or per test scope.
+/// </summary>
+public static class LocalLiveSetExtensions
+{
+    /// <summary>
+    /// Makes the table local and in-memory: rows start as <paramref name="initialData"/> and are lost when the scope ends.
+    /// Sets the table's source and its insert, update and delete handlers.
+    /// </summary>
+    public static LiveTableBuilder<TRow, TKey> Local<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, IEnumerable<TRow>? initialData = null)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var rows = initialData is null ? null : initialData.ToArray();
+        return Configure(builder, _ => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store: null, rows));
+    }
+
+    /// <summary>
+    /// Makes the table local, backed by <paramref name="store"/> (resolved per scope): rows are loaded from it when the
+    /// table is first used and saved to it after each mutation. A failed save rolls the mutation back. Storage
+    /// connectors build on this overload.
+    /// </summary>
+    public static LiveTableBuilder<TRow, TKey> Local<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, ILocalStore<TRow>> store)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(store);
+        return Configure(builder, services => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store(services), initialData: null));
+    }
+
+    private static LiveTableBuilder<TRow, TKey> Configure<TRow, TKey>(
+        LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, LocalLiveSource<TRow, TKey>> create)
+        where TRow : notnull
+        where TKey : notnull =>
+        builder
+            .Source(create, ServiceLifetime.Scoped)
+            .OnInsert(ctx => SourceOf(ctx).InsertAsync(ctx.Modified!, ctx.CancellationToken))
+            .OnUpdate(ctx => SourceOf(ctx).UpdateAsync(ctx.Key, ctx.Modified!, ctx.CancellationToken))
+            .OnDelete(ctx => SourceOf(ctx).DeleteAsync(ctx.Key, ctx.CancellationToken));
+
+    // The handlers are registered once, but the source is per scope: find this scope's through the table's registration.
+    private static LocalLiveSource<TRow, TKey> SourceOf<TRow, TKey>(MutationContext<TRow, TKey> ctx)
+        where TRow : notnull
+        where TKey : notnull =>
+        (LocalLiveSource<TRow, TKey>)ctx.Services.GetRequiredService<LiveTableRegistration<TRow, TKey>>().Factory;
+}
