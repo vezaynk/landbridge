@@ -1,0 +1,13 @@
+<Project>
+  <Target Name="_IncludeLiveSetProjectReferenceAnalyzers"
+          AfterTargets="ResolveProjectReferences"
+          BeforeTargets="CoreCompile;RazorCoreGenerate"
+          Condition="'@(_ResolvedProjectReferencePaths)' != ''">
+    <ItemGroup>
+      <_LiveSetTransitiveAnalyzer Include="%(_ResolvedProjectReferencePaths.LiveSetAnalyzerPath)"
+                                  Condition="'%(_ResolvedProjectReferencePaths.LiveSetAnalyzerPath)' != '' and Exists('%(_ResolvedProjectReferencePaths.LiveSetAnalyzerPath)')" />
+      <Analyzer Include="@(_LiveSetTransitiveAnalyzer->Distinct())"
+                Exclude="@(Analyzer)" />
+    </ItemGroup>
+  </Target>
+</Project>
