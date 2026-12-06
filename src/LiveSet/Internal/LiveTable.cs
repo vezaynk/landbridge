@@ -54,6 +54,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly Dictionary<TKey, List<TxEntry>> _transactions = [];
     private readonly Dictionary<LiveTransaction, List<TxEntry>> _byTransaction = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LiveTransaction, BatchMutationContext<TRow, TKey>> _stagedBatchContexts = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<LiveTransaction> _retiringTransactions = new(ReferenceEqualityComparer.Instance);
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _identitySubscription = new();
     private readonly long _participantOrderId = LiveSequence.Next();
@@ -246,6 +247,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _options.IsBuiltInLocalPersistence
         || (_options.OnBatch is null && _options.OnInsert is null && _options.OnUpdate is null && _options.OnDelete is null);
 
+    public bool SupportsMultiMutationDefaultPersist =>
+        _options.OnBatch is not null
+        || (_options.OnInsert is null && _options.OnUpdate is null && _options.OnDelete is null);
+
     public IReadOnlyList<TRow> ReadSnapshot()
     {
         lock (_gate)
@@ -279,6 +284,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return transaction;
         }
 
+        if (persist is null
+            && operations.Count > 1
+            && _options.OnBatch is null
+            && (_options.OnInsert is not null || _options.OnUpdate is not null || _options.OnDelete is not null))
+        {
+            throw new InvalidOperationException(
+                $"Batching multiple mutations on {typeof(TRow).Name} requires an OnBatch handler on the table or a persist callback on Batch(...), because individual OnInsert/OnUpdate/OnDelete handlers cannot roll back earlier writes.");
+        }
+
         transaction.SetState(LiveTransactionState.Persisting);
         var batchCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
         transaction.ConfigureCoordinator(batchCts, null);
@@ -290,7 +304,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             lock (_gate)
             {
                 context = StageCoreUnderGate(transaction, operations, batchCts.Token, out _);
-                if (persist is null && operations.Count > 0)
+                if (persist is null && operations.Count > 0 && transaction.State != LiveTransactionState.Failed)
                 {
                     _stagedBatchContexts[transaction] = context;
                 }
@@ -305,6 +319,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         DrainMultiTableAborts();
+        if (transaction.State == LiveTransactionState.Failed || batchCts.IsCancellationRequested)
+        {
+            lock (_gate)
+            {
+                _stagedBatchContexts.Remove(transaction);
+            }
+
+            FailTransaction(transaction, transaction.AbortError ?? new LiveIdentityChangedException(), finishTransaction: true);
+            hold.Dispose();
+            batchCts.Dispose();
+            return transaction;
+        }
         if (!keepHoldForEmptyBatch)
         {
             hold.Dispose();
@@ -383,13 +409,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         var localSource = (LocalLiveSource<TRow, TKey>)_registration.Factory;
-        return WrapPreparedAsync(localSource, context.Mutations, cancellationToken);
+        return WrapPreparedAsync(localSource, context.Mutations, () => BeginLocalHandoff(transaction), cancellationToken);
 
         static async Task<ILocalPreparedBatch?> WrapPreparedAsync(
             LocalLiveSource<TRow, TKey> src,
             IReadOnlyList<TableMutation<TRow, TKey>> mutations,
+            Action beforePublish,
             CancellationToken ct) =>
-            await src.PrepareBatchAsync(mutations, ct).ConfigureAwait(false);
+            await src.PrepareBatchAsync(mutations, beforePublish, ct).ConfigureAwait(false);
     }
 
     public async Task WaitForFenceAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken)
@@ -514,6 +541,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             throw;
         }
 
+        var stagedPrincipal = _principal;
         touchedKeys.UnionWith(poisonedKeys);
         if (touchedKeys.Count > 0)
         {
@@ -521,15 +549,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             PublishPending();
         }
 
-        principal = _principal;
+        principal = stagedPrincipal;
         return new BatchMutationContext<TRow, TKey>(
             transaction,
             mutations,
             _services,
-            _principal ?? Anonymous,
+            stagedPrincipal ?? Anonymous,
             attachment.Collection.Source.Fence,
             _options.FenceTimeout,
-            cancellationToken);
+            cancellationToken)
+        {
+            BeforeLocalPublish = () => BeginLocalHandoff(transaction),
+        };
     }
 
     private void RunBatch(
@@ -649,6 +680,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 cancellationToken)
             {
                 Change = mutation.Change,
+                BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
             };
             var task = handler(itemCtx);
             if (task is not null)
@@ -731,6 +763,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _services, _principal ?? Anonymous, attachment.Collection.Source.Fence, _options.FenceTimeout, _cts.Token)
             {
                 Change = change,
+                BeforeLocalPublish = () => BeginLocalHandoff(transaction),
             };
         }
 
@@ -890,8 +923,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return true;
     }
 
+    private void BeginLocalHandoff(LiveTransaction transaction)
+    {
+        lock (_gate)
+        {
+            if (_byTransaction.ContainsKey(transaction))
+            {
+                _retiringTransactions.Add(transaction);
+            }
+        }
+    }
+
     private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
     {
+        _retiringTransactions.Remove(transaction);
         if (!_byTransaction.Remove(transaction, out var entries))
         {
             keys = [];
@@ -970,6 +1015,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _transactions.Clear();
         _byTransaction.Clear();
         _stagedBatchContexts.Clear();
+        _retiringTransactions.Clear();
         PublishPending();
         foreach (var tx in allTxs)
         {
@@ -1039,6 +1085,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         foreach (var entry in list)
         {
+            if (_retiringTransactions.Contains(entry.Transaction))
+            {
+                continue;
+            }
+
             switch (entry.Kind)
             {
                 case MutationKind.Insert:
@@ -1804,6 +1855,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _transactions.Clear();
             _byTransaction.Clear();
             _stagedBatchContexts.Clear();
+            _retiringTransactions.Clear();
             FlushFailures();
         }
 

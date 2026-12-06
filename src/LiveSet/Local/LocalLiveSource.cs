@@ -48,7 +48,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 
-    public Task InsertAsync(TRow row, CancellationToken cancellationToken) => WriteAsync(rows =>
+    public Task InsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
     {
         var key = _keySelector(row);
         if (!rows.TryAdd(key, row))
@@ -57,13 +57,13 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
 
         return new SyncBatch<TRow, TKey>([row], [], IsReset: false, IsSynced: true);
-    }, cancellationToken);
+    }, cancellationToken, beforePublish);
 
     /// <summary>
     /// Applies <paramref name="change"/> to the stored row: only this update's intent is saved, not other pending changes
     /// to the key (which may still fail and roll back).
     /// </summary>
-    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken) => WriteAsync(rows =>
+    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
     {
         if (!rows.TryGetValue(key, out var current))
         {
@@ -73,17 +73,17 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         var row = change(current);
         rows[key] = row;
         return new SyncBatch<TRow, TKey>([row], [], IsReset: false, IsSynced: true);
-    }, cancellationToken);
+    }, cancellationToken, beforePublish);
 
-    public Task DeleteAsync(TKey key, CancellationToken cancellationToken) => WriteAsync(rows =>
-        rows.Remove(key) ? new SyncBatch<TRow, TKey>([], [key], IsReset: false, IsSynced: true) : null, cancellationToken);
+    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
+        rows.Remove(key) ? new SyncBatch<TRow, TKey>([], [key], IsReset: false, IsSynced: true) : null, cancellationToken, beforePublish);
 
     /// <summary>
     /// Applies a sequence of mutations atomically, calling <see cref="ILocalStore{TRow}.SaveAsync"/> once and publishing
     /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
     /// </summary>
-    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken) =>
-        WriteAsync(rows => ComputeBatch(rows, mutations), cancellationToken);
+    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null) =>
+        WriteAsync(rows => ComputeBatch(rows, mutations), cancellationToken, beforePublish);
 
     /// <summary>
     /// Phase 1 of a multi-table local commit: acquires the write lock and computes the next dictionary in memory without
@@ -92,6 +92,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     /// </summary>
     public async Task<ILocalPreparedBatch> PrepareBatchAsync(
         IReadOnlyList<TableMutation<TRow, TKey>> mutations,
+        Action? beforePublish,
         CancellationToken cancellationToken)
     {
         await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -106,7 +107,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             var previousRows = new Dictionary<TKey, TRow>(_sync.Rows);
             var nextRows = new Dictionary<TKey, TRow>(previousRows);
             var batch = ComputeBatch(nextRows, mutations);
-            return new PreparedBatch(this, previousRows, nextRows, batch);
+            return new PreparedBatch(this, previousRows, nextRows, batch, beforePublish);
         }
         catch
         {
@@ -181,7 +182,10 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
     // Applies the change to a copy, saves the copy, and only then publishes it, so a failed save leaves the rows as they
     // were and LiveSet rolls the optimistic change back. Writes are serialized so saves land in mutation order.
-    private async Task WriteAsync(Func<Dictionary<TKey, TRow>, SyncBatch<TRow, TKey>?> change, CancellationToken cancellationToken)
+    private async Task WriteAsync(
+        Func<Dictionary<TKey, TRow>, SyncBatch<TRow, TKey>?> change,
+        CancellationToken cancellationToken,
+        Action? beforePublish = null)
     {
         await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -203,6 +207,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
             }
 
+            beforePublish?.Invoke();
             _sync.Push(batch);
         }
         finally
@@ -263,9 +268,11 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         LocalLiveSource<TRow, TKey> owner,
         Dictionary<TKey, TRow> previousRows,
         Dictionary<TKey, TRow> nextRows,
-        SyncBatch<TRow, TKey>? batch) : ILocalPreparedBatch
+        SyncBatch<TRow, TKey>? batch,
+        Action? beforePublish) : ILocalPreparedBatch
     {
         private bool _savedToStore;
+        private bool _published;
         private bool _released;
 
         public async Task SaveStoreAsync(CancellationToken cancellationToken)
@@ -285,7 +292,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             {
                 if (batch is not null)
                 {
+                    beforePublish?.Invoke();
                     owner._sync.Push(batch);
+                    _published = true;
                 }
             }
             finally
@@ -298,14 +307,23 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         {
             try
             {
+                if (_published)
+                {
+                    owner._sync.Reset(previousRows.Values, isSynced: true);
+                }
+
                 if (_savedToStore && owner._store is not null)
                 {
-                    await owner._store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        await owner._store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        owner._sync.Fail(revertEx);
+                        throw;
+                    }
                 }
-            }
-            catch (Exception)
-            {
-                // Best-effort store revert; _sync.Push was never called so in-memory truth stays previousRows.
             }
             finally
             {

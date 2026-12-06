@@ -166,7 +166,7 @@ public sealed class BatchAndActionTests
     }
 
     [Fact]
-    public async Task Batch_FallsBackToSequentialItemHandlers_WhenOnBatchUnset_AndRollsBackAllIfOneThrows()
+    public async Task Batch_WithoutOnBatchOrPersist_RejectsMultiMutationWhenItemHandlersExist_AndAllowsSingleMutation()
     {
         var calls = new List<string>();
         using var host = Host.Create(t => t
@@ -178,23 +178,25 @@ public sealed class BatchAndActionTests
             .OnDelete(ctx =>
             {
                 calls.Add($"delete:{ctx.Key}");
-                throw new IOException("delete failed");
+                return Task.CompletedTask;
             }));
         host.Todos.Default.Reset([new Todo(1, "existing")]);
 
         using var scope = host.CreateScope();
         using var cache = scope.Todos.Connect().AsObservableCache();
 
-        var tx = scope.Todos.Batch(b =>
+        // Multi-mutation batch without OnBatch or inline persist is rejected up front so earlier item writes cannot commit before a later failure.
+        Assert.Throws<InvalidOperationException>(() => scope.Todos.Batch(b =>
         {
             b.Insert(new Todo(2, "optimistic"));
             b.Delete(1);
-        });
-
-        await Assert.ThrowsAsync<IOException>(() => tx.IsPersisted);
-        Assert.Equal(["insert:2", "delete:1"], calls);
+        }));
+        Assert.Empty(calls);
         Assert.Equal([new Todo(1, "existing")], cache.Items);
-        Assert.Equal(0, scope.Todos.PendingCount);
+
+        // Single-mutation batch can safely use the single item handler.
+        await scope.Todos.Batch(b => b.Delete(1)).IsPersisted;
+        Assert.Equal(["delete:1"], calls);
     }
 
     [Fact]
@@ -612,6 +614,123 @@ public sealed class BatchAndActionTests
         await AsyncAssert.Within(cancelled.Task);
     }
 
+    [Fact]
+    public async Task Batch_SingleTableIdentitySwitchDuringStaging_DoesNotInvokeOnBatchOrPersist()
+    {
+        var onBatchCalled = false;
+        using var host = Host.Create(
+            t => t.OnBatch(_ =>
+            {
+                onBatchCalled = true;
+                return Task.CompletedTask;
+            }),
+            userDependent: true,
+            manualIdentity: true);
+        host.Todos["alice"].Reset([new Todo(1, "Alice", Done: false)]);
+        host.Todos["bob"].Reset([new Todo(2, "Bob", Done: false)]);
+
+        using var scope = host.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var switched = false;
+        using var sub = scope.Todos.Connect().Subscribe(changes =>
+        {
+            if (!switched && changes.Any(c => c.Key == 1 && c.Current.Done))
+            {
+                switched = true;
+                scope.Identity.Set(TestIdentity.Principal("bob"));
+            }
+        });
+
+        var tx = scope.Todos.Batch(b => b.Update(1, t => t with { Done = true }));
+        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        Assert.False(onBatchCalled);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal([new Todo(2, "Bob", Done: false)], cache.Items);
+    }
+
+    [Fact]
+    public async Task Transactions_TwoLocalTables_CompensatingRevertFailureSurfacesAggregateExceptionAndMarksDivergedTableError()
+    {
+        var todoStore = new CountingStore<Todo>([new Todo(1, "one", Done: false)]) { FailSecondSave = true };
+        var projectStore = new CountingStore<Project>([new Project(1, "Alpha")]) { FailNext = true };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Local(_ => todoStore))
+            .AddTable<Project, int>(p => p.Id, p => p.Local(_ => projectStore));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        using var todoCache = todos.Connect().AsObservableCache();
+        using var projectCache = projects.Connect().AsObservableCache();
+
+        for (var i = 0; i < 200 && (!todos.IsSynced || !projects.IsSynced); i++)
+        {
+            await Task.Delay(10);
+        }
+
+        var tx = transactions.Execute(b =>
+        {
+            b.Update(todos, 1, t => t with { Done = true });
+            b.Update(projects, 1, p => p with { Name = "Beta" });
+        });
+
+        var agg = await Assert.ThrowsAsync<AggregateException>(() => tx.IsPersisted);
+        Assert.Equal(2, agg.InnerExceptions.Count);
+        Assert.NotNull(todos.Error);
+        Assert.False(todos.IsSynced);
+    }
+
+    [Fact]
+    public async Task Local_RelativeIncrementUpdateBatchAndCrossTable_NeverEmitsDoubledIntermediateValue()
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Local([new Todo(1, "counter", Value: 1)]))
+            .AddTable<Project, int>(p => p.Id, p => p.Local([new Project(1, "p1")]));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+        var observedValues = new List<int>();
+        using var sub = todos.Connect().Subscribe(changes =>
+        {
+            foreach (var change in changes)
+            {
+                if (change.Reason != ChangeReason.Remove)
+                {
+                    observedValues.Add(change.Current.Value);
+                }
+            }
+        });
+
+        Assert.Equal([1], observedValues);
+
+        // 1. Batch relative increment (+10 -> 11)
+        await todos.Batch(b => b.Update(1, r => r with { Value = r.Value + 10 })).IsPersisted;
+        Assert.Equal([1, 11], observedValues);
+
+        // 2. Single Update relative increment (+10 -> 21)
+        await todos.Update(1, r => r with { Value = r.Value + 10 }).IsPersisted;
+        Assert.Equal([1, 11, 21], observedValues);
+
+        // 3. Cross-table Local relative increment (+10 -> 31)
+        await transactions.Execute(b =>
+        {
+            b.Update(todos, 1, r => r with { Value = r.Value + 10 });
+            b.Update(projects, 1, p => p with { Name = "p2" });
+        }).IsPersisted;
+        Assert.Equal([1, 11, 21, 31], observedValues);
+    }
+
     private sealed class CountingStore(IReadOnlyList<Todo> initial) : CountingStore<Todo>(initial);
 
     private class CountingStore<TRow> : ILocalStore<TRow>
@@ -629,6 +748,8 @@ public sealed class BatchAndActionTests
 
         public bool FailNext { get; set; }
 
+        public bool FailSecondSave { get; set; }
+
         public IReadOnlyList<TRow> LastSaved { get; private set; }
 
         public ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken) => new(_initial);
@@ -640,6 +761,12 @@ public sealed class BatchAndActionTests
             {
                 FailNext = false;
                 throw new IOException("save failed");
+            }
+
+            if (FailSecondSave && SaveCalls == 1)
+            {
+                FailSecondSave = false;
+                throw new IOException("compensating revert save failed");
             }
 
             SaveCalls++;

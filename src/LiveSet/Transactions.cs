@@ -94,7 +94,10 @@ public sealed class LiveTransaction
             _onAborted?.Invoke(effective, initiatingParticipant);
         }
 
-        _persisted.TrySetException(effective);
+        if (_persisted.TrySetException(effective))
+        {
+            _ = _persisted.Task.Exception;
+        }
     }
 
     /// <summary>Moves to <see cref="LiveTransactionState.Completed"/> unless already completed or failed.</summary>
@@ -106,7 +109,13 @@ public sealed class LiveTransaction
         Interlocked.CompareExchange(ref _abortError, error, null);
         var transitioned = TryFinish(LiveTransactionState.Failed);
         var effective = Volatile.Read(ref _abortError) ?? error;
-        return (transitioned || State == LiveTransactionState.Failed) && _persisted.TrySetException(effective);
+        if ((transitioned || State == LiveTransactionState.Failed) && _persisted.TrySetException(effective))
+        {
+            _ = _persisted.Task.Exception;
+            return true;
+        }
+
+        return false;
     }
 
     private bool TryFinish(LiveTransactionState final)
@@ -167,6 +176,8 @@ public sealed class MutationContext<TRow, TKey>
     /// stored row, so they persist this mutation's intent and not other pending changes folded into <see cref="Modified"/>.
     /// </summary>
     internal Func<TRow, TRow>? Change { get; init; }
+
+    internal Action? BeforeLocalPublish { get; init; }
 
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
