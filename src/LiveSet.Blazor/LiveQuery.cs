@@ -1,0 +1,397 @@
+using LiveSet.Blazor.Internal;
+
+namespace LiveSet.Blazor;
+
+/// <summary>
+/// The live result of a query pipeline, kept up to date on the component's renderer (spec §8.1). Created by
+/// <see cref="LiveComponentBase.UseLiveQuery{TView, TKey}(Func{IObservable{DynamicData.IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int)"/>
+/// or <see cref="LiveBinder"/>.
+/// </summary>
+/// <typeparam name="TView">The row or view type the pipeline produces.</typeparam>
+public abstract class LiveQuery<TView>
+    where TView : notnull
+{
+    private protected LiveQuery()
+    {
+    }
+
+    /// <summary>
+    /// The current rows: an immutable snapshot, replaced (never mutated) on the renderer's dispatcher, so
+    /// <c>@foreach (var item in query.Items)</c> is safe while background changes arrive. Ordered by the query's
+    /// <c>order</c> comparer; without one the order is unspecified but stable for unchanged rows.
+    /// </summary>
+    public IReadOnlyList<TView> Items { get; private protected set; } = Array.Empty<TView>();
+
+    /// <summary>The number of rows in <see cref="Items"/>.</summary>
+    public int Count => Items.Count;
+
+    /// <summary>The pipeline's error, or else the first error reported by a <c>waitFor</c> table, or <see langword="null"/>.</summary>
+    public Exception? Error { get; private protected set; }
+
+    /// <summary>
+    /// For queries created with <c>waitFor</c>: <see langword="true"/> until every listed table has reported
+    /// <see cref="ILiveStatus.IsSynced"/> once (it clears for empty tables too, because it follows their status streams
+    /// rather than the rows). Once cleared it stays cleared for the life of the query; observe
+    /// <see cref="ILiveStatus.IsSynced"/> with <c>ObserveStatus</c> for live status. Always <see langword="false"/> for
+    /// queries created without <c>waitFor</c>: a pipeline alone can't tell an empty synced source from one still loading.
+    /// </summary>
+    public bool IsLoading { get; private protected set; }
+
+    /// <summary>
+    /// Completes when <see cref="IsLoading"/> clears, an <see cref="Error"/> arrives, the query is disposed or
+    /// <paramref name="cancellationToken"/> is cancelled. Never throws for stream errors or cancellation. Await it in
+    /// <c>OnInitializedAsync</c> to prerender (and seed, spec §8.3) synced content.
+    /// </summary>
+    public abstract Task WaitForLoadAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>The value of an <see cref="IObservable{T}"/>, kept up to date on the component's renderer (spec §8.1).</summary>
+/// <typeparam name="T">The value type.</typeparam>
+public abstract class LiveValue<T>
+{
+    private protected LiveValue(T initial) => Value = initial;
+
+    /// <summary>The latest value, or the initial value until the source emits.</summary>
+    public T Value { get; private protected set; }
+
+    /// <summary>True once the source has emitted a value.</summary>
+    public bool HasValue { get; private protected set; }
+
+    /// <summary>The error that ended the source, or <see langword="null"/>.</summary>
+    public Exception? Error { get; private protected set; }
+
+    /// <summary>Returns <see cref="Value"/>.</summary>
+    public override string? ToString() => Value?.ToString();
+}
+
+/// <summary>A query's binding: maintains the rows off the render thread and swaps snapshots on the dispatcher.</summary>
+internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBindingHolder
+    where TView : notnull
+    where TKey : notnull
+{
+    private readonly Binding _binding;
+
+    public LiveQueryBinding(
+        Func<IObservable<DynamicData.IChangeSet<TView, TKey>>> pipeline,
+        IReadOnlyList<ILiveStatus>? waitFor,
+        IComparer<TView>? order,
+        IEqualityComparer<TView>? comparer,
+        object? dependencies,
+        Func<Action, Task> dispatch,
+        Action changed)
+    {
+        _binding = new Binding(this, pipeline, waitFor, order, comparer, dependencies, dispatch, changed);
+        IsLoading = waitFor is { Count: > 0 };
+    }
+
+    LiveBinding ILiveBindingHolder.Binding => _binding;
+
+    public void Dispose() => _binding.Dispose();
+
+    public override Task WaitForLoadAsync(CancellationToken cancellationToken = default) =>
+        _binding.WaitForLoadAsync(cancellationToken);
+
+    private sealed class Binding(
+        LiveQueryBinding<TView, TKey> owner,
+        Func<IObservable<DynamicData.IChangeSet<TView, TKey>>> pipeline,
+        IReadOnlyList<ILiveStatus>? waitFor,
+        IComparer<TView>? order,
+        IEqualityComparer<TView>? comparer,
+        object? dependencies,
+        Func<Action, Task> dispatch,
+        Action changed) : LiveBinding(dependencies, dispatch, changed)
+    {
+        private readonly ILiveStatus[] _waitFor = waitFor is null ? [] : [.. waitFor];
+        private readonly TaskCompletionSource _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Producer-side state (guarded by Gate).
+        private readonly Dictionary<TKey, TView> _rows = [];
+        private readonly List<(TKey Key, TView View)> _sorted = [];
+        private readonly EqualityComparer<TKey> _keyComparer = EqualityComparer<TKey>.Default;
+        private bool[] _synced = [];
+        private Exception?[] _tableErrors = [];
+        private IReadOnlyList<TView>? _pendingItems;
+        private Exception? _pipelineError;
+        private bool _loadedLatched;
+
+        public async Task WaitForLoadAsync(CancellationToken cancellationToken)
+        {
+            if (_loaded.Task.IsCompleted)
+            {
+                return;
+            }
+
+            try
+            {
+                await _loaded.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled by the caller; documented as non-throwing.
+            }
+        }
+
+        protected override void Subscribe()
+        {
+            _synced = new bool[_waitFor.Length];
+            _tableErrors = new Exception?[_waitFor.Length];
+            if (_waitFor.Length == 0)
+            {
+                _loadedLatched = true;
+            }
+
+            for (var i = 0; i < _waitFor.Length; i++)
+            {
+                var index = i;
+                var status = _waitFor[i] ?? throw new ArgumentException("waitFor contains a null table.", nameof(waitFor));
+                Track(status.IsSyncedChanged.Subscribe(new DelegateObserver<bool>(
+                    synced =>
+                    {
+                        lock (Gate)
+                        {
+                            _synced[index] = synced;
+                            if (!_loadedLatched && Array.TrueForAll(_synced, s => s))
+                            {
+                                _loadedLatched = true;
+                            }
+                        }
+
+                        Publish();
+                    },
+                    OnTableStreamError)));
+                Track(status.ErrorChanged.Subscribe(new DelegateObserver<Exception?>(
+                    error =>
+                    {
+                        lock (Gate)
+                        {
+                            _tableErrors[index] = error;
+                        }
+
+                        Publish();
+                    },
+                    OnTableStreamError)));
+            }
+
+            var source = pipeline() ?? throw new InvalidOperationException("The query pipeline factory returned null.");
+            var distinct = LiveQueryExtensions.DistinctRecords(source, comparer);
+            Track(distinct.Subscribe(new DelegateObserver<DynamicData.IChangeSet<TView, TKey>>(OnChanges, OnPipelineError)));
+        }
+
+        protected override bool ApplyPending()
+        {
+            IReadOnlyList<TView>? items;
+            Exception? error;
+            bool loading;
+            lock (Gate)
+            {
+                items = _pendingItems;
+                _pendingItems = null;
+                error = _pipelineError ?? FirstError(_tableErrors);
+                loading = !_loadedLatched;
+            }
+
+            var changed = false;
+            if (items is not null)
+            {
+                owner.Items = items;
+                changed = true;
+            }
+
+            if (!ReferenceEquals(owner.Error, error))
+            {
+                owner.Error = error;
+                changed = true;
+            }
+
+            if (owner.IsLoading != loading)
+            {
+                owner.IsLoading = loading;
+                changed = true;
+            }
+
+            if (!loading || error is not null)
+            {
+                _loaded.TrySetResult();
+            }
+
+            return changed;
+        }
+
+        protected override void OnDisposed() => _loaded.TrySetResult();
+
+        private static Exception? FirstError(Exception?[] errors)
+        {
+            foreach (var error in errors)
+            {
+                if (error is not null)
+                {
+                    return error;
+                }
+            }
+
+            return null;
+        }
+
+        private void OnChanges(DynamicData.IChangeSet<TView, TKey> changes)
+        {
+            if (changes.Count == 0)
+            {
+                return;
+            }
+
+            lock (Gate)
+            {
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                var touched = false;
+                foreach (var change in changes)
+                {
+                    switch (change.Reason)
+                    {
+                        case DynamicData.ChangeReason.Add:
+                        case DynamicData.ChangeReason.Update:
+                        case DynamicData.ChangeReason.Refresh:
+                            if (order is not null && _rows.TryGetValue(change.Key, out var previous))
+                            {
+                                // A new instance at the same sort position replaces the old one in place, so an edit
+                                // doesn't move the row within its ties. The same instance (a Refresh, or a mutated
+                                // object) may have changed its sort key without comparing differently to itself: re-sort.
+                                var at = !IsSameInstance(previous, change.Current) && order.Compare(previous, change.Current) == 0
+                                    ? IndexOfSorted(change.Key, previous)
+                                    : -1;
+                                if (at >= 0)
+                                {
+                                    _sorted[at] = (change.Key, change.Current);
+                                    _rows[change.Key] = change.Current;
+                                    touched = true;
+                                    break;
+                                }
+
+                                RemoveSorted(change.Key, previous);
+                            }
+
+                            _rows[change.Key] = change.Current;
+                            if (order is not null)
+                            {
+                                InsertSorted(change.Key, change.Current);
+                            }
+
+                            touched = true;
+                            break;
+                        case DynamicData.ChangeReason.Remove:
+                            if (_rows.Remove(change.Key, out var removed))
+                            {
+                                if (order is not null)
+                                {
+                                    RemoveSorted(change.Key, removed);
+                                }
+
+                                touched = true;
+                            }
+
+                            break;
+                        default:
+                            break;
+                    }
+                }
+
+                if (!touched)
+                {
+                    return;
+                }
+
+                _pendingItems = order is null
+                    ? Array.AsReadOnly(_rows.Values.ToArray())
+                    : Array.AsReadOnly(_sorted.Select(e => e.View).ToArray());
+            }
+
+            Publish();
+        }
+
+        private void InsertSorted(TKey key, TView item)
+        {
+            // Upper bound: equal items keep arrival order.
+            int lo = 0, hi = _sorted.Count;
+            while (lo < hi)
+            {
+                var mid = lo + ((hi - lo) / 2);
+                if (order!.Compare(_sorted[mid].View, item) <= 0)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            _sorted.Insert(lo, (key, item));
+        }
+
+        private void RemoveSorted(TKey key, TView item)
+        {
+            var index = IndexOfSorted(key, item);
+            if (index >= 0)
+            {
+                _sorted.RemoveAt(index);
+            }
+        }
+
+        /// <summary>The slot of the row under <paramref name="key"/>, whose current view is <paramref name="item"/>.</summary>
+        private int IndexOfSorted(TKey key, TView item)
+        {
+            // Find the run of items comparing equal, then the slot by key: views can't tell rows apart (two value-equal
+            // structs under different keys).
+            int lo = 0, hi = _sorted.Count;
+            while (lo < hi)
+            {
+                var mid = lo + ((hi - lo) / 2);
+                if (order!.Compare(_sorted[mid].View, item) < 0)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            for (var i = lo; i < _sorted.Count && order!.Compare(_sorted[i].View, item) == 0; i++)
+            {
+                if (_keyComparer.Equals(_sorted[i].Key, key))
+                {
+                    return i;
+                }
+            }
+
+            // The comparer isn't consistent for this item (it was mutated under us); fall back to a linear scan.
+            for (var i = 0; i < _sorted.Count; i++)
+            {
+                if (_keyComparer.Equals(_sorted[i].Key, key))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        /// <summary>The same object (so it may have been mutated, and comparing it to itself proves nothing).</summary>
+        private static bool IsSameInstance(TView x, TView y) => !typeof(TView).IsValueType && ReferenceEquals(x, y);
+
+        private void OnPipelineError(Exception error)
+        {
+            lock (Gate)
+            {
+                _pipelineError = error;
+            }
+
+            Publish();
+        }
+
+        private void OnTableStreamError(Exception error) => OnPipelineError(error);
+    }
+}
