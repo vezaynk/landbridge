@@ -37,8 +37,7 @@ The point of the sample is local reactivity, the same thing TanStack DB's local 
 - **Queries & batching** (`Pages/TodoApp.razor`): `UseLiveQuery(Todos, order: Todo.Order)` for the counter, toggle-all
   and footer; and `UseLiveQuery(() => Todos.Where(filter, ...), order: Todo.Order)` for the routed view, driven inline
   by `UseReactiveVar(TodoFilterExtensions.FromRoute(Filter))`. Bulk operations (`ToggleAll`, `ClearCompleted`) run in a
-  single atomic `Todos.Batch(...)` transaction, and mutations are observed with `TrackMutation(...)`. Changing the
-  filter or any todo re-renders only what changed.
+  single atomic `Todos.Batch(...)` transaction. Changing the filter or any todo re-renders only what changed.
 - **Components.** `TodoItem` handles editing: double-click to edit, save on Enter or blur, Escape to discard, and an
   empty title deletes the todo. `TodoFooter` has the counter, the filters and Clear completed.
 - **Routing.** Blazor's router, as the spec asks when a framework has one, with `/`, `/active` and `/completed`.
