@@ -196,7 +196,8 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 throw new InvalidOperationException("The local table could not be loaded.", loadError);
             }
 
-            var rows = new Dictionary<TKey, TRow>(_sync.Rows);
+            var previousRows = new Dictionary<TKey, TRow>(_sync.Rows);
+            var rows = new Dictionary<TKey, TRow>(previousRows);
             if (change(rows) is not { } batch)
             {
                 return;
@@ -205,6 +206,23 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             if (_store is not null)
             {
                 await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await _store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        _sync.Fail(revertEx);
+                        throw new AggregateException(
+                            "Reverting an aborted local store write failed.",
+                            new OperationCanceledException(cancellationToken),
+                            revertEx);
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
             }
 
             beforePublish?.Invoke();

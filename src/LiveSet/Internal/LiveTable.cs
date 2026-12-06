@@ -55,6 +55,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly Dictionary<LiveTransaction, List<TxEntry>> _byTransaction = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LiveTransaction, BatchMutationContext<TRow, TKey>> _stagedBatchContexts = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<LiveTransaction> _retiringTransactions = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LiveTransaction, List<Func<bool>>> _fenceProbes = new(ReferenceEqualityComparer.Instance);
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _identitySubscription = new();
     private readonly long _participantOrderId = LiveSequence.Next();
@@ -419,7 +420,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             await src.PrepareBatchAsync(mutations, beforePublish, ct).ConfigureAwait(false);
     }
 
-    public async Task WaitForFenceAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken)
+    public async Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken)
     {
         using var hold = Hold();
         object? fence;
@@ -434,6 +435,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         if (fence is not ITxFence<TTxToken> typed)
         {
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+        }
+
+        if (fence is ITxFenceDeliveryProbe<TTxToken> probe)
+        {
+            AddFenceProbe(transaction, () => probe.IsDeliveringOrSeen(token));
         }
 
         await typed.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
@@ -477,6 +483,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     : Optional<TRow>.None;
 
                 MutationKind internalKind;
+                Optional<TRow> expectedPostImage = Optional<TRow>.None;
                 switch (op.Kind)
                 {
                     case LiveMutationKind.Insert:
@@ -500,6 +507,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             throw new ArgumentException("An update must not change the row's key.", nameof(operations));
                         }
 
+                        expectedPostImage = Optional.Some(probe);
                         internalKind = MutationKind.Update;
                         break;
 
@@ -513,7 +521,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         break;
                 }
 
-                var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change);
+                var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
+                {
+                    ExpectedPostImage = expectedPostImage,
+                };
                 AddTransaction(entry);
                 touchedKeys.Add(op.Key);
 
@@ -541,6 +552,28 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             throw;
         }
 
+        if (_byTransaction.TryGetValue(transaction, out var stagedEntries))
+        {
+            var finalByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+            foreach (var staged in stagedEntries)
+            {
+                finalByKey[staged.Key] = staged.Kind switch
+                {
+                    MutationKind.Insert => Optional.Some(staged.Row!),
+                    MutationKind.Update => staged.ExpectedPostImage,
+                    _ => Optional<TRow>.None,
+                };
+            }
+
+            foreach (var staged in stagedEntries)
+            {
+                if (staged.Kind == MutationKind.Update && finalByKey.TryGetValue(staged.Key, out var finalPost))
+                {
+                    staged.TransactionFinalPostImage = finalPost;
+                }
+            }
+        }
+
         var stagedPrincipal = _principal;
         touchedKeys.UnionWith(poisonedKeys);
         if (touchedKeys.Count > 0)
@@ -560,6 +593,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             cancellationToken)
         {
             BeforeLocalPublish = () => BeginLocalHandoff(transaction),
+            RegisterFenceProbe = p => AddFenceProbe(transaction, p),
         };
     }
 
@@ -573,9 +607,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Task task;
         try
         {
-            task = persist is not null
-                ? (persist(context) ?? Task.CompletedTask)
-                : RunDefaultBatchPersistenceAsync(context, context.CancellationToken);
+            task = LiveTransactionScope.Invoke(
+                transaction,
+                () => persist is not null
+                    ? persist(context)
+                    : RunDefaultBatchPersistenceAsync(context, context.CancellationToken));
         }
         catch (Exception ex)
         {
@@ -681,6 +717,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 Change = mutation.Change,
                 BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
+                RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
             };
             var task = handler(itemCtx);
             if (task is not null)
@@ -716,6 +753,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
 
             var original = _items.Lookup(key);
+            Optional<TRow> expectedPostImage = Optional<TRow>.None;
             switch (kind)
             {
                 case MutationKind.Insert:
@@ -738,6 +776,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         throw new ArgumentException("An update must not change the row's key.", nameof(change));
                     }
 
+                    expectedPostImage = Optional.Some(probe);
                     break;
                 default:
                     if (!original.HasValue)
@@ -750,7 +789,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
             transaction.SetState(LiveTransactionState.Persisting);
-            entry = new TxEntry(transaction, key, kind, row, change);
+            entry = new TxEntry(transaction, key, kind, row, change)
+            {
+                ExpectedPostImage = expectedPostImage,
+                TransactionFinalPostImage = expectedPostImage,
+            };
             AddTransaction(entry);
             Recompute([key]);
             PublishPending();
@@ -764,6 +807,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 Change = change,
                 BeforeLocalPublish = () => BeginLocalHandoff(transaction),
+                RegisterFenceProbe = p => AddFenceProbe(transaction, p),
             };
         }
 
@@ -789,7 +833,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Task task;
         try
         {
-            task = handler(context) ?? Task.CompletedTask;
+            task = LiveTransactionScope.Invoke(entry.Transaction, () => handler(context));
         }
         catch (Exception ex)
         {
@@ -934,9 +978,47 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
+    private void AddFenceProbe(LiveTransaction transaction, Func<bool> probe)
+    {
+        lock (_gate)
+        {
+            if (!_byTransaction.ContainsKey(transaction))
+            {
+                return;
+            }
+
+            if (!_fenceProbes.TryGetValue(transaction, out var list))
+            {
+                list = [];
+                _fenceProbes.Add(transaction, list);
+            }
+
+            list.Add(probe);
+        }
+    }
+
+    private bool IsFenceSatisfiedUnderGate(LiveTransaction transaction)
+    {
+        if (!_fenceProbes.TryGetValue(transaction, out var list) || list.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var probe in list)
+        {
+            if (!probe())
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
     {
         _retiringTransactions.Remove(transaction);
+        _fenceProbes.Remove(transaction);
         if (!_byTransaction.Remove(transaction, out var entries))
         {
             keys = [];
@@ -1016,6 +1098,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _byTransaction.Clear();
         _stagedBatchContexts.Clear();
         _retiringTransactions.Clear();
+        _fenceProbes.Clear();
         PublishPending();
         foreach (var tx in allTxs)
         {
@@ -1085,7 +1168,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         foreach (var entry in list)
         {
-            if (_retiringTransactions.Contains(entry.Transaction))
+            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
             {
                 continue;
             }
@@ -1099,6 +1182,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 case MutationKind.Update:
                     if (row.HasValue)
                     {
+                        if (ReferenceEquals(LiveTransactionScope.Current, entry.Transaction) &&
+                            ((entry.ExpectedPostImage.HasValue && _options.Comparer.Equals(row.Value, entry.ExpectedPostImage.Value)) ||
+                             (entry.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(row.Value, entry.TransactionFinalPostImage.Value))))
+                        {
+                            // Synced already carries this update's post-image from an in-handler push while the handler is
+                            // still running: preserve it without re-applying non-idempotent relative lambdas (spec §6.4).
+                            optimistic = true;
+                            break;
+                        }
+
                         TRow changed;
                         try
                         {
@@ -1907,6 +2000,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public TRow? Row { get; } = row;
 
         public Func<TRow, TRow>? Change { get; } = change;
+
+        public Optional<TRow> ExpectedPostImage { get; init; }
+
+        public Optional<TRow> TransactionFinalPostImage { get; set; }
     }
 
     /// <summary>An update lambda threw while replaying; carries the transaction to roll back.</summary>
