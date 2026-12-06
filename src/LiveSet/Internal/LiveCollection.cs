@@ -54,7 +54,11 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
 
     public bool IsStopped => Volatile.Read(ref _state) == StateStopped;
 
-    /// <summary>The source errored or completed; the pool evicts the collection (see <see cref="Terminated"/>).</summary>
+    /// <summary>
+    /// The source errored or completed. The pool's next acquire replaces the collection (the Electric client evicts
+    /// errored streams, so the new source retries); current holders keep this instance, with its <see cref="Error"/> and
+    /// <see cref="IsSynced"/> = false, until they release it.
+    /// </summary>
     internal bool IsTerminated => Volatile.Read(ref _terminated);
 
     public IObservable<IChangeSet<TRow, TKey>> Connect() => _cache.Connect();
@@ -156,13 +160,6 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
         }
     }
 
-    /// <summary>
-    /// Called once when the source errors or completes while the collection is in use. The pool evicts the collection, so
-    /// later acquires build a fresh source (the Electric client evicts errored streams, so the next one retries); current
-    /// holders keep this instance, with its <see cref="Error"/> and <see cref="IsSynced"/> = false, until they release it.
-    /// </summary>
-    public Action? Terminated { get; set; }
-
     private void Apply(SyncBatch<TRow, TKey> batch)
     {
         Exception? failure = null;
@@ -191,7 +188,7 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
             }
         }
 
-        // Fail the collection like a source error: Error sticks, IsSynced is false, and the pool evicts it so the next
+        // Fail the collection like a source error: Error sticks, IsSynced is false, and the pool replaces it so the next
         // acquire starts fresh. The source must not see the exception.
         Terminate(failure);
     }
@@ -257,7 +254,5 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
                 SetStatus(_error, error);
             }
         }
-
-        Terminated?.Invoke();
     }
 }

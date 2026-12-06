@@ -25,8 +25,9 @@ internal sealed class LiveCollectionPool
     /// <summary>Takes a reference on the collection for <paramref name="source"/>, creating and starting it if needed.</summary>
     /// <remarks>
     /// The source is created outside the pool lock (a connector may do real work); if another thread pooled the same key
-    /// meanwhile, the loser's source is disposed unused. A collection whose source failed or completed is evicted (see
-    /// <see cref="LiveCollection{TRow, TKey}.Terminated"/>), so the next acquire starts a fresh one.
+    /// meanwhile, the loser's source is disposed unused. A collection whose source failed or completed stays pooled while
+    /// it is referenced, so lookups (<see cref="Find{TRow, TKey}"/>) keep reading what its holders see, but the next
+    /// acquire replaces it with a fresh one.
     /// </remarks>
     public PoolLease<TRow, TKey> Acquire<TRow, TKey>(LiveTableRegistration<TRow, TKey> registration, LiveSourceRef source, LiveSeed<TRow>? seed = null)
         where TRow : notnull
@@ -42,7 +43,7 @@ internal sealed class LiveCollectionPool
             {
                 if (entry.IsTerminated())
                 {
-                    // Terminated but not yet evicted (eviction runs just after termination): treat it as a miss.
+                    // Its source failed or completed: a miss. Its holders keep it until they release it.
                     _entries.Remove(key);
                     entry = null;
                 }
@@ -60,7 +61,6 @@ internal sealed class LiveCollectionPool
             var collection = new LiveCollection<TRow, TKey>(
                 source, created, registration.Options.KeySelector, registration.Options.Comparer, usableSeed);
             var candidate = new Entry(key, collection, collection.Dispose, () => collection.IsTerminated);
-            collection.Terminated = () => Evict(candidate);
             bool won;
             lock (_gate)
             {
@@ -123,15 +123,6 @@ internal sealed class LiveCollectionPool
         }
 
         entry.Stop();
-    }
-
-    /// <summary>Drops a terminated collection from the pool; its current holders keep it until they release it.</summary>
-    private void Evict(Entry entry)
-    {
-        lock (_gate)
-        {
-            RemoveIfCurrent(entry);
-        }
     }
 
     private void RemoveIfCurrent(Entry entry)
