@@ -621,6 +621,77 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [SkippableFact]
+    public async Task DefaultClassifierApproveAll_SeedsWebhookSetting_AndAutoApprovesPermissions()
+    {
+        Skip.IfNot(pg.Available, pg.SkipReason);
+        await pg.ResetAsync();
+
+        await using var remoteAcp = await FakeRemoteAcpServer.StartAsync();
+        remoteAcp.RequirePermissionOnPrompt = true;
+
+        // Start ClassifierHost with zero explicit mode config -> must default to ApproveAll!
+        await using var classifier = await StartRealHostAsync<ClassifierHost>(new Dictionary<string, string?>());
+        using var clsHttp = new HttpClient { BaseAddress = new Uri(classifier.BaseUrl) };
+        var defaultMode = await clsHttp.GetFromJsonAsync("/mode", LandbridgeJsonContext.Default.ClassifierModeDto);
+        Assert.Equal("ApproveAll", defaultMode?.Mode);
+
+        await using var server = await StartRealHostAsync<ServerHost>(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:landbridge"] = pg.ConnectionString,
+            ["Landbridge:OperatorApiKey"] = OperatorKey,
+            ["Landbridge:ClassifierWebhookUrl"] = $"{classifier.BaseUrl}/classify",
+        });
+
+        await using (var db = pg.CreateDbContext())
+        {
+            var seeded = await db.SystemSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "classifier_webhook_url");
+            Assert.NotNull(seeded);
+            Assert.Equal($"{classifier.BaseUrl}/classify", seeded!.Value);
+        }
+
+        using var opHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        opHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", OperatorKey);
+
+        Guid remoteRunnerId;
+        using (var r = await opHttp.PostAsJsonAsync(
+            "/api/operator/runners/remote-acp",
+            new RegisterRemoteAcpRequest("grok-bot-acp", remoteAcp.EndpointWsUrl),
+            LandbridgeJsonContext.Default.RegisterRemoteAcpRequest))
+        {
+            r.EnsureSuccessStatusCode();
+            var dict = await r.Content.ReadFromJsonAsync(LandbridgeJsonContext.Default.DictionaryStringString);
+            remoteRunnerId = Guid.Parse(dict!["runner_id"]);
+        }
+
+        using var anonHttp = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        var (_, leadToken) = await CompleteDeviceFlowAsync(anonHttp, "lead", "dogfood-lead", opHttp);
+        await using var lead = await ConnectMcpAsync($"{server.BaseUrl}/mcp/lead", leadToken);
+
+        var created = await lead.CallToolAsync("landbridge_create_session", new Dictionary<string, object?>
+        {
+            ["runner_id"] = remoteRunnerId.ToString(),
+            ["initial_message"] = "dogfood-auto-approve",
+            ["cwd"] = "/workspace/dogfood",
+        });
+        var sessionId = JsonDocument.Parse(TextOf(created)).RootElement.GetProperty("session_id").GetGuid();
+
+        string report = await WaitForAsync(async () =>
+        {
+            var pulled = await lead.CallToolAsync("landbridge_pull_messages", new Dictionary<string, object?>
+            {
+                ["session_id"] = sessionId.ToString(),
+            });
+            using var doc = JsonDocument.Parse(TextOf(pulled));
+            return doc.RootElement.GetArrayLength() > 0
+                ? doc.RootElement[0].GetProperty("body").GetString() ?? ""
+                : "";
+        }, s => s.Length > 0);
+
+        Assert.Equal("completed:dogfood-auto-approve", report);
+        Assert.Equal("allow_once", remoteAcp.LastPermissionOutcomeOptionId);
+    }
+
+    [SkippableFact]
     public async Task OAuthSecurityAndEdgeCases_EnforcesOpenIddictClientBinding_Pkce_Csrf_PinnedNativeSchemes_Punycode_AndRevocation()
     {
         Skip.IfNot(pg.Available, pg.SkipReason);
