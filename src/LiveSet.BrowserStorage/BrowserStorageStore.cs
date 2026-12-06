@@ -39,6 +39,10 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
         LogLevel.Warning, new EventId(2, "UnreadableRow"),
         "Skipping unreadable row \"{Name}\" in {Area}[\"{Key}\"]; it is kept in storage as-is.");
 
+    private static readonly Action<ILogger, string, string, string, string, Exception?> LogDuplicateRow = LoggerMessage.Define<string, string, string, string>(
+        LogLevel.Warning, new EventId(3, "DuplicateRow"),
+        "{Area}[\"{Key}\"] stores \"{Name}\" more than once; only the first is used. The original was copied to the same area under \"{Aside}\".");
+
     private readonly IJSRuntime _js;
     private readonly string _area;
     private readonly string _key;
@@ -82,6 +86,8 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
     /// <item>A row that doesn't deserialize, or whose key doesn't format to the property name it is stored under (a
     /// missing or unbound key field, a row filed under another name), is skipped with a warning and kept as-is, and
     /// written back on every save unless a row with the same key has replaced it.</item>
+    /// <item>A property name that appears more than once: only its first occurrence counts (loaded or kept as above).
+    /// The original value is copied to <c>"{key}.unreadable"</c> first, so the later occurrences survive the next save.</item>
     /// <item>Data that isn't a JSON object of rows loads as empty with a warning, after being copied to
     /// <c>"{key}.unreadable"</c> in the same storage area, so the next save can't destroy it.</item>
     /// </list>
@@ -115,8 +121,25 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
             }
 
             List<TRow> rows = [];
+            HashSet<string> seen = new(StringComparer.Ordinal);
+            var setAside = false;
             foreach (var property in document.RootElement.EnumerateObject())
             {
+                if (!seen.Add(property.Name))
+                {
+                    // A repeated name: the first occurrence owns it (it is what loads and what the save writes). The
+                    // others can't be written back under that name, so the original goes aside once, before any save.
+                    if (!setAside)
+                    {
+                        setAside = true;
+                        var aside = _key + ".unreadable";
+                        LogDuplicateRow(_logger, _area, _key, property.Name, aside, null);
+                        await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, aside, json).ConfigureAwait(false);
+                    }
+
+                    continue;
+                }
+
                 try
                 {
                     if (property.Value.Deserialize(_typeInfo) is { } row)
@@ -124,15 +147,17 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
                         // Only a row stored under its own key's name is loaded. Anything else (a missing or unbound key
                         // field, a row filed under another name) would be saved back under a different name, and could
                         // replace the row that really has that key.
-                        var name = _formatKey(_keySelector(row));
+                        var key = _keySelector(row);
+                        var name = key is null ? null : _formatKey(key);
                         if (string.Equals(name, property.Name, StringComparison.Ordinal))
                         {
                             rows.Add(row);
                             continue;
                         }
 
-                        LogUnreadableRow(_logger, property.Name, _area, _key, new JsonException(
-                            $"The row stored under '{property.Name}' has the key '{name}'. It is kept as stored and not loaded."));
+                        LogUnreadableRow(_logger, property.Name, _area, _key, new JsonException(name is null
+                            ? $"The row stored under '{property.Name}' has no key. It is kept as stored and not loaded."
+                            : $"The row stored under '{property.Name}' has the key '{name}'. It is kept as stored and not loaded."));
                     }
                 }
                 catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)

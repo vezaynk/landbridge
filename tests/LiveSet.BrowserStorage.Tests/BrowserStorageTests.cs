@@ -106,6 +106,68 @@ public sealed class BrowserStorageTests
         Assert.Equal("four", saved.RootElement.GetProperty("4").GetProperty("Text").GetString());
     }
 
+    // Cursor on #400 (BrowserStorageStore.cs:127): a null key reached the key format and threw, failing the table.
+    // Here the key is Note.Text, which a missing, null or unbound field leaves null.
+    [Theory]
+    [InlineData("""{"a":{"Id":1,"Text":"a"},"b":{"Id":2}}""")]
+    [InlineData("""{"a":{"Id":1,"Text":"a"},"b":{"id":2,"text":"b"}}""")]
+    [InlineData("""{"a":{"Id":1,"Text":"a"},"b":{"Id":2,"Text":null}}""")]
+    public async Task RowWithANullStringKey_IsKeptVerbatim_AndItsSiblingLoads(string stored)
+    {
+        var js = new FakeStorage();
+        js.Local["notes"] = stored;
+        using var app = App<string>.Start(js, n => n.Text, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+        Assert.Equal("a", Assert.Single(app.Cache.Items).Text);
+
+        await app.Table.Insert(new Note(4, "d")).IsPersisted;
+
+        using var original = JsonDocument.Parse(stored);
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        Assert.Equal(original.RootElement.GetProperty("b").GetRawText(), saved.RootElement.GetProperty("b").GetRawText());
+        Assert.Equal(["a", "b", "d"], saved.RootElement.EnumerateObject().Select(p => p.Name).Order());
+    }
+
+    [Fact]
+    public async Task RowWithANullClassKey_IsKeptVerbatim_AndItsSiblingLoads()
+    {
+        const string stored = """{"x":{"Id":5},"k1":{"Id":1,"Text":"good"}}""";
+        var js = new FakeStorage();
+        js.Local["notes"] = stored;
+        using var app = App<OpaqueKey>.Start(
+            js,
+            n => n.Text is null ? null! : new OpaqueKey(n.Id),
+            t => t.LocalStorage("notes", TestJson.Default.Note, key => $"k{key.Value}"));
+        await app.Loaded();
+        Assert.Equal("good", Assert.Single(app.Cache.Items).Text);
+
+        await app.Table.Insert(new Note(2, "two")).IsPersisted;
+
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        Assert.Equal("""{"Id":5}""", saved.RootElement.GetProperty("x").GetRawText());
+        Assert.Equal(["k1", "k2", "x"], saved.RootElement.EnumerateObject().Select(p => p.Name).Order());
+    }
+
+    // Cursor on #400 (BrowserStorageStore.cs:130): a repeated name loaded one occurrence and saved another, and an
+    // unreadable repeat was dropped by the next save.
+    [Theory]
+    [InlineData("""{"1":{"Id":1,"Text":"first"},"1":{"Id":1,"Text":"second"},"3":{"Id":3,"Text":"third"}}""", "first")]
+    [InlineData("""{"1":{"Id":1,"Text":"keep"},"1":{"Id":"bad","Text":"raw"}}""", "keep")]
+    public async Task RepeatedName_LoadsAndSavesTheFirst_AndSetsTheOriginalAside(string stored, string loaded)
+    {
+        var js = new FakeStorage();
+        js.Local["notes"] = stored;
+        using var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+        Assert.Equal(loaded, app.Cache.Lookup(1).Value.Text);
+
+        await app.Table.Insert(new Note(4, "four")).IsPersisted;
+
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        Assert.Equal(loaded, saved.RootElement.GetProperty("1").GetProperty("Text").GetString());
+        Assert.Equal(stored, js.Local["notes.unreadable"]);
+    }
+
     [Fact]
     public async Task TwoRowsWithTheSameKey_LoadOnlyTheOneUnderItsOwnName()
     {
