@@ -25,6 +25,7 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     private readonly StatusValue<Exception?> _error = new(null, ReferenceEqualityComparer.Instance);
     private int _state;
     private bool _terminated;
+    private Exception? _applyError;
     private IDisposable? _subscription;
 
     public LiveCollection(LiveSourceRef sourceRef, LiveSource<TRow, TKey> source, Func<TRow, TKey> keySelector, IEqualityComparer<TRow> comparer, LiveSeed<TRow>? seed)
@@ -53,6 +54,9 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     public IObservable<Exception?> ErrorChanged => _error.Changes;
 
     public bool IsStopped => Volatile.Read(ref _state) == StateStopped;
+
+    /// <summary>The source errored or completed; the pool evicts the collection (see <see cref="Terminated"/>).</summary>
+    internal bool IsTerminated => Volatile.Read(ref _terminated);
 
     public IObservable<IChangeSet<TRow, TKey>> Connect() => _cache.Connect();
 
@@ -169,19 +173,48 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
                 return;
             }
 
+            Exception? failure = null;
             try
             {
                 ApplyCore(batch);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // A subscriber threw out of the cache's delivery. Tables and the singleton views guard their observers, so
-                // this is a bug downstream; it must not stop the source from delivering to everyone else.
+                // A subscriber threw out of the cache's delivery, so some subscribers may have missed this batch. It must
+                // not stop the source from delivering to everyone else, but the collection can't claim to be in sync.
+                failure = ex;
             }
-            finally
+
+            if (failure is not null)
             {
-                _isSynced.Set(batch.IsSynced);
+                _applyError = failure;
+                SetStatus(_error, failure);
+                SetStatus(_isSynced, false);
             }
+            else
+            {
+                if (_applyError is not null)
+                {
+                    // A later batch applied cleanly; report the source's own state again.
+                    _applyError = null;
+                    SetStatus(_error, null);
+                }
+
+                SetStatus(_isSynced, batch.IsSynced);
+            }
+        }
+    }
+
+    /// <summary>Sets a status value. A throwing status observer must not escape into the source's delivery.</summary>
+    private static void SetStatus<T>(StatusValue<T> status, T value)
+    {
+        try
+        {
+            status.Set(value);
+        }
+        catch (Exception)
+        {
+            // The value is set; only the throwing observer (and any after it) missed the notification.
         }
     }
 
