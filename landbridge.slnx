@@ -5,6 +5,7 @@
     <Project Path="src/ElectricSql.Blazor/ElectricSql.Blazor.csproj" />
     <Project Path="src/LiveSet/LiveSet.csproj" />
     <Project Path="src/LiveSet.ElectricSql/LiveSet.ElectricSql.csproj" />
+    <Project Path="src/LiveSet.Blazor.Analyzers/LiveSet.Blazor.Analyzers.csproj" />
     <Project Path="src/LiveSet.Blazor/LiveSet.Blazor.csproj" />
     <Project Path="src/LiveSet.BrowserStorage/LiveSet.BrowserStorage.csproj" />
     <Project Path="src/Landbridge.Contracts/Landbridge.Contracts.csproj" />
@@ -25,6 +26,7 @@
     <Project Path="tests/LiveSet.Tests/LiveSet.Tests.csproj" />
     <Project Path="tests/LiveSet.ElectricSql.Tests/LiveSet.ElectricSql.Tests.csproj" />
     <Project Path="tests/LiveSet.Blazor.Tests/LiveSet.Blazor.Tests.csproj" />
+    <Project Path="tests/LiveSet.Blazor.Analyzers.Tests/LiveSet.Blazor.Analyzers.Tests.csproj" />
     <Project Path="tests/LiveSet.BrowserStorage.Tests/LiveSet.BrowserStorage.Tests.csproj" />
     <Project Path="tests/LiveSet.AotCheck/LiveSet.AotCheck.csproj" />
     <Project Path="tests/Landbridge.Tests/Landbridge.Tests.csproj" />
