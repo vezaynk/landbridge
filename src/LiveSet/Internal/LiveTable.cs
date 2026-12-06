@@ -445,8 +445,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             (_failed ??= []).Add((entry, new LiveIdentityChangedException()));
         }
 
-        // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested).
-        RecomputeAll();
+        // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
+        // the keys that had transactions: everything else is reconciled by the switch.
+        Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
     }
 
     private void AddTransaction(TxEntry entry)
@@ -877,16 +878,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
 
             var previous = _resolved;
+            var switching = previous is not null && !previous.Equals(resolved);
+            if (switching)
+            {
+                // Different source, or none because resolving failed (fail closed): no optimistic change survives into
+                // another identity's view (spec §4.4). Dropped while the previous principal still applies, so its
+                // visible rows stay up until the switch below reconciles them to the new source in one diff.
+                FailAllTransactions();
+            }
+
             _principal = user;
             _resolved = resolved;
             _identityError = failure;
-            if (previous is not null && !previous.Equals(resolved))
-            {
-                // Different source, or none because resolving failed (fail closed): no optimistic change survives into
-                // another identity's view (spec §4.4). The rows are reconciled (or cleared) by the switch below.
-                FailAllTransactions();
-            }
-            else if (resolved is not null && _attachment is not null && _options.VisibleWhen is not null)
+            if (!switching && resolved is not null && _attachment is not null && _options.VisibleWhen is not null)
             {
                 // Equal source (token refresh): only visibility can change, applied as one diff.
                 RecomputeAll();

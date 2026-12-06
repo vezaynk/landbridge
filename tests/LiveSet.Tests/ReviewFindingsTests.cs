@@ -437,7 +437,11 @@ public sealed class ReviewFindingsTests
         Assert.Null(escaped);
         Assert.False(collection.IsSynced);
         Assert.Equal("comparer bug", Assert.IsType<InvalidOperationException>(collection.Error).Message);
-        Assert.Null(host.Pool.Find(host.TodoRegistration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey)));
+        // Lookups keep reading the failed collection while it is held; the next acquire starts a fresh one.
+        var source = new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey);
+        Assert.Same(collection, host.Pool.Find(host.TodoRegistration, source));
+        using var fresh = host.Pool.Acquire(host.TodoRegistration, source);
+        Assert.NotSame(collection, fresh.Collection);
     }
 
     // Cursor (PR #392, LiveTableRegistration.cs:76): a throwing ILiveCollection subscriber registered before a table
@@ -520,6 +524,53 @@ public sealed class ReviewFindingsTests
         await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("Shared", shownWhenFinished);
         rows.Dispose();
+    }
+
+    // Cursor (PR #392, LiveTable.cs:887): dropping the overlay before attaching re-evaluated VisibleWhen for the new
+    // user against the previous source, publishing an empty view while the new source attached.
+    [Fact]
+    public void IdentitySwitchWithVisibleWhen_NeverShowsAnEmptyView()
+    {
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(
+            t => t.OnUpdate(_ => gate.Task).VisibleWhen((user, row) => row.Title.StartsWith(user.Identity!.Name!, StringComparison.Ordinal)),
+            userDependent: true,
+            manualIdentity: true);
+        using var scope = host.CreateScope();
+        host.Todos["alice"].Reset([new Todo(1, "alice"), new Todo(2, "alice two")]);
+        host.Todos["bob"].Reset([new Todo(1, "bob")]);
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        var sawEmpty = false;
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items => sawEmpty |= items.Count == 0);
+        var tx = scope.Todos.Update(2, t => t with { Done = true });
+
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+
+        Assert.False(sawEmpty);
+        Assert.Equal([1], rows.Items.Keys);
+        Assert.Equal("bob", rows.Items[1].Title);
+        Assert.Equal(LiveTransactionState.Failed, tx.State);
+    }
+
+    // Cursor (PR #392, LiveTableRegistration.cs:66): a failed source evicted the collection while a Connect still held
+    // it, so the singleton's Lookup and Error read nothing.
+    [Fact]
+    public void SourceFailingUnderAnActiveConnect_KeepsLookupAndErrorOnTheHeldCollection()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        Exception? emitted = null;
+        using var rows = collection.Connect().Subscribe(_ => { });
+        using var errors = collection.ErrorChanged.Subscribe(e => emitted ??= e);
+        var fault = new InvalidOperationException("source died");
+
+        host.Todos.Default.Fail(fault);
+
+        Assert.Same(fault, emitted);
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        Assert.Same(fault, collection.Error);
+        Assert.False(collection.IsSynced);
     }
 
     // Cursor (PR #392, LiveTable.cs:812): a faulted identity stream left the last user's rows attached with no error.
