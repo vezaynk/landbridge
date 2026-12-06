@@ -16,14 +16,11 @@ public sealed record Todo(
     [property: JsonPropertyName("done")] bool Done,
     [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt);
 
-/// <summary>What the page renders: a todo joined to its project's name (spec §7.3), plus whether it is pending.</summary>
+/// <summary>What the page renders: a todo joined to its project's name, plus whether it is pending.</summary>
 public sealed record TodoView(Todo Todo, string? ProjectName, bool IsPending)
 {
-    public static IComparer<TodoView> Order { get; } = Comparer<TodoView>.Create((a, b) =>
-    {
-        var byDone = a.Todo.Done.CompareTo(b.Todo.Done);
-        return byDone != 0 ? byDone : a.Todo.CreatedAt.CompareTo(b.Todo.CreatedAt);
-    });
+    public static IComparer<TodoView> Order { get; } =
+        LiveOrder.By((TodoView v) => v.Todo.Done).ThenBy(v => v.Todo.CreatedAt);
 }
 
 /// <summary>Body of <c>POST /api/todos</c>.</summary>

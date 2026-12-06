@@ -1,0 +1,165 @@
+using DynamicData;
+
+namespace LiveSet;
+
+/// <summary>
+/// A typed change stream paired with the <see cref="ILiveStatus"/> sources it reads, so <c>UseLiveQuery</c> can track
+/// loading and errors automatically without an explicit <c>waitFor</c> list. Implements
+/// <see cref="IObservable{T}"/> of <see cref="IChangeSet{TObject, TKey}"/>, so every DynamicData operator composes
+/// directly on top of it.
+/// </summary>
+/// <typeparam name="T">The projected row or view type.</typeparam>
+/// <typeparam name="TKey">The row key type.</typeparam>
+public sealed class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
+    where T : notnull
+    where TKey : notnull
+{
+    /// <summary>Creates a stream over <paramref name="changes"/> backed by <paramref name="sources"/>.</summary>
+    public LiveStream(IObservable<IChangeSet<T, TKey>> changes, IReadOnlyList<ILiveStatus> sources)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        ArgumentNullException.ThrowIfNull(sources);
+        Changes = changes;
+        Sources = sources;
+    }
+
+    /// <summary>The underlying change-set observable.</summary>
+    public IObservable<IChangeSet<T, TKey>> Changes { get; }
+
+    /// <summary>The tables or collections whose sync status and errors govern this query.</summary>
+    public IReadOnlyList<ILiveStatus> Sources { get; }
+
+    /// <inheritdoc />
+    public IDisposable Subscribe(IObserver<IChangeSet<T, TKey>> observer) => Changes.Subscribe(observer);
+
+    /// <summary>Combines two source lists, preserving order and removing reference duplicates.</summary>
+    internal static IReadOnlyList<ILiveStatus> MergeSources(IReadOnlyList<ILiveStatus> first, IReadOnlyList<ILiveStatus> second)
+    {
+        if (second.Count == 0)
+        {
+            return first;
+        }
+
+        if (first.Count == 0)
+        {
+            return second;
+        }
+
+        var merged = new List<ILiveStatus>(first.Count + second.Count);
+        foreach (var item in first)
+        {
+            if (!ContainsReference(merged, item))
+            {
+                merged.Add(item);
+            }
+        }
+
+        foreach (var item in second)
+        {
+            if (!ContainsReference(merged, item))
+            {
+                merged.Add(item);
+            }
+        }
+
+        return merged;
+    }
+
+    private static bool ContainsReference(List<ILiveStatus> list, ILiveStatus candidate)
+    {
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (ReferenceEquals(list[i], candidate))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+/// <summary>
+/// Fluent, AOT-safe <see cref="IComparer{T}"/> builder using key selectors (<c>LiveOrder.By(...).ThenBy(...)</c>).
+/// </summary>
+/// <typeparam name="T">The row or view type to order.</typeparam>
+public sealed class LiveOrder<T> : IComparer<T>
+{
+    private readonly Comparison<T> _comparison;
+
+    internal LiveOrder(Comparison<T> comparison) => _comparison = comparison;
+
+    /// <inheritdoc />
+    public int Compare(T? x, T? y)
+    {
+        if (ReferenceEquals(x, y))
+        {
+            return 0;
+        }
+
+        if (x is null)
+        {
+            return -1;
+        }
+
+        if (y is null)
+        {
+            return 1;
+        }
+
+        return _comparison(x, y);
+    }
+
+    /// <summary>Chains a secondary ascending sort key.</summary>
+    public LiveOrder<T> ThenBy<TKey>(Func<T, TKey> keySelector, IComparer<TKey>? comparer = null)
+    {
+        ArgumentNullException.ThrowIfNull(keySelector);
+        var next = comparer ?? Comparer<TKey>.Default;
+        var prev = _comparison;
+        return new LiveOrder<T>((a, b) =>
+        {
+            var c = prev(a, b);
+            return c != 0 ? c : next.Compare(keySelector(a), keySelector(b));
+        });
+    }
+
+    /// <summary>Chains a secondary descending sort key.</summary>
+    public LiveOrder<T> ThenByDescending<TKey>(Func<T, TKey> keySelector, IComparer<TKey>? comparer = null)
+    {
+        ArgumentNullException.ThrowIfNull(keySelector);
+        var next = comparer ?? Comparer<TKey>.Default;
+        var prev = _comparison;
+        return new LiveOrder<T>((a, b) =>
+        {
+            var c = prev(a, b);
+            return c != 0 ? c : next.Compare(keySelector(b), keySelector(a));
+        });
+    }
+
+    /// <summary>Reverses the entire sort order.</summary>
+    public LiveOrder<T> Reverse()
+    {
+        var prev = _comparison;
+        return new LiveOrder<T>((a, b) => prev(b, a));
+    }
+}
+
+/// <summary>Entry points for building <see cref="LiveOrder{T}"/> comparers.</summary>
+public static class LiveOrder
+{
+    /// <summary>Orders items ascending by <paramref name="keySelector"/>.</summary>
+    public static LiveOrder<T> By<T, TKey>(Func<T, TKey> keySelector, IComparer<TKey>? comparer = null)
+    {
+        ArgumentNullException.ThrowIfNull(keySelector);
+        var cmp = comparer ?? Comparer<TKey>.Default;
+        return new LiveOrder<T>((a, b) => cmp.Compare(keySelector(a), keySelector(b)));
+    }
+
+    /// <summary>Orders items descending by <paramref name="keySelector"/>.</summary>
+    public static LiveOrder<T> ByDescending<T, TKey>(Func<T, TKey> keySelector, IComparer<TKey>? comparer = null)
+    {
+        ArgumentNullException.ThrowIfNull(keySelector);
+        var cmp = comparer ?? Comparer<TKey>.Default;
+        return new LiveOrder<T>((a, b) => cmp.Compare(keySelector(b), keySelector(a)));
+    }
+}
