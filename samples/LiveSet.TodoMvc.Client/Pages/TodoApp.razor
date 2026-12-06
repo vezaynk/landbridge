@@ -118,14 +118,4 @@
             Logger.LogWarning(ex, "A todo change was rolled back.");
         }
     }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            _filter.Dispose();
-        }
-
-        base.Dispose(disposing);
-    }
 }
