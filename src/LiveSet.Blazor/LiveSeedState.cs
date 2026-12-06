@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using LiveSet.Blazor.Internal;
@@ -12,10 +14,11 @@ namespace LiveSet.Blazor;
 /// Prerender seeding for tables (spec §8.3), scoped, registered by <see cref="LiveSetBlazorExtensions.AddBlazor"/>.
 /// </summary>
 /// <remarks>
-/// <para>Opt a table in with <c>LiveComponentBase.UsePersistedTable</c> from <c>OnInitialized</c> of an interactive
+/// <para>Opt a table in with <c>LiveComponentBase.UsePersistedTable</c> (or <see cref="Persist{TRow, TKey}"/> for
+/// components that do not inherit <see cref="LiveComponentBase"/>) from <c>OnInitialized</c> of an interactive
 /// component (one with an <c>@rendermode</c>, not a static shell when <c>@rendermode</c> sits on a child) before any
-/// query over the table. That registers an instance callback on the component so Blazor infers its render mode and each
-/// callback writes only the tables that component opted into. Then:</para>
+/// query over the table. Each registration is bound to that component and its render mode, so each persisting callback
+/// writes only the tables that component opted into. Then:</para>
 /// <list type="bullet">
 /// <item><b>While prerendering</b>, when <see cref="PersistentComponentState"/> persists, the table's
 /// <see cref="ILiveTableSeeding{TRow}.CreateSeed"/> (its visible synced rows, source key and resume token) is written
@@ -35,7 +38,7 @@ public sealed class LiveSeedState : IDisposable
     private readonly IServiceProvider _services;
     private readonly PersistentComponentState? _state;
     private readonly Dictionary<string, Entry> _tables = new(StringComparer.Ordinal);
-    private readonly List<ArmedTable> _directArmed = [];
+    private readonly Dictionary<IComponent, ComponentRegistration> _components = new(ReferenceEqualityComparer.Instance);
     private readonly object _gate = new();
     private bool _disposed;
 
@@ -54,48 +57,44 @@ public sealed class LiveSeedState : IDisposable
     public static string DefaultKey<TRow, TKey>() => $"LiveSet:{typeof(TRow).FullName}/{typeof(TKey).FullName}";
 
     /// <summary>
-    /// Opts <paramref name="table"/> into prerender seeding: restores a persisted seed into it now (if one was
-    /// persisted under <paramref name="key"/>) and remembers it for <see cref="Save"/>. Does not register a
-    /// persisting callback; <c>UsePersistedTable</c> does that on the component.
+    /// Opts <paramref name="table"/> into prerender seeding for <paramref name="component"/>: restores a persisted seed
+    /// into the table now (if one was persisted under <paramref name="key"/>) and registers a persisting callback bound
+    /// to <paramref name="component"/>'s render mode so only the tables <paramref name="component"/> opted into are
+    /// written for that mode. Call <see cref="Release"/> if <paramref name="component"/> is disposed before the scope.
     /// </summary>
+    /// <param name="component">The component opting into seeding; on a multi-mode host it must carry a render mode.</param>
     /// <param name="table">The scoped table; must also implement <see cref="ILiveTableSeeding{TRow}"/> (LiveSet tables do).</param>
     /// <param name="typeInfo">The row contract; defaults to the table's <c>LiveTableOptions.PersistTypeInfo</c>.</param>
     /// <param name="key">The persistence key; defaults to <see cref="DefaultKey{TRow, TKey}"/>.</param>
-    /// <returns>Whether seeding is enabled for the table (a row contract exists and component state is available).</returns>
+    /// <returns>Whether seeding is enabled for the table on <paramref name="component"/>.</returns>
     [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
     [RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
-    public bool Persist<TRow, TKey>(ILiveTable<TRow, TKey> table, JsonTypeInfo<TRow>? typeInfo = null, string? key = null)
-        where TRow : notnull
-        where TKey : notnull =>
-        Arm(table, SeedRenderMode.Default, typeInfo, key, registerDirectSaver: true) is not null;
-
-    [RequiresUnreferencedCode(SeedingRequirement)]
-    [RequiresDynamicCode(SeedingRequirement)]
-    internal ArmedTable? Arm<TRow, TKey>(
-        ILiveTable<TRow, TKey> table,
-        SeedRenderMode mode,
-        JsonTypeInfo<TRow>? typeInfo = null,
-        string? key = null,
-        bool registerDirectSaver = false)
+    public bool Persist<TRow, TKey>(IComponent component, ILiveTable<TRow, TKey> table, JsonTypeInfo<TRow>? typeInfo = null, string? key = null)
         where TRow : notnull
         where TKey : notnull
     {
+        ArgumentNullException.ThrowIfNull(component);
         ArgumentNullException.ThrowIfNull(table);
+        if (_state is null || !TryResolvePersistenceMode(component, out var assigned, out var mode))
+        {
+            return false;
+        }
+
         key ??= DefaultKey<TRow, TKey>();
+        ComponentRegistration? toRegister = null;
         lock (_gate)
         {
             if (_disposed)
             {
-                return null;
+                return false;
             }
 
             if (!_tables.TryGetValue(key, out var entry))
             {
                 typeInfo ??= _services.GetService<LiveTableOptions<TRow, TKey>>()?.PersistTypeInfo;
-                if (_state is null || typeInfo is null || table is not ILiveTableSeeding<TRow> seeding)
+                if (typeInfo is null || table is not ILiveTableSeeding<TRow> seeding)
                 {
-                    _tables[key] = Entry.Disabled;
-                    return null;
+                    return false;
                 }
 
                 if (TryTake(_state, key, out var payload))
@@ -129,51 +128,70 @@ public sealed class LiveSeedState : IDisposable
                 _tables[key] = entry;
             }
 
-            if (!entry.Enabled)
+            if (!_components.TryGetValue(component, out var reg))
             {
-                return null;
+                reg = new ComponentRegistration(this);
+                _components[component] = reg;
+                toRegister = reg;
             }
 
-            if (mode == SeedRenderMode.Auto)
+            if (reg.Keys.Add(key))
             {
-                entry.AutoHolders++;
-            }
+                if (mode == SeedRenderMode.Auto)
+                {
+                    entry.AutoHolders++;
+                }
 
-            var armed = new ArmedTable(this, entry, mode);
-            if (registerDirectSaver)
-            {
-                _directArmed.Add(armed);
+                reg.Armed.Add(new ArmedEntry(entry, mode));
             }
-
-            return armed;
         }
+
+        if (toRegister is not null)
+        {
+            var subscription = assigned is not null
+                ? _state.RegisterOnPersisting(toRegister.PersistAsync, assigned)
+                : _state.RegisterOnPersisting(toRegister.PersistAsync);
+            bool keep;
+            lock (_gate)
+            {
+                keep = !_disposed
+                    && !toRegister.Disposed
+                    && _components.TryGetValue(component, out var current)
+                    && ReferenceEquals(current, toRegister);
+                if (keep)
+                {
+                    toRegister.SetSubscription(subscription);
+                }
+            }
+
+            if (!keep)
+            {
+                subscription.Dispose();
+            }
+        }
+
+        return true;
     }
 
-    internal static SeedRenderMode ClassifyMode(IComponentRenderMode? renderMode) => renderMode switch
+    /// <summary>Releases any persisting callback and table registrations held for <paramref name="component"/>.</summary>
+    public void Release(IComponent component)
     {
-        InteractiveAutoRenderMode => SeedRenderMode.Auto,
-        InteractiveServerRenderMode => SeedRenderMode.Server,
-        InteractiveWebAssemblyRenderMode => SeedRenderMode.WebAssembly,
-        _ => SeedRenderMode.Default,
-    };
-
-    /// <summary>Writes seeds registered directly via <see cref="Persist{TRow, TKey}"/>.</summary>
-    internal void Save()
-    {
-        ArmedTable[] pending;
+        ArgumentNullException.ThrowIfNull(component);
+        PersistingComponentStateSubscription subscription;
+        bool hasSubscription;
         lock (_gate)
         {
-            if (_disposed)
+            if (!_components.Remove(component, out var reg))
             {
                 return;
             }
 
-            pending = [.. _directArmed];
+            subscription = reg.DetachUnderGate(out hasSubscription);
         }
 
-        foreach (var item in pending)
+        if (hasSubscription)
         {
-            item.Save();
+            subscription.Dispose();
         }
     }
 
@@ -181,7 +199,7 @@ public sealed class LiveSeedState : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || !entry.Enabled)
+            if (_disposed)
             {
                 return;
             }
@@ -204,35 +222,207 @@ public sealed class LiveSeedState : IDisposable
             }
         }
 
-        entry.Write!();
+        entry.Write();
     }
 
-    private void ReleaseArmed(Entry entry, SeedRenderMode mode)
+    /// <summary>Stops persisting and releases every component registration in this scope.</summary>
+    public void Dispose()
     {
-        if (mode != SeedRenderMode.Auto)
-        {
-            return;
-        }
-
+        List<PersistingComponentStateSubscription>? subscriptions = null;
         lock (_gate)
         {
-            if (entry.AutoHolders > 0)
+            if (_disposed)
             {
-                entry.AutoHolders--;
+                return;
+            }
+
+            _disposed = true;
+            foreach (var reg in _components.Values)
+            {
+                var sub = reg.DetachUnderGate(out var hasSub);
+                if (hasSub)
+                {
+                    (subscriptions ??= []).Add(sub);
+                }
+            }
+
+            _components.Clear();
+            _tables.Clear();
+        }
+
+        if (subscriptions is not null)
+        {
+            foreach (var sub in subscriptions)
+            {
+                sub.Dispose();
             }
         }
     }
 
-    /// <summary>Stops persisting.</summary>
-    public void Dispose()
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    [RequiresDynamicCode(SeedingRequirement)]
+    private bool TryResolvePersistenceMode(IComponent component, out IComponentRenderMode? assigned, out SeedRenderMode mode)
     {
-        lock (_gate)
+        var componentRenderer = GetRendererFromComponent(component);
+        assigned = componentRenderer is not null ? GetAssignedRenderMode(component) : null;
+
+        var renderer = componentRenderer ?? GetActiveEndpointRenderer(_services);
+        if (renderer is not null
+            && string.Equals(renderer.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.EndpointHtmlRenderer", StringComparison.Ordinal))
         {
-            _disposed = true;
-            _tables.Clear();
-            _directArmed.Clear();
+            if (assigned is null && !TryGetEndpointRenderMode(renderer, component, out assigned))
+            {
+                mode = default;
+                return false;
+            }
+
+            var configured = GetConfiguredRenderModeCount(renderer);
+            if (configured == 0)
+            {
+                mode = default;
+                return false;
+            }
+
+            if (assigned is null && configured != 1)
+            {
+                // On a multi-mode host (or without endpoint metadata), ComponentStatePersistenceManager.InferRenderModes
+                // drops or rejects callbacks with no render mode. Only a single-mode endpoint skips inference.
+                mode = default;
+                return false;
+            }
+        }
+
+        mode = ClassifyMode(assigned);
+        return true;
+    }
+
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    private static IComponentRenderMode? GetAssignedRenderMode(IComponent component)
+    {
+#if NET9_0_OR_GREATER
+        if (component is LiveComponentBase live)
+        {
+            return live.ComponentAssignedRenderMode;
+        }
+
+        if (component is ComponentBase)
+        {
+            return typeof(ComponentBase)
+                .GetProperty("AssignedRenderMode", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.GetValue(component) as IComponentRenderMode;
+        }
+#endif
+        return null;
+    }
+
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    private static object? GetRendererFromComponent(IComponent component)
+    {
+        if (component is not ComponentBase)
+        {
+            return null;
+        }
+
+        var handle = typeof(ComponentBase)
+            .GetField("_renderHandle", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(component);
+        return handle?.GetType()
+            .GetField("_renderer", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(handle);
+    }
+
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    private static object? GetActiveEndpointRenderer(IServiceProvider services)
+    {
+        var prerendererType = Type.GetType("Microsoft.AspNetCore.Components.Endpoints.IComponentPrerenderer, Microsoft.AspNetCore.Components.Endpoints");
+        var prerenderer = prerendererType is not null ? services.GetService(prerendererType) : null;
+        if (prerenderer is null
+            || !string.Equals(prerenderer.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.EndpointHtmlRenderer", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        // EndpointHtmlRenderer is registered as a scoped service even inside interactive Server circuits; HttpContext is
+        // non-null only while it is actively prerendering an HTTP endpoint.
+        var httpContext = prerenderer.GetType()
+            .GetProperty("HttpContext", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.GetValue(prerenderer);
+        return httpContext is not null ? prerenderer : null;
+    }
+
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    private static bool TryGetEndpointRenderMode(object endpointHtmlRenderer, IComponent component, out IComponentRenderMode? assigned)
+    {
+        var method = endpointHtmlRenderer.GetType().GetMethod(
+            "GetComponentRenderMode",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            [typeof(IComponent)]);
+        if (method is null)
+        {
+            assigned = null;
+            return true;
+        }
+
+        try
+        {
+            assigned = method.Invoke(endpointHtmlRenderer, [component]) as IComponentRenderMode;
+            return true;
+        }
+        catch (TargetInvocationException)
+        {
+            // Component is not attached to the active EndpointHtmlRenderer.
+            assigned = null;
+            return false;
         }
     }
+
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    private static int GetConfiguredRenderModeCount(object endpointHtmlRenderer)
+    {
+        var httpContext = endpointHtmlRenderer.GetType()
+            .GetProperty("HttpContext", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.GetValue(endpointHtmlRenderer);
+        if (httpContext is null)
+        {
+            return -1;
+        }
+
+        var features = httpContext.GetType().GetProperty("Features")?.GetValue(httpContext);
+        var featureType = Type.GetType("Microsoft.AspNetCore.Http.Features.IEndpointFeature, Microsoft.AspNetCore.Http.Abstractions");
+        var endpointFeature = featureType is not null
+            ? features?.GetType().GetProperty("Item", [typeof(Type)])?.GetValue(features, [featureType])
+            : null;
+        var endpoint = endpointFeature?.GetType().GetProperty("Endpoint")?.GetValue(endpointFeature);
+        if (endpoint?.GetType().GetProperty("Metadata")?.GetValue(endpoint) is not IEnumerable metadata)
+        {
+            return -1;
+        }
+
+        object? configuredMetadata = null;
+        foreach (var item in metadata)
+        {
+            if (item is not null
+                && string.Equals(item.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.ConfiguredRenderModesMetadata", StringComparison.Ordinal))
+            {
+                configuredMetadata = item;
+            }
+        }
+
+        if (configuredMetadata?.GetType().GetProperty("ConfiguredRenderModes")?.GetValue(configuredMetadata) is Array modes)
+        {
+            return modes.Length;
+        }
+
+        return -1;
+    }
+
+    private static SeedRenderMode ClassifyMode(IComponentRenderMode? renderMode) => renderMode switch
+    {
+        InteractiveAutoRenderMode => SeedRenderMode.Auto,
+        InteractiveServerRenderMode => SeedRenderMode.Server,
+        InteractiveWebAssemblyRenderMode => SeedRenderMode.WebAssembly,
+        _ => SeedRenderMode.Default,
+    };
 
     // PersistentComponentState's public API is JSON only (the byte API is internal on .NET 8 and 10). The payload travels
     // as a JSON string; no user type goes through reflection-based serialization, but the framework's generic JSON entry
@@ -266,7 +456,7 @@ public sealed class LiveSeedState : IDisposable
         }
     }
 
-    internal enum SeedRenderMode
+    private enum SeedRenderMode
     {
         Default,
         Server,
@@ -274,31 +464,73 @@ public sealed class LiveSeedState : IDisposable
         Auto,
     }
 
-    internal sealed class Entry(Action? write)
+    private sealed class Entry(Action write)
     {
-        public static Entry Disabled { get; } = new(null);
-
-        public Action? Write { get; } = write;
-
-        public bool Enabled => Write is not null;
+        public Action Write { get; } = write;
 
         public int AutoHolders { get; set; }
 
         public HashSet<SeedRenderMode> WrittenModes { get; } = [];
     }
 
-    internal sealed class ArmedTable(LiveSeedState owner, Entry entry, SeedRenderMode mode) : IDisposable
+    private readonly record struct ArmedEntry(Entry Entry, SeedRenderMode Mode);
+
+    private sealed class ComponentRegistration(LiveSeedState owner)
     {
-        private int _disposed;
+        private PersistingComponentStateSubscription _subscription;
+        private bool _hasSubscription;
 
-        public void Save() => owner.SaveEntry(entry, mode);
+        public bool Disposed { get; private set; }
 
-        public void Dispose()
+        public List<ArmedEntry> Armed { get; } = [];
+
+        public HashSet<string> Keys { get; } = new(StringComparer.Ordinal);
+
+        public void SetSubscription(PersistingComponentStateSubscription subscription)
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            _subscription = subscription;
+            _hasSubscription = true;
+        }
+
+        public PersistingComponentStateSubscription DetachUnderGate(out bool hasSubscription)
+        {
+            Disposed = true;
+            foreach (var item in Armed)
             {
-                owner.ReleaseArmed(entry, mode);
+                if (item.Mode == SeedRenderMode.Auto && item.Entry.AutoHolders > 0)
+                {
+                    item.Entry.AutoHolders--;
+                }
             }
+
+            Armed.Clear();
+            Keys.Clear();
+            hasSubscription = _hasSubscription;
+            _hasSubscription = false;
+            var sub = _subscription;
+            _subscription = default;
+            return sub;
+        }
+
+        public Task PersistAsync()
+        {
+            ArmedEntry[] snapshot;
+            lock (owner._gate)
+            {
+                if (owner._disposed || Disposed || Armed.Count == 0)
+                {
+                    return Task.CompletedTask;
+                }
+
+                snapshot = [.. Armed];
+            }
+
+            foreach (var item in snapshot)
+            {
+                owner.SaveEntry(item.Entry, item.Mode);
+            }
+
+            return Task.CompletedTask;
         }
     }
 }
