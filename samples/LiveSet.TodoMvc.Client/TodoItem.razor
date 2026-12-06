@@ -1,0 +1,89 @@
+<li class="@CssClass">
+    <div class="view">
+        <input class="toggle" type="checkbox" checked="@Todo.Completed" @onchange="() => OnToggle.InvokeAsync(Todo)" />
+        <label @ondblclick="BeginEdit">@Todo.Title</label>
+        <button class="destroy" @onclick="() => OnDestroy.InvokeAsync(Todo)"></button>
+    </div>
+    <input class="edit" @ref="_editInput" @bind="_editText" @bind:event="oninput"
+           @onblur="CommitAsync" @onkeydown="OnEditKeyDown" />
+</li>
+
+@code {
+    private const string EnterKey = "Enter";
+    private const string EscapeKey = "Escape";
+
+    private ElementReference _editInput;
+    private bool _editing;
+    private bool _focusEdit;
+    private string _editText = "";
+
+    [Parameter, EditorRequired]
+    public required Todo Todo { get; set; }
+
+    [Parameter]
+    public EventCallback<Todo> OnToggle { get; set; }
+
+    /// <summary>A trimmed, non-empty new title.</summary>
+    [Parameter]
+    public EventCallback<(Todo Todo, string Title)> OnSave { get; set; }
+
+    [Parameter]
+    public EventCallback<Todo> OnDestroy { get; set; }
+
+    private string? CssClass => (Todo.Completed, _editing) switch
+    {
+        (true, true) => "completed editing",
+        (true, false) => "completed",
+        (false, true) => "editing",
+        _ => null,
+    };
+
+    private void BeginEdit()
+    {
+        _editText = Todo.Title;
+        _editing = true;
+        _focusEdit = true;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_focusEdit)
+        {
+            _focusEdit = false;
+            await _editInput.FocusAsync();
+        }
+    }
+
+    private async Task OnEditKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == EnterKey)
+        {
+            await CommitAsync();
+        }
+        else if (e.Key == EscapeKey)
+        {
+            _editing = false; // leave editing and discard the change
+            _editText = Todo.Title;
+        }
+    }
+
+    // Enter and blur both save; whichever comes second finds editing already over.
+    private async Task CommitAsync()
+    {
+        if (!_editing)
+        {
+            return;
+        }
+
+        _editing = false;
+        var title = _editText.Trim();
+        if (title.Length == 0)
+        {
+            await OnDestroy.InvokeAsync(Todo);
+        }
+        else if (title != Todo.Title)
+        {
+            await OnSave.InvokeAsync((Todo, title));
+        }
+    }
+}
