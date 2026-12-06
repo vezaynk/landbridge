@@ -12,10 +12,6 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     where TRow : notnull
     where TKey : notnull
 {
-    private const int StateNew = 0;
-    private const int StateStarted = 1;
-    private const int StateStopped = 2;
-
     private readonly object _stateGate = new();
     private readonly object _applyGate = new();
     private readonly SourceCache<TRow, TKey> _cache;
@@ -23,10 +19,20 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     private readonly Func<TRow, TKey> _keySelector;
     private readonly StatusValue<bool> _isSynced = new(false);
     private readonly StatusValue<Exception?> _error = new(null, ReferenceEqualityComparer.Instance);
-    private int _state;
+    // Written only under _stateGate. Stopped wins over Terminated: the source ending does not unsubscribe.
+    private int _run = (int)CollectionRun.New;
     private bool _hasBatch;
-    private bool _terminated;
     private IDisposable? _subscription;
+
+    private enum CollectionRun
+    {
+        New,
+        Started,
+        Terminated,
+        Stopped,
+    }
+
+    private CollectionRun Run => (CollectionRun)Volatile.Read(ref _run);
 
     public LiveCollection(LiveSourceRef sourceRef, LiveSource<TRow, TKey> source, Func<TRow, TKey> keySelector, IEqualityComparer<TRow> comparer, LiveSeed<TRow>? seed)
     {
@@ -53,14 +59,14 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
 
     public IObservable<Exception?> ErrorChanged => _error.Changes;
 
-    public bool IsStopped => Volatile.Read(ref _state) == StateStopped;
+    public bool IsStopped => Run == CollectionRun.Stopped;
 
     /// <summary>
     /// The source errored or completed. The pool's next acquire replaces the collection (the Electric client evicts
     /// errored streams, so the new source retries); current holders keep this instance, with its <see cref="Error"/> and
     /// <see cref="IsSynced"/> = false, until they release it.
     /// </summary>
-    internal bool IsTerminated => Volatile.Read(ref _terminated);
+    internal bool IsTerminated => Run == CollectionRun.Terminated;
 
     /// <summary>Whether at least one batch was applied before the collection terminated.</summary>
     internal bool HasBatch => Volatile.Read(ref _hasBatch);
@@ -76,12 +82,12 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     {
         lock (_stateGate)
         {
-            if (_state != StateNew)
+            if (Run != CollectionRun.New)
             {
                 return;
             }
 
-            _state = StateStarted;
+            _run = (int)CollectionRun.Started;
         }
 
         IDisposable subscription;
@@ -97,7 +103,9 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
 
         lock (_stateGate)
         {
-            if (_state == StateStarted)
+            // Stop during subscribe drops this subscription. A source that already ended does not:
+            // holders keep the collection until they release it.
+            if (Run != CollectionRun.Stopped)
             {
                 _subscription = subscription;
                 return;
@@ -113,12 +121,12 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
         IDisposable? subscription;
         lock (_stateGate)
         {
-            if (_state == StateStopped)
+            if (Run == CollectionRun.Stopped)
             {
                 return;
             }
 
-            _state = StateStopped;
+            _run = (int)CollectionRun.Stopped;
             subscription = _subscription;
             _subscription = null;
         }
@@ -169,7 +177,7 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
         Exception? failure = null;
         lock (_applyGate)
         {
-            if (IsStopped || _terminated)
+            if (Run is CollectionRun.Stopped or CollectionRun.Terminated)
             {
                 return;
             }
@@ -245,14 +253,18 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     /// <summary>The source stopped (error or completion): the rows are no longer kept current.</summary>
     private void Terminate(Exception? error)
     {
-        lock (_applyGate)
+        lock (_stateGate)
         {
-            if (IsStopped || _terminated)
+            if (Run != CollectionRun.Started)
             {
                 return;
             }
 
-            _terminated = true;
+            _run = (int)CollectionRun.Terminated;
+        }
+
+        lock (_applyGate)
+        {
             SetStatus(_isSynced, false);
             if (error is not null)
             {
