@@ -364,6 +364,104 @@ public sealed class SeedTests
         Assert.Contains("single:todos", DecodeWasmPersistedState(singleHtml));
     }
 
+    // Cursor (PR #394, LiveSeedState.cs:111): LiveSeedState.Persist previously queued onto _directArmed with nothing
+    // invoking Save, so non-LiveComponentBase callers never persisted during prerendering.
+    [Fact]
+    public async Task DirectPersist_FromNonLiveComponentBase_RoundTripsAndHonorsRelease()
+    {
+        JsonElement payload;
+        await using (var prerender = new BunitContext())
+        {
+            var state = prerender.AddBunitPersistentComponentState();
+            using var server = SyncedTable("direct:todos");
+            Configure(prerender, server);
+
+            var cut = prerender.Render<DirectSeededPage>();
+            Assert.True(cut.Instance.SeedingEnabled);
+            Assert.Equal("ready:a,b", cut.Markup);
+
+            state.TriggerOnPersisting();
+            Assert.True(state.TryTake<JsonElement>(Key, out payload));
+        }
+
+        await using (var interactive = new BunitContext())
+        {
+            var state = interactive.AddBunitPersistentComponentState();
+            using var client = new FakeLiveTable<Row, int>(r => r.Id, "direct:todos");
+            Configure(interactive, client);
+            state.Persist(Key, payload);
+
+            var cut = interactive.Render<DirectSeededPage>();
+            Assert.Equal("loading:a,b", cut.Markup);
+            Assert.Equal(["seed:accepted", "connect"], client.Log);
+        }
+
+        // Releasing a component before persistence runs disposes its callback so nothing is written.
+        await using (var released = new BunitContext())
+        {
+            var state = released.AddBunitPersistentComponentState();
+            using var server = SyncedTable("released:todos");
+            Configure(released, server);
+
+            var cut = released.Render<Toggle>(p => p
+                .Add(t => t.Show, true)
+                .AddChildContent<DirectSeededPage>());
+            cut.Render(p => p.Add(t => t.Show, false));
+
+            state.TriggerOnPersisting();
+            Assert.False(state.TryTake<JsonElement>(Key, out _));
+        }
+    }
+
+    [Fact]
+    public async Task DirectPersist_OnMultiAndSingleModeHost_WorksForComponentBaseAndRawIComponent()
+    {
+        using var publicTable = SyncedTable("direct-public:todos");
+        using var secretTable = new FakeLiveTable<SecretRow, int>(r => r.Id, "direct-server:secrets");
+        secretTable.Upsert(new SecretRow(1, "DIRECT_TOP_SECRET"));
+        secretTable.SetSynced();
+
+        var multiHtml = await RenderEndpointHtmlAsync<DirectMixedHostPage>(
+            "/direct-mixed",
+            multiMode: true,
+            publicTable,
+            secretTable);
+
+        Assert.Contains("cb-static:False", multiHtml);
+        Assert.Contains("raw-static:False", multiHtml);
+        Assert.Contains("cb-server:True", multiHtml);
+        Assert.Contains("raw-auto:True", multiHtml);
+        var wasmPayload = DecodeWasmPersistedState(multiHtml);
+        Assert.Contains("direct-public:todos", wasmPayload);
+        Assert.DoesNotContain("DIRECT_TOP_SECRET", multiHtml);
+        Assert.DoesNotContain("DIRECT_TOP_SECRET", wasmPayload);
+        Assert.DoesNotContain("direct-server:secrets", wasmPayload);
+
+        using var singleTable = SyncedTable("direct-single:todos");
+        var singleHtml = await RenderEndpointHtmlAsync<DirectSingleModePage>(
+            "/direct-single",
+            multiMode: false,
+            singleTable);
+        Assert.Contains("raw-static:True", singleHtml);
+        Assert.Contains("direct-single:todos", DecodeWasmPersistedState(singleHtml));
+    }
+
+    [Fact]
+    public async Task DirectPersist_ExplicitTypeInfoSucceedsAfterUnconfiguredAttempt()
+    {
+        await using var ctx = new BunitContext();
+        var state = ctx.AddBunitPersistentComponentState();
+        using var table = SyncedTable("explicit:todos");
+        Configure(ctx, table, persist: false);
+
+        var cut = ctx.Render<ExplicitContractProbe>();
+        Assert.False(cut.Instance.WithoutContract);
+        Assert.True(cut.Instance.WithContract);
+
+        state.TriggerOnPersisting();
+        Assert.True(state.TryTake<JsonElement>(Key, out _));
+    }
+
     private static string DecodeWasmPersistedState(string html)
     {
         const string prefix = "<!--Blazor-WebAssembly-Component-State:";
@@ -575,6 +673,172 @@ public sealed class AutoRowChild : LiveComponentBase
 
     protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder) =>
         builder.AddContent(0, $"auto-enabled:{_enabled}");
+}
+
+public sealed class DirectSeededPage : Microsoft.AspNetCore.Components.ComponentBase, IDisposable
+{
+    private LiveBinder? _binder;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    public bool SeedingEnabled { get; private set; }
+
+    protected override void OnInitialized() => SeedingEnabled = Seeds.Persist(this, Table);
+
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        _binder ??= new LiveBinder(InvokeAsync, StateHasChanged);
+        var rows = _binder.UseLiveQuery(() => Table.Connect(), [Table], SortById.Instance);
+        builder.AddContent(0, $"{(rows.IsLoading ? "loading" : "ready")}:{string.Join(",", rows.Items.Select(r => r.Title))}");
+    }
+
+    public void Dispose()
+    {
+        Seeds.Release(this);
+        _binder?.Dispose();
+    }
+}
+
+public sealed class ExplicitContractProbe : Microsoft.AspNetCore.Components.ComponentBase, IDisposable
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    public bool WithoutContract { get; private set; }
+
+    public bool WithContract { get; private set; }
+
+    protected override void OnInitialized()
+    {
+        WithoutContract = Seeds.Persist(this, Table);
+        WithContract = Seeds.Persist(this, Table, TestJson.Default.Row);
+    }
+
+    public void Dispose() => Seeds.Release(this);
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/direct-mixed")]
+public sealed class DirectMixedHostPage : Microsoft.AspNetCore.Components.ComponentBase, IDisposable
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    private bool _staticEnabled;
+
+    protected override void OnInitialized() => _staticEnabled = Seeds.Persist(this, Table);
+
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
+    {
+        builder.AddContent(0, $"cb-static:{_staticEnabled};");
+        builder.OpenComponent<DirectRawStaticChild>(1);
+        builder.CloseComponent();
+        builder.OpenComponent<DirectServerSecretChild>(2);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveServer);
+        builder.CloseComponent();
+        builder.OpenComponent<DirectRawAutoRowChild>(3);
+        builder.AddComponentRenderMode(Microsoft.AspNetCore.Components.Web.RenderMode.InteractiveAuto);
+        builder.CloseComponent();
+    }
+
+    public void Dispose() => Seeds.Release(this);
+}
+
+[Microsoft.AspNetCore.Components.RouteAttribute("/direct-single")]
+public sealed class DirectSingleModePage : Microsoft.AspNetCore.Components.IComponent, IDisposable
+{
+    private Microsoft.AspNetCore.Components.RenderHandle _renderHandle;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    public void Attach(Microsoft.AspNetCore.Components.RenderHandle renderHandle) => _renderHandle = renderHandle;
+
+    public Task SetParametersAsync(Microsoft.AspNetCore.Components.ParameterView parameters)
+    {
+        parameters.SetParameterProperties(this);
+        var enabled = Seeds.Persist(this, Table);
+        _renderHandle.Render(b => b.AddContent(0, $"raw-static:{enabled}"));
+        return Task.CompletedTask;
+    }
+
+    public void Dispose() => Seeds.Release(this);
+}
+
+public sealed class DirectRawStaticChild : Microsoft.AspNetCore.Components.IComponent, IDisposable
+{
+    private Microsoft.AspNetCore.Components.RenderHandle _renderHandle;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    public void Attach(Microsoft.AspNetCore.Components.RenderHandle renderHandle) => _renderHandle = renderHandle;
+
+    public Task SetParametersAsync(Microsoft.AspNetCore.Components.ParameterView parameters)
+    {
+        parameters.SetParameterProperties(this);
+        var enabled = Seeds.Persist(this, Table);
+        _renderHandle.Render(b => b.AddContent(0, $"raw-static:{enabled};"));
+        return Task.CompletedTask;
+    }
+
+    public void Dispose() => Seeds.Release(this);
+}
+
+public sealed class DirectServerSecretChild : Microsoft.AspNetCore.Components.ComponentBase, IDisposable
+{
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<SecretRow, int> Secrets { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    private bool _enabled;
+
+    protected override void OnInitialized() => _enabled = Seeds.Persist(this, Secrets);
+
+    protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder) =>
+        builder.AddContent(0, $"cb-server:{_enabled};");
+
+    public void Dispose() => Seeds.Release(this);
+}
+
+public sealed class DirectRawAutoRowChild : Microsoft.AspNetCore.Components.IComponent, IDisposable
+{
+    private Microsoft.AspNetCore.Components.RenderHandle _renderHandle;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private ILiveTable<Row, int> Table { get; set; } = default!;
+
+    [Microsoft.AspNetCore.Components.InjectAttribute]
+    private LiveSeedState Seeds { get; set; } = default!;
+
+    public void Attach(Microsoft.AspNetCore.Components.RenderHandle renderHandle) => _renderHandle = renderHandle;
+
+    public Task SetParametersAsync(Microsoft.AspNetCore.Components.ParameterView parameters)
+    {
+        parameters.SetParameterProperties(this);
+        var enabled = Seeds.Persist(this, Table);
+        _renderHandle.Render(b => b.AddContent(0, $"raw-auto:{enabled}"));
+        return Task.CompletedTask;
+    }
+
+    public void Dispose() => Seeds.Release(this);
 }
 
 [System.Text.Json.Serialization.JsonSerializable(typeof(string))]
