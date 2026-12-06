@@ -212,6 +212,23 @@ public sealed class SeedTests
         cut.WaitForAssertion(() => Assert.Equal("ready:a,b", cut.Markup));
     }
 
+    [Theory]
+    [InlineData("""{"v":"1","source":"todos:alice","rows":[]}""")]
+    [InlineData("""{"v":1,"source":5,"rows":[]}""")]
+    public async Task MalformedSeed_WithAWrongTokenType_IsIgnored(string json)
+    {
+        await using var ctx = new BunitContext();
+        var state = ctx.AddBunitPersistentComponentState();
+        using var client = new FakeLiveTable<Row, int>(r => r.Id, "todos:alice");
+        Configure(ctx, client);
+        state.Persist(Key, json); // stored like a real seed: the payload as a JSON string
+
+        var cut = ctx.Render<SeededPage>();
+
+        Assert.Equal("loading:", cut.Markup);
+        Assert.Equal(["connect"], client.Log);
+    }
+
     [Fact]
     public async Task RoundTrip_WithDifferentSourceKey_IsIgnored()
     {

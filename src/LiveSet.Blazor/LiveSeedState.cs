@@ -90,9 +90,10 @@ public sealed class LiveSeedState : IDisposable
                 {
                     seed = LiveSeedSerializer.Deserialize(payload, typeInfo);
                 }
-                catch (JsonException)
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
                 {
-                    seed = null; // a seed from an incompatible build: sync normally
+                    // A seed from an incompatible build (or a malformed one, e.g. a wrong token type): sync normally.
+                    seed = null;
                 }
 
                 if (seed is not null)

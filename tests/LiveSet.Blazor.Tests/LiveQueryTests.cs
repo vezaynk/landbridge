@@ -170,6 +170,23 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
+    public void Order_UpdateThatKeepsTheSortKey_KeepsTheRowsPlaceAmongTies()
+    {
+        var byDone = Comparer<Row>.Create((x, y) => x!.Done.CompareTo(y!.Done));
+        _table.Upsert(new Row(1, "a"), new Row(2, "b"), new Row(3, "c"));
+        var cut = Render<Row>(p => p.Live(() => _table.Connect(), order: byDone), r => r.Title);
+        Assert.Equal(["a", "b", "c"], cut.FindAll("span").Select(e => e.TextContent));
+
+        _table.Upsert(new Row(1, "a2"));
+
+        cut.WaitForAssertion(() => Assert.Equal(["a2", "b", "c"], cut.FindAll("span").Select(e => e.TextContent)));
+
+        // A sort-key change still moves it.
+        _table.Upsert(new Row(1, "a3", Done: true));
+        cut.WaitForAssertion(() => Assert.Equal(["b", "c", "a3"], cut.FindAll("span").Select(e => e.TextContent)));
+    }
+
+    [Fact]
     public void Order_KeepsItemsSorted_ThroughUpdatesAndRemoves()
     {
         var byTitle = Comparer<Row>.Create((x, y) => string.CompareOrdinal(x!.Title, y!.Title));
