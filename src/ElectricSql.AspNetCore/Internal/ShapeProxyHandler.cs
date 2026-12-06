@@ -57,6 +57,12 @@ internal sealed class ShapeProxyHandler
 
         try
         {
+            if (query.HasMalformedEscape)
+            {
+                await RejectAsync(context, new ProxyRejection(400, "invalid-parameter", "A query parameter has a malformed percent-escape."), null).ConfigureAwait(false);
+                return;
+            }
+
             var selection = await SelectAsync(context, query, options).ConfigureAwait(false);
             if (selection.Entry is { } entry)
             {
