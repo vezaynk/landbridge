@@ -40,7 +40,16 @@ internal sealed class LiveCollectionPool
         {
             if (_entries.TryGetValue(key, out entry))
             {
-                entry.References++;
+                if (entry.IsTerminated())
+                {
+                    // Terminated but not yet evicted (eviction runs just after termination): treat it as a miss.
+                    _entries.Remove(key);
+                    entry = null;
+                }
+                else
+                {
+                    entry.References++;
+                }
             }
         }
 
@@ -50,16 +59,16 @@ internal sealed class LiveCollectionPool
             var created = registration.Factory.Create(source, usableSeed);
             var collection = new LiveCollection<TRow, TKey>(
                 source, created, registration.Options.KeySelector, registration.Options.Comparer, usableSeed);
-            var candidate = new Entry(key, collection, collection.Dispose);
+            var candidate = new Entry(key, collection, collection.Dispose, () => collection.IsTerminated);
             collection.Terminated = () => Evict(candidate);
             bool won;
             lock (_gate)
             {
-                won = !_entries.TryGetValue(key, out entry);
+                won = !_entries.TryGetValue(key, out entry) || entry.IsTerminated();
                 if (won)
                 {
                     entry = candidate;
-                    _entries.Add(key, entry);
+                    _entries[key] = entry;
                 }
 
                 entry!.References++;
@@ -133,8 +142,10 @@ internal sealed class LiveCollectionPool
         }
     }
 
-    internal sealed class Entry((object Registration, LiveSourceRef Source) key, object collection, Action stop)
+    internal sealed class Entry((object Registration, LiveSourceRef Source) key, object collection, Action stop, Func<bool> isTerminated)
     {
+        public Func<bool> IsTerminated { get; } = isTerminated;
+
         public (object Registration, LiveSourceRef Source) Key { get; } = key;
 
         public object Collection { get; } = collection;

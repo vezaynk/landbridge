@@ -301,6 +301,187 @@ public sealed class ReviewFindingsTests
     }
 
     /// <summary>A Todo table over an in-memory source with hooks on create and dispose.</summary>
+    // Cursor (PR #392, LiveTable.cs:832): an identity switch failed pending transactions before the caches dropped
+    // their overlay, so a continuation could observe a failed transaction that was still shown.
+    [Fact]
+    public void IdentitySwitch_FailsPendingTransactions_OnlyOnceTheOverlayIsGone()
+    {
+        var gate = new TaskCompletionSource();
+        Host? host = null;
+        LiveTransaction? tx = null;
+        Recorder<Todo, int>? rows = null;
+        var failedWhileShown = false;
+        host = Host.Create(
+            t => t.OnUpdate(_ => gate.Task).Source(_ => new HookedFactory(host!.Todos, key =>
+            {
+                if (key == "bob" && tx is { State: LiveTransactionState.Failed } && rows!.Items[1].Title == "Optimistic")
+                {
+                    failedWhileShown = true;
+                }
+            }, null)),
+            userDependent: true,
+            manualIdentity: true);
+        using var _ = host;
+        using var scope = host.CreateScope();
+        host.Todos["alice"].Reset([new Todo(1, "Shared")]);
+        host.Todos["bob"].Reset([new Todo(1, "Shared")]);
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        tx = scope.Todos.Update(1, t => t with { Title = "Optimistic" });
+
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+
+        Assert.False(failedWhileShown);
+        Assert.Equal(LiveTransactionState.Failed, tx.State);
+        Assert.Equal("Shared", rows.Items[1].Title);
+        rows.Dispose();
+    }
+
+    // Cursor (PR #392, LiveTable.cs:905): a switch to bob that was overtaken by a switch to carol while bob's collection
+    // was being attached installed bob's collection anyway, so carol briefly saw bob's rows.
+    [Fact]
+    public void IdentitySwitchOvertakenWhileAttaching_NeverShowsTheStaleSource()
+    {
+        // A plain subject delivers re-entrantly, standing in for a switch on another thread while bob attaches.
+        var identity = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        using var rig = Rig.Create(user => user.Identity!.Name!, onCreate: key =>
+        {
+            if (key == "bob")
+            {
+                identity.OnNext(TestIdentity.Principal("carol"));
+            }
+        });
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["bob"].Reset([new Todo(2, "bob")]);
+        rig.Source["carol"].Reset([new Todo(3, "carol")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            new SubjectIdentity(identity),
+            scope.ServiceProvider,
+            TimeProvider.System);
+        identity.OnNext(TestIdentity.Principal("alice"));
+        var seen = new HashSet<int>();
+        using var rows = new Recorder<Todo, int>(table.Connect(), items => seen.UnionWith(items.Keys));
+
+        identity.OnNext(TestIdentity.Principal("bob"));
+
+        Assert.DoesNotContain(2, seen);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal(0, rig.RefCount("bob"));
+        Assert.Equal(1, rig.RefCount("carol"));
+    }
+
+    private sealed class SubjectIdentity(IObservable<ClaimsPrincipal> user) : ILiveIdentity
+    {
+        public IObservable<ClaimsPrincipal> User => user;
+    }
+
+    // Cursor (PR #392, LiveTable.cs:369): a handler failing after the table was disposed never failed the transaction.
+    [Fact]
+    public async Task HandlerFailingAfterDispose_StillFailsIsPersisted()
+    {
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var scope = host.CreateScope();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var tx = scope.Todos.Update(1, t => t with { Title = "B" });
+
+        scope.Dispose();
+        gate.SetException(new InvalidOperationException("server said no"));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("server said no", error.Message);
+    }
+
+    // Cursor (PR #392, LiveTable.cs:512): an update whose replay over a newer synced row changed the key was skipped
+    // silently while staying pending; it now rolls back like a throwing change.
+    [Fact]
+    public async Task ReplayThatChangesTheKey_RollsBackTheTransaction()
+    {
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var scope = host.CreateScope();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var tx = scope.Todos.Update(1, t => t with { Id = t.Title == "moved" ? 2 : 1, Done = true });
+        Assert.True(rows.Items[1].Done);
+
+        host.Todos.Default.Upsert(new Todo(1, "moved"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(new Todo(1, "moved"), rows.Items[1]);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    // Cursor (PR #392, LiveCollection.cs:183): a batch that failed to apply was swallowed and the collection still
+    // reported synced; a throwing status observer escaped into the source's delivery.
+    [Fact]
+    public void BatchThatFailsToApply_SurfacesAsErrorAndNotSynced()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var lease = host.Pool.Acquire(host.TodoRegistration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey));
+        var collection = lease.Collection;
+        var armed = false;
+        using var rows = collection.Connect().Subscribe(_ =>
+        {
+            if (armed)
+            {
+                throw new InvalidOperationException("subscriber bug");
+            }
+        });
+        using var status = collection.IsSyncedChanged.Subscribe(_ =>
+        {
+            if (armed)
+            {
+                throw new InvalidOperationException("status observer bug");
+            }
+        });
+        Assert.True(collection.IsSynced);
+
+        armed = true;
+        var escaped = Record.Exception(() => host.Todos.Default.Upsert(new Todo(2, "B")));
+
+        Assert.Null(escaped);
+        Assert.False(collection.IsSynced);
+        Assert.IsType<InvalidOperationException>(collection.Error);
+
+        armed = false;
+        host.Todos.Default.Upsert(new Todo(3, "C"));
+        Assert.True(collection.IsSynced);
+        Assert.Null(collection.Error);
+    }
+
+    // Cursor (PR #392, LiveCollectionPool.cs:43): an acquire between a collection's termination and its eviction was
+    // handed the dead collection.
+    [Fact]
+    public void AcquireBetweenTerminationAndEviction_GetsAFreshCollection()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        var source = new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey);
+        PoolLease<Todo, int>? acquired = null;
+        using var rows = collection.Connect().Subscribe(_ => { });
+        var original = host.Pool.Find(host.TodoRegistration, source)!;
+        using var errors = original.ErrorChanged.Subscribe(error =>
+        {
+            // Runs inside termination, before the pool evicts the collection.
+            if (error is not null && acquired is null)
+            {
+                acquired = host.Pool.Acquire(host.TodoRegistration, source);
+            }
+        });
+
+        host.Todos.Default.Fail(new InvalidOperationException("source died"));
+
+        Assert.NotNull(acquired);
+        Assert.NotSame(original, acquired.Collection);
+        acquired.Dispose();
+    }
+
     private sealed class Rig : IDisposable
     {
         private Rig(ServiceProvider root, InMemoryLiveSource<Todo, int> source)

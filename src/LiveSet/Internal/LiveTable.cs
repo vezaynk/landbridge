@@ -370,6 +370,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 Recompute([entry.Key]);
             }
+            else
+            {
+                // No longer tracked (the table was disposed, or the key was already rolled back): nothing is shown for
+                // it, but IsPersisted must still resolve.
+                entry.Transaction.TryFail(error);
+            }
         }
 
         UpdateAttachment();
@@ -416,6 +422,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
+    /// <summary>
+    /// Drops every transaction on an identity switch. Like <see cref="RollBack"/>, the tasks are failed only once the
+    /// caches no longer show the overlay: by the switch's recompute, or by <see cref="OnUser"/> if no switch runs.
+    /// </summary>
     private void FailAllTransactions()
     {
         var all = _transactions.Values.SelectMany(l => l).ToList();
@@ -424,7 +434,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         PublishPending();
         foreach (var entry in all)
         {
-            entry.Transaction.TryFail(new LiveIdentityChangedException());
+            (_failed ??= []).Add((entry, new LiveIdentityChangedException()));
         }
     }
 
@@ -509,7 +519,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             changed = entry.Change!(row.Value);
                             if (!_keyComparer.Equals(_options.KeySelector(changed), key))
                             {
-                                break;
+                                // Rolled back like a throwing change, rather than silently skipped while still pending.
+                                throw new InvalidOperationException("An update must not change the row's key.");
                             }
                         }
                         catch (Exception ex)
@@ -841,6 +852,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         UpdateAttachment();
+
+        lock (_gate)
+        {
+            // The switch's recompute normally fails them; without a switch (nothing attached) nothing shows them.
+            // A switch still running on another thread fails them after its own recompute.
+            if (!_switching)
+            {
+                FlushFailures();
+            }
+        }
     }
 
     /// <summary>
@@ -894,28 +915,33 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 }
             }
 
+            var stale = false;
             lock (_gate)
             {
-                if (next is not null && _disposed)
+                if (next is not null && (_disposed || !Equals(desired, _resolved)))
                 {
-                    // Disposed while attaching; loop around to detach.
+                    // Disposed, or the user changed again, while attaching: never install a collection nobody wants
+                    // now. Keep the previous one until the loop attaches the current source (no empty flash).
+                    stale = true;
                     _switchRequested = true;
                 }
-
-                _attachment = next;
-                _attachError = attachError;
-                if (next is not null)
+                else
                 {
-                    _localError = null;
-                }
+                    _attachment = next;
+                    _attachError = attachError;
+                    if (next is not null)
+                    {
+                        _localError = null;
+                    }
 
-                RecomputeAll();
-                PublishStatus();
+                    RecomputeAll();
+                    PublishStatus();
+                }
             }
 
             try
             {
-                previous?.Dispose();
+                (stale ? next : previous)?.Dispose();
             }
             catch (Exception)
             {
@@ -1112,6 +1138,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             // In-flight transactions keep running; their outcome only resolves IsPersisted now.
             _transactions.Clear();
             _transactionCount = 0;
+            FlushFailures();
         }
 
         _identitySubscription.Dispose();
