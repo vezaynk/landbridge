@@ -168,4 +168,56 @@ public sealed class QueryDxTests
         Assert.Single(existingSeen);
         Assert.Equal("existing", existingSeen[0].Value.Title);
     }
+
+    [Fact]
+    public async Task LeftJoin_ConcurrentLeftAndRightUpdates_SerializesOnNextAndNeverLeavesStaleJoinedValue()
+    {
+        using var tasks = new SourceCache<TaskRow, int>(t => t.Id);
+        using var projects = new SourceCache<Project, int>(p => p.Id);
+        tasks.AddOrUpdate(new TaskRow(1, "0", ProjectId: 1));
+        projects.AddOrUpdate(new Project(1, "0"));
+
+        var activeOnNext = 0;
+        var maxOverlap = 0;
+        JoinedView? latest = null;
+
+        using var sub = tasks.Connect()
+            .LeftJoin(projects.Connect(), t => t.ProjectId, (t, p) => new JoinedView(t.Id, t.Title, p?.Name))
+            .Subscribe(changes =>
+            {
+                var current = Interlocked.Increment(ref activeOnNext);
+                int seenMax;
+                do
+                {
+                    seenMax = Volatile.Read(ref maxOverlap);
+                }
+                while (current > seenMax && Interlocked.CompareExchange(ref maxOverlap, current, seenMax) != seenMax);
+
+                try
+                {
+                    foreach (var change in changes)
+                    {
+                        if (change.Reason != ChangeReason.Remove)
+                        {
+                            latest = change.Current;
+                        }
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeOnNext);
+                }
+            });
+
+        for (var i = 1; i <= 500; i++)
+        {
+            var stamp = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var t1 = Task.Run(() => tasks.AddOrUpdate(new TaskRow(1, stamp, ProjectId: 1)));
+            var t2 = Task.Run(() => projects.AddOrUpdate(new Project(1, stamp)));
+            await Task.WhenAll(t1, t2);
+
+            Assert.Equal(1, Volatile.Read(ref maxOverlap));
+            Assert.Equal(new JoinedView(1, stamp, stamp), latest);
+        }
+    }
 }

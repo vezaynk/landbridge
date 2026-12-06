@@ -241,6 +241,14 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         gates[5].SetResult();
         await Task.Delay(30);
         Assert.Equal("fail:newer", binder.MutationError?.Message);
+
+        // 4. OperationCanceledException (e.g. table disposal canceling in-flight save) does not become MutationError.
+        binder.ClearMutationError();
+        gates[7] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        binder.TrackMutation(table.Insert(new Row(7, "canceled")));
+        gates[7].SetCanceled();
+        await Task.Delay(30);
+        Assert.Null(binder.MutationError);
     }
 
     private sealed class StreamLimitProbe : LiveComponentBase
