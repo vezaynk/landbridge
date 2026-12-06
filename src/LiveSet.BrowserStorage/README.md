@@ -13,8 +13,18 @@ builder.Services.AddLiveSet()
   from storage when the table is first used in a scope and are saved after each mutation. A failed save, such as a
   full quota, rolls the mutation back.
 - **Storage format.** One storage key holds a JSON object mapping row key → row. Rows are written with the given
-  `JsonTypeInfo<TRow>`, so the package is trimming- and AOT-safe and ships no JavaScript.
-- **Scope.** The source is scoped, so a WebAssembly app has one set of rows. On Blazor Server each circuit has its own,
-  read through that circuit's JS interop. Storage can't be read during prerendering; turn it off for pages that use a
-  browser-storage table, or show a loading state.
-- **Not yet.** Changes made in other tabs aren't picked up while the table runs; they appear on the next load.
+  `JsonTypeInfo<TRow>`, so the package is trimming- and AOT-safe and ships no JavaScript. A row key becomes a property
+  name through its invariant-culture string form; for a key type without a unique `ToString()`, pass a key format
+  (`LocalStorage("todos", typeInfo, key => ...)`). Two keys with the same name fail the save instead of overwriting.
+- **Unreadable data is never discarded.** A row that doesn't deserialize is skipped and written back unchanged on each
+  save. If the whole value is unreadable, it is copied to `"{key}.unreadable"` and the table starts empty.
+- **One writer per key.** Each save writes this tab's rows over the whole key. Changes from other tabs aren't picked up
+  while the table runs, and this tab's next save overwrites them. Use `SessionStorage`, or a key per tab, if several
+  tabs edit at once.
+- **Scope.** The source is scoped, so a WebAssembly app has one set of rows. On Blazor Server each circuit has its
+  own, read through that circuit's JS interop. Storage can't be read during prerendering; turn it off for pages that
+  use a browser-storage table, or show a loading state.
+- **Blazor Server message size.** On Server the stored value comes back to the server over SignalR, and messages from
+  the browser over `HubOptions.MaximumReceiveMessageSize` (32 KB by default) drop the circuit. Raise it for anything but
+  small tables: `AddInteractiveServerComponents().AddHubOptions(o => o.MaximumReceiveMessageSize = 1024 * 1024)`.
+  WebAssembly has no such limit.

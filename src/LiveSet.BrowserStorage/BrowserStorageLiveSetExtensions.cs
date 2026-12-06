@@ -9,25 +9,30 @@ namespace LiveSet.BrowserStorage;
 /// Local tables persisted in the browser (TanStack DB's <c>localStorageCollectionOptions</c>). Built on
 /// <see cref="LocalLiveSetExtensions"/>: the rows live in the scope (one per WebAssembly app, or per Server circuit),
 /// are loaded from storage when the table is first used, and are saved after each mutation. Changes made in other
-/// tabs are not picked up while the table is running.
+/// tabs are not picked up while the table is running, and this tab's next save overwrites them.
 /// </summary>
 public static class BrowserStorageLiveSetExtensions
 {
-    /// <summary>Persists the table in <c>localStorage</c> under <paramref name="key"/>.</summary>
-    public static LiveTableBuilder<TRow, TKey> LocalStorage<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, string key, JsonTypeInfo<TRow> typeInfo)
+    /// <summary>
+    /// Persists the table in <c>localStorage</c> under <paramref name="key"/>. <paramref name="formatKey"/> turns a row
+    /// key into its stored property name (default: its invariant-culture string form); it must be unique per key.
+    /// </summary>
+    public static LiveTableBuilder<TRow, TKey> LocalStorage<TRow, TKey>(
+        this LiveTableBuilder<TRow, TKey> builder, string key, JsonTypeInfo<TRow> typeInfo, Func<TKey, string>? formatKey = null)
         where TRow : notnull
         where TKey : notnull =>
-        BrowserStorage(builder, BrowserStorageKind.Local, key, typeInfo);
+        BrowserStorage(builder, BrowserStorageKind.Local, key, typeInfo, formatKey);
 
-    /// <summary>Persists the table in <c>sessionStorage</c> under <paramref name="key"/>.</summary>
-    public static LiveTableBuilder<TRow, TKey> SessionStorage<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, string key, JsonTypeInfo<TRow> typeInfo)
+    /// <summary>Persists the table in <c>sessionStorage</c> under <paramref name="key"/> (see <see cref="LocalStorage"/>).</summary>
+    public static LiveTableBuilder<TRow, TKey> SessionStorage<TRow, TKey>(
+        this LiveTableBuilder<TRow, TKey> builder, string key, JsonTypeInfo<TRow> typeInfo, Func<TKey, string>? formatKey = null)
         where TRow : notnull
         where TKey : notnull =>
-        BrowserStorage(builder, BrowserStorageKind.Session, key, typeInfo);
+        BrowserStorage(builder, BrowserStorageKind.Session, key, typeInfo, formatKey);
 
     /// <summary>Persists the table in the given browser storage area under <paramref name="key"/>.</summary>
     public static LiveTableBuilder<TRow, TKey> BrowserStorage<TRow, TKey>(
-        this LiveTableBuilder<TRow, TKey> builder, BrowserStorageKind kind, string key, JsonTypeInfo<TRow> typeInfo)
+        this LiveTableBuilder<TRow, TKey> builder, BrowserStorageKind kind, string key, JsonTypeInfo<TRow> typeInfo, Func<TKey, string>? formatKey = null)
         where TRow : notnull
         where TKey : notnull
     {
@@ -41,6 +46,7 @@ public static class BrowserStorageLiveSetExtensions
             key,
             typeInfo,
             keySelector,
-            services.GetService<ILoggerFactory>()?.CreateLogger("LiveSet.BrowserStorage")));
+            services.GetService<ILoggerFactory>()?.CreateLogger("LiveSet.BrowserStorage"),
+            formatKey));
     }
 }
