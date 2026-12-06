@@ -172,6 +172,41 @@ public sealed class ElectricLiveSyncTests
         Assert.Equal(0, shape.SubscriberCount);
     }
 
+    // Cursor (PR #393, ElectricLiveSync.cs:354): an observer whose OnError rethrows (System.Reactive's
+    // Subscribe(onNext)) escaped the warm replay inside Shape.Subscribe, so the shape subscription was never released.
+    [Fact]
+    public async Task ObserverRethrowingFromOnError_OnAWarmShape_StillReleasesTheShape()
+    {
+        await using var electric = await ScriptedElectric.StartAsync();
+        await using var client = electric.CreateClient();
+        var shape = client.GetShape(Runners);
+        var warm = shape.NextStateAsync(s => s.IsUpToDate);
+        using (shape.Subscribe(_ => { }))
+        {
+            electric.Respond(Msg.Insert("r1", Guid.NewGuid(), "alpha"));
+            await warm;
+        }
+
+        await using var sync = new ElectricLiveSync<FakeRunnerRow, Guid>(client, Runners, r => r.Id);
+        IDisposable? sub = null;
+        var thrown = Record.Exception(() => sub = sync.Batches.Subscribe(new RethrowingObserver()));
+
+        Assert.Null(thrown);
+        sub?.Dispose();
+        Assert.Equal(0, shape.SubscriberCount);
+    }
+
+    private sealed class RethrowingObserver : IObserver<SyncBatch<FakeRunnerRow, Guid>>
+    {
+        public void OnNext(SyncBatch<FakeRunnerRow, Guid> value) => throw new InvalidOperationException("observer bug");
+
+        public void OnError(Exception error) => throw error;
+
+        public void OnCompleted()
+        {
+        }
+    }
+
     [Fact]
     public async Task VersionRule_AppliesChangesOnlyToTheNextVersion_AndRebuildsOtherwise()
     {
