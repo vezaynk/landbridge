@@ -16,8 +16,9 @@ builder.Services.AddLiveSet()
   `JsonTypeInfo<TRow>`, so the package is trimming- and AOT-safe and ships no JavaScript. A row key becomes a property
   name through its invariant-culture string form; for a key type without a unique `ToString()`, pass a key format
   (`LocalStorage("todos", typeInfo, key => ...)`). Two keys with the same name fail the save instead of overwriting.
-- **Unreadable data is never discarded.** A row that doesn't deserialize is skipped and written back unchanged on each
-  save. If the whole value is unreadable, it is copied to `"{key}.unreadable"` and the table starts empty.
+- **Unreadable data is never discarded.** A row that doesn't deserialize, or whose key doesn't format to the name
+  it is stored under (a missing or unbound key field, a row filed under another key), is skipped and written back
+  unchanged on each save. If the whole value is unreadable, it is copied to `"{key}.unreadable"` and the table starts empty.
 - **One writer per key.** Each save writes this tab's rows over the whole key. Changes from other tabs aren't picked up
   while the table runs, and this tab's next save overwrites them. Use `SessionStorage`, or a key per tab, if several
   tabs edit at once.
