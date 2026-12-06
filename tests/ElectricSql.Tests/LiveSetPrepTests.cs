@@ -183,6 +183,55 @@ public sealed class LiveSetPrepTests
         Assert.False(inProgress.IsCompleted);
     }
 
+    // Cursor (PR #397, Shape.cs:109): a seed taken inside the first up-to-date notification carried no evidence,
+    // because the batch's txids were committed only after observers ran.
+    [Fact]
+    public async Task SeedTakenInsideTheFirstUpToDateNotification_CarriesTheSnapshotEvidence()
+    {
+        var r1 = Guid.NewGuid();
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query["offset"] == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha")},{SnapshotEnd747},{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        var seeded = new TaskCompletionSource<ShapeSeed<FakeRunnerRow>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var prerender = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default))
+        {
+            var shape = prerender.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+            using var sub = shape.Subscribe(state =>
+            {
+                if (state.IsUpToDate && shape.CreateSeed() is { } seed)
+                {
+                    seeded.TrySetResult(seed);
+                }
+            });
+            await seeded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var captured = await seeded.Task;
+        Assert.NotEmpty(captured.Snapshots);
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var resumed = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"), captured);
+        await resumed.NextStateAsync(s => s.IsUpToDate).WaitAsync(TimeSpan.FromSeconds(5));
+
+        await resumed.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        var inProgress = resumed.WaitForTxIdAsync(748);
+        await Task.Delay(100);
+        Assert.False(inProgress.IsCompleted);
+    }
+
     [Fact]
     public async Task SeededShape_ResumesFromTheSeed_WithoutRefetchingTheSnapshot()
     {
