@@ -803,6 +803,10 @@ public static class LiveQueryExtensions
             var leftCompleted = false;
             var rightCompleted = false;
             var stopped = false;
+            var unsubscribed = false;
+            var draining = false;
+            var queue = new Queue<(ChangeSet<TResult, TLeftKey>? Next, Exception? Error, bool Completed)>();
+            var subscriptions = new CompositeDisposable();
 
             void RemoveReverseLink(TLeftKey leftKey, TRightKey parentKey)
             {
@@ -850,8 +854,85 @@ public static class LiveQueryExtensions
                 }
             }
 
+            void EnqueueUnderGate(ChangeSet<TResult, TLeftKey>? next, Exception? error, bool completed, out bool shouldDrain)
+            {
+                queue.Enqueue((next, error, completed));
+                if (draining)
+                {
+                    shouldDrain = false;
+                    return;
+                }
+
+                draining = true;
+                shouldDrain = true;
+            }
+
+            void Drain()
+            {
+                try
+                {
+                    while (true)
+                    {
+                        (ChangeSet<TResult, TLeftKey>? Next, Exception? Error, bool Completed) item;
+                        lock (gate)
+                        {
+                            if (unsubscribed || queue.Count == 0)
+                            {
+                                draining = false;
+                                return;
+                            }
+
+                            item = queue.Dequeue();
+                        }
+
+                        if (item.Error is not null)
+                        {
+                            subscriptions.Dispose();
+                            observer.OnError(item.Error);
+                            lock (gate)
+                            {
+                                queue.Clear();
+                                draining = false;
+                            }
+
+                            return;
+                        }
+
+                        if (item.Completed)
+                        {
+                            observer.OnCompleted();
+                            lock (gate)
+                            {
+                                queue.Clear();
+                                draining = false;
+                            }
+
+                            return;
+                        }
+
+                        if (item.Next is { Count: > 0 })
+                        {
+                            observer.OnNext(item.Next);
+                        }
+                    }
+                }
+                catch
+                {
+                    lock (gate)
+                    {
+                        stopped = true;
+                        queue.Clear();
+                        draining = false;
+                    }
+
+                    subscriptions.Dispose();
+                    throw;
+                }
+            }
+
             void Fail(Exception error)
             {
+                bool shouldDrain;
                 lock (gate)
                 {
                     if (stopped)
@@ -860,20 +941,21 @@ public static class LiveQueryExtensions
                     }
 
                     stopped = true;
+                    EnqueueUnderGate(null, error, false, out shouldDrain);
                 }
 
-                observer.OnError(error);
+                if (shouldDrain)
+                {
+                    Drain();
+                }
             }
-
-            var subscriptions = new CompositeDisposable();
 
             // Subscribe the right (lookup/parent) side first so synchronous initial replays populate `rights` before
             // `left` replays its rows — avoiding an intermediate unmatched-then-updated double emission on startup.
             subscriptions.Add(right.Subscribe(
                 changes =>
                 {
-                    ChangeSet<TResult, TLeftKey>? output = null;
-                    Exception? failure = null;
+                    var shouldDrain = false;
                     lock (gate)
                     {
                         if (stopped)
@@ -881,6 +963,7 @@ public static class LiveQueryExtensions
                             return;
                         }
 
+                        ChangeSet<TResult, TLeftKey>? output = null;
                         try
                         {
                             HashSet<TLeftKey>? affected = null;
@@ -923,34 +1006,28 @@ public static class LiveQueryExtensions
                                     }
                                 }
                             }
+
+                            if (output is { Count: > 0 })
+                            {
+                                EnqueueUnderGate(output, null, false, out shouldDrain);
+                            }
                         }
                         catch (Exception ex)
                         {
                             stopped = true;
-                            failure = ex;
+                            EnqueueUnderGate(null, ex, false, out shouldDrain);
                         }
                     }
 
-                    if (failure is not null)
+                    if (shouldDrain)
                     {
-                        subscriptions.Dispose();
-                        observer.OnError(failure);
-                        return;
-                    }
-
-                    if (output is { Count: > 0 })
-                    {
-                        observer.OnNext(output);
+                        Drain();
                     }
                 },
-                error =>
-                {
-                    subscriptions.Dispose();
-                    Fail(error);
-                },
+                Fail,
                 () =>
                 {
-                    var complete = false;
+                    var shouldDrain = false;
                     lock (gate)
                     {
                         if (stopped)
@@ -962,21 +1039,20 @@ public static class LiveQueryExtensions
                         if (leftCompleted)
                         {
                             stopped = true;
-                            complete = true;
+                            EnqueueUnderGate(null, null, true, out shouldDrain);
                         }
                     }
 
-                    if (complete)
+                    if (shouldDrain)
                     {
-                        observer.OnCompleted();
+                        Drain();
                     }
                 }));
 
             subscriptions.Add(left.Subscribe(
                 changes =>
                 {
-                    ChangeSet<TResult, TLeftKey>? output = null;
-                    Exception? failure = null;
+                    var shouldDrain = false;
                     lock (gate)
                     {
                         if (stopped)
@@ -984,6 +1060,7 @@ public static class LiveQueryExtensions
                             return;
                         }
 
+                        ChangeSet<TResult, TLeftKey>? output = null;
                         try
                         {
                             foreach (var change in changes)
@@ -1037,34 +1114,28 @@ public static class LiveQueryExtensions
                                         break;
                                 }
                             }
+
+                            if (output is { Count: > 0 })
+                            {
+                                EnqueueUnderGate(output, null, false, out shouldDrain);
+                            }
                         }
                         catch (Exception ex)
                         {
                             stopped = true;
-                            failure = ex;
+                            EnqueueUnderGate(null, ex, false, out shouldDrain);
                         }
                     }
 
-                    if (failure is not null)
+                    if (shouldDrain)
                     {
-                        subscriptions.Dispose();
-                        observer.OnError(failure);
-                        return;
-                    }
-
-                    if (output is { Count: > 0 })
-                    {
-                        observer.OnNext(output);
+                        Drain();
                     }
                 },
-                error =>
-                {
-                    subscriptions.Dispose();
-                    Fail(error);
-                },
+                Fail,
                 () =>
                 {
-                    var complete = false;
+                    var shouldDrain = false;
                     lock (gate)
                     {
                         if (stopped)
@@ -1076,13 +1147,13 @@ public static class LiveQueryExtensions
                         if (rightCompleted)
                         {
                             stopped = true;
-                            complete = true;
+                            EnqueueUnderGate(null, null, true, out shouldDrain);
                         }
                     }
 
-                    if (complete)
+                    if (shouldDrain)
                     {
-                        observer.OnCompleted();
+                        Drain();
                     }
                 }));
 
@@ -1091,6 +1162,8 @@ public static class LiveQueryExtensions
                 lock (gate)
                 {
                     stopped = true;
+                    unsubscribed = true;
+                    queue.Clear();
                 }
 
                 subscriptions.Dispose();

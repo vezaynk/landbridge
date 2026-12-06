@@ -364,7 +364,7 @@ public sealed class LiveBinder : IDisposable
             }
         }
 #pragma warning disable CA1031 // Surfaced through MutationError and optional callback on the component's dispatcher.
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
 #pragma warning restore CA1031
         {
             if (_disposed)
@@ -405,6 +405,9 @@ public sealed class LiveBinder : IDisposable
             catch (ObjectDisposedException)
             {
             }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 
