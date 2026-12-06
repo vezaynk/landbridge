@@ -19,9 +19,12 @@ var postgres = builder.AddPostgres("postgres", userName: user, password: passwor
 
 var database = postgres.AddDatabase("liveset", databaseName);
 
+// Electric runs secured: only the server knows the secret (generated once, kept in user secrets).
+var electricSecret = builder.AddParameter("electric-secret", new GenerateParameterDefault { MinLength = 32, Special = false }, secret: true, persist: true);
+
 var electric = builder.AddContainer("electric", "electricsql/electric", "latest")
     .WithHttpEndpoint(targetPort: 3000, name: "http", isProxied: false)
-    .WithEnvironment("ELECTRIC_INSECURE", "true")
+    .WithEnvironment("ELECTRIC_SECRET", electricSecret)
     .WithEnvironment(ctx =>
     {
         var pgEndpoint = postgres.Resource.PrimaryEndpoint;
@@ -38,6 +41,7 @@ builder.AddProject<Projects.LiveSet_Sample>("sample", o => o.ExcludeLaunchProfil
     .WithHttpEndpoint(port: samplePort, targetPort: samplePort, name: "http", isProxied: false)
     .WithEnvironment("ASPNETCORE_URLS", "http://+:" + samplePort)
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
-    .WithEnvironment("Electric__Url", electric.GetEndpoint("http"));
+    .WithEnvironment("Electric__Url", electric.GetEndpoint("http"))
+    .WithEnvironment("Electric__Secret", electricSecret);
 
 builder.Build().Run();

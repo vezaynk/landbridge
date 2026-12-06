@@ -1,10 +1,13 @@
 using DynamicData;
 using DynamicData.Binding;
 using ElectricSql;
+using ElectricSql.AspNetCore;
 using LiveSet;
 using LiveSet.Blazor;
 using LiveSet.ElectricSql;
 using LiveSet.Testing;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 
 // Spec §12.6: one Native AOT publish that actually uses LiveSet, the Electric connector, and LiveSet.Blazor.
@@ -72,6 +75,29 @@ if (!key.Key.Contains("shape_probe", StringComparison.Ordinal))
 {
     throw new InvalidOperationException("Electric pool key omitted the table.");
 }
+
+// ElectricSql.AspNetCore: map the proxy and send it two real requests (no Electric is running at 127.0.0.1:9).
+var web = WebApplication.CreateSlimBuilder();
+web.WebHost.UseUrls("http://127.0.0.1:0");
+web.Services.AddElectricSql(options => options.BaseUri = new Uri("http://127.0.0.1:9"));
+web.Services.AddElectricShapeProxy();
+await using var proxyApp = web.Build();
+proxyApp.MapElectricShapes("/electric/v1/shape", shapes => shapes
+    .Add(new ShapeDefinition<ShapeProbe>("shape_probe"))
+    .Add("per_user", "shape_probe", user => ShapeDefinition.ForTable<ShapeProbe>("shape_probe", "owner = $1", [user.Identity?.Name ?? ""])));
+await proxyApp.StartAsync();
+var address = proxyApp.Urls.First();
+using (var http = new HttpClient())
+{
+    var unknown = await http.GetAsync($"{address}/electric/v1/shape?table=secrets&offset=-1");
+    var unreachable = await http.GetAsync($"{address}/electric/v1/shape?table=shape_probe&log=full&offset=-1");
+    if ((int)unknown.StatusCode != 403 || (int)unreachable.StatusCode != 502)
+    {
+        throw new InvalidOperationException($"Proxy answered {(int)unknown.StatusCode}/{(int)unreachable.StatusCode}, expected 403/502.");
+    }
+}
+
+await proxyApp.StopAsync();
 
 Console.WriteLine("LiveSet AOT check ok");
 

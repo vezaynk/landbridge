@@ -37,16 +37,6 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     private static readonly HttpRequestOptionsKey<bool> BrowserStreamingKey = new("WebAssemblyEnableStreamingResponse");
     private static readonly IReadOnlyDictionary<string, ColumnInfo> EmptySchema = new Dictionary<string, ColumnInfo>();
 
-    private static readonly HashSet<string> ReservedParams = new(StringComparer.Ordinal)
-    {
-        "offset", "handle", "live", "cursor", "cache-buster", "live_sse", "experimental_live_sse", "expired_handle", "log",
-    };
-
-    private static readonly HashSet<string> ProtocolParams = new(StringComparer.Ordinal)
-    {
-        "offset", "handle", "live", "cursor", "cache-buster", "live_sse", "experimental_live_sse", "expired_handle", "log", "secret",
-    };
-
     private readonly Func<HttpClient> _httpFactory;
     private readonly ElectricClientOptions? _clientOptions;
     private readonly ILogger _logger;
@@ -134,14 +124,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             throw new ArgumentException("ShapeStreamOptions.LiveRequestTimeout must be positive, or Timeout.InfiniteTimeSpan to disable it.", nameof(options));
         }
 
-        if (options.Params is not null)
-        {
-            var reserved = options.Params.Keys.Where(IsReservedParam).ToList();
-            if (reserved.Count > 0)
-            {
-                throw new ArgumentException($"Cannot use reserved Electric parameter names in custom params: {string.Join(", ", reserved)}", nameof(options));
-            }
-        }
+        ShapeRequestBuilder.ValidateCustomParams(options, nameof(options));
 
         Options = options;
         _httpFactory = httpFactory;
@@ -1773,41 +1756,10 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         string? handleOverride = null,
         (string? Handle, Offset Offset)? explicitPosition = null)
     {
-        var query = new SortedDictionary<string, string>(StringComparer.Ordinal);
         var baseUrl = Options.Url!;
-        foreach (var (key, value) in QueryString.Parse(baseUrl.Query))
-        {
-            query[key] = value;
-        }
-
+        var query = ShapeRequestBuilder.CreateQuery(baseUrl);
         var mapper = Options.ColumnMapper;
-        if (Options.Table is { } table)
-        {
-            query["table"] = table;
-        }
-
-        if (Options.Where is { } where)
-        {
-            query["where"] = ColumnMapper.EncodeWhereClause(where, mapper);
-        }
-
-        if (Options.WhereParams is { } whereParams)
-        {
-            for (var i = 0; i < whereParams.Count; i++)
-            {
-                query[$"params[{i + 1}]"] = whereParams[i];
-            }
-        }
-
-        if (Options.Columns is { Count: > 0 } columns)
-        {
-            query["columns"] = string.Join(',', columns.Select(c => ColumnMapper.QuoteIdentifier(mapper?.Encode(c) ?? c)));
-        }
-
-        if (Options.Replica == Replica.Full)
-        {
-            query["replica"] = "full";
-        }
+        ShapeRequestBuilder.AddDefinition(query, Options);
 
         KeyValuePair<string, RequestValue>[] parameters;
         KeyValuePair<string, RequestValue>[] headers;
@@ -1822,34 +1774,10 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             resetGeneration = _resetGeneration;
         }
 
-        foreach (var (key, value) in parameters)
-        {
-            if (await value.ResolveAsync(ct).ConfigureAwait(false) is { } resolved)
-            {
-                query[key] = resolved;
-            }
-        }
-
+        await ShapeRequestBuilder.ResolveIntoAsync(parameters, query, ct).ConfigureAwait(false);
         var resolvedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (key, value) in headers)
-        {
-            if (await value.ResolveAsync(ct).ConfigureAwait(false) is { } resolved)
-            {
-                resolvedHeaders[key] = resolved;
-            }
-        }
-
-        if (_clientOptions?.Secret is { Length: > 0 } secret)
-        {
-            if (_clientOptions.SecretHeaderName is { Length: > 0 } headerName && CanSendHeaders)
-            {
-                resolvedHeaders[headerName] = secret;
-            }
-            else
-            {
-                query["secret"] = secret;
-            }
-        }
+        await ShapeRequestBuilder.ResolveIntoAsync(headers, resolvedHeaders, ct).ConfigureAwait(false);
+        ShapeRequestBuilder.AddSecret(query, resolvedHeaders, _clientOptions, CanSendHeaders);
 
         if (subset is not null)
         {
@@ -1907,7 +1835,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             }
         }
 
-        query["log"] = Options.Log == LogMode.ChangesOnly ? "changes_only" : "full";
+        ShapeRequestBuilder.AddLog(query, Options);
 
         if (_expired.GetExpiredHandle(shapeKey) is { } expiredHandle)
         {
@@ -2200,16 +2128,13 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
     }
 
-    private static bool IsReservedParam(string name) =>
-        ReservedParams.Contains(name) || name.StartsWith("subset__", StringComparison.Ordinal);
-
     private static string CanonicalShapeKey(Uri baseUrl, SortedDictionary<string, string> query)
     {
         var sb = new StringBuilder(baseUrl.GetLeftPart(UriPartial.Path));
         sb.Append('?');
         foreach (var (key, value) in query)
         {
-            if (!ProtocolParams.Contains(key) && !key.StartsWith("subset__", StringComparison.Ordinal))
+            if (!ShapeRequestBuilder.ProtocolParams.Contains(key) && !key.StartsWith("subset__", StringComparison.Ordinal))
             {
                 sb.Append(key).Append('=').Append(value).Append('&');
             }

@@ -75,6 +75,7 @@ internal sealed class FakeElectric : IAsyncDisposable
 
     public HttpClient CreateClient() => _app.GetTestClient();
 
+    /// <summary>A handler that sends to this endpoint, for named HttpClients (IHttpClientFactory).</summary>
     public HttpMessageHandler CreateHandler() => _app.GetTestServer().CreateHandler();
 
     public ElectricClient CreateElectricClient(Action<ElectricClientOptions>? configure = null, TimeProvider? time = null)
