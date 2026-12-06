@@ -9,7 +9,8 @@
 <section class="todoapp">
     <header class="header">
         <h1>todos</h1>
-        <input class="new-todo" placeholder="What needs to be done?" autofocus
+        @* Read-only until interactive: text typed into the prerendered page has no handlers yet and would be lost. *@
+        <input class="new-todo" placeholder="What needs to be done?" autofocus readonly="@(!RendererInfo.IsInteractive)"
                @ref="_newTodo" @bind="_newTitle" @bind:event="oninput" @onkeydown="OnNewTodoKeyDown" />
     </header>
     @if (_all!.Count > 0)
@@ -47,10 +48,11 @@
 
     protected override void OnInitialized()
     {
-        // All todos (counter, toggle-all, footer) and the routed view, filtered on the model, not in markup. Both read
-        // the same local table; every change re-renders only what it affects.
-        _all = UseLiveQuery(() => Todos.Connect(), waitFor: [Todos], order: Todo.Order);
-        _visible = UseLiveQuery(() => Todos.Connect().Filter(_filter, (todo, filter) => filter.Includes(todo)), order: Todo.Order);
+        // All todos (counter, toggle-all, footer), and the routed view: the same todos, filtered on the model (not in
+        // markup) by the route's filter. Each query updates only on the changes that affect it.
+        var todos = Todos.Connect();
+        _all = UseLiveQuery(() => todos, waitFor: [Todos], order: Todo.Order);
+        _visible = UseLiveQuery(() => todos.Filter(_filter, (todo, filter) => filter.Includes(todo)), order: Todo.Order);
     }
 
     protected override void OnParametersSet() => _filter.Value = TodoFilterExtensions.FromRoute(Filter);
