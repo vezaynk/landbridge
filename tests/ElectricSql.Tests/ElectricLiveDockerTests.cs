@@ -68,6 +68,45 @@ public sealed class ElectricLiveDockerTests
             using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             await WaitForElectricAsync(http, electricPort);
 
+            // A write committed before the shape exists: its row arrives in the snapshot without txids, so the wait can
+            // only resolve from snapshot-end visibility. Over h2c with prior knowledge, which Electric serves.
+            var preId = Guid.NewGuid();
+            ulong preTxId;
+            await using (var conn = new NpgsqlConnection(connStr))
+            {
+                await conn.OpenAsync();
+                await using var tx = await conn.BeginTransactionAsync();
+                await using (var ins = new NpgsqlCommand($"INSERT INTO runners (id, label, status, active_count) VALUES ('{preId}', 'pre', 'idle', 0)", conn, tx))
+                {
+                    await ins.ExecuteNonQueryAsync();
+                }
+
+                await using (var txid = new NpgsqlCommand("SELECT pg_current_xact_id()::text::bigint", conn, tx))
+                {
+                    preTxId = (ulong)(long)(await txid.ExecuteScalarAsync())!;
+                }
+
+                await tx.CommitAsync();
+            }
+
+            using (var h2 = new HttpClient(new SocketsHttpHandler())
+            {
+                Timeout = Timeout.InfiniteTimeSpan,
+                DefaultRequestVersion = HttpVersion.Version20,
+                DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            })
+            {
+                await using var h2Client = new ElectricClient(h2, new ElectricClientOptions { BaseUri = new Uri($"http://127.0.0.1:{electricPort}") });
+                var pre = h2Client.GetShape(
+                    new ShapeStreamOptions { Table = "runners", Where = "label = 'pre'" },
+                    TestElectricJsonContext.Default.FakeRunnerRow);
+                await pre.GetValueAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Contains(pre.CurrentRows, r => r.Id == preId);
+                await pre.WaitForTxIdAsync(preTxId).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            await ExecAsync(connStr, $"DELETE FROM runners WHERE id = '{preId}'");
+
             foreach (var liveSse in new[] { false, true })
             {
                 await using var client = new ElectricClient(

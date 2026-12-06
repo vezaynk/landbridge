@@ -39,6 +39,19 @@ public interface IElectricClient
     /// </summary>
     Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null);
 
+    /// <summary>
+    /// Like <see cref="GetShape{TRow}(ShapeStreamOptions, JsonTypeInfo{TRow}?)"/>, but when no stream is cached for
+    /// <paramref name="options"/> yet, starts it from <paramref name="seed"/>: the shape begins with the seed's rows and the
+    /// stream resumes from the seed's handle and offset instead of refetching. When a stream is already cached, the seed
+    /// is ignored and the cached shape is returned. If Electric no longer knows the seed's handle, the stream receives a
+    /// 409 and refetches from scratch as usual, replacing the seeded rows.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="options"/> sets <see cref="ShapeStreamOptions.Offset"/> or <see cref="ShapeStreamOptions.Handle"/>,
+    /// or uses <see cref="LogMode.ChangesOnly"/> (seeding is supported for full-log shapes only).
+    /// </exception>
+    Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo, ShapeSeed<TRow>? seed);
+
     /// <summary>Gets the cached shape and waits for its first sync. The TypeScript <c>preloadShape</c>.</summary>
     /// <remarks>A preloaded shape nobody observes is subject to the idle policy like any other.</remarks>
     Task<Shape<TRow>> PreloadShapeAsync<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null, CancellationToken cancellationToken = default);
@@ -168,9 +181,26 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
     }
 
     /// <inheritdoc />
-    public Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null)
+    public Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo = null) =>
+        GetShape(options, typeInfo, seed: null);
+
+    /// <inheritdoc />
+    public Shape<TRow> GetShape<TRow>(ShapeStreamOptions options, JsonTypeInfo<TRow>? typeInfo, ShapeSeed<TRow>? seed)
     {
         ArgumentNullException.ThrowIfNull(options);
+        if (seed is not null)
+        {
+            if (options.Offset is not null || options.Handle is not null)
+            {
+                throw new ArgumentException("A seeded shape takes its offset and handle from the seed; leave ShapeStreamOptions.Offset and Handle unset.", nameof(options));
+            }
+
+            if (options.Log == LogMode.ChangesOnly)
+            {
+                throw new ArgumentException("Seeding is supported for full-log shapes only.", nameof(options));
+            }
+        }
+
         var resolvedTypeInfo = ResolveTypeInfo(typeInfo);
         var replayNeeded = false;
         ShapeStream? streamToReplay = null;
@@ -178,11 +208,14 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
 
         lock (_gate)
         {
-            var entry = GetOrCreateStreamEntry(options);
+            // The cache key stays the canonical options; only a freshly created stream starts from the seed.
+            var entry = GetOrCreateStreamEntry(options, seed is null ? null : options with { Offset = seed.Offset, Handle = seed.Handle }, out var isNewEntry);
             if (entry.Shapes.TryGetValue(resolvedTypeInfo, out var cached))
             {
                 return (Shape<TRow>)cached.Shape;
             }
+
+            var appliedSeed = isNewEntry ? seed : null;
 
             // Share the single cached stream for these options (so GetShapeStream(options) == shape.Stream).
             // If that stream already started consuming past offset -1, replay from -1 so the newly attached
@@ -194,7 +227,8 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
                     entry.Stream,
                     resolvedTypeInfo,
                     _loggerFactory.CreateLogger("ElectricSql.Shape"),
-                    awaitingInitialReplay: replayNeeded)
+                    awaitingInitialReplay: replayNeeded,
+                    seed: appliedSeed)
                 {
                     OwnedByCache = true,
                 };
@@ -343,9 +377,15 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
         }
     }
 
-    private CacheEntry GetOrCreateStreamEntry(ShapeStreamOptions options)
+    private CacheEntry GetOrCreateStreamEntry(ShapeStreamOptions options) => GetOrCreateStreamEntry(options, null, out _);
+
+    /// <param name="options">The cache key.</param>
+    /// <param name="createWith">Options for the stream if one has to be created (a seeded resume); defaults to <paramref name="options"/>.</param>
+    /// <param name="created">True when this call created the entry.</param>
+    private CacheEntry GetOrCreateStreamEntry(ShapeStreamOptions options, ShapeStreamOptions? createWith, out bool created)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        created = false;
         var now = _time.GetUtcNow();
         if (_entries.TryGetValue(options, out var existing))
         {
@@ -362,10 +402,11 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
             DisposeEntry(existing);
         }
 
-        var created = new CacheEntry(options, CreateShapeStream(options)) { IdleSince = now, LastTouched = now };
-        created.Stream.UsageChanged += () => OnUsageChanged(created);
-        _entries[options] = created;
-        return created;
+        var entry = new CacheEntry(options, CreateShapeStream(createWith ?? options)) { IdleSince = now, LastTouched = now };
+        entry.Stream.UsageChanged += () => OnUsageChanged(entry);
+        _entries[options] = entry;
+        created = true;
+        return entry;
     }
 
     private static void Touch(CacheEntry entry, DateTimeOffset now)

@@ -320,6 +320,14 @@ public static class ElectricClientExtensions
         return client.GetShape(shape.Options, shape.TypeInfo);
     }
 
+    /// <summary>Gets the cached shape for <paramref name="shape"/>, starting a new one from <paramref name="seed"/>.</summary>
+    /// <seealso cref="IElectricClient.GetShape{TRow}(ShapeStreamOptions, System.Text.Json.Serialization.Metadata.JsonTypeInfo{TRow}?, ShapeSeed{TRow}?)"/>
+    public static Shape<TRow> GetShape<TRow>(this IElectricClient client, ShapeDefinition<TRow> shape, ShapeSeed<TRow>? seed)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client.GetShape(shape.Options, shape.TypeInfo, seed);
+    }
+
     /// <summary>Gets the cached shape for <paramref name="shape"/> and waits for its first sync.</summary>
     public static Task<Shape<TRow>> PreloadShapeAsync<TRow>(
         this IElectricClient client,

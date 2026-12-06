@@ -44,7 +44,7 @@ using var sub = todos.Subscribe(state => Render(state.Rows));  // every later ch
 After a write endpoint commits in Postgres and returns `pg_current_xact_id()`, await read-your-writes visibility directly:
 
 ```csharp
-await todos.WaitForTxIdAsync(txid, ct); // resolves once CurrentRows includes that transaction
+await todos.WaitForTxIdAsync(txid, ct); // resolves once CurrentRows is at least as recent as that transaction
 ```
 
 Values are parsed using the shape's schema, so rows deserialize without `AllowReadingFromString` (see below).
