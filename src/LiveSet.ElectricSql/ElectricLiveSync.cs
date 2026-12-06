@@ -217,26 +217,16 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
 
         // Collapse per Electric key: the first entry's PreviousRow is the row before this version; state.Value is the
         // row after it (design note §1.3).
-        var touched = new Dictionary<string, (TRow? Before, TRow? Any)>(StringComparer.Ordinal);
+        var touched = new Dictionary<string, TRow?>(StringComparer.Ordinal);
         foreach (var change in state.Changes)
         {
-            if (touched.TryGetValue(change.Key, out var seen))
-            {
-                if (seen.Any is null && (change.Row ?? change.PreviousRow) is { } any)
-                {
-                    touched[change.Key] = (seen.Before, any);
-                }
-
-                continue;
-            }
-
-            touched[change.Key] = (change.PreviousRow, change.Row ?? change.PreviousRow);
+            touched.TryAdd(change.Key, change.PreviousRow);
         }
 
         var comparer = EqualityComparer<TKey>.Default;
         var upserts = new Dictionary<TKey, TRow>();
         var deletes = new HashSet<TKey>();
-        foreach (var (electricKey, (before, any)) in touched)
+        foreach (var (electricKey, before) in touched)
         {
             if (state.Value.TryGetValue(electricKey, out var row))
             {
@@ -247,16 +237,36 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
                     deletes.Add(oldKey);
                 }
             }
-            else if ((before ?? any) is { } gone)
+            else if (before is not null)
             {
-                deletes.Add(keySelector(gone));
+                // Only a row that existed before this version can have been in the collection. One inserted and deleted
+                // within the version never was, so it deletes nothing.
+                deletes.Add(keySelector(before));
             }
         }
 
-        // A key that another row now occupies is an upsert, never also a delete.
         if (deletes.Count > 0)
         {
+            // A key that another row now occupies is an upsert, never also a delete.
             deletes.ExceptWith(upserts.Keys);
+        }
+
+        if (deletes.Count > 0)
+        {
+            // With a non-unique key selector, a row this version didn't touch can still hold the key. Keep it (upsert
+            // it, since the collection may have been holding the row that just left) instead of deleting the key.
+            foreach (var row in state.Value.Values)
+            {
+                var key = keySelector(row);
+                if (deletes.Remove(key))
+                {
+                    upserts[key] = row;
+                    if (deletes.Count == 0)
+                    {
+                        break;
+                    }
+                }
+            }
         }
 
         return new SyncBatch<TRow, TKey>([.. upserts.Values], [.. deletes], IsReset: false, IsSynced: state.IsUpToDate);
@@ -332,7 +342,17 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
                 _last = value.Version;
 
                 // Synchronously, inside the shape's notification: this is what makes fence ordering hold.
-                observer.OnNext(batch);
+                try
+                {
+                    observer.OnNext(batch);
+                }
+                catch (Exception ex)
+                {
+                    // The observer rejected the batch: stop here rather than apply later versions as deltas on top of
+                    // it, and keep the exception out of the shape (on a warm shape this runs inside Shape.Subscribe, and
+                    // SetUpstream must still run to release the shape).
+                    StopAndNotify(o => o.OnError(ex));
+                }
             }
         }
 
