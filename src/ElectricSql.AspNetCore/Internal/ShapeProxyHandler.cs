@@ -106,7 +106,6 @@ internal sealed class ShapeProxyHandler
     private async ValueTask<Selection> SelectAsync(HttpContext context, RequestQuery query, ElectricShapeProxyOptions options)
     {
         var reject = options.DefinitionMismatch == ShapeDefinitionMismatch.Reject;
-        string? table = null;
         List<ShapeEntry> candidates;
         if (context.Request.RouteValues.TryGetValue(NameRouteValue, out var routeName) && routeName is string name)
         {
@@ -119,18 +118,26 @@ internal sealed class ShapeProxyHandler
         }
         else
         {
-            if (!query.TryGetSingle("table", out table, out _) || table.Length == 0)
+            if (!query.TryGetSingle("table", out var table, out _) || table.Length == 0)
             {
                 return Rejected(403, "unknown-shape", "This shape is not available.");
             }
 
-            var requested = table;
-            candidates = [.. _entries.Where(e => e.KnownTable is null || string.Equals(e.KnownTable, requested, StringComparison.Ordinal))];
+            // Entries declare their table, so factories for other tables never run and can't affect the answer.
+            candidates = [.. _entries.Where(e => string.Equals(e.Table, table, StringComparison.Ordinal))];
+            if (candidates.Count == 0)
+            {
+                return Rejected(403, "unknown-shape", "This shape is not available.");
+            }
+
+            if (!reject && candidates.Count > 1)
+            {
+                return Rejected(403, "ambiguous-shape", "Several shapes use this table; address one by name in the path.");
+            }
         }
 
         ShapeEntry? matched = null;
         ShapeStreamOptions? matchedDefinition = null;
-        var matchCount = 0;
         ShapeEntry? mismatched = null;
         IReadOnlyList<string>? mismatchKeys = null;
         ShapeEntry? deniedEntry = null;
@@ -160,61 +167,57 @@ internal sealed class ShapeProxyHandler
                 continue;
             }
 
-            if (definition is null || ShapeEntry.GetDefinitionError(definition, entry.Options) is { } error)
+            var error = definition is null
+                ? "the factory returned no definition."
+                : ShapeEntry.GetDefinitionError(definition, entry.Options)
+                    ?? (string.Equals(definition.Table, entry.Table, StringComparison.Ordinal)
+                        ? null
+                        : "the definition's Table is not the table the shape was added with.");
+            if (error is not null)
             {
-                Log.InvalidDefinition(_logger, entry.Name, definition is null ? "the factory returned no definition." : ShapeEntry.GetDefinitionError(definition, entry.Options)!);
+                Log.InvalidDefinition(_logger, entry.Name, error);
                 failed = true;
-                continue;
-            }
-
-            if (table is not null && !string.Equals(definition.Table, table, StringComparison.Ordinal))
-            {
                 continue;
             }
 
             if (reject)
             {
-                var diff = await DiffAsync(query, definition, context.RequestAborted).ConfigureAwait(false);
-                if (diff.Count == 0)
+                var diff = await DiffAsync(query, definition!, context.RequestAborted).ConfigureAwait(false);
+                if (diff.Count > 0)
                 {
-                    return new Selection(entry, definition, null, entry.Name);
+                    mismatched ??= entry;
+                    mismatchKeys ??= diff;
+                    continue;
                 }
-
-                mismatched ??= entry;
-                mismatchKeys ??= diff;
-                continue;
             }
 
-            matched ??= entry;
-            matchedDefinition ??= definition;
-            matchCount++;
+            if (matched is null)
+            {
+                matched = entry;
+                matchedDefinition = definition;
+            }
         }
 
-        if (!reject && matchCount == 1)
+        // Fail closed: an entry for this table that couldn't be built may be the one that serves the request, or a
+        // narrower one than the entry that did match, so nothing on this table is served.
+        if (failed)
         {
-            return new Selection(matched, matchedDefinition, null, matched!.Name);
+            return Rejected(500, "shape-unavailable", "The shape could not be built.");
         }
 
-        if (!reject && matchCount > 1)
+        if (matched is not null)
         {
-            return Rejected(403, "ambiguous-shape", "Several shapes use this table; address one by name in the path.");
+            return new Selection(matched, matchedDefinition, null, matched.Name);
         }
 
-        // A definite answer from another candidate wins over a failing factory: a tampered or denied request must stay a
-        // 403 (clients don't retry it), not become a 500 (clients retry forever) because an unrelated factory threw.
         if (mismatched is not null)
         {
             Log.DefinitionMismatch(_logger, mismatched.Name, string.Join(", ", mismatchKeys!));
             return Rejected(403, "shape-definition-mismatch", "The requested shape does not match the server's definition.", mismatched.Name);
         }
 
-        if (deniedEntry is not null)
-        {
-            return Rejected(403, "shape-denied", "This shape is not available.", deniedEntry.Name);
-        }
-
-        return failed
-            ? Rejected(500, "shape-unavailable", "The shape could not be built.")
+        return deniedEntry is not null
+            ? Rejected(403, "shape-denied", "This shape is not available.", deniedEntry.Name)
             : Rejected(403, "unknown-shape", "This shape is not available.");
     }
 
