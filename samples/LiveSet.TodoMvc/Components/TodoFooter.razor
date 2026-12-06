@@ -1,0 +1,23 @@
+<footer class="footer">
+    <span class="todo-count"><strong>@ActiveCount</strong> @(ActiveCount == 1 ? "item" : "items") left</span>
+    <ul class="filters">
+        <li><NavLink href="" Match="NavLinkMatch.All" ActiveClass="selected">All</NavLink></li>
+        <li><NavLink href="active" Match="NavLinkMatch.All" ActiveClass="selected">Active</NavLink></li>
+        <li><NavLink href="completed" Match="NavLinkMatch.All" ActiveClass="selected">Completed</NavLink></li>
+    </ul>
+    @if (CompletedCount > 0)
+    {
+        <button class="clear-completed" @onclick="OnClearCompleted">Clear completed</button>
+    }
+</footer>
+
+@code {
+    [Parameter]
+    public int ActiveCount { get; set; }
+
+    [Parameter]
+    public int CompletedCount { get; set; }
+
+    [Parameter]
+    public EventCallback OnClearCompleted { get; set; }
+}
