@@ -1,0 +1,256 @@
+name: Publish Images & Deploy Dokku
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      deploy_dokku:
+        description: 'Roll out pushed GHCR images to Dokku via git:from-image (master only)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-dokku
+  cancel-in-progress: false
+
+jobs:
+  publish-images:
+    name: Build & Push OCI Images + Compose Artifacts
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      registry_repo: ${{ steps.meta.outputs.registry_repo }}
+      digest_classifier: ${{ steps.push.outputs.digest_classifier }}
+      digest_server: ${{ steps.push.outputs.digest_server }}
+      digest_relay: ${{ steps.push.outputs.digest_relay }}
+      digest_preview: ${{ steps.push.outputs.digest_preview }}
+      digest_dashboard: ${{ steps.push.outputs.digest_dashboard }}
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+      ASPIRE_CLI_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Aspire CLI (pinned to AppHost SDK 13.6.5)
+        run: |
+          curl -sSL https://aspire.dev/install.sh | bash -s -- --version 13.6.5
+          echo "$HOME/.aspire/bin" >> "$GITHUB_PATH"
+
+      - name: Compute lowercase GHCR repository and SHA tag
+        id: meta
+        env:
+          RAW_REPO: ${{ github.repository }}
+          FULL_SHA: ${{ github.sha }}
+        run: |
+          REPO_LOWER="$(printf '%s' "$RAW_REPO" | tr '[:upper:]' '[:lower:]')"
+          TAG="sha-${FULL_SHA:0:12}"
+          echo "registry_repo=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Docker Compose artifacts (for Compose / AWS handoff)
+        env:
+          REGISTRY_ENDPOINT: ghcr.io
+          REGISTRY_REPOSITORY: ${{ steps.meta.outputs.registry_repo }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          aspire publish -o ./aspire-output --non-interactive
+
+      - name: Upload Docker Compose artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aspire-compose-${{ steps.meta.outputs.image_tag }}
+          path: |
+            ./aspire-output/docker-compose.yaml
+            ./aspire-output/.env
+          include-hidden-files: true
+          retention-days: 30
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, push OCI images, and capture manifest digests
+        id: push
+        env:
+          REGISTRY_ENDPOINT: ghcr.io
+          REGISTRY_REPOSITORY: ${{ steps.meta.outputs.registry_repo }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          # Non-secret build-time placeholders required by Aspire's process-parameters step;
+          # none of these values are baked into compiled .NET container images.
+          Parameters__postgres_password: build-only-placeholder
+          Parameters__operator_api_key: build-only-placeholder
+          Parameters__operator_passphrase: build-only-placeholder
+          Parameters__electric_secret: build-only-placeholder
+          Parameters__public_server_url: https://example.invalid
+          Parameters__public_dashboard_url: https://example.invalid
+          Parameters__public_relay_ws_url: wss://example.invalid/tunnel
+          Parameters__preview_domain: preview.example.invalid
+        run: |
+          aspire do push --non-interactive
+
+          for svc in classifier server relay preview dashboard; do
+            ref="ghcr.io/${REGISTRY_REPOSITORY}/${svc}:${IMAGE_TAG}"
+            digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$ref")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Failed to resolve valid sha256 digest for ${ref} (got '${digest}')."
+              exit 1
+            fi
+            echo "Resolved ${ref} -> ${digest}"
+            echo "digest_${svc}=${digest}" >> "$GITHUB_OUTPUT"
+          done
+
+  deploy-dokku:
+    name: Roll Out to Dokku (git:from-image)
+    needs: [publish-images]
+    # Only deploy from master; DOKKU_HOST is checked inside steps so it works whether set on
+    # the 'production' GitHub Environment or at repository/organization scope.
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_dokku == true)
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - name: Check Dokku target and configure SSH (dokku ssh-keys:add key)
+        id: target
+        env:
+          DOKKU_HOST: ${{ vars.DOKKU_HOST }}
+          DOKKU_SSH_PRIVATE_KEY: ${{ secrets.DOKKU_SSH_PRIVATE_KEY }}
+          DOKKU_SSH_KNOWN_HOSTS: ${{ secrets.DOKKU_SSH_KNOWN_HOSTS }}
+        run: |
+          if [[ -z "$DOKKU_HOST" ]]; then
+            echo "DOKKU_HOST is not configured in 'production' environment or repository variables; skipping Dokku rollout."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$DOKKU_SSH_PRIVATE_KEY" ]]; then
+            echo "::error::Missing DOKKU_SSH_PRIVATE_KEY secret (provisioned via 'dokku ssh-keys:add') in 'production' environment."
+            exit 1
+          fi
+          if [[ -z "$DOKKU_SSH_KNOWN_HOSTS" ]]; then
+            echo "::error::Missing DOKKU_SSH_KNOWN_HOSTS secret in 'production' environment."
+            exit 1
+          fi
+          install -m 0700 -d ~/.ssh
+          printf '%s\n' "$DOKKU_SSH_PRIVATE_KEY" > ~/.ssh/id_dokku
+          chmod 0600 ~/.ssh/id_dokku
+          printf '%s\n' "$DOKKU_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 0600 ~/.ssh/known_hosts
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate Dokku to GHCR
+        if: steps.target.outputs.enabled == 'true'
+        env:
+          DOKKU_HOST: ${{ vars.DOKKU_HOST }}
+          DOKKU_SSH_PORT: ${{ vars.DOKKU_SSH_PORT || '22' }}
+          GHCR_PULL_USER: ${{ vars.GHCR_PULL_USER || github.repository_owner }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          GHCR_PUBLIC_IMAGES: ${{ vars.GHCR_PUBLIC_IMAGES }}
+        run: |
+          if [[ -z "$GHCR_PULL_TOKEN" ]]; then
+            if [[ "$GHCR_PUBLIC_IMAGES" == "true" ]]; then
+              echo "GHCR_PUBLIC_IMAGES=true; skipping registry:login."
+              exit 0
+            fi
+            echo "::error::Missing GHCR_PULL_TOKEN secret (read:packages). GHCR packages pushed via GITHUB_TOKEN default to private; set GHCR_PULL_TOKEN or set vars.GHCR_PUBLIC_IMAGES=true once packages are public."
+            exit 1
+          fi
+          if [[ ! "$DOKKU_SSH_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid DOKKU_SSH_PORT '${DOKKU_SSH_PORT}'."
+            exit 1
+          fi
+          if [[ ! "$GHCR_PULL_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid GHCR_PULL_USER '${GHCR_PULL_USER}'."
+            exit 1
+          fi
+          printf '%s\n' "$GHCR_PULL_TOKEN" | ssh \
+            -i ~/.ssh/id_dokku \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -p "$DOKKU_SSH_PORT" \
+            "dokku@${DOKKU_HOST}" \
+            registry:login --global --password-stdin ghcr.io "$GHCR_PULL_USER"
+
+      - name: Deploy services via git:from-image (by manifest digest)
+        if: steps.target.outputs.enabled == 'true'
+        env:
+          DOKKU_HOST: ${{ vars.DOKKU_HOST }}
+          DOKKU_SSH_PORT: ${{ vars.DOKKU_SSH_PORT || '22' }}
+          REGISTRY_REPO: ${{ needs.publish-images.outputs.registry_repo }}
+          DIGEST_CLASSIFIER: ${{ needs.publish-images.outputs.digest_classifier }}
+          DIGEST_SERVER: ${{ needs.publish-images.outputs.digest_server }}
+          DIGEST_RELAY: ${{ needs.publish-images.outputs.digest_relay }}
+          DIGEST_PREVIEW: ${{ needs.publish-images.outputs.digest_preview }}
+          DIGEST_DASHBOARD: ${{ needs.publish-images.outputs.digest_dashboard }}
+          APP_CLASSIFIER: ${{ vars.DOKKU_APP_CLASSIFIER || 'landbridge-classifier' }}
+          APP_SERVER: ${{ vars.DOKKU_APP_SERVER || 'landbridge-api' }}
+          APP_RELAY: ${{ vars.DOKKU_APP_RELAY || 'landbridge-relay' }}
+          APP_PREVIEW: ${{ vars.DOKKU_APP_PREVIEW }}
+          APP_DASHBOARD: ${{ vars.DOKKU_APP_DASHBOARD || 'landbridge' }}
+        run: |
+          if [[ ! "$DOKKU_SSH_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid DOKKU_SSH_PORT '${DOKKU_SSH_PORT}'."
+            exit 1
+          fi
+          if [[ ! "$REGISTRY_REPO" =~ ^[a-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid REGISTRY_REPO '${REGISTRY_REPO}'."
+            exit 1
+          fi
+
+          deploy_service() {
+            local service="$1"
+            local app="$2"
+            local digest="$3"
+            if [[ -z "$app" || "$app" == "skip" ]]; then
+              echo "Skipping ${service} (app name empty or 'skip')."
+              return 0
+            fi
+            if [[ ! "$app" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+              echo "::error::Invalid Dokku app name '${app}' for ${service}."
+              exit 1
+            fi
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid image digest '${digest}' for ${service}."
+              exit 1
+            fi
+            local image="ghcr.io/${REGISTRY_REPO}/${service}@${digest}"
+            echo "Deploying ${image} -> dokku app '${app}'..."
+            local out rc=0
+            out="$(ssh \
+              -i ~/.ssh/id_dokku \
+              -o BatchMode=yes \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes \
+              -p "$DOKKU_SSH_PORT" \
+              "dokku@${DOKKU_HOST}" \
+              git:from-image "$app" "$image" 2>&1)" || rc=$?
+            printf '%s\n' "$out"
+            if [[ "$rc" -ne 0 ]]; then
+              if [[ "$out" == *"No changes detected"* ]]; then
+                echo "Dokku app '${app}' is already at ${digest}; continuing."
+                return 0
+              fi
+              return "$rc"
+            fi
+          }
+
+          deploy_service "classifier" "$APP_CLASSIFIER" "$DIGEST_CLASSIFIER"
+          deploy_service "server" "$APP_SERVER" "$DIGEST_SERVER"
+          deploy_service "relay" "$APP_RELAY" "$DIGEST_RELAY"
+          deploy_service "preview" "$APP_PREVIEW" "$DIGEST_PREVIEW"
+          deploy_service "dashboard" "$APP_DASHBOARD" "$DIGEST_DASHBOARD"
