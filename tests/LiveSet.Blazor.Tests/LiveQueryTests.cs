@@ -169,6 +169,57 @@ public sealed class LiveQueryTests : IAsyncDisposable
         cut.WaitForAssertion(() => Assert.Contains("error:pipeline broke", cut.Markup));
     }
 
+    // Cursor (PR #394, LiveQuery.cs:259): the same instance compares equal to itself, so a mutated object whose sort key
+    // changed (a Refresh) stayed put.
+    [Fact]
+    public void Order_MutatedInstanceWithANewSortKey_Moves()
+    {
+        using var table = new FakeLiveTable<Ranked, int>(r => r.Id);
+        var (a, b, c) = (new Ranked(1) { Rank = 1 }, new Ranked(2) { Rank = 2 }, new Ranked(3) { Rank = 3 });
+        table.Upsert(a, b, c);
+        var byRank = Comparer<Ranked>.Create((x, y) => x!.Rank.CompareTo(y!.Rank));
+        var cut = Render<Ranked>(p => p.Live(() => table.Connect(), order: byRank), r => r.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(["1", "2", "3"], cut.FindAll("span").Select(e => e.TextContent));
+
+        a.Rank = 9;
+        table.Refresh(a);
+
+        cut.WaitForAssertion(() => Assert.Equal(["2", "3", "1"], cut.FindAll("span").Select(e => e.TextContent)));
+    }
+
+    // Cursor (PR #394, LiveQuery.cs:259): value-equal views under different keys were confused for each other.
+    [Fact]
+    public void Order_ValueEqualViewsUnderDifferentKeys_AreNeverConfused()
+    {
+        _table.Upsert(new Row(1, "Ann"), new Row(2, "Ann"));
+        var byCity = Comparer<CityView>.Create((x, y) => string.CompareOrdinal(x!.City, y!.City));
+        var cut = Render<CityView>(
+            p => p.Live(() => _table.Connect().Transform(r => new CityView("Paris", r.Title, r.Id)), order: byCity),
+            v => $"{v.Id}:{v.Name}");
+        Assert.Equal(["1:Ann", "2:Ann"], cut.FindAll("span").Select(e => e.TextContent));
+
+        _table.Upsert(new Row(2, "Bea"));
+        cut.WaitForAssertion(() => Assert.Equal(["1:Ann", "2:Bea"], cut.FindAll("span").Select(e => e.TextContent)));
+
+        _table.Remove(1);
+        cut.WaitForAssertion(() => Assert.Equal(["2:Bea"], cut.FindAll("span").Select(e => e.TextContent)));
+    }
+
+    public sealed class Ranked(int id)
+    {
+        public int Id { get; } = id;
+
+        public int Rank { get; set; }
+    }
+
+    // Value equality ignores Id on purpose: two keys can hold equal views.
+    public sealed record CityView(string City, string Name, int Id)
+    {
+        public bool Equals(CityView? other) => other is not null && City == other.City && Name == other.Name;
+
+        public override int GetHashCode() => HashCode.Combine(City, Name);
+    }
+
     [Fact]
     public void Order_UpdateThatKeepsTheSortKey_KeepsTheRowsPlaceAmongTies()
     {

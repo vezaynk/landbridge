@@ -255,8 +255,12 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                         case DynamicData.ChangeReason.Refresh:
                             if (order is not null && _rows.TryGetValue(change.Key, out var previous))
                             {
-                                // Same sort position: replace in place, so an edit doesn't move the row within its ties.
-                                var at = order.Compare(previous, change.Current) == 0 ? IndexOfSorted(previous) : -1;
+                                // A new instance at the same sort position replaces the old one in place, so an edit
+                                // doesn't move the row within its ties. The same instance (a Refresh, or a mutated
+                                // object) may have changed its sort key without comparing differently to itself: re-sort.
+                                var at = !IsSame(previous, change.Current) && order.Compare(previous, change.Current) == 0
+                                    ? IndexOfSorted(previous)
+                                    : -1;
                                 if (at >= 0)
                                 {
                                     _sorted[at] = change.Current;
@@ -352,17 +356,30 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                 }
             }
 
+            // By identity: a value-equal row under another key must never be taken for this one.
             for (var i = lo; i < _sorted.Count && order!.Compare(_sorted[i], item) == 0; i++)
             {
-                if (ReferenceEquals(_sorted[i], item) || EqualityComparer<TView>.Default.Equals(_sorted[i], item))
+                if (IsSame(_sorted[i], item))
                 {
                     return i;
                 }
             }
 
-            // The comparer isn't consistent for this item (it changed under us); fall back to a linear scan.
-            return _sorted.IndexOf(item);
+            // The comparer isn't consistent for this item (it was mutated under us); fall back to a linear scan.
+            for (var i = 0; i < _sorted.Count; i++)
+            {
+                if (IsSame(_sorted[i], item))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
         }
+
+        /// <summary>Identity for reference types; value equality only for value types, which have no identity.</summary>
+        private static bool IsSame(TView x, TView y) =>
+            typeof(TView).IsValueType ? EqualityComparer<TView>.Default.Equals(x, y) : ReferenceEquals(x, y);
 
         private void OnPipelineError(Exception error)
         {
