@@ -512,7 +512,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private Optional<TRow> ComputeRaw(TKey key, out bool optimistic)
     {
         optimistic = false;
-        var row = _attachment is { } a && a.Rows.TryGetValue(key, out var synced) ? Optional.Some(synced) : Optional<TRow>.None;
+        var row = _resolved is not null && _attachment is { } a && a.Rows.TryGetValue(key, out var synced)
+            ? Optional.Some(synced)
+            : Optional<TRow>.None;
         if (!_transactions.TryGetValue(key, out var list))
         {
             return row;
@@ -855,6 +857,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 FailAllTransactions();
             }
 
+            if (_items.Count > 0)
+            {
+                RecomputeAll();
+            }
+
             PublishStatus();
         }
 
@@ -883,18 +890,32 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             var previous = _resolved;
             var switching = previous is not null && !previous.Equals(resolved);
-            if (switching)
+            if (switching && resolved is not null)
             {
-                // Different source, or none because resolving failed (fail closed): no optimistic change survives into
-                // another identity's view (spec §4.4). Dropped while the previous principal still applies, so its
-                // visible rows stay up until the switch below reconciles them to the new source in one diff.
+                // Different source: no optimistic change survives into another identity's view (spec §4.4). Dropped while
+                // the previous principal still applies, so its visible rows stay up until the switch below reconciles
+                // them to the new source in one diff.
                 FailAllTransactions();
             }
 
             _principal = user;
             _resolved = resolved;
             _identityError = failure;
-            if (!switching && resolved is not null && _attachment is not null && _options.VisibleWhen is not null)
+            if (resolved is null)
+            {
+                // Resolving failed (fail closed): drop pending transactions and empty the view immediately, even if an
+                // earlier switch is still inside Create.
+                if (previous is not null)
+                {
+                    FailAllTransactions();
+                }
+
+                if (_items.Count > 0)
+                {
+                    RecomputeAll();
+                }
+            }
+            else if (!switching && _attachment is not null && _options.VisibleWhen is not null)
             {
                 // Equal source (token refresh): only visibility can change, applied as one diff.
                 RecomputeAll();
@@ -964,15 +985,29 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 }
             }
 
+            Attachment? extraDispose = null;
             var stale = false;
             lock (_gate)
             {
-                if (next is not null && (_disposed || !Equals(desired, _resolved)))
+                var nowDesired = !_disposed && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                if (desired is not null && nowDesired is not null && !Equals(desired, nowDesired))
                 {
-                    // Disposed, or the user changed again, while attaching: never install a collection nobody wants
-                    // now. Keep the previous one until the loop attaches the current source (no empty flash).
+                    // Another user became current while attaching (whether Attach returned a collection or threw):
+                    // never install or fail-close for an abandoned principal. Keep the previous attachment until the
+                    // loop attaches whoever is wanted now (no empty flash).
                     stale = true;
                     _switchRequested = true;
+                }
+                else if (desired is not null && nowDesired is null)
+                {
+                    // Disposed, released by its last holder, or failed closed (_resolved == null) while attaching:
+                    // detach previous and discard next without surfacing the abandoned attach's error.
+                    extraDispose = next;
+                    _attachment = null;
+                    _attachError = null;
+                    _deferredRecompute = false;
+                    RecomputeAll();
+                    PublishStatus();
                 }
                 else
                 {
@@ -987,6 +1022,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     RecomputeAll();
                     PublishStatus();
                 }
+            }
+
+            try
+            {
+                extraDispose?.Dispose();
+            }
+            catch (Exception)
+            {
+                // Releasing an overtaken candidate must not skip releasing previous.
             }
 
             try
