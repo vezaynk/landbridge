@@ -207,10 +207,11 @@ public enum ShapeDefinitionMismatch
 - **Selection by definition (default, `Reject` mode).** The browser's request already carries its full definition
   (`table`, `where`, `params[n]`, `columns`, `replica`, custom params), because the WASM client builds it from the same
   shared definition. The proxy takes the entries declared on the request's `table`, builds each one's definition for
-  the current user (§4 step 2), and serves the one whose definition equals the browser's (the §6.2 comparison). If any
-  of them fails to build (an exception other than `UnauthorizedAccessException`, or an invalid definition), the
-  request is a 500 even when another matched: the failed entry may be the one that serves it, or a narrower one (fail
-  closed). Otherwise no match → 403 (`shape-definition-mismatch` if one was built but differed, `shape-denied` if one
+  the current user (§4 step 2), and serves the one whose definition equals the browser's (the §6.2 comparison). If no
+  candidate equalled the request and one failed to build (an exception other than `UnauthorizedAccessException`, or an
+  invalid definition), the request is a 500 rather than a 403: the failed entry may be the shape that would have
+  matched, so the client retries instead of sticking on a 403. An exact match is still served even when a sibling on
+  the table failed. Otherwise no match → 403 (`shape-definition-mismatch` if one was built but differed, `shape-denied` if one
   denied the user). Two entries on one table are told apart by their `where`/params, with nothing added to the
   definition and nothing extra sent to Electric:
 
@@ -436,7 +437,7 @@ text or server definition values are ever included.
 | Definition mismatch (`Reject`) | 403 `shape-definition-mismatch` |
 | Subset parameters not allowed / POST not allowed | 403 / 405 |
 | Invalid protocol or subset value | 400 |
-| Factory throws anything else, or returns an invalid definition (including another table than declared) | 500, logged at Error (also when another entry on the table matched) |
+| Factory throws anything else, or returns an invalid definition (including another table than declared) | 500, logged at Error (when no sibling entry on the table matched) |
 | Upstream 2xx, 304, 400, 409, 429, 5xx | Passed through (409 bodies carry `must-refetch`; 429 keeps `Retry-After`) |
 | Upstream 401/403 (secret wrong or missing) | 502, logged at Error: the browser's auth is not the problem, and a 401 would look like its session expired |
 | Upstream unreachable / `UpstreamResponseTimeout` | 502 / 504 |
