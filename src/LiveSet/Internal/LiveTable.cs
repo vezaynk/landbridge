@@ -73,6 +73,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     // stored but not published, because visibility already follows the new principal. The install publishes them.
     private bool _deferredRecompute;
     private bool _attachmentCheckQueued;
+    private bool _reconnectTerminated;
 
     /// <summary>A disposed table can still be mid-switch, so lifetime and the switch are separate.</summary>
     private enum TableLife
@@ -447,6 +448,43 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         await typed.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RefreshParticipantAsync(CancellationToken cancellationToken)
+    {
+        var token = new LiveFetchRefresh(LiveSequence.Next());
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+            if (IsCurrent(_attachment) && _attachment!.Collection.IsTerminated)
+            {
+                _reconnectTerminated = true;
+            }
+        }
+
+        using var hold = Hold();
+        object? fence;
+        TimeSpan timeout;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+            if (_identityError is not null || _attachError is not null)
+            {
+                throw new InvalidOperationException(
+                    $"The LiveSet table for {typeof(TRow).Name} has no source (the user is not known yet, or attaching failed: see Error).",
+                    _identityError ?? _attachError);
+            }
+
+            fence = IsCurrent(_attachment) ? _attachment!.Collection.Source.Fence : null;
+            timeout = _options.FenceTimeout;
+        }
+
+        if (fence is not ITxFence<LiveFetchRefresh> refreshFence)
+        {
+            throw new InvalidOperationException($"This table's source has no ITxFence<{nameof(LiveFetchRefresh)}>.");
+        }
+
+        await refreshFence.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
     }
 
     private BatchMutationContext<TRow, TKey> StageCoreUnderGate(
@@ -2103,7 +2141,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
                 desired = _life == TableLife.Live && (_holders > 0 || _byTransaction.Count > 0) ? _resolved : null;
                 previous = _attachment;
-                if (Equals(desired, previous?.Source))
+                var forceReconnect = _reconnectTerminated && previous is { Collection.IsTerminated: true };
+                _reconnectTerminated = false;
+                if (!forceReconnect && Equals(desired, previous?.Source))
                 {
                     if (_deferredRecompute)
                     {

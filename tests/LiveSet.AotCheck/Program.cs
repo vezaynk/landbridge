@@ -17,6 +17,7 @@ using System.Text.Json.Serialization;
 // Spec §12.6: one Native AOT publish that actually uses LiveSet, the Electric connector, and LiveSet.Blazor.
 var items = new InMemoryLiveSource<Item, int>(row => row.Id);
 var projects = new InMemoryLiveSource<Project, int>(row => row.Id);
+var remoteAnnouncements = new List<Draft> { new(1, "welcome") };
 var services = new ServiceCollection();
 services.AddElectricSql(options => options.BaseUri = new Uri("http://127.0.0.1:9"));
 services.AddLiveSet()
@@ -26,6 +27,13 @@ services.AddLiveSet()
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
     .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
+    .AddTable<Announcement, int>(row => row.Id, table => table
+        .Fetch((_, _) => Task.FromResult<IEnumerable<Announcement>>(remoteAnnouncements.Select(d => new Announcement(d.Id, d.Text)).ToArray()))
+        .OnInsert(async ctx =>
+        {
+            remoteAnnouncements.Add(new Draft(ctx.Key, ctx.Modified!.Text));
+            await ctx.RefetchAsync();
+        }))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
@@ -92,9 +100,13 @@ await notes.Batch(b =>
 }).IsPersisted;
 var addDraft = scope.ServiceProvider.GetRequiredService<LiveAction<string>>();
 await addDraft.ExecuteAsync("from-action");
-if (draftCache.Count != 3 || !storage.Items.TryGetValue("notes", out var savedNotes) || !savedNotes.Contains("\"saved\"", StringComparison.Ordinal))
+var announcements = scope.ServiceProvider.GetRequiredService<ILiveTable<Announcement, int>>();
+using var announcementCache = announcements.Connect().AsObservableCache();
+await announcements.RefreshAsync();
+await announcements.Insert(new Announcement(2, "shipped")).IsPersisted;
+if (announcementCache.Count != 2 || draftCache.Count != 3 || !storage.Items.TryGetValue("notes", out var savedNotes) || !savedNotes.Contains("\"saved\"", StringComparison.Ordinal))
 {
-    throw new InvalidOperationException("Local, action, or browser-storage batch did not persist.");
+    throw new InvalidOperationException("Fetch, local, action, or browser-storage batch did not persist.");
 }
 
 var transaction = todos.Update(1, row => row with { Title = "ALPHA" });
@@ -148,6 +160,8 @@ internal sealed record Project(int Id, string Name);
 internal sealed record ShapeProbe(int Id, string Title);
 
 internal sealed record Draft(int Id, string Text);
+
+internal sealed record Announcement(int Id, string Text);
 
 internal sealed record Note(int Id, string Text);
 
