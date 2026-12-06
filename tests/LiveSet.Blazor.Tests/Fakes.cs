@@ -166,6 +166,9 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
 
     public void Remove(params TKey[] keys) => _cache.RemoveKeys(keys);
 
+    /// <summary>Signals that <paramref name="rows"/> changed in place (a <c>Refresh</c>).</summary>
+    public void Refresh(params TRow[] rows) => _cache.Refresh(rows);
+
     public void SetSynced(bool value = true) => _status.SetSynced(value);
 
     public void SetError(Exception? error) => _status.SetError(error);
