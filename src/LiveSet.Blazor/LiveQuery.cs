@@ -106,7 +106,8 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
 
         // Producer-side state (guarded by Gate).
         private readonly Dictionary<TKey, TView> _rows = [];
-        private readonly List<TView> _sorted = [];
+        private readonly List<(TKey Key, TView View)> _sorted = [];
+        private readonly EqualityComparer<TKey> _keyComparer = EqualityComparer<TKey>.Default;
         private bool[] _synced = [];
         private Exception?[] _tableErrors = [];
         private IReadOnlyList<TView>? _pendingItems;
@@ -258,24 +259,24 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                                 // A new instance at the same sort position replaces the old one in place, so an edit
                                 // doesn't move the row within its ties. The same instance (a Refresh, or a mutated
                                 // object) may have changed its sort key without comparing differently to itself: re-sort.
-                                var at = !IsSame(previous, change.Current) && order.Compare(previous, change.Current) == 0
-                                    ? IndexOfSorted(previous)
+                                var at = !IsSameInstance(previous, change.Current) && order.Compare(previous, change.Current) == 0
+                                    ? IndexOfSorted(change.Key, previous)
                                     : -1;
                                 if (at >= 0)
                                 {
-                                    _sorted[at] = change.Current;
+                                    _sorted[at] = (change.Key, change.Current);
                                     _rows[change.Key] = change.Current;
                                     touched = true;
                                     break;
                                 }
 
-                                RemoveSorted(previous);
+                                RemoveSorted(change.Key, previous);
                             }
 
                             _rows[change.Key] = change.Current;
                             if (order is not null)
                             {
-                                InsertSorted(change.Current);
+                                InsertSorted(change.Key, change.Current);
                             }
 
                             touched = true;
@@ -285,7 +286,7 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                             {
                                 if (order is not null)
                                 {
-                                    RemoveSorted(removed);
+                                    RemoveSorted(change.Key, removed);
                                 }
 
                                 touched = true;
@@ -304,20 +305,20 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
 
                 _pendingItems = order is null
                     ? Array.AsReadOnly(_rows.Values.ToArray())
-                    : Array.AsReadOnly(_sorted.ToArray());
+                    : Array.AsReadOnly(_sorted.Select(e => e.View).ToArray());
             }
 
             Publish();
         }
 
-        private void InsertSorted(TView item)
+        private void InsertSorted(TKey key, TView item)
         {
             // Upper bound: equal items keep arrival order.
             int lo = 0, hi = _sorted.Count;
             while (lo < hi)
             {
                 var mid = lo + ((hi - lo) / 2);
-                if (order!.Compare(_sorted[mid], item) <= 0)
+                if (order!.Compare(_sorted[mid].View, item) <= 0)
                 {
                     lo = mid + 1;
                 }
@@ -327,26 +328,28 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                 }
             }
 
-            _sorted.Insert(lo, item);
+            _sorted.Insert(lo, (key, item));
         }
 
-        private void RemoveSorted(TView item)
+        private void RemoveSorted(TKey key, TView item)
         {
-            var index = IndexOfSorted(item);
+            var index = IndexOfSorted(key, item);
             if (index >= 0)
             {
                 _sorted.RemoveAt(index);
             }
         }
 
-        private int IndexOfSorted(TView item)
+        /// <summary>The slot of the row under <paramref name="key"/>, whose current view is <paramref name="item"/>.</summary>
+        private int IndexOfSorted(TKey key, TView item)
         {
-            // Find the run of items comparing equal, then the exact instance.
+            // Find the run of items comparing equal, then the slot by key: views can't tell rows apart (two value-equal
+            // structs under different keys).
             int lo = 0, hi = _sorted.Count;
             while (lo < hi)
             {
                 var mid = lo + ((hi - lo) / 2);
-                if (order!.Compare(_sorted[mid], item) < 0)
+                if (order!.Compare(_sorted[mid].View, item) < 0)
                 {
                     lo = mid + 1;
                 }
@@ -356,10 +359,9 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                 }
             }
 
-            // By identity: a value-equal row under another key must never be taken for this one.
-            for (var i = lo; i < _sorted.Count && order!.Compare(_sorted[i], item) == 0; i++)
+            for (var i = lo; i < _sorted.Count && order!.Compare(_sorted[i].View, item) == 0; i++)
             {
-                if (IsSame(_sorted[i], item))
+                if (_keyComparer.Equals(_sorted[i].Key, key))
                 {
                     return i;
                 }
@@ -368,7 +370,7 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
             // The comparer isn't consistent for this item (it was mutated under us); fall back to a linear scan.
             for (var i = 0; i < _sorted.Count; i++)
             {
-                if (IsSame(_sorted[i], item))
+                if (_keyComparer.Equals(_sorted[i].Key, key))
                 {
                     return i;
                 }
@@ -377,9 +379,8 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
             return -1;
         }
 
-        /// <summary>Identity for reference types; value equality only for value types, which have no identity.</summary>
-        private static bool IsSame(TView x, TView y) =>
-            typeof(TView).IsValueType ? EqualityComparer<TView>.Default.Equals(x, y) : ReferenceEquals(x, y);
+        /// <summary>The same object (so it may have been mutated, and comparing it to itself proves nothing).</summary>
+        private static bool IsSameInstance(TView x, TView y) => !typeof(TView).IsValueType && ReferenceEquals(x, y);
 
         private void OnPipelineError(Exception error)
         {

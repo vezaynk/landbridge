@@ -56,6 +56,8 @@ public sealed class IntegrationTests
         var renders = cut.Instance.Renders;
 
         await Task.Run(() => source.Default.Upsert(new Row(1, "a", Note: "n2")));
+        await cut.InvokeAsync(() => { });
+        await cut.InvokeAsync(() => { });
         Assert.Equal(renders, cut.Instance.Renders);
 
         await Task.Run(() => source.Default.Upsert(new Row(1, "b", Note: "n2")));
