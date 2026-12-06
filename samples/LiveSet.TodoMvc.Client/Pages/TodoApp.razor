@@ -57,8 +57,8 @@
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        // autofocus only applies to markup present at page load; the app renders after, so focus explicitly.
-        if (firstRender)
+        // autofocus covers the prerendered page; the interactive render (Server or WebAssembly) replaces it, so focus again.
+        if (firstRender && RendererInfo.IsInteractive)
         {
             await _newTodo.FocusAsync();
         }
