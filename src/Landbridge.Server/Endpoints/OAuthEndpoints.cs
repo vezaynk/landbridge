@@ -1,14 +1,15 @@
 using System.Net;
 using System.Security.Claims;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using Landbridge.Server.Auth;
+using Landbridge.Server.Components.OAuth;
 using Landbridge.Server.Services;
 using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Http.HttpResults;
 using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
 
@@ -221,25 +222,14 @@ public static class OAuthEndpoints
             var returnUrl = SafeLocalReturnUrl(http.Request.Query["returnUrl"]);
             var error = http.Request.Query.ContainsKey("error");
             var tokens = antiforgery.GetAndStoreTokens(http);
-            var enc = HtmlEncoder.Default;
 
-            var html = $$$"""
-                <!DOCTYPE html>
-                <html><head><meta charset="utf-8"><title>Landbridge Operator Sign-In</title>
-                <style>{{{ConsentStyles}}}</style></head>
-                <body><div class="card">
-                  <h2>Landbridge Operator Sign-In</h2>
-                  {{{(error ? "<p class=\"err\">Invalid operator passphrase or API key.</p>" : "")}}}
-                  <form method="post" action="/oauth/login">
-                    <input type="hidden" name="{{{enc.Encode(tokens.FormFieldName)}}}" value="{{{enc.Encode(tokens.RequestToken ?? "")}}}" />
-                    <input type="hidden" name="returnUrl" value="{{{enc.Encode(returnUrl)}}}" />
-                    <label>Operator Passphrase</label>
-                    <input type="password" name="secret" autofocus required />
-                    <div class="actions"><button type="submit" class="primary">Sign In</button></div>
-                  </form>
-                </div></body></html>
-                """;
-            return Results.Content(html, "text/html; charset=utf-8");
+            return new RazorComponentResult<OAuthLoginPage>(new
+            {
+                CsrfFieldName = tokens.FormFieldName,
+                CsrfToken = tokens.RequestToken ?? "",
+                ReturnUrl = returnUrl,
+                ShowError = error,
+            });
         });
 
         app.MapPost("/oauth/login", async (
@@ -370,9 +360,10 @@ public static class OAuthEndpoints
                              parsed.IdnHost.Contains("xn--", StringComparison.OrdinalIgnoreCase);
 
             var tokens = antiforgery.GetAndStoreTokens(http);
-            var enc = HtmlEncoder.Default;
-            var hiddenInputs = new StringBuilder();
-            hiddenInputs.Append($"<input type=\"hidden\" name=\"{enc.Encode(tokens.FormFieldName)}\" value=\"{enc.Encode(tokens.RequestToken ?? "")}\" />");
+            var hiddenFields = new List<KeyValuePair<string, string>>
+            {
+                new(tokens.FormFieldName, tokens.RequestToken ?? ""),
+            };
             foreach (var param in request.GetParameters())
             {
                 if (string.Equals(param.Key, "decision", StringComparison.OrdinalIgnoreCase) ||
@@ -383,33 +374,19 @@ public static class OAuthEndpoints
 
                 if ((string?)param.Value is { } s)
                 {
-                    hiddenInputs.Append($"<input type=\"hidden\" name=\"{enc.Encode(param.Key)}\" value=\"{enc.Encode(s)}\" />");
+                    hiddenFields.Add(new(param.Key, s));
                 }
             }
 
-            var html = $$$"""
-                <!DOCTYPE html>
-                <html><head><meta charset="utf-8"><title>Authorize OAuth Lead</title>
-                <style>{{{ConsentStyles}}}</style></head>
-                <body><div class="card">
-                  <h2>Authorize OAuth Lead</h2>
-                  <div class="dest-box">
-                    <div><strong>Callback destination (receives authorization code):</strong> <code class="dest">{{{enc.Encode(target)}}}</code>
-                    {{{(isPunycode ? "<span class=\"badge\">IDN / Punycode domain</span>" : "")}}}</div>
-                    <div class="meta">Full redirect URI: <code>{{{enc.Encode(redirectUri)}}}</code></div>
-                    <div class="meta">Unverified self-registered client name: <code>{{{enc.Encode(clientName)}}}</code> (<code>{{{enc.Encode(request.ClientId!)}}}</code>)</div>
-                    <div class="note">Client names come from open registration. Only approve if you initiated this sign-in and trust <strong>{{{enc.Encode(target)}}}</strong>.</div>
-                  </div>
-                  <form method="post" action="/oauth/authorize">
-                    {{{hiddenInputs}}}
-                    <div class="actions">
-                      <button type="submit" name="decision" value="approve" class="primary">Approve → {{{enc.Encode(target)}}}</button>
-                      <button type="submit" name="decision" value="deny" class="danger">Deny</button>
-                    </div>
-                  </form>
-                </div></body></html>
-                """;
-            return Results.Content(html, "text/html; charset=utf-8");
+            return new RazorComponentResult<OAuthConsentPage>(new
+            {
+                Target = target,
+                RedirectUri = redirectUri,
+                ClientName = clientName,
+                ClientId = request.ClientId!,
+                IsPunycode = isPunycode,
+                HiddenFields = (IReadOnlyList<KeyValuePair<string, string>>)hiddenFields,
+            });
         });
 
         app.MapPost("/oauth/authorize", async (
@@ -473,20 +450,13 @@ public static class OAuthEndpoints
                 return Results.Redirect($"/oauth/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
             }
 
-            var enc = HtmlEncoder.Default;
             var done = http.Request.Query["done"].ToString();
             if (done is "approved" or "denied")
             {
-                var doneHtml = $$$"""
-                    <!DOCTYPE html>
-                    <html><head><meta charset="utf-8"><title>Device Verification</title>
-                    <style>{{{ConsentStyles}}}</style></head>
-                    <body><div class="card">
-                      <h2>Device {{{(done == "approved" ? "Approved" : "Denied")}}}</h2>
-                      <p class="note">You can return to your terminal or agent session.</p>
-                    </div></body></html>
-                    """;
-                return Results.Content(doneHtml, "text/html; charset=utf-8");
+                return new RazorComponentResult<OAuthVerifyPage>(new
+                {
+                    DoneStatus = done,
+                });
             }
 
             var tokens = antiforgery.GetAndStoreTokens(http);
@@ -499,49 +469,23 @@ public static class OAuthEndpoints
             {
                 var kind = userCodePrincipal.GetClaim("lb_kind") ?? "runner";
                 var label = OnboardingService.SanitizeDisplayLabel(userCodePrincipal.GetClaim("lb_label"), $"{kind}-client");
-                var verifyHtml = $$$"""
-                    <!DOCTYPE html>
-                    <html><head><meta charset="utf-8"><title>Verify Device Code</title>
-                    <style>{{{ConsentStyles}}}</style></head>
-                    <body><div class="card">
-                      <h2>Confirm Device Pairing</h2>
-                      <div class="dest-box">
-                        <div><strong>Terminal Verification Code:</strong> <code class="dest">{{{enc.Encode(suppliedCode)}}}</code></div>
-                        <div class="meta">Requested role: <code>{{{enc.Encode(kind)}}}</code></div>
-                        <div class="meta">Unverified caller label: <code>{{{enc.Encode(label)}}}</code></div>
-                        <div class="note">Only approve if this exact code is displayed on your own terminal or agent session.</div>
-                      </div>
-                      <form method="post" action="/oauth/verify">
-                        <input type="hidden" name="{{{enc.Encode(tokens.FormFieldName)}}}" value="{{{enc.Encode(tokens.RequestToken ?? "")}}}" />
-                        <input type="hidden" name="user_code" value="{{{enc.Encode(suppliedCode)}}}" />
-                        <div class="actions">
-                          <button type="submit" name="decision" value="approve" class="primary">Approve Code {{{enc.Encode(suppliedCode)}}}</button>
-                          <button type="submit" name="decision" value="deny" class="danger">Deny</button>
-                        </div>
-                      </form>
-                    </div></body></html>
-                    """;
-                return Results.Content(verifyHtml, "text/html; charset=utf-8");
+                return new RazorComponentResult<OAuthVerifyPage>(new
+                {
+                    IsPendingCodeValid = true,
+                    SuppliedCode = suppliedCode,
+                    Kind = kind,
+                    Label = label,
+                    CsrfFieldName = tokens.FormFieldName,
+                    CsrfToken = tokens.RequestToken ?? "",
+                });
             }
 
-            var invalidMsg = !string.IsNullOrWhiteSpace(suppliedCode) || http.Request.Query.ContainsKey("error")
-                ? "<p class=\"err\">Invalid or expired verification code.</p>"
-                : "";
-            var entryHtml = $$$"""
-                <!DOCTYPE html>
-                <html><head><meta charset="utf-8"><title>Verify Device Code</title>
-                <style>{{{ConsentStyles}}}</style></head>
-                <body><div class="card">
-                  <h2>Enter Device Verification Code</h2>
-                  {{{invalidMsg}}}
-                  <form method="get" action="/oauth/verify">
-                    <label>User Code from Terminal</label>
-                    <input type="text" name="user_code" placeholder="XXXX-XXXX-XXXX" autofocus required />
-                    <div class="actions"><button type="submit" class="primary">Continue</button></div>
-                  </form>
-                </div></body></html>
-                """;
-            return Results.Content(entryHtml, "text/html; charset=utf-8");
+            var showInvalidError = !string.IsNullOrWhiteSpace(suppliedCode) || http.Request.Query.ContainsKey("error");
+            return new RazorComponentResult<OAuthVerifyPage>(new
+            {
+                IsPendingCodeValid = false,
+                ShowInvalidError = showInvalidError,
+            });
         });
 
         app.MapPost("/oauth/verify", async (
@@ -742,22 +686,4 @@ public static class OAuthEndpoints
             authorization_servers = new[] { baseUrl },
             bearer_methods_supported = new[] { "header" },
         });
-
-    private const string ConsentStyles = """
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0d1117; color: #e6edf3; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
-        .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1.5rem; max-width: 540px; width: 92%; }
-        h2 { margin-top: 0; font-size: 1.2rem; }
-        .dest-box { border: 1px solid #d97706; background: rgba(217,119,6,0.1); border-radius: 6px; padding: 0.85rem; margin-bottom: 1rem; }
-        .dest { font-size: 1rem; font-weight: 700; color: #fbbf24; }
-        .meta { margin-top: 0.35rem; font-size: 0.88rem; color: #8b949e; word-break: break-all; }
-        .note { margin-top: 0.5rem; font-size: 0.86rem; color: #8b949e; }
-        .err { color: #f85149; font-size: 0.9rem; }
-        .badge { display: inline-block; background: #d97706; color: #0d1117; font-size: 0.75rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-left: 6px; }
-        input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 0.5rem; margin: 0.4rem 0 0.9rem; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; color: #e6edf3; font-family: monospace; }
-        .actions { display: flex; gap: 0.6rem; margin-top: 0.5rem; }
-        button { padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid #30363d; cursor: pointer; font-weight: 600; }
-        button.primary { background: #238636; border-color: #2ea043; color: #fff; }
-        button.danger { background: #da3633; border-color: #f85149; color: #fff; }
-        code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-        """;
 }
