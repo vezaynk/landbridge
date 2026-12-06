@@ -84,7 +84,7 @@ web.Services.AddElectricShapeProxy();
 await using var proxyApp = web.Build();
 proxyApp.MapElectricShapes("/electric/v1/shape", shapes => shapes
     .Add(new ShapeDefinition<ShapeProbe>("shape_probe"))
-    .Add("per_user", user => ShapeDefinition.ForTable<ShapeProbe>("shape_probe", "owner = $1", [user.Identity?.Name ?? ""])));
+    .Add("per_user", "shape_probe", user => ShapeDefinition.ForTable<ShapeProbe>("shape_probe", "owner = $1", [user.Identity?.Name ?? ""])));
 await proxyApp.StartAsync();
 var address = proxyApp.Urls.First();
 using (var http = new HttpClient())

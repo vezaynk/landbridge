@@ -5,8 +5,9 @@ using Microsoft.AspNetCore.Http;
 namespace ElectricSql.AspNetCore;
 
 /// <summary>
-/// The shapes an endpoint serves. Requests are matched to an entry by the definition the browser sends, or by name in
-/// the path (<c>{pattern}/{name}</c>).
+/// The shapes an endpoint serves. Requests are matched to an entry by the definition the browser sends (its
+/// <c>table</c>), or by name in the path (<c>{pattern}/{name}</c>). Every entry declares its table up front, so only the
+/// entries for the requested table are evaluated.
 /// </summary>
 /// <remarks>
 /// Pass the same definitions and delegates the app uses elsewhere (for example in LiveSet's <c>.Shape(...)</c>), so
@@ -50,33 +51,48 @@ public sealed class ElectricShapeAllowList
             throw new InvalidOperationException($"Shape '{name}': {error}");
         }
 
-        return AddEntry(new ShapeEntry(name, options, shape.Options, null));
+        return AddEntry(new ShapeEntry(name, shape.Options.Table!, options, shape.Options, null));
     }
 
     /// <summary>
-    /// Adds a per-user shape. <paramref name="factory"/> receives <c>HttpContext.User</c> on every request; pass the
-    /// same delegate as LiveSet's <c>.Shape(Func&lt;ClaimsPrincipal, ShapeDefinition&lt;TRow&gt;&gt;)</c>.
-    /// Throw <see cref="UnauthorizedAccessException"/> to deny the user (403). The result is validated per request.
+    /// Adds a per-user shape on <paramref name="table"/>, named after it. <paramref name="factory"/> receives
+    /// <c>HttpContext.User</c> on every request for that table; pass the same delegate as LiveSet's
+    /// <c>.Shape(Func&lt;ClaimsPrincipal, ShapeDefinition&lt;TRow&gt;&gt;)</c>. Throw
+    /// <see cref="UnauthorizedAccessException"/> to deny the user (403). The result is validated per request; a
+    /// definition for another table is a 500.
     /// </summary>
-    /// <remarks>The factory should return the same table for every user; the proxy uses it to find candidates.</remarks>
-    public ElectricShapeAllowList Add<TRow>(string name, Func<ClaimsPrincipal, ShapeDefinition<TRow>> factory, Action<ElectricShapeOptions>? configure = null)
+    public ElectricShapeAllowList Add<TRow>(string table, Func<ClaimsPrincipal, ShapeDefinition<TRow>> factory, Action<ElectricShapeOptions>? configure = null) =>
+        Add(table, table, factory, configure);
+
+    /// <summary>Adds a per-user shape on <paramref name="table"/> under an explicit <paramref name="name"/>.</summary>
+    /// <inheritdoc cref="Add{TRow}(string, Func{ClaimsPrincipal, ShapeDefinition{TRow}}, Action{ElectricShapeOptions}?)"/>
+    public ElectricShapeAllowList Add<TRow>(string name, string table, Func<ClaimsPrincipal, ShapeDefinition<TRow>> factory, Action<ElectricShapeOptions>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(factory);
-        return AddEntry(new ShapeEntry(name, CreateOptions(configure), null,
+        return AddEntry(new ShapeEntry(name, RequireTable(name, table), CreateOptions(configure), null,
             (context, _) => ValueTask.FromResult<ShapeStreamOptions?>(factory(context.User).Options)));
     }
 
     /// <summary>
-    /// Adds a per-request shape whose definition needs I/O (team membership from a database, for example). It must
-    /// produce the same definition the browser's registration produces for the same user. Throw
-    /// <see cref="UnauthorizedAccessException"/> to deny the request (403).
+    /// Adds a per-request shape on <paramref name="table"/>, named after it, whose definition needs I/O (team
+    /// membership from a database, for example). It must produce the same definition the browser's registration
+    /// produces for the same user. Throw <see cref="UnauthorizedAccessException"/> to deny the request (403); a
+    /// definition for another table is a 500.
     /// </summary>
-    public ElectricShapeAllowList Add<TRow>(string name, Func<HttpContext, CancellationToken, ValueTask<ShapeDefinition<TRow>>> factory, Action<ElectricShapeOptions>? configure = null)
+    public ElectricShapeAllowList Add<TRow>(string table, Func<HttpContext, CancellationToken, ValueTask<ShapeDefinition<TRow>>> factory, Action<ElectricShapeOptions>? configure = null) =>
+        Add(table, table, factory, configure);
+
+    /// <summary>Adds a per-request shape on <paramref name="table"/> under an explicit <paramref name="name"/>.</summary>
+    /// <inheritdoc cref="Add{TRow}(string, Func{HttpContext, CancellationToken, ValueTask{ShapeDefinition{TRow}}}, Action{ElectricShapeOptions}?)"/>
+    public ElectricShapeAllowList Add<TRow>(string name, string table, Func<HttpContext, CancellationToken, ValueTask<ShapeDefinition<TRow>>> factory, Action<ElectricShapeOptions>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(factory);
-        return AddEntry(new ShapeEntry(name, CreateOptions(configure), null,
+        return AddEntry(new ShapeEntry(name, RequireTable(name, table), CreateOptions(configure), null,
             async (context, ct) => (await factory(context, ct).ConfigureAwait(false)).Options));
     }
+
+    private static string RequireTable(string name, string table) =>
+        string.IsNullOrEmpty(table) ? throw new InvalidOperationException($"Shape '{name}' needs a table.") : table;
 
     private static ElectricShapeOptions CreateOptions(Action<ElectricShapeOptions>? configure)
     {
