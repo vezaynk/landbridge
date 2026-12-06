@@ -257,6 +257,36 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         return ValueTask.CompletedTask;
     }
 
+    /// <summary>
+    /// Completes <paramref name="observers"/> (those still subscribed), as <see cref="DisposeAsync"/> does for all of
+    /// them: one <see cref="InMemoryLiveSource{TRow, TKey}.Create"/>'s source releasing only its own subscribers.
+    /// </summary>
+    internal ValueTask Complete(IReadOnlyCollection<IObserver<SyncBatch<TRow, TKey>>> observers)
+    {
+        lock (_deliveryGate)
+        {
+            List<IObserver<SyncBatch<TRow, TKey>>> completing = [];
+            lock (_gate)
+            {
+                DisposeCount++;
+                foreach (var observer in observers)
+                {
+                    if (_observers.Remove(observer))
+                    {
+                        completing.Add(observer);
+                    }
+                }
+            }
+
+            foreach (var observer in completing)
+            {
+                observer.OnCompleted();
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
     /// <summary>The source-row key used in seeds.</summary>
     internal static string SeedKey(TKey key) => Convert.ToString(key, CultureInfo.InvariantCulture) ?? string.Empty;
 

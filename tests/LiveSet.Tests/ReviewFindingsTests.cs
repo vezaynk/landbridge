@@ -552,6 +552,100 @@ public sealed class ReviewFindingsTests
         Assert.Equal(LiveTransactionState.Failed, tx.State);
     }
 
+    // Cursor (PR #392, LiveTable.cs:1047): a delta from the previous source while the new one was still being created
+    // was published with the new principal's VisibleWhen, emptying the view until the new collection attached.
+    [Fact]
+    public async Task DeltaOnThePreviousSourceDuringABlockedSwitch_NeverShowsAnEmptyView()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var rig = Rig.Create(
+            u => u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                }
+            },
+            configure: t => t.VisibleWhen((user, row) => row.Title.StartsWith(user.Identity!.Name!, StringComparison.Ordinal)));
+        rig.Source["alice"].Reset([new Todo(1, "alice"), new Todo(2, "alice two")]);
+        rig.Source["bob"].Reset([new Todo(1, "bob")]);
+        using var scope = rig.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        var sawEmpty = false;
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items => sawEmpty |= items.Count == 0);
+        Assert.Equal(2, rows.Items.Count);
+
+        var switching = Task.Run(() => scope.Identity.Set(TestIdentity.Principal("bob")));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        rig.Source["alice"].Upsert(new Todo(1, "alice edited"), new Todo(2, "alice two edited"));
+        Assert.False(sawEmpty);
+        release.Set();
+        await switching;
+
+        Assert.False(sawEmpty);
+        Assert.Equal("bob", Assert.Single(rows.Items.Values).Title);
+    }
+
+    // Cursor (PR #392, InMemoryLiveSource.cs:61): every create shared one sync, so releasing the failed collection
+    // completed its replacement too.
+    [Fact]
+    public void ReleasingAFailedCollection_DoesNotEndItsReplacement()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var first = host.CreateScope();
+        var firstRows = new Recorder<Todo, int>(first.Todos.Connect());
+        host.Todos.Default.Fail(new InvalidOperationException("electric 500 after retries"));
+        host.Todos.Default.Recover();
+        using var second = host.CreateScope();
+        using var secondRows = new Recorder<Todo, int>(second.Todos.Connect());
+        Assert.True(second.Todos.Lookup(1).HasValue);
+
+        firstRows.Dispose();
+        first.Dispose();
+        host.Todos.Default.Upsert(new Todo(2, "B"));
+
+        Assert.True(((ILiveStatus)second.Todos).IsSynced);
+        Assert.Null(second.Todos.Error);
+        Assert.True(second.Todos.Lookup(2).HasValue);
+    }
+
+    // Cursor (PR #392, LiveCollectionPool.cs:47): the failed entry left the pool before the replacement's Create, so
+    // lookups read nothing while that Create ran.
+    [Fact]
+    public async Task FailedCollection_StaysFindableWhileItsReplacementIsCreated()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var creates = 0;
+        using var rig = Rig.Create(null, onCreate: _ =>
+        {
+            if (Interlocked.Increment(ref creates) == 2)
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            }
+        });
+        rig.Source.Default.Reset([new Todo(1, "A")]);
+        var collection = rig.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        using var rows = collection.Connect().Subscribe(_ => { });
+        var fault = new InvalidOperationException("source died");
+        rig.Source.Default.Fail(fault);
+
+        var registration = rig.Root.GetRequiredService<LiveTableRegistration<Todo, int>>();
+        var pool = rig.Root.GetRequiredService<LiveCollectionPool>();
+        var acquiring = Task.Run(() => pool.Acquire(registration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey)));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.Same(fault, collection.Error);
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        release.Set();
+        using var lease = await acquiring;
+    }
+
     // Cursor (PR #392, LiveTableRegistration.cs:66): a failed source evicted the collection while a Connect still held
     // it, so the singleton's Lookup and Error read nothing.
     [Fact]
@@ -682,13 +776,21 @@ public sealed class ReviewFindingsTests
 
         public InMemoryLiveSource<Todo, int> Source { get; }
 
-        public static Rig Create(Func<ClaimsPrincipal, string>? keyForUser, Action<string>? onCreate = null, Action<string>? onDispose = null)
+        public static Rig Create(
+            Func<ClaimsPrincipal, string>? keyForUser,
+            Action<string>? onCreate = null,
+            Action<string>? onDispose = null,
+            Action<LiveTableBuilder<Todo, int>>? configure = null)
         {
             var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, keyForUser);
             var factory = new HookedFactory(inner, onCreate, onDispose);
             var services = new ServiceCollection();
             services.AddScoped<TestIdentity>();
-            services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ => factory));
+            services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t =>
+            {
+                t.Source(_ => factory);
+                configure?.Invoke(t);
+            });
             var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
             return new Rig(root, inner);
         }

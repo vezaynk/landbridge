@@ -61,6 +61,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private bool _disposed;
     private bool _tornDown;
     private bool _switching;
+
+    // A delta arrived while the attached collection wasn't the resolved source's (a switch in progress): its rows were
+    // stored but not published, because visibility already follows the new principal. The install publishes them.
+    private bool _deferredRecompute;
     private bool _switchRequested;
     private bool _attachmentCheckQueued;
     private int _recomputeDepth;
@@ -925,6 +929,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 previous = _attachment;
                 if (Equals(desired, previous?.Source))
                 {
+                    if (_deferredRecompute)
+                    {
+                        // The switch ended back on the attached source: publish what arrived meanwhile.
+                        _deferredRecompute = false;
+                        RecomputeAll();
+                    }
+
                     break;
                 }
 
@@ -972,6 +983,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         _localError = null;
                     }
 
+                    _deferredRecompute = false;
                     RecomputeAll();
                     PublishStatus();
                 }
@@ -1042,10 +1054,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     }
                 }
 
-                if (ReferenceEquals(attachment, _attachment))
+                if (!ReferenceEquals(attachment, _attachment))
                 {
-                    Recompute(changes.Select(c => c.Key));
+                    return;
                 }
+
+                if (_switching || !Equals(attachment.Source, _resolved))
+                {
+                    // Mid-switch: the principal (and so VisibleWhen) is already the next user's, while these rows are
+                    // still the previous source's. Publishing them would flash the next user's view of the wrong rows
+                    // (or none); the switch publishes one diff when it installs the new collection (spec §4.4).
+                    _deferredRecompute = true;
+                    return;
+                }
+
+                Recompute(changes.Select(c => c.Key));
             }
             catch (Exception ex)
             {

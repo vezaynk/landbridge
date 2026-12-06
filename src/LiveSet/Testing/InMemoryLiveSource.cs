@@ -58,7 +58,58 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
         ArgumentNullException.ThrowIfNull(source);
         _creates.Enqueue((source.Key, seed));
         var sync = this[source.Key];
-        return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+        return new LiveSource<TRow, TKey>(new CreatedSync(sync), fence: sync, createSeed: sync.CreateSeed);
+    }
+
+    /// <summary>
+    /// One create's view of the shared sync: disposing it completes only the observers subscribed through it, so a
+    /// collection being released can't end another collection (for example its replacement) on the same key.
+    /// </summary>
+    private sealed class CreatedSync(InMemoryLiveSync<TRow, TKey> sync) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
+    {
+        private readonly object _gate = new();
+        private readonly HashSet<IObserver<SyncBatch<TRow, TKey>>> _observers = new(ReferenceEqualityComparer.Instance);
+
+        public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+        public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
+        {
+            ArgumentNullException.ThrowIfNull(observer);
+            lock (_gate)
+            {
+                _observers.Add(observer);
+            }
+
+            var inner = sync.Batches.Subscribe(observer);
+            return new Unsubscriber(() =>
+            {
+                lock (_gate)
+                {
+                    _observers.Remove(observer);
+                }
+
+                inner.Dispose();
+            });
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            IObserver<SyncBatch<TRow, TKey>>[] mine;
+            lock (_gate)
+            {
+                mine = [.. _observers];
+                _observers.Clear();
+            }
+
+            return sync.Complete(mine);
+        }
+
+        private sealed class Unsubscriber(Action dispose) : IDisposable
+        {
+            private Action? _dispose = dispose;
+
+            public void Dispose() => Interlocked.Exchange(ref _dispose, null)?.Invoke();
+        }
     }
 }
 
