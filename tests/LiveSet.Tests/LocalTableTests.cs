@@ -1,0 +1,237 @@
+using DynamicData;
+using LiveSet.Testing;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace LiveSet.Tests;
+
+public sealed class LocalTableTests
+{
+    private static ServiceProvider Build(Action<LiveTableBuilder<Todo, int>> configure)
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, configure);
+        return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+    }
+
+    private static IObservableCache<Todo, int> Watch(IServiceProvider scope) =>
+        scope.GetRequiredService<ILiveTable<Todo, int>>().Connect().AsObservableCache();
+
+    [Fact]
+    public async Task Local_AppliesMutations_AndPersists()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "seed")]));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        Assert.Equal("seed", Assert.Single(cache.Items).Title);
+
+        var insert = table.Insert(new Todo(2, "two"));
+        var update = table.Update(1, t => t with { Done = true });
+        var delete = table.Delete(2);
+        await Task.WhenAll(insert.IsPersisted, update.IsPersisted, delete.IsPersisted);
+
+        var only = Assert.Single(cache.Items);
+        Assert.True(only.Done);
+        Assert.Equal(LiveTransactionState.Completed, insert.State);
+        Assert.Equal(0, ((ILiveStatus)table).PendingCount);
+    }
+
+    [Fact]
+    public async Task Local_DuplicateInsert_RollsBack()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "seed")]));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+
+        var tx = table.Insert(new Todo(1, "dupe"));
+        await Assert.ThrowsAnyAsync<Exception>(() => tx.IsPersisted);
+        Assert.Equal("seed", Assert.Single(cache.Items).Title);
+    }
+
+    [Fact]
+    public async Task Local_ScopesAreIsolated()
+    {
+        using var root = Build(t => t.Local());
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        using var cacheA = Watch(a.ServiceProvider);
+        using var cacheB = Watch(b.ServiceProvider);
+
+        await a.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().Insert(new Todo(1, "a")).IsPersisted;
+
+        Assert.Single(cacheA.Items);
+        Assert.Empty(cacheB.Items);
+    }
+
+    [Fact]
+    public async Task Store_LoadHoldsLoading_ThenRowsAppear()
+    {
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        Assert.False(((ILiveStatus)table).IsSynced);
+
+        store.CompleteLoad([new Todo(7, "stored")]);
+        await WaitUntil(() => ((ILiveStatus)table).IsSynced);
+
+        Assert.Equal("stored", Assert.Single(cache.Items).Title);
+    }
+
+    [Fact]
+    public async Task Store_SavesEachMutation_InOrder()
+    {
+        var store = new FakeStore();
+        store.CompleteLoad([]);
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+
+        var txs = Enumerable.Range(1, 5).Select(i => table.Insert(new Todo(i, $"t{i}"))).ToList();
+        await Task.WhenAll(txs.Select(t => t.IsPersisted));
+
+        Assert.Equal([1, 2, 3, 4, 5], store.Saves.Select(s => s.Count));
+        Assert.Equal(5, store.Saves[^1].Count);
+        Assert.Equal(5, cache.Count);
+    }
+
+    [Fact]
+    public async Task Store_SaveFailure_RollsBackAndKeepsRows()
+    {
+        var store = new FakeStore();
+        store.CompleteLoad([new Todo(1, "kept")]);
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        await WaitUntil(() => cache.Count == 1);
+
+        store.FailNextSave = true;
+        var tx = table.Update(1, t => t with { Title = "lost" });
+        await Assert.ThrowsAsync<IOException>(() => tx.IsPersisted);
+        Assert.Equal("kept", Assert.Single(cache.Items).Title);
+
+        // The next successful save starts from the unchanged rows.
+        await table.Insert(new Todo(2, "next")).IsPersisted;
+        Assert.Equal(["kept", "next"], store.Saves[^1].Select(t => t.Title).Order());
+    }
+
+    [Fact]
+    public async Task Store_LoadFailure_SurfacesAsError()
+    {
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+
+        store.FailLoad(new IOException("corrupt"));
+        await WaitUntil(() => ((ILiveStatus)table).Error is not null);
+        Assert.IsType<IOException>(((ILiveStatus)table).Error);
+    }
+
+    private static async Task WaitUntil(Func<bool> condition)
+    {
+        for (var i = 0; i < 200 && !condition(); i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(condition());
+    }
+
+    private sealed class FakeStore : ILocalStore<Todo>
+    {
+        private readonly TaskCompletionSource<IReadOnlyList<Todo>> _load = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public List<IReadOnlyList<Todo>> Saves { get; } = [];
+
+        public bool FailNextSave { get; set; }
+
+        public void CompleteLoad(IReadOnlyList<Todo> rows) => _load.SetResult(rows);
+
+        public void FailLoad(Exception error) => _load.SetException(error);
+
+        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken) => new(_load.Task);
+
+        public async ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            if (FailNextSave)
+            {
+                FailNextSave = false;
+                throw new IOException("disk full");
+            }
+
+            Saves.Add([.. rows]);
+        }
+    }
+}
+
+public sealed class SourceLifetimeTests
+{
+    [Fact]
+    public void Transient_IsRejected()
+    {
+        var services = new ServiceCollection();
+        Assert.Throws<ArgumentOutOfRangeException>(() => services.AddLiveSet().AddTable<Todo, int>(
+            t => t.Id, t => t.Source(_ => new InMemoryLiveSource<Todo, int>(x => x.Id), ServiceLifetime.Transient)));
+    }
+
+    [Fact]
+    public void Scoped_FactoryPerScope_CollectionSharedWithinScope()
+    {
+        var created = 0;
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ =>
+        {
+            created++;
+            return new InMemoryLiveSource<Todo, int>(x => x.Id);
+        }, ServiceLifetime.Scoped));
+        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        var collectionA = a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>();
+        Assert.Same(collectionA, a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
+        Assert.NotSame(collectionA, b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
+        Assert.Equal(2, created);
+    }
+
+    [Fact]
+    public void Singleton_IsTheDefault_AndShared()
+    {
+        var created = 0;
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ =>
+        {
+            created++;
+            return new InMemoryLiveSource<Todo, int>(x => x.Id);
+        }));
+        using var root = services.BuildServiceProvider();
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        Assert.Same(a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>(), b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
+        Assert.Equal(1, created);
+    }
+
+    [Fact]
+    public void ScopeDisposal_EndsTheLocalRows()
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Local([new Todo(1, "x")]));
+        using var root = services.BuildServiceProvider();
+        var scope = root.CreateScope();
+        var registration = scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
+        using var sub = scope.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>().Connect().Subscribe(_ => { });
+        Assert.Equal(1, registration.Pool.Count);
+
+        scope.Dispose();
+
+        // The local source ended, so its collection terminated and left the scope's pool.
+        Assert.Equal(0, registration.Pool.Count);
+    }
+}
