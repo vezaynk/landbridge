@@ -133,6 +133,86 @@ public sealed class LocalTableTests
         Assert.IsType<IOException>(((ILiveStatus)table).Error);
     }
 
+    [Fact]
+    public async Task Store_StackedUpdate_SavesOnlyItsOwnChange_WhenAnEarlierOneFails()
+    {
+        // Cursor on #399: the handler saved ctx.Modified, which folds in earlier pending updates to the key.
+        var store = new FakeStore();
+        store.CompleteLoad([new Todo(1, "A")]);
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        await WaitUntil(() => cache.Count == 1);
+
+        store.FailNextSave = true;
+        var first = table.Update(1, t => t with { Done = true });
+        var second = table.Update(1, t => t with { Title = "B" });
+        await Assert.ThrowsAsync<IOException>(() => first.IsPersisted);
+        await second.IsPersisted;
+
+        var saved = Assert.Single(store.Saves[^1]);
+        Assert.Equal(new Todo(1, "B", Done: false), saved);
+        Assert.Equal(new Todo(1, "B", Done: false), Assert.Single(cache.Items));
+    }
+
+    [Fact]
+    public async Task Local_ReconnectsAfterIdle()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "one")]));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using (Watch(scope.ServiceProvider))
+        {
+        }
+
+        using var cache = Watch(scope.ServiceProvider);
+        await table.Insert(new Todo(2, "two")).IsPersisted;
+        Assert.Equal(2, cache.Count);
+    }
+
+    [Fact]
+    public async Task Local_DisposingOneCollectionsSource_DoesNotEndTheNext()
+    {
+        // Cursor on #399: the pool can build the next collection before the previous one's source is disposed; that
+        // dispose must not complete the new collection's subscription to the scope's shared rows.
+        var source = new LocalLiveSource<Todo, int>(t => t.Id, store: null, [new Todo(1, "one")]);
+        var key = source.Resolve(new System.Security.Claims.ClaimsPrincipal());
+        var old = source.Create(key, seed: null);
+        var next = source.Create(key, seed: null);
+        var completed = false;
+        var batches = 0;
+        using var sub = next.Sync.Batches.Subscribe(_ => batches++, () => completed = true);
+
+        await old.DisposeAsync();
+        await source.InsertAsync(new Todo(2, "two"), CancellationToken.None);
+
+        Assert.False(completed);
+        Assert.Equal(2, batches); // initial reset + the insert
+        source.Dispose();
+        Assert.True(completed);
+    }
+
+    [Fact]
+    public async Task Store_LoadFailure_DoesNotFaultTheLoadTask_AndFailsWrites()
+    {
+        // Cursor on #399: a faulted load task nobody awaits becomes an unobserved task exception.
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        var source = (LocalLiveSource<Todo, int>)scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Factory;
+
+        store.FailLoad(new IOException("corrupt"));
+        await source.Loading;
+
+        Assert.True(source.Loading.IsCompletedSuccessfully);
+        Assert.IsType<IOException>(((ILiveStatus)table).Error);
+        var write = await Assert.ThrowsAsync<InvalidOperationException>(() => table.Insert(new Todo(1, "x")).IsPersisted);
+        Assert.IsType<IOException>(write.InnerException);
+    }
+
     private static async Task WaitUntil(Func<bool> condition)
     {
         for (var i = 0; i < 200 && !condition(); i++)

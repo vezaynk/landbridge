@@ -527,7 +527,9 @@ LiveSet's.
 
 - **`.Local(initialData)`** (core): a scoped source over rows held in memory. It sets the table's insert, update and
   delete handlers, which apply the change to the local rows and publish it as the synced batch, so the overlay hands off
-  with no fence. An insert of an existing key or an update of a missing key fails the transaction; deleting a missing
+  with no fence. An update applies its own `change` to the stored row (not `Modified`, which folds in other pending
+  updates that may still roll back). The rows belong to the scope: a collection's source never ends them, only the
+  scope's end does. An insert of an existing key or an update of a missing key fails the transaction; deleting a missing
   key succeeds.
 - **`.Local(services => ILocalStore<TRow>)`** (core): the same, backed by a store. `LoadAsync` runs when the table is
   first used in the scope (the table reports not-synced until it completes; a failure becomes the table's `Error`).

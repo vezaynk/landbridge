@@ -106,6 +106,12 @@ public sealed class MutationContext<TRow, TKey>
     /// <summary>The effective row right after the mutation (default for a delete). May include other pending changes.</summary>
     public TRow? Modified { get; }
 
+    /// <summary>
+    /// The update's change function (<see langword="null"/> for inserts and deletes). Local sources apply it to their own
+    /// stored row, so they persist this mutation's intent and not other pending changes folded into <see cref="Modified"/>.
+    /// </summary>
+    internal Func<TRow, TRow>? Change { get; init; }
+
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
 

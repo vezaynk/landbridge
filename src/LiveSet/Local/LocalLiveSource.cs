@@ -24,6 +24,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly IReadOnlyList<TRow> _initialData;
     private readonly InMemoryLiveSync<TRow, TKey> _sync;
     private Task? _load;
+    private Exception? _loadError;
 
     public LocalLiveSource(Func<TRow, TKey> keySelector, ILocalStore<TRow>? store, IEnumerable<TRow>? initialData)
     {
@@ -40,7 +41,11 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
     {
         EnsureLoading();
-        return new LiveSource<TRow, TKey>(_sync);
+
+        // The rows belong to the scope, not to one collection: the pool may stop a collection and build the next one
+        // while the old one is still being torn down, so a collection's source must not end the shared sync. Only
+        // Dispose (end of scope) does.
+        return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 
     public Task InsertAsync(TRow row, CancellationToken cancellationToken) => WriteAsync(rows =>
@@ -54,13 +59,18 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         return new SyncBatch<TRow, TKey>([row], [], IsReset: false, IsSynced: true);
     }, cancellationToken);
 
-    public Task UpdateAsync(TKey key, TRow row, CancellationToken cancellationToken) => WriteAsync(rows =>
+    /// <summary>
+    /// Applies <paramref name="change"/> to the stored row: only this update's intent is saved, not other pending changes
+    /// to the key (which may still fail and roll back).
+    /// </summary>
+    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken) => WriteAsync(rows =>
     {
-        if (!rows.ContainsKey(key))
+        if (!rows.TryGetValue(key, out var current))
         {
             throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{key}' no longer exists.");
         }
 
+        var row = change(current);
         rows[key] = row;
         return new SyncBatch<TRow, TKey>([row], [], IsReset: false, IsSynced: true);
     }, cancellationToken);
@@ -76,6 +86,11 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         try
         {
             await EnsureLoading().ConfigureAwait(false);
+            if (_loadError is { } loadError)
+            {
+                throw new InvalidOperationException("The local table could not be loaded.", loadError);
+            }
+
             var rows = new Dictionary<TKey, TRow>(_sync.Rows);
             if (change(rows) is not { } batch)
             {
@@ -102,6 +117,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         _writes.Dispose();
     }
 
+    /// <summary>The load, started on first use. Never faults; a failure is in the table's <c>Error</c>.</summary>
+    internal Task Loading => EnsureLoading();
+
     private Task EnsureLoading()
     {
         lock (_gate)
@@ -125,8 +143,18 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
         catch (Exception ex)
         {
+            // Reported through the table's Error (and to writers, above); the load task itself never faults, so a table
+            // that is only read doesn't leave an unobserved exception behind.
+            _loadError = ex;
             _sync.Fail(ex);
-            throw;
         }
+    }
+
+    /// <summary>The shared sync, without ending it when one collection's source is disposed.</summary>
+    private sealed class ScopeOwnedSync(InMemoryLiveSync<TRow, TKey> inner) : ILiveSync<TRow, TKey>
+    {
+        public IObservable<SyncBatch<TRow, TKey>> Batches => inner.Batches;
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
