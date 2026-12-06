@@ -29,8 +29,8 @@ public sealed class LiveSetBuilder
 
     /// <summary>
     /// Registers a table: scoped <see cref="ILiveTable{TRow, TKey}"/> (also <see cref="ILiveTableSeeding{TRow}"/>), and
-    /// singleton <see cref="ILiveCollection{TRow, TKey}"/> (fixed source) or <see cref="ILiveCollectionSource{TRow, TKey}"/>
-    /// (user-dependent source), plus the <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
+    /// <see cref="ILiveCollection{TRow, TKey}"/> (fixed source) or <see cref="ILiveCollectionSource{TRow, TKey}"/>
+    /// (user-dependent source) with the source's lifetime, plus the <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
     public LiveSetBuilder AddTable<TRow, TKey>(Func<TRow, TKey> keySelector, Action<LiveTableBuilder<TRow, TKey>> configure)
@@ -51,7 +51,7 @@ public sealed class LiveSetBuilder
     }
 }
 
-/// <summary>Configures one table (spec §6, §9.4). Connectors add extension methods that call <see cref="Source"/>.</summary>
+/// <summary>Configures one table (spec §6, §9.4). Connectors add extension methods that call <c>Source</c>.</summary>
 public sealed class LiveTableBuilder<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
@@ -61,11 +61,29 @@ public sealed class LiveTableBuilder<TRow, TKey>
     /// <summary>The options being built.</summary>
     public LiveTableOptions<TRow, TKey> Options { get; }
 
-    /// <summary>Sets the source factory, resolved once from the root provider.</summary>
-    public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory)
+    /// <summary>
+    /// Sets the source factory with <see cref="ServiceLifetime.Singleton"/> lifetime: it is resolved once from the root
+    /// provider and its collections are pooled process-wide.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory) =>
+        Source(factory, ServiceLifetime.Singleton);
+
+    /// <summary>
+    /// Sets the source factory with a lifetime. <see cref="ServiceLifetime.Singleton"/>: resolved once from the root
+    /// provider, collections pooled process-wide (shared data such as Electric shapes).
+    /// <see cref="ServiceLifetime.Scoped"/>: resolved per scope, collections pooled per scope (data that belongs to one
+    /// circuit or one WebAssembly app, such as local and browser-storage sources). Transient is not supported.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory, ServiceLifetime lifetime)
     {
         ArgumentNullException.ThrowIfNull(factory);
+        if (lifetime is not (ServiceLifetime.Singleton or ServiceLifetime.Scoped))
+        {
+            throw new ArgumentOutOfRangeException(nameof(lifetime), lifetime, "A LiveSet source must be Singleton or Scoped.");
+        }
+
         Options.SourceFactory = factory;
+        Options.SourceLifetime = lifetime;
         return this;
     }
 
@@ -138,6 +156,9 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Creates the source factory.</summary>
     public Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>>? SourceFactory { get; internal set; }
+
+    /// <summary>The source's lifetime: <see cref="ServiceLifetime.Singleton"/> (default) or <see cref="ServiceLifetime.Scoped"/>.</summary>
+    public ServiceLifetime SourceLifetime { get; internal set; } = ServiceLifetime.Singleton;
 
     /// <summary>The optional visibility predicate.</summary>
     public Func<ClaimsPrincipal, TRow, bool>? VisibleWhen { get; internal set; }

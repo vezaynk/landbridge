@@ -7,7 +7,7 @@ using DynamicData.Kernel;
 namespace LiveSet;
 
 /// <summary>One table registration: its options, its source factory (resolved once from the root provider) and the pool.</summary>
-internal sealed class LiveTableRegistration<TRow, TKey>
+internal sealed class LiveTableRegistration<TRow, TKey> : IDisposable
     where TRow : notnull
     where TKey : notnull
 {
@@ -25,6 +25,12 @@ internal sealed class LiveTableRegistration<TRow, TKey>
     public LiveCollectionPool Pool { get; }
 
     public PoolLease<TRow, TKey> Acquire(LiveSourceRef source, LiveSeed<TRow>? seed = null) => Pool.Acquire(this, source, seed);
+
+    /// <summary>
+    /// Disposes a factory LiveSet itself created (a local source, when its scope ends). Factories from app code may be
+    /// shared DI services, so they are left to their owner.
+    /// </summary>
+    public void Dispose() => (Factory as LocalLiveSource<TRow, TKey>)?.Dispose();
 }
 
 /// <summary>Singleton read-only access to a fixed-source table's pooled collection (spec §4.2).</summary>

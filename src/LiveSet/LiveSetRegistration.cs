@@ -23,7 +23,16 @@ internal static class LiveSetRegistration
 
         var sourceFactory = options.SourceFactory ?? throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} has no source.");
         services.AddSingleton(options);
-        services.AddSingleton(sp => new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp), sp.GetRequiredService<LiveCollectionPool>()));
+        var lifetime = options.SourceLifetime;
+
+        // Singleton: one registration over the process-wide pool. Scoped: one per scope, with the factory resolved from
+        // the scope and a pool of its own, so nothing is shared between scopes (circuits, or tests' scopes).
+        services.Add(new ServiceDescriptor(
+            typeof(LiveTableRegistration<TRow, TKey>),
+            sp => lifetime == ServiceLifetime.Scoped
+                ? new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp), new LiveCollectionPool())
+                : new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp), sp.GetRequiredService<LiveCollectionPool>()),
+            lifetime));
         services.AddScoped(sp => new LiveTable<TRow, TKey>(
             sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>(),
             sp.GetRequiredService<ILiveIdentity>(),
@@ -33,8 +42,14 @@ internal static class LiveSetRegistration
         services.AddScoped<ILiveTableSeeding<TRow>>(sp => sp.GetRequiredService<LiveTable<TRow, TKey>>());
 
         // Whether the source is user-dependent is known only once the factory is built (it may need services), so both
-        // singletons are registered; resolving the one that doesn't match the source throws with a pointer to the other.
-        services.AddSingleton<ILiveCollection<TRow, TKey>>(sp => new PooledLiveCollection<TRow, TKey>(sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>()));
-        services.AddSingleton<ILiveCollectionSource<TRow, TKey>>(sp => new LiveCollectionSource<TRow, TKey>(sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>()));
+        // are registered; resolving the one that doesn't match the source throws with a pointer to the other.
+        services.Add(new ServiceDescriptor(
+            typeof(ILiveCollection<TRow, TKey>),
+            sp => new PooledLiveCollection<TRow, TKey>(sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>()),
+            lifetime));
+        services.Add(new ServiceDescriptor(
+            typeof(ILiveCollectionSource<TRow, TKey>),
+            sp => new LiveCollectionSource<TRow, TKey>(sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>()),
+            lifetime));
     }
 }
