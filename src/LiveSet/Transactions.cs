@@ -179,6 +179,8 @@ public sealed class MutationContext<TRow, TKey>
 
     internal Action? BeforeLocalPublish { get; init; }
 
+    internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
+
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
 
@@ -193,10 +195,46 @@ public sealed class MutationContext<TRow, TKey>
     /// table's fence timeout. Throws <see cref="InvalidOperationException"/> if the source has no fence for
     /// <typeparamref name="TTxToken"/>.
     /// </summary>
-    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
-        _fence is ITxFence<TTxToken> fence
-            ? fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken)
-            : throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
+    {
+        if (_fence is not ITxFence<TTxToken> fence)
+        {
+            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+        }
+
+        if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
+        {
+            RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
+        }
+
+        return fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken);
+    }
+}
+
+internal interface ITxFenceDeliveryProbe<in TTxToken>
+{
+    bool IsDeliveringOrSeen(TTxToken token);
+}
+
+internal static class LiveTransactionScope
+{
+    private static readonly AsyncLocal<LiveTransaction?> CurrentTransaction = new();
+
+    public static LiveTransaction? Current => CurrentTransaction.Value;
+
+    public static Task Invoke(LiveTransaction transaction, Func<Task?> invoke)
+    {
+        var previous = CurrentTransaction.Value;
+        CurrentTransaction.Value = transaction;
+        try
+        {
+            return invoke() ?? Task.CompletedTask;
+        }
+        finally
+        {
+            CurrentTransaction.Value = previous;
+        }
+    }
 }
 
 /// <summary>Thrown into pending transactions when the table switches to another identity's source (spec §4.4).</summary>

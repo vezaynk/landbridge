@@ -731,6 +731,179 @@ public sealed class BatchAndActionTests
         Assert.Equal([1, 11, 21, 31], observedValues);
     }
 
+    [Fact]
+    public async Task AbortedTwoPhaseSave_RevertsStoreWhenSaveCompletesAfterCancellation()
+    {
+        var userTodos = new InMemoryLiveSource<Todo, int>(t => t.Id, static u => u.Identity?.Name ?? "anon");
+        userTodos["alice"].Reset([new Todo(1, "alice-todo")]);
+        userTodos["bob"].Reset([new Todo(2, "bob-todo")]);
+
+        var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revertCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var projectStore = new GatedUncancelableStore<Project>([new Project(1, "Alpha")], saveStarted, releaseSave, revertCompleted);
+
+        var identity = new TestIdentity();
+        identity.Set(TestIdentity.Principal("alice"));
+        var services = new ServiceCollection();
+        services.AddSingleton<ILiveIdentity>(identity);
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, b => b.InMemory(userTodos))
+            .AddTable<Project, int>(p => p.Id, b => b.Local(_ => projectStore));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+        using var todoCache = todos.Connect().AsObservableCache();
+        var projectNames = new List<string>();
+        using var projectSub = projects.Connect().Subscribe(cs =>
+        {
+            foreach (var change in cs)
+            {
+                if (change.Reason is ChangeReason.Add or ChangeReason.Update)
+                {
+                    projectNames.Add(change.Current.Name);
+                }
+            }
+        });
+
+        while (!todos.IsSynced || !projects.IsSynced)
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.Equal(["Alpha"], projectNames);
+
+        var tx = txRunner.Execute(b =>
+        {
+            b.Update(todos, 1, t => t with { Title = "alice-updated" });
+            b.Update(projects, 1, p => p with { Name = "Beta" });
+        });
+
+        await saveStarted.Task;
+        Assert.Equal(["Alpha", "Beta"], projectNames);
+
+        // Switch identity while SaveAsync is parked; SaveAsync then ignores cancellation and finishes writing "Beta".
+        identity.Set(TestIdentity.Principal("bob"));
+        releaseSave.TrySetResult();
+
+        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        await revertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(["Alpha", "Beta", "Alpha"], projectNames);
+        Assert.Equal(2, projectStore.SaveCalls);
+        Assert.Equal("Alpha", Assert.Single(projectStore.LastSaved).Name);
+    }
+
+    [Fact]
+    public async Task NonLocalEchoOfRelativeUpdate_DoesNotDoubleApplyChangeLambda()
+    {
+        var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+        source.Default.Reset([new Todo(1, "counter", Value: 1)]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(
+                r => r.Id,
+                b => b
+                    .InMemory(source)
+                    .OnUpdate(async ctx =>
+                    {
+                        await Task.Yield();
+                        source.Default.Upsert([ctx.Modified!], 77L);
+                        await ctx.WaitForTxAsync(77L);
+                    })
+                    .OnBatch(async batch =>
+                    {
+                        await Task.Yield();
+                        var upserts = batch.Mutations
+                            .Where(m => m.Kind != LiveMutationKind.Delete)
+                            .Select(m => m.Modified!)
+                            .ToArray();
+                        source.Default.Upsert(upserts);
+                    }));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var counters = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var observed = new List<int>();
+        using var sub = counters.Connect().Subscribe(cs =>
+        {
+            foreach (var change in cs)
+            {
+                if (change.Reason is ChangeReason.Add or ChangeReason.Update)
+                {
+                    observed.Add(change.Current.Value);
+                }
+            }
+        });
+
+        Assert.Equal([1], observed);
+
+        // 1. OnBatch echoing Modified directly without fence wait: 1 -> 11 (never 21)
+        await counters.Batch(b => b.Update(1, r => r with { Value = r.Value + 10 })).IsPersisted;
+        Assert.Equal([1, 11], observed);
+
+        // 2. OnUpdate echoing Modified + awaiting fence: 11 -> 21 (never 31)
+        await counters.Update(1, r => r with { Value = r.Value + 10 }).IsPersisted;
+        Assert.Equal([1, 11, 21], observed);
+
+        // 3. Handler awaits fence first while a separate background thread delivers the batch + token: 21 -> 31 (never 41)
+        var bgFence = counters.Batch(
+            b => b.Update(1, r => r with { Value = r.Value + 10 }),
+            persist: ctx => ctx.WaitForTxAsync(88L));
+        await Task.Run(() => source.Default.Upsert([new Todo(1, "counter", Value: 31)], 88L));
+        await bgFence.IsPersisted;
+        Assert.Equal([1, 11, 21, 31], observed);
+    }
+
+    private sealed class GatedUncancelableStore<TRow> : ILocalStore<TRow>
+        where TRow : notnull
+    {
+        private readonly IReadOnlyList<TRow> _initial;
+        private readonly TaskCompletionSource _firstSaveStarted;
+        private readonly TaskCompletionSource _releaseFirstSave;
+        private readonly TaskCompletionSource _secondSaveCompleted;
+
+        public GatedUncancelableStore(
+            IReadOnlyList<TRow> initial,
+            TaskCompletionSource firstSaveStarted,
+            TaskCompletionSource releaseFirstSave,
+            TaskCompletionSource secondSaveCompleted)
+        {
+            _initial = initial;
+            _firstSaveStarted = firstSaveStarted;
+            _releaseFirstSave = releaseFirstSave;
+            _secondSaveCompleted = secondSaveCompleted;
+            LastSaved = initial;
+        }
+
+        public int SaveCalls { get; private set; }
+
+        public IReadOnlyList<TRow> LastSaved { get; private set; }
+
+        public ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken) => new(_initial);
+
+        public async ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken)
+        {
+            if (SaveCalls == 0)
+            {
+                _firstSaveStarted.TrySetResult();
+                await _releaseFirstSave.Task;
+            }
+
+            SaveCalls++;
+            LastSaved = [.. rows];
+            if (SaveCalls >= 2)
+            {
+                _secondSaveCompleted.TrySetResult();
+            }
+        }
+    }
+
     private sealed class CountingStore(IReadOnlyList<Todo> initial) : CountingStore<Todo>(initial);
 
     private class CountingStore<TRow> : ILocalStore<TRow>

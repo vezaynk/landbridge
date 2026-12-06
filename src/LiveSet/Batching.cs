@@ -93,11 +93,23 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal Action? BeforeLocalPublish { get; init; }
 
+    internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
+
     /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
-    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
-        _fence is ITxFence<TTxToken> fence
-            ? fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken)
-            : throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
+    {
+        if (_fence is not ITxFence<TTxToken> fence)
+        {
+            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+        }
+
+        if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
+        {
+            RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
+        }
+
+        return fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken);
+    }
 }
 
 /// <summary>Collects optimistic mutations for one <see cref="ILiveTable{TRow, TKey}"/> batch.</summary>
@@ -198,7 +210,7 @@ public sealed class LiveTransactionContext
         }
 
         var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
-        return participant.WaitForFenceAsync(token, effectiveToken);
+        return participant.WaitForFenceAsync(Transaction, token, effectiveToken);
     }
 }
 
@@ -380,7 +392,7 @@ internal interface ILiveTransactionParticipant
 
     Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
-    Task WaitForFenceAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken);
+    Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken);
 }
 
 internal interface ILiveTableBatchTarget<TRow, TKey> : ILiveTransactionParticipant
@@ -531,9 +543,11 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         Task persistTask;
         try
         {
-            persistTask = persist is not null
-                ? (persist(context) ?? Task.CompletedTask)
-                : PersistAllParticipantsDefaultAsync(stagedParticipants, transaction, abortCts.Token);
+            persistTask = LiveTransactionScope.Invoke(
+                transaction,
+                () => persist is not null
+                    ? persist(context)
+                    : PersistAllParticipantsDefaultAsync(stagedParticipants, transaction, abortCts.Token));
         }
 #pragma warning disable CA1031 // Handler exceptions roll back all participants and fault IsPersisted.
         catch (Exception ex)
@@ -621,7 +635,21 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
 
                 foreach (var item in prepared)
                 {
+                    if (ct.IsCancellationRequested || tx.State == LiveTransactionState.Failed)
+                    {
+                        throw tx.AbortError ?? new OperationCanceledException(ct);
+                    }
+
                     await item.SaveStoreAsync(ct).ConfigureAwait(false);
+                    if (ct.IsCancellationRequested || tx.State == LiveTransactionState.Failed)
+                    {
+                        throw tx.AbortError ?? new OperationCanceledException(ct);
+                    }
+                }
+
+                if (ct.IsCancellationRequested || tx.State == LiveTransactionState.Failed)
+                {
+                    throw tx.AbortError ?? new OperationCanceledException(ct);
                 }
 
                 foreach (var item in prepared)
