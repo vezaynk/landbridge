@@ -91,6 +91,8 @@ public sealed class BatchMutationContext<TRow, TKey>
     /// <summary>Cancelled when the scope is disposed or the transaction is aborted by an identity change.</summary>
     public CancellationToken CancellationToken { get; }
 
+    internal Action? BeforeLocalPublish { get; init; }
+
     /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
         _fence is ITxFence<TTxToken> fence
@@ -286,8 +288,9 @@ public static class LiveBatchExtensions
 
     /// <summary>
     /// Applies multiple optimistic mutations to <paramref name="table"/> in one atomic diff and persists them in a
-    /// single call (using <paramref name="persist"/>, or the table's <c>OnBatch</c> / item handlers when
-    /// <paramref name="persist"/> is <see langword="null"/>). Rolls the entire batch back if any step fails.
+    /// single call (using <paramref name="persist"/>, or the table's <c>OnBatch</c> handler when <paramref name="persist"/>
+    /// is <see langword="null"/>; single-mutation batches may also use <c>OnInsert</c> / <c>OnUpdate</c> / <c>OnDelete</c>).
+    /// Rolls the entire batch back if validation or persistence fails.
     /// </summary>
     public static LiveTransaction Batch<TRow, TKey>(
         this ILiveTable<TRow, TKey> table,
@@ -367,6 +370,8 @@ internal interface ILiveTransactionParticipant
 
     bool SupportsAtomicCrossTableDefaultPersist { get; }
 
+    bool SupportsMultiMutationDefaultPersist { get; }
+
     void CompleteParticipant(LiveTransaction transaction);
 
     void RollBackParticipant(LiveTransaction transaction, Exception error);
@@ -427,14 +432,20 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
             return transaction;
         }
 
-        if (persist is null && builder.Plans.Count > 1)
+        if (persist is null)
         {
             foreach (var plan in builder.Plans)
             {
-                if (!plan.Participant.SupportsAtomicCrossTableDefaultPersist)
+                if (builder.Plans.Count > 1 && !plan.Participant.SupportsAtomicCrossTableDefaultPersist)
                 {
                     throw new InvalidOperationException(
                         "A multi-table transaction touching tables with custom persistence handlers requires an explicit 'persist' callback so earlier tables cannot commit before a later table fails.");
+                }
+
+                if (plan.OperationCount > 1 && !plan.Participant.SupportsMultiMutationDefaultPersist)
+                {
+                    throw new InvalidOperationException(
+                        "Batching multiple mutations on a table with custom item handlers requires an OnBatch handler on the table or an explicit 'persist' callback.");
                 }
             }
         }
@@ -618,11 +629,26 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
                     item.PublishAndRelease();
                 }
             }
-            catch
+            catch (Exception primaryEx)
             {
+                List<Exception>? revertErrors = null;
                 foreach (var item in prepared)
                 {
-                    await item.RollbackAndReleaseAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await item.RollbackAndReleaseAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        (revertErrors ??= [primaryEx]).Add(revertEx);
+                    }
+                }
+
+                if (revertErrors is not null)
+                {
+                    throw new AggregateException(
+                        "Rolling back an earlier local store after a cross-table save failure also failed.",
+                        revertErrors);
                 }
 
                 throw;
@@ -687,6 +713,8 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
     {
         object TableKey { get; }
 
+        int OperationCount { get; }
+
         ILiveTransactionParticipant Participant { get; }
 
         object Stage(LiveTransaction transaction, CancellationToken cancellationToken, out ClaimsPrincipal? user);
@@ -697,6 +725,8 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         where TKey : notnull
     {
         public object TableKey => table;
+
+        public int OperationCount => Operations.Count;
 
         public ILiveTransactionParticipant Participant => target;
 

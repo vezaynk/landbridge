@@ -44,14 +44,14 @@ public static class LocalLiveSetExtensions
     {
         builder
             .Source(create, ServiceLifetime.Scoped)
-            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services).InsertAsync(ctx.Modified!, ctx.CancellationToken))
+            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services).InsertAsync(ctx.Modified!, ctx.CancellationToken, ctx.BeforeLocalPublish))
             .OnUpdate(ctx =>
             {
                 var modified = ctx.Modified!;
-                return SourceOf<TRow, TKey>(ctx.Services).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken);
+                return SourceOf<TRow, TKey>(ctx.Services).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken, ctx.BeforeLocalPublish);
             })
-            .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services).DeleteAsync(ctx.Key, ctx.CancellationToken))
-            .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken));
+            .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish))
+            .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken, ctx.BeforeLocalPublish));
         builder.Options.IsBuiltInLocalPersistence = true;
         return builder;
     }

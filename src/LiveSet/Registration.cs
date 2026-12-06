@@ -123,9 +123,9 @@ public sealed class LiveTableBuilder<TRow, TKey>
     }
 
     /// <summary>
-    /// Persists multi-mutation batches (<c>table.Batch</c> and default-persisted <see cref="ILiveTransactions"/>) in a
-    /// single call. When unset, batches run <see cref="OnInsert"/>, <see cref="OnUpdate"/> and <see cref="OnDelete"/>
-    /// sequentially and roll the entire batch back if any fails.
+    /// Persists multi-mutation batches (<c>table.Batch</c> and single-table default-persisted <see cref="ILiveTransactions"/>)
+    /// in a single atomic call. Required when batching more than one mutation on a table with custom persistence handlers
+    /// unless a per-call <c>persist</c> callback is passed to <c>Batch</c>.
     /// </summary>
     public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task> handler)
     {
@@ -188,7 +188,7 @@ public sealed class LiveTableOptions<TRow, TKey>
     /// <summary>Delete handler, or <see langword="null"/>.</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnDelete { get; internal set; }
 
-    /// <summary>Batch mutation handler, or <see langword="null"/> (batches then fall back to per-item handlers).</summary>
+    /// <summary>Batch mutation handler, or <see langword="null"/> (single-mutation batches may use item handlers; multi-mutation batches require <c>OnBatch</c> or an inline <c>persist</c> callback).</summary>
     public Func<BatchMutationContext<TRow, TKey>, Task>? OnBatch { get; internal set; }
 
     internal bool IsBuiltInLocalPersistence { get; set; }
