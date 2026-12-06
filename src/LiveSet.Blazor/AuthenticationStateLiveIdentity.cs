@@ -10,15 +10,14 @@ namespace LiveSet.Blazor;
 /// <see cref="LiveSetBlazorExtensions.AddBlazor"/>. On first subscription it listens to
 /// <see cref="AuthenticationStateProvider.AuthenticationStateChanged"/> and requests
 /// <see cref="AuthenticationStateProvider.GetAuthenticationStateAsync"/>; it never blocks, so resolving a table from DI
-/// never waits for authentication. <see cref="User"/> replays the latest principal once known and emits each new
-/// principal instance; a state that fails or is cancelled is skipped. Without a provider the user is anonymous.
+/// never waits for authentication. <see cref="User"/> replays the latest principal once known and emits on each
+/// notification; a state that fails or is cancelled is skipped. Without a provider the user is anonymous.
 /// </summary>
 public sealed class AuthenticationStateLiveIdentity : ILiveIdentity, IDisposable
 {
     private readonly AuthenticationStateProvider? _provider;
     private readonly ReplaySubject<ClaimsPrincipal> _users = new(1);
     private readonly object _gate = new();
-    private ClaimsPrincipal? _current;
     private int _version;
     private bool _started;
     private bool _disposed;
@@ -137,12 +136,10 @@ public sealed class AuthenticationStateLiveIdentity : ILiveIdentity, IDisposable
         lock (_gate)
         {
             // A newer AuthenticationStateChanged supersedes a slower, older state.
-            if (_disposed || version != _version || ReferenceEquals(user, _current))
+            if (_disposed || version != _version)
             {
                 return;
             }
-
-            _current = user;
 
             // Emitting under the gate keeps principals in order; ReplaySubject delivers synchronously.
             _users.OnNext(user);

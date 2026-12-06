@@ -1,3 +1,6 @@
+using System.Collections;
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using DynamicData;
 using Microsoft.AspNetCore.Components;
@@ -30,7 +33,8 @@ namespace LiveSet.Blazor;
 public abstract class LiveComponentBase : ComponentBase, IDisposable
 {
     private LiveBinder? _binder;
-    private LiveSeedState? _seeds;
+    private List<LiveSeedState.ArmedTable>? _armed;
+    private HashSet<object>? _armedTables;
     private PersistingComponentStateSubscription _persisting;
     private bool _persistingRegistered;
     private bool _disposed;
@@ -89,33 +93,49 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
 
     /// <summary>
     /// Opts <paramref name="table"/> into prerender seeding (spec §8.3) through <see cref="LiveSeedState"/>: while
-    /// prerendering, the table's synced rows are persisted with <see cref="PersistentComponentState"/>; on the
-    /// interactive side, the persisted seed is offered to the table before it first connects. Call it in
-    /// <c>OnInitialized</c>, before any query over the table. Requires <see cref="LiveSetBlazorExtensions.AddBlazor"/>
-    /// and <c>LiveTableBuilder.Persist(typeInfo)</c> on the table; without <c>Persist</c> it does nothing.
+    /// prerendering, the table's synced rows are persisted with <see cref="PersistentComponentState"/> under this
+    /// component's render mode; on the interactive side, the persisted seed is offered to the table before it first
+    /// connects. Call it in <c>OnInitialized</c> of an interactive component (not a static shell on a multi-mode host,
+    /// where Blazor drops callbacks with no render mode), before any query over the table. Requires
+    /// <see cref="LiveSetBlazorExtensions.AddBlazor"/> and <c>LiveTableBuilder.Persist(typeInfo)</c> on the table;
+    /// without <c>Persist</c> (or on a static component whose host will not persist it) it returns <see langword="false"/>.
     /// </summary>
-    /// <returns>Whether seeding is enabled for the table.</returns>
-    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
+    /// <returns>Whether seeding is enabled for the table on this component.</returns>
+    [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
+    [RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
     protected bool UsePersistedTable<TRow, TKey>(ILiveTable<TRow, TKey> table)
         where TRow : notnull
         where TKey : notnull
     {
+        ArgumentNullException.ThrowIfNull(table);
         ObjectDisposedException.ThrowIf(_disposed, this);
         var state = Services.GetService<LiveSeedState>()
             ?? throw new InvalidOperationException("UsePersistedTable requires services.AddLiveSet().AddBlazor().");
-        if (!state.Persist(table))
+        var persistent = Services.GetService<PersistentComponentState>();
+        if (persistent is null || !TryResolvePersistenceMode(out var mode))
         {
             return false;
         }
 
+        var armed = state.Arm(table, mode);
+        if (armed is null)
+        {
+            return false;
+        }
+
+        if ((_armedTables ??= new(ReferenceEqualityComparer.Instance)).Add(table))
+        {
+            (_armed ??= []).Add(armed);
+        }
+        else
+        {
+            armed.Dispose();
+        }
+
         // Instance method, not a closure: Blazor infers the render mode from the component. A closure's target is the
         // compiler display class, which a Blazor Web App rejects while persisting.
-        _seeds = state;
         if (!_persistingRegistered)
         {
-            var persistent = Services.GetService<PersistentComponentState>()
-                ?? throw new InvalidOperationException("UsePersistedTable requires PersistentComponentState.");
             _persisting = persistent.RegisterOnPersisting(PersistCaptured);
             _persistingRegistered = true;
         }
@@ -125,8 +145,104 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
 
     private Task PersistCaptured()
     {
-        _seeds?.Save();
+        if (_armed is { } armed)
+        {
+            foreach (var item in armed)
+            {
+                item.Save();
+            }
+        }
+
         return Task.CompletedTask;
+    }
+
+    [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
+    [RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
+    private bool TryResolvePersistenceMode(out LiveSeedState.SeedRenderMode mode)
+    {
+#if NET9_0_OR_GREATER
+        var assigned = AssignedRenderMode;
+#else
+        IComponentRenderMode? assigned = null;
+#endif
+        var renderer = GetRenderer();
+        if (renderer is not null
+            && string.Equals(renderer.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.EndpointHtmlRenderer", StringComparison.Ordinal))
+        {
+#if !NET9_0_OR_GREATER
+            assigned = renderer.GetType()
+                .GetMethod("GetComponentRenderMode", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                ?.Invoke(renderer, [this]) as IComponentRenderMode;
+#endif
+            var configured = GetConfiguredRenderModeCount(renderer);
+            if (configured == 0)
+            {
+                mode = default;
+                return false;
+            }
+
+            if (assigned is null && configured != 1)
+            {
+                // On a multi-mode host (or without endpoint metadata), ComponentStatePersistenceManager.InferRenderModes
+                // clears callbacks whose component has no render mode. Only a single-mode endpoint skips inference.
+                mode = default;
+                return false;
+            }
+        }
+
+        mode = LiveSeedState.ClassifyMode(assigned);
+        return true;
+    }
+
+    [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
+    private object? GetRenderer()
+    {
+        var handle = typeof(ComponentBase)
+            .GetField("_renderHandle", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(this);
+        return handle?.GetType()
+            .GetField("_renderer", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(handle);
+    }
+
+    [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
+    private static int GetConfiguredRenderModeCount(object endpointHtmlRenderer)
+    {
+        var httpContext = endpointHtmlRenderer.GetType()
+            .GetProperty("HttpContext", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.GetValue(endpointHtmlRenderer);
+        if (httpContext is null)
+        {
+            return -1;
+        }
+
+        var features = httpContext.GetType().GetProperty("Features")?.GetValue(httpContext);
+        var featureType = Type.GetType("Microsoft.AspNetCore.Http.Features.IEndpointFeature, Microsoft.AspNetCore.Http.Abstractions");
+        var endpointFeature = featureType is not null
+            ? features?.GetType().GetProperty("Item", [typeof(Type)])?.GetValue(features, [featureType])
+            : null;
+        var endpoint = endpointFeature?.GetType().GetProperty("Endpoint")?.GetValue(endpointFeature);
+        if (endpoint?.GetType().GetProperty("Metadata")?.GetValue(endpoint) is not IEnumerable metadata)
+        {
+            return -1;
+        }
+
+        object? configuredMetadata = null;
+        foreach (var item in metadata)
+        {
+            if (item is not null
+                && string.Equals(item.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.ConfiguredRenderModesMetadata", StringComparison.Ordinal))
+            {
+                configuredMetadata = item;
+            }
+        }
+
+        if (configuredMetadata?.GetType().GetProperty("ConfiguredRenderModes")?.GetValue(configuredMetadata) is Array modes)
+        {
+            return modes.Length;
+        }
+
+        return -1;
     }
 
     /// <summary>Releases every subscription synchronously.</summary>
@@ -153,9 +269,19 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
                 _persistingRegistered = false;
             }
 
+            if (_armed is { } armed)
+            {
+                foreach (var item in armed)
+                {
+                    item.Dispose();
+                }
+
+                _armed = null;
+            }
+
+            _armedTables = null;
             _binder?.Dispose();
             _binder = null;
-            _seeds = null;
         }
     }
 }

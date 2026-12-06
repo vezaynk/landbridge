@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using LiveSet.Blazor.Internal;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Blazor;
@@ -11,13 +12,14 @@ namespace LiveSet.Blazor;
 /// Prerender seeding for tables (spec §8.3), scoped, registered by <see cref="LiveSetBlazorExtensions.AddBlazor"/>.
 /// </summary>
 /// <remarks>
-/// <para>Opt a table in with <c>LiveComponentBase.UsePersistedTable</c> from <c>OnInitialized</c> of a component that
-/// renders before any query over the table, for example the page or layout. That registers an instance callback on
-/// the component; a closure cannot be tied to a render mode, and a Blazor Web App rejects it while persisting. Then:</para>
+/// <para>Opt a table in with <c>LiveComponentBase.UsePersistedTable</c> from <c>OnInitialized</c> of an interactive
+/// component (one with an <c>@rendermode</c>, not a static shell when <c>@rendermode</c> sits on a child) before any
+/// query over the table. That registers an instance callback on the component so Blazor infers its render mode and each
+/// callback writes only the tables that component opted into. Then:</para>
 /// <list type="bullet">
 /// <item><b>While prerendering</b>, when <see cref="PersistentComponentState"/> persists, the table's
 /// <see cref="ILiveTableSeeding{TRow}.CreateSeed"/> (its visible synced rows, source key and resume token) is written
-/// under the table's key. Nothing is written while the table isn't synced, so await
+/// under the table's key for that component's render mode. Nothing is written while the table isn't synced, so await
 /// <see cref="LiveQuery{TView}.WaitForLoadAsync"/> in <c>OnInitializedAsync</c> to prerender synced content.</item>
 /// <item><b>On the interactive side</b>, the persisted seed is passed to <see cref="ILiveTableSeeding{TRow}.TrySeed"/>
 /// before the table first connects. The table uses it only if the source key matches the source it resolves for the
@@ -25,15 +27,15 @@ namespace LiveSet.Blazor;
 /// resumes from the token. Otherwise the seed is ignored and the table syncs normally.</item>
 /// </list>
 /// <para>Rows are serialized through the table's <c>LiveTableBuilder.Persist(JsonTypeInfo)</c> contract (or the one
-/// passed here); nothing uses reflection-based JSON. Tables without a contract are skipped. Each table is registered
-/// once per scope; later calls are no-ops. On Blazor Server no seeding is needed, but enabling it is harmless.</para>
+/// passed here); nothing uses reflection-based JSON. Tables without a contract are skipped. Each table is restored once
+/// per scope and written at most once per store. On Blazor Server no seeding is needed, but enabling it is harmless.</para>
 /// </remarks>
 public sealed class LiveSeedState : IDisposable
 {
     private readonly IServiceProvider _services;
     private readonly PersistentComponentState? _state;
-    private readonly Dictionary<string, bool> _tables = new(StringComparer.Ordinal);
-    private readonly List<Action> _savers = [];
+    private readonly Dictionary<string, Entry> _tables = new(StringComparer.Ordinal);
+    private readonly List<ArmedTable> _directArmed = [];
     private readonly object _gate = new();
     private bool _disposed;
 
@@ -64,61 +66,101 @@ public sealed class LiveSeedState : IDisposable
     [RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
     public bool Persist<TRow, TKey>(ILiveTable<TRow, TKey> table, JsonTypeInfo<TRow>? typeInfo = null, string? key = null)
         where TRow : notnull
+        where TKey : notnull =>
+        Arm(table, SeedRenderMode.Default, typeInfo, key, registerDirectSaver: true) is not null;
+
+    [RequiresUnreferencedCode(SeedingRequirement)]
+    [RequiresDynamicCode(SeedingRequirement)]
+    internal ArmedTable? Arm<TRow, TKey>(
+        ILiveTable<TRow, TKey> table,
+        SeedRenderMode mode,
+        JsonTypeInfo<TRow>? typeInfo = null,
+        string? key = null,
+        bool registerDirectSaver = false)
+        where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
         key ??= DefaultKey<TRow, TKey>();
         lock (_gate)
         {
-            if (_tables.TryGetValue(key, out var enabled))
+            if (_disposed)
             {
-                return enabled;
+                return null;
             }
 
-            typeInfo ??= _services.GetService<LiveTableOptions<TRow, TKey>>()?.PersistTypeInfo;
-            if (_state is null || typeInfo is null || table is not ILiveTableSeeding<TRow> seeding)
+            if (!_tables.TryGetValue(key, out var entry))
             {
-                _tables[key] = false;
-                return false;
+                typeInfo ??= _services.GetService<LiveTableOptions<TRow, TKey>>()?.PersistTypeInfo;
+                if (_state is null || typeInfo is null || table is not ILiveTableSeeding<TRow> seeding)
+                {
+                    _tables[key] = Entry.Disabled;
+                    return null;
+                }
+
+                if (TryTake(_state, key, out var payload))
+                {
+                    LiveSeed<TRow>? seed;
+                    try
+                    {
+                        seed = LiveSeedSerializer.Deserialize(payload, typeInfo);
+                    }
+                    catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+                    {
+                        // A seed from an incompatible build (or a malformed one, e.g. a wrong token type): sync normally.
+                        seed = null;
+                    }
+
+                    if (seed is not null)
+                    {
+                        seeding.TrySeed(seed);
+                    }
+                }
+
+                var state = _state;
+                var contract = typeInfo;
+                entry = new Entry(() =>
+                {
+                    if (seeding.CreateSeed() is { } current)
+                    {
+                        PersistBytes(state, key, LiveSeedSerializer.Serialize(current, contract));
+                    }
+                });
+                _tables[key] = entry;
             }
 
-            _tables[key] = true;
-            if (TryTake(_state, key, out var payload))
+            if (!entry.Enabled)
             {
-                LiveSeed<TRow>? seed;
-                try
-                {
-                    seed = LiveSeedSerializer.Deserialize(payload, typeInfo);
-                }
-                catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
-                {
-                    // A seed from an incompatible build (or a malformed one, e.g. a wrong token type): sync normally.
-                    seed = null;
-                }
-
-                if (seed is not null)
-                {
-                    seeding.TrySeed(seed);
-                }
+                return null;
             }
 
-            var state = _state;
-            var contract = typeInfo;
-            _savers.Add(() =>
+            if (mode == SeedRenderMode.Auto)
             {
-                if (seeding.CreateSeed() is { } current)
-                {
-                    PersistBytes(state, key, LiveSeedSerializer.Serialize(current, contract));
-                }
-            });
-            return true;
+                entry.AutoHolders++;
+            }
+
+            var armed = new ArmedTable(this, entry, mode);
+            if (registerDirectSaver)
+            {
+                _directArmed.Add(armed);
+            }
+
+            return armed;
         }
     }
 
-    /// <summary>Writes every armed table's seed. A component's persisting callback calls this.</summary>
+    internal static SeedRenderMode ClassifyMode(IComponentRenderMode? renderMode) => renderMode switch
+    {
+        InteractiveAutoRenderMode => SeedRenderMode.Auto,
+        InteractiveServerRenderMode => SeedRenderMode.Server,
+        InteractiveWebAssemblyRenderMode => SeedRenderMode.WebAssembly,
+        _ => SeedRenderMode.Default,
+    };
+
+    /// <summary>Writes seeds registered directly via <see cref="Persist{TRow, TKey}"/>.</summary>
     internal void Save()
     {
-        Action[] pending;
+        ArmedTable[] pending;
         lock (_gate)
         {
             if (_disposed)
@@ -126,12 +168,58 @@ public sealed class LiveSeedState : IDisposable
                 return;
             }
 
-            pending = _savers.ToArray();
+            pending = [.. _directArmed];
         }
 
-        foreach (var save in pending)
+        foreach (var item in pending)
         {
-            save();
+            item.Save();
+        }
+    }
+
+    private void SaveEntry(Entry entry, SeedRenderMode mode)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !entry.Enabled)
+            {
+                return;
+            }
+
+            // EndpointHtmlRenderer copies InteractiveAuto entries into both the Server and WebAssembly stores using
+            // Dictionary.Add, which throws if Server or WebAssembly also wrote the same key. Let Auto write it once.
+            if (mode != SeedRenderMode.Auto && entry.AutoHolders > 0)
+            {
+                return;
+            }
+
+            if (mode == SeedRenderMode.Default && entry.WrittenModes.Count > 0)
+            {
+                return;
+            }
+
+            if (!entry.WrittenModes.Add(mode))
+            {
+                return;
+            }
+        }
+
+        entry.Write!();
+    }
+
+    private void ReleaseArmed(Entry entry, SeedRenderMode mode)
+    {
+        if (mode != SeedRenderMode.Auto)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (entry.AutoHolders > 0)
+            {
+                entry.AutoHolders--;
+            }
         }
     }
 
@@ -141,7 +229,8 @@ public sealed class LiveSeedState : IDisposable
         lock (_gate)
         {
             _disposed = true;
-            _savers.Clear();
+            _tables.Clear();
+            _directArmed.Clear();
         }
     }
 
@@ -174,6 +263,42 @@ public sealed class LiveSeedState : IDisposable
         catch (ArgumentException ex) when (ex.Message.Contains("already a persisted object under the same key", StringComparison.Ordinal))
         {
             // Another component opted into this table and already wrote it for the current store.
+        }
+    }
+
+    internal enum SeedRenderMode
+    {
+        Default,
+        Server,
+        WebAssembly,
+        Auto,
+    }
+
+    internal sealed class Entry(Action? write)
+    {
+        public static Entry Disabled { get; } = new(null);
+
+        public Action? Write { get; } = write;
+
+        public bool Enabled => Write is not null;
+
+        public int AutoHolders { get; set; }
+
+        public HashSet<SeedRenderMode> WrittenModes { get; } = [];
+    }
+
+    internal sealed class ArmedTable(LiveSeedState owner, Entry entry, SeedRenderMode mode) : IDisposable
+    {
+        private int _disposed;
+
+        public void Save() => owner.SaveEntry(entry, mode);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                owner.ReleaseArmed(entry, mode);
+            }
         }
     }
 }
