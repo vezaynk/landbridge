@@ -60,18 +60,38 @@ internal sealed class LiveCollectionPool
             var created = registration.Factory.Create(source, usableSeed);
             var collection = new LiveCollection<TRow, TKey>(
                 source, created, registration.Options.KeySelector, registration.Options.Comparer, usableSeed);
+
+            // Starting may deliver the first batch (or a still-active source failure) synchronously; do it outside the
+            // pool lock so we know before swapping _entries whether the replacement died immediately.
+            collection.Start();
             var candidate = new Entry(key, collection, collection.Dispose, () => collection.IsTerminated);
             bool won;
             lock (_gate)
             {
-                won = !_entries.TryGetValue(key, out entry) || entry.IsTerminated();
-                if (won)
+                if (collection.IsTerminated
+                    && _entries.TryGetValue(key, out var previousHeld)
+                    && previousHeld.References > 0)
                 {
+                    // Starting failed immediately while holders still hold the previous collection (with its rows and
+                    // error): hand out that entry and discard this empty shell.
+                    entry = previousHeld;
+                    entry.References++;
+                    won = false;
+                }
+                else if (!_entries.TryGetValue(key, out var current) || current.IsTerminated())
+                {
+                    candidate.Previous = current is { References: > 0 } ? current : current?.Previous;
                     entry = candidate;
                     _entries[key] = entry;
+                    entry.References++;
+                    won = true;
                 }
-
-                entry!.References++;
+                else
+                {
+                    entry = current;
+                    entry.References++;
+                    won = false;
+                }
             }
 
             if (!won)
@@ -80,8 +100,6 @@ internal sealed class LiveCollectionPool
             }
         }
 
-        // Starting may deliver the first batch synchronously; do it outside the pool lock. The collection guards its own
-        // start/stop, and a released entry is already out of the dictionary, so it is never handed out mid-teardown.
         var typed = (LiveCollection<TRow, TKey>)entry!.Collection;
         typed.Start();
         return new PoolLease<TRow, TKey>(this, entry, typed);
@@ -129,7 +147,20 @@ internal sealed class LiveCollectionPool
     {
         if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
         {
-            _entries.Remove(entry.Key);
+            var fallback = entry.Previous;
+            while (fallback is not null && fallback.References <= 0)
+            {
+                fallback = fallback.Previous;
+            }
+
+            if (fallback is not null)
+            {
+                _entries[entry.Key] = fallback;
+            }
+            else
+            {
+                _entries.Remove(entry.Key);
+            }
         }
     }
 
@@ -142,6 +173,8 @@ internal sealed class LiveCollectionPool
         public object Collection { get; } = collection;
 
         public int References { get; set; }
+
+        public Entry? Previous { get; set; }
 
         public Action Stop { get; } = stop;
     }

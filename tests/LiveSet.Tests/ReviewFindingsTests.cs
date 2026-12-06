@@ -377,6 +377,34 @@ public sealed class ReviewFindingsTests
         public IObservable<ClaimsPrincipal> User => user;
     }
 
+    /// <summary>Invokes subscribers directly on the caller thread without serializing OnError behind an in-flight OnNext.</summary>
+    private sealed class DirectIdentity : ILiveIdentity, IObservable<ClaimsPrincipal>
+    {
+        private IObserver<ClaimsPrincipal>? _observer;
+        private ClaimsPrincipal? _last;
+
+        public IObservable<ClaimsPrincipal> User => this;
+
+        public IDisposable Subscribe(IObserver<ClaimsPrincipal> observer)
+        {
+            _observer = observer;
+            if (_last is { } last)
+            {
+                observer.OnNext(last);
+            }
+
+            return System.Reactive.Disposables.Disposable.Create(() => _observer = null);
+        }
+
+        public void Emit(ClaimsPrincipal user)
+        {
+            _last = user;
+            _observer?.OnNext(user);
+        }
+
+        public void Fail(Exception error) => _observer?.OnError(error);
+    }
+
     // Cursor (PR #392, LiveTable.cs:369): a handler failing after the table was disposed never failed the transaction.
     [Fact]
     public async Task HandlerFailingAfterDispose_StillFailsIsPersisted()
@@ -635,6 +663,125 @@ public sealed class ReviewFindingsTests
         Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
     }
 
+    // Cursor (PR #392, LiveTable.cs:979): a thrown Attach for a principal that had already been superseded cleared
+    // _attachment, published an empty view, and surfaced the abandoned error while the current principal attached.
+    [Fact]
+    public async Task ThrownAttachForAnAbandonedPrincipal_KeepsPreviousRowsAndDoesNotSurfaceStaleError()
+    {
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        using var carolEntered = new ManualResetEventSlim();
+        using var carolRelease = new ManualResetEventSlim();
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(
+            u => u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                    throw new InvalidOperationException("bob create failed");
+                }
+
+                if (key == "carol")
+                {
+                    carolEntered.Set();
+                    carolRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["carol"].Reset([new Todo(3, "carol")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            identity,
+            scope.ServiceProvider,
+            TimeProvider.System);
+        identity.Emit(TestIdentity.Principal("alice"));
+        var sawEmpty = false;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items => sawEmpty |= items.Count == 0);
+        Assert.Equal("alice", rows.Items[1].Title);
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        identity.Emit(TestIdentity.Principal("carol"));
+        bobRelease.Set();
+        Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.False(sawEmpty);
+        Assert.Equal("alice", rows.Items[1].Title);
+        Assert.Null(table.Error);
+
+        carolRelease.Set();
+        await switchToBob;
+
+        Assert.False(sawEmpty);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("carol", rows.Items[3].Title);
+        Assert.Null(table.Error);
+    }
+
+    // Cursor (PR #392, LiveTable.cs:924): an identity stream fault (or a throwing Resolve) arriving while an attach
+    // was blocked in Create left the previous user's rows visible on Connect until Create returned.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailClosedIdentityChangeDuringABlockedSwitch_EmptiesTheViewImmediately(bool streamFault)
+    {
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        var fault = new InvalidOperationException("identity failed");
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(
+            u => u.Identity?.Name == "bad" ? throw fault : u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+        rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
+        rig.Source["bob"].Reset([new Todo(2, "bob")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            identity,
+            scope.ServiceProvider,
+            TimeProvider.System);
+        identity.Emit(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([1], rows.Items.Keys);
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        if (streamFault)
+        {
+            identity.Fail(fault);
+        }
+        else
+        {
+            identity.Emit(TestIdentity.Principal("bad"));
+        }
+
+        // Before bob's Create returns, the previous user's rows must already be gone from Connect.
+        Assert.Empty(rows.Items);
+        Assert.Same(fault, table.Error);
+        Assert.False(table.Lookup(1).HasValue);
+
+        bobRelease.Set();
+        await switchToBob;
+
+        Assert.Empty(rows.Items);
+        Assert.Same(fault, table.Error);
+        Assert.Equal(0, rig.RefCount("alice"));
+        Assert.Equal(0, rig.RefCount("bob"));
+    }
+
     // Cursor (PR #392, InMemoryLiveSource.cs:61): every create shared one sync, so releasing the failed collection
     // completed its replacement too.
     [Fact]
@@ -717,6 +864,58 @@ public sealed class ReviewFindingsTests
         Assert.Same(fault, collection.Error);
         Assert.Equal("A", collection.Lookup(1).Value.Title);
         Assert.False(collection.IsSynced);
+    }
+
+    // Cursor (PR #392, LiveCollectionPool.cs:86): a second Connect while the source was still failed replaced the
+    // pooled entry with an empty shell, and disposing that second Connect left the pool empty while the first Connect
+    // still held the rows.
+    [Fact]
+    public void SecondConnectWhileSourceStillFailed_KeepsHeldRowsAndError_ThroughDisposal()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        using var first = new Recorder<Todo, int>(collection.Connect());
+        var fault = new InvalidOperationException("source died");
+        host.Todos.Default.Fail(fault);
+
+        var second = new Recorder<Todo, int>(collection.Connect());
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        Assert.Same(fault, collection.Error);
+        Assert.Equal("A", second.Items[1].Title);
+
+        second.Dispose();
+        Assert.Equal(1, host.Pool.Count);
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        Assert.Same(fault, collection.Error);
+        Assert.False(collection.IsSynced);
+    }
+
+    [Fact]
+    public void ReleasingARecoveredReplacementWhileAFailedHolderRemains_RestoresTheHeldEntryInThePool()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        var first = new Recorder<Todo, int>(collection.Connect());
+        var fault = new InvalidOperationException("source died");
+        host.Todos.Default.Fail(fault);
+
+        host.Todos.Default.Recover();
+        host.Todos.Default.Reset([new Todo(2, "B")]);
+        var second = new Recorder<Todo, int>(collection.Connect());
+        Assert.Equal("B", collection.Lookup(2).Value.Title);
+        Assert.Null(collection.Error);
+        Assert.True(collection.IsSynced);
+
+        second.Dispose();
+        Assert.Equal(1, host.Pool.Count);
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        Assert.Same(fault, collection.Error);
+        Assert.False(collection.IsSynced);
+
+        first.Dispose();
+        Assert.Equal(0, host.Pool.Count);
     }
 
     // Cursor (PR #392, LiveTableRegistration.cs:66): a failed source evicted the collection while a Connect still held
@@ -826,6 +1025,7 @@ public sealed class ReviewFindingsTests
             // Runs inside termination, before the pool evicts the collection.
             if (error is not null && acquired is null)
             {
+                host.Todos.Default.Recover();
                 acquired = host.Pool.Acquire(host.TodoRegistration, source);
             }
         });
