@@ -58,6 +58,24 @@ public static class ElectricSourceKey
         return new LiveSourceRef(key, shape);
     }
 
+    /// <summary>
+    /// Removes <c>user:password@</c> from a relative URL's authority (<c>//user:pw@host/path</c>), as
+    /// <see cref="UriComponents.SchemeAndServer"/> does for an absolute one.
+    /// </summary>
+    private static string StripUserInfo(string path)
+    {
+        var start = path.StartsWith("//", StringComparison.Ordinal) ? 2 : path.IndexOf("://", StringComparison.Ordinal) is var s and >= 0 ? s + 3 : -1;
+        if (start < 0)
+        {
+            return path;
+        }
+
+        var end = path.IndexOf('/', start);
+        var authority = end < 0 ? path[start..] : path[start..end];
+        var at = authority.LastIndexOf('@');
+        return at < 0 ? path : path[..start] + authority[(at + 1)..] + (end < 0 ? string.Empty : path[end..]);
+    }
+
     /// <summary>The canonical, secret-free form of <paramref name="options"/>. Members at their defaults are omitted.</summary>
     internal static string Canonicalize(ShapeStreamOptions options)
     {
@@ -79,7 +97,7 @@ public static class ElectricSourceKey
             {
                 var original = url.OriginalString.Split('#')[0];
                 var q = original.IndexOf('?', StringComparison.Ordinal);
-                path = q < 0 ? original : original[..q];
+                path = StripUserInfo(q < 0 ? original : original[..q]);
                 rawQuery = q < 0 ? string.Empty : original[(q + 1)..];
             }
 

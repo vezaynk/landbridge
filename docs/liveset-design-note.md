@@ -47,9 +47,12 @@ numbers are therefore only comparable within a subscription. The rule is:
 - **Change.** A key can appear several times in one version (inserted then updated during a catch-up, deleted and
   re-inserted, inserted then deleted). `SyncBatch` has separate `Upserts` and `Deletes` lists, which lose that order.
   The connector must collapse per key: for each distinct key in `Changes`, emit an upsert of `state.Value[key]` if
-  present, otherwise a delete (taking `TKey` from the entry's `PreviousRow ?? Row`). This is O(changes) and always
-  matches `Value`. If the key selector gives a different `TKey` for `PreviousRow` than for the new row (a table keyed
-  by a mutable column), the old `TKey` is deleted too. The spec now states that a key appears at most once across `Upserts` and `Deletes`.
+  present, otherwise a delete taking `TKey` from the first entry's `PreviousRow` (a key with no `PreviousRow` was
+  inserted within the version, was never in the collection, and deletes nothing). If the key selector gives a
+  different `TKey` for `PreviousRow` than for the new row (a table keyed by a mutable column), the old `TKey` is
+  deleted too. With a non-unique key selector, a deleted `TKey` that another row in `Value` still has is upserted
+  from that row instead (the collection may have held the row that just left). This is O(changes), plus one pass over
+  `Value` only when such a delete remains, and always matches `Value`. The spec now states that a key appears at most once across `Upserts` and `Deletes`.
 - `Changes` keys are Electric keys (`"public"."todos"/"1"`); `Value` is keyed the same way. `TKey` comes from the
   table's key selector on the row, so the connector needs no key map.
 - After a must-refetch, `Changes` holds only post-refetch changes and `IsReset = true`; the connector ignores `Changes`
