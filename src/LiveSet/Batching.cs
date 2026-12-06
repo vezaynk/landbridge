@@ -393,6 +393,8 @@ internal interface ILiveTransactionParticipant
     Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
     Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken);
+
+    Task RefreshParticipantAsync(CancellationToken cancellationToken);
 }
 
 internal interface ILiveTableBatchTarget<TRow, TKey> : ILiveTransactionParticipant
