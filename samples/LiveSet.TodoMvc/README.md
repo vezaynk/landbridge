@@ -18,8 +18,9 @@ The point of the sample is local reactivity, the same thing TanStack DB's local 
 | TanStack DB | Here |
 | --- | --- |
 | `createCollection(localOnlyCollectionOptions({ getKey }))` | `AddTable<Todo, Guid>(todo => todo.Id, t => t.Local())` (`LiveSet.TodoMvc.Client/TodoMvcServices.cs`) |
-| `useLiveQuery(q => q.from(...).where(...))` | `UseLiveQuery(() => Todos.Connect().Filter(_filter, ...))` in `TodoApp` |
+| `useLiveQuery(q => q.from(...).where(...).orderBy(...))` | `UseReactiveVar(...)` + `UseLiveQuery(() => Todos.Where(filter, ...), order: Todo.Order)` in `TodoApp` |
 | `collection.insert / update / delete` | `Todos.Insert / Update / Delete`, optimistic |
+| `createTransaction` / multi-row optimistic batch | `Todos.Batch(b => ...)` for `ToggleAll` and `ClearCompleted` |
 
 - **Projects.** `LiveSet.TodoMvc` is the host: `App.razor`, the static TodoMVC CSS, and the server render modes.
   `LiveSet.TodoMvc.Client` holds the components and the LiveSet registration (`AddTodoMvc()`), which both projects
@@ -33,9 +34,11 @@ The point of the sample is local reactivity, the same thing TanStack DB's local 
   nothing else in the way. `LiveSet.BrowserStorage`'s `.LocalStorage("todos-liveset", typeInfo)` (across reloads and
   tabs) or `.SessionStorage(...)` (per tab) swaps it in, but browser storage can't be read while prerendering, so it
   also needs prerendering off for this page.
-- **Queries** (`Pages/TodoApp.razor`): all todos, for the counter, toggle-all and footer; and the routed view,
-  filtered on the model with a `ReactiveVar<TodoFilter>` that the route sets. Changing the filter or any todo
-  re-renders only what changed.
+- **Queries & batching** (`Pages/TodoApp.razor`): `UseLiveQuery(Todos, order: Todo.Order)` for the counter, toggle-all
+  and footer; and `UseLiveQuery(() => Todos.Where(filter, ...), order: Todo.Order)` for the routed view, driven inline
+  by `UseReactiveVar(TodoFilterExtensions.FromRoute(Filter))`. Bulk operations (`ToggleAll`, `ClearCompleted`) run in a
+  single atomic `Todos.Batch(...)` transaction, and mutations are observed with `TrackMutation(...)`. Changing the
+  filter or any todo re-renders only what changed.
 - **Components.** `TodoItem` handles editing: double-click to edit, save on Enter or blur, Escape to discard, and an
   empty title deletes the todo. `TodoFooter` has the counter, the filters and Clear completed.
 - **Routing.** Blazor's router, as the spec asks when a framework has one, with `/`, `/active` and `/completed`.
