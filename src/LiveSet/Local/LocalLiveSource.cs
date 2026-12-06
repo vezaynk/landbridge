@@ -17,7 +17,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
     private static readonly LiveSourceRef Ref = new(Key);
 
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly SemaphoreSlim _writes = new(1, 1);
     private readonly Func<TRow, TKey> _keySelector;
     private readonly ILocalStore<TRow>? _store;

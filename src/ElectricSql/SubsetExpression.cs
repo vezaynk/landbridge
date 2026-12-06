@@ -20,16 +20,16 @@ public abstract record SubsetExpression
 
     /// <summary>A function or operator: <c>eq</c>, <c>gt</c>, <c>gte</c>, <c>lt</c>, <c>lte</c>, <c>and</c>, <c>or</c>, <c>not</c>,
     /// <c>in</c>, <c>like</c>, <c>ilike</c>, <c>isNull</c>, <c>upper</c>, <c>lower</c>, <c>length</c>, <c>concat</c>, <c>coalesce</c>.</summary>
-    public static SubsetExpression Function(string name, params SubsetExpression[] args) => new FunctionCall(name, args);
+    public static SubsetExpression Function(string name, params ReadOnlySpan<SubsetExpression> args) => new FunctionCall(name, [.. args]);
 
     /// <summary><c>left = right</c>.</summary>
     public static SubsetExpression Eq(SubsetExpression left, SubsetExpression right) => Function("eq", left, right);
 
     /// <summary>All of <paramref name="args"/>.</summary>
-    public static SubsetExpression And(params SubsetExpression[] args) => Function("and", args);
+    public static SubsetExpression And(params ReadOnlySpan<SubsetExpression> args) => Function("and", args);
 
     /// <summary>Any of <paramref name="args"/>.</summary>
-    public static SubsetExpression Or(params SubsetExpression[] args) => Function("or", args);
+    public static SubsetExpression Or(params ReadOnlySpan<SubsetExpression> args) => Function("or", args);
 
     /// <summary>Compiles to SQL, encoding column names with <paramref name="mapper"/>. The TypeScript <c>compileExpression</c>.</summary>
     public abstract string ToSql(IColumnMapper? mapper = null);

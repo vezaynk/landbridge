@@ -12,8 +12,8 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly object _stateGate = new();
-    private readonly object _applyGate = new();
+    private readonly Lock _stateGate = new();
+    private readonly Lock _applyGate = new();
     private readonly SourceCache<TRow, TKey> _cache;
     private readonly IEqualityComparer<TRow> _comparer;
     private readonly Func<TRow, TKey> _keySelector;

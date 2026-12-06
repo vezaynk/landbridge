@@ -9,7 +9,7 @@ namespace LiveSet;
 /// </summary>
 internal sealed class StatusValue<T> : IDisposable
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly BehaviorSubject<T> _subject;
     private readonly IEqualityComparer<T> _comparer;
     private bool _disposed;

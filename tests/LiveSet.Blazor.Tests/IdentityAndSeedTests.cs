@@ -166,7 +166,7 @@ public sealed class SeedTests
         Assert.Equal(seed.ResumeToken, back.ResumeToken);
         Assert.Equal(seed.Rows, back.Rows);
 
-        // The .NET 8 transport wraps the payload in a JSON string.
+        // PersistentComponentState wraps the payload in a JSON string.
         var wrapped = JsonSerializer.SerializeToUtf8Bytes(System.Text.Encoding.UTF8.GetString(bytes), TestJsonStrings.Default.String);
         Assert.Equal(seed.Rows, LiveSeedSerializer.Deserialize(wrapped, TestJson.Default.Row)!.Rows);
 

@@ -7,7 +7,7 @@ namespace ElectricSql.Internal;
 internal sealed class ExpiredShapesCache
 {
     private const int MaxEntries = 250;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly Dictionary<string, (string Handle, long LastUsed)> _entries = new(StringComparer.Ordinal);
     private long _clock;
 

@@ -43,7 +43,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     private readonly MessageParser _parser;
     private readonly BackoffOptions _backoff;
     private readonly CancellationTokenSource _lifetime = new();
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly SemaphoreSlim _processLock = new(1, 1);
     private readonly SnapshotTracker _snapshots = new();
     private TxIdTracker _txIds = new();

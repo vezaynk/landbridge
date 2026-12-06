@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -255,27 +257,55 @@ public static class ElectricSourceKey
     }
 
     /// <summary>Query parameter names whose values are credentials (the list ElectricSql redacts in its logs).</summary>
-    private static readonly HashSet<string> SecretParameters = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "secret", "api_secret", "token", "access_token", "api_key", "password",
-    };
+    private static readonly FrozenSet<string> SecretParameters =
+        new[] { "secret", "api_secret", "token", "access_token", "api_key", "password" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary><c>name:!</c> for a credential name (value omitted), otherwise <c>name:#</c> plus a truncated SHA-256 of the value.</summary>
     private static string ReducedEntry(string name, string value) =>
         Escape(name) + (SecretParameters.Contains(name) ? ":!" : ":#" + Hash(value));
 
-    private static string Hash(string value) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)), 0, 12).ToLowerInvariant();
-
-    private static IEnumerable<(string Name, string Value)> ParseQuery(string query)
+    private static string Hash(string value)
     {
-        foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+        byte[]? rented = null;
+        var utf8 = maxBytes <= 256
+            ? stackalloc byte[256]
+            : (rented = ArrayPool<byte>.Shared.Rent(maxBytes));
+        try
         {
-            var eq = part.IndexOf('=', StringComparison.Ordinal);
-            var name = Uri.UnescapeDataString((eq < 0 ? part : part[..eq]).Replace('+', ' '));
-            var value = eq < 0 ? string.Empty : Uri.UnescapeDataString(part[(eq + 1)..].Replace('+', ' '));
-            yield return (name, value);
+            var written = Encoding.UTF8.GetBytes(value, utf8);
+            SHA256.HashData(utf8[..written], hash);
+            return Convert.ToHexStringLower(hash[..12]);
         }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private static List<(string Name, string Value)> ParseQuery(string query)
+    {
+        var results = new List<(string Name, string Value)>();
+        var raw = query.AsSpan();
+        foreach (var range in raw.Split('&'))
+        {
+            var part = raw[range];
+            if (part.IsEmpty)
+            {
+                continue;
+            }
+
+            var eq = part.IndexOf('=');
+            var name = Uri.UnescapeDataString((eq < 0 ? part : part[..eq]).ToString().Replace('+', ' '));
+            var value = eq < 0 ? string.Empty : Uri.UnescapeDataString(part[(eq + 1)..].ToString().Replace('+', ' '));
+            results.Add((name, value));
+        }
+
+        return results;
     }
 
     // EscapeDataString escapes every reserved character, including '&', '=', ',', '[', ']', ':' and '*'.

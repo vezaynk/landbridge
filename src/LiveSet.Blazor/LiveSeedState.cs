@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using LiveSet.Blazor.Internal;
@@ -39,7 +40,7 @@ public sealed class LiveSeedState : IDisposable
     private readonly PersistentComponentState? _state;
     private readonly Dictionary<string, Entry> _tables = new(StringComparer.Ordinal);
     private readonly Dictionary<IComponent, ComponentRegistration> _components = new(ReferenceEqualityComparer.Instance);
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private bool _disposed;
 
     /// <summary>Creates the service. <see cref="PersistentComponentState"/> is optional (absent outside Blazor hosts).</summary>
@@ -296,37 +297,30 @@ public sealed class LiveSeedState : IDisposable
         return true;
     }
 
-    [RequiresUnreferencedCode(SeedingRequirement)]
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_renderHandle")]
+    private static extern ref RenderHandle GetComponentRenderHandle(ComponentBase component);
+
     private static IComponentRenderMode? GetAssignedRenderMode(IComponent component)
     {
-#if NET9_0_OR_GREATER
-        if (component is LiveComponentBase live)
+        if (component is not ComponentBase cb)
         {
-            return live.ComponentAssignedRenderMode;
+            return null;
         }
 
-        if (component is ComponentBase)
-        {
-            return typeof(ComponentBase)
-                .GetProperty("AssignedRenderMode", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?.GetValue(component) as IComponentRenderMode;
-        }
-#endif
-        return null;
+        ref var handle = ref GetComponentRenderHandle(cb);
+        return handle.IsInitialized ? handle.RenderMode : null;
     }
 
     [RequiresUnreferencedCode(SeedingRequirement)]
     private static object? GetRendererFromComponent(IComponent component)
     {
-        if (component is not ComponentBase)
+        if (component is not ComponentBase cb)
         {
             return null;
         }
 
-        var handle = typeof(ComponentBase)
-            .GetField("_renderHandle", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(component);
-        return handle?.GetType()
+        ref var handle = ref GetComponentRenderHandle(cb);
+        return typeof(RenderHandle)
             .GetField("_renderer", BindingFlags.Instance | BindingFlags.NonPublic)
             ?.GetValue(handle);
     }
@@ -424,10 +418,9 @@ public sealed class LiveSeedState : IDisposable
         _ => SeedRenderMode.Default,
     };
 
-    // PersistentComponentState's public API is JSON only (the byte API is internal on .NET 8 and 10). The payload travels
-    // as a JSON string; no user type goes through reflection-based serialization, but the framework's generic JSON entry
-    // points still require dynamic code, which Native AOT reports inside the framework. So the requirement is declared
-    // on the public entry points rather than suppressed here.
+    // PersistentComponentState's public API is JSON only (the byte API is internal). The payload travels as a JSON
+    // string; no user type goes through reflection-based serialization, but the framework's generic JSON entry points
+    // still carry trimming/AOT annotations, so the requirement is declared on the public entry points rather than suppressed.
     [RequiresUnreferencedCode(SeedingRequirement)]
     [RequiresDynamicCode(SeedingRequirement)]
     private static bool TryTake(PersistentComponentState state, string key, [NotNullWhen(true)] out byte[]? payload)

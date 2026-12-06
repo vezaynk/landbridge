@@ -261,7 +261,7 @@ public abstract class ElectricComponentBase : ComponentBase, IDisposable
         Func<ShapeState<TRow>, TResult> initialSelector,
         IEqualityComparer<TResult>? initialComparer) : IObservable<TResult>
     {
-        private readonly object _gate = new();
+        private readonly Lock _gate = new();
         private Func<ShapeState<TRow>, TResult> _selector = initialSelector;
         private IEqualityComparer<TResult> _comparer = initialComparer ?? EqualityComparer<TResult>.Default;
         private TResult? _lastEmitted;

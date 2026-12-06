@@ -40,5 +40,5 @@ note lists where things are and the rules. Spec: `docs/liveset-spec.md`. Design 
 - Each agent edits only its own `src/<Package>` and `tests/<Package>.Tests`. `ElectricSql`, `ElectricSql.Blazor`,
   `landbridge.slnx` and `docs/` are off limits.
 - Build and test with a private artifacts path (`--artifacts-path <your dir>`) so parallel builds don't collide.
-- 0 warnings (warnings are errors, `AnalysisLevel latest-recommended`), XML docs on every public member, both
-  `net8.0` and `net10.0` for libraries.
+- 0 warnings (warnings are errors, `AnalysisLevel latest-recommended`), XML docs on every public member, `net10.0`
+  for libraries.

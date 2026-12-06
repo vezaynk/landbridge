@@ -470,7 +470,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         transaction.SetState(LiveTransactionState.Persisting);
 
         var abortCts = CancellationTokenSource.CreateLinkedTokenSource(_scopeCts.Token);
-        var participantsGate = new object();
+        var participantsGate = new Lock();
         var stagedParticipants = new List<ILiveTransactionParticipant>(builder.Plans.Count);
         var mutationsByTable = new Dictionary<object, object>(ReferenceEqualityComparer.Instance);
         ClaimsPrincipal? capturedUser = null;
