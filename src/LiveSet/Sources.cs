@@ -1,0 +1,85 @@
+namespace LiveSet;
+
+/// <summary>
+/// Identifies one source for the collection pool. Two refs are equal when their <see cref="Key"/>s are equal; the pool
+/// shares one collection per key (spec §4.1). <see cref="State"/> carries whatever the factory needs to create the
+/// source (for Electric, the <c>ShapeDefinition</c>) and is not part of equality.
+/// </summary>
+/// <param name="Key">A stable, value-based key. Must be identical across processes for equal sources (it is compared
+/// after prerendering, spec §8.3) and must not contain secrets.</param>
+/// <param name="State">Factory-specific data used to create the source.</param>
+public sealed record LiveSourceRef(string Key, object? State = null)
+{
+    /// <inheritdoc />
+    public bool Equals(LiveSourceRef? other) => other is not null && string.Equals(Key, other.Key, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(Key);
+}
+
+/// <summary>A created source: its batches, its fence and how to capture a seed from it.</summary>
+public sealed class LiveSource<TRow, TKey> : IAsyncDisposable
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly Func<LiveSeed<TRow>?>? _createSeed;
+
+    /// <param name="sync">The batch stream.</param>
+    /// <param name="fence">An <c>ITxFence&lt;TTxToken&gt;</c> for the source's token type, or <see langword="null"/>.</param>
+    /// <param name="createSeed">Captures the source's current rows and resume token (spec §8.3), or <see langword="null"/>
+    /// when the source can't resume.</param>
+    public LiveSource(ILiveSync<TRow, TKey> sync, object? fence = null, Func<LiveSeed<TRow>?>? createSeed = null)
+    {
+        ArgumentNullException.ThrowIfNull(sync);
+        Sync = sync;
+        Fence = fence;
+        _createSeed = createSeed;
+    }
+
+    /// <summary>The batch stream.</summary>
+    public ILiveSync<TRow, TKey> Sync { get; }
+
+    /// <summary>The fence (an <see cref="ITxFence{TTxToken}"/>), or <see langword="null"/> if the source has none.</summary>
+    public object? Fence { get; }
+
+    /// <summary>
+    /// Captures the rows and resume token the source is current to, or <see langword="null"/> if it is not synced or
+    /// can't resume. <see cref="LiveSeed{TRow}.SourceKey"/> is left empty; the caller fills it in.
+    /// </summary>
+    public LiveSeed<TRow>? CreateSeed() => _createSeed?.Invoke();
+
+    /// <inheritdoc />
+    public ValueTask DisposeAsync() => Sync.DisposeAsync();
+}
+
+/// <summary>
+/// Creates sources for one table registration. Connectors implement this (the Electric connector's <c>.Shape(...)</c>);
+/// tests use <see cref="Testing.InMemoryLiveSource{TRow, TKey}"/>.
+/// </summary>
+public interface ILiveSourceFactory<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    /// <summary>True when <see cref="Resolve"/> depends on the user; false for a fixed source shared by every scope.</summary>
+    bool IsUserDependent { get; }
+
+    /// <summary>The source a given user reads. Called on each identity change; equal refs mean no switch (spec §4.4).</summary>
+    LiveSourceRef Resolve(System.Security.Claims.ClaimsPrincipal user);
+
+    /// <summary>
+    /// Creates the source for <paramref name="source"/>. Called by the pool once per active key. When
+    /// <paramref name="seed"/> is given (its <see cref="LiveSeed{TRow}.SourceKey"/> equals <paramref name="source"/>'s key),
+    /// the factory should resume from <see cref="LiveSeed{TRow}.ResumeToken"/> when it can; the collection itself starts
+    /// with the seed's rows either way.
+    /// </summary>
+    LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed);
+}
+
+/// <summary>Rows plus the position they are current to, for prerender hand-off (spec §8.3).</summary>
+/// <param name="SourceKey">The <see cref="LiveSourceRef.Key"/> the rows came from.</param>
+/// <param name="ResumeToken">Opaque connector token (Electric: handle and offset), or <see langword="null"/> to resync.</param>
+/// <param name="Rows">The rows, each with the source's own row id (Electric: the row key).</param>
+public sealed record LiveSeed<TRow>(string SourceKey, string? ResumeToken, IReadOnlyList<LiveSeedRow<TRow>> Rows);
+
+/// <summary>One seeded row with the source's own id for it.</summary>
+public readonly record struct LiveSeedRow<TRow>(string SourceRowKey, TRow Row);
