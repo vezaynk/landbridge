@@ -36,6 +36,8 @@ public sealed class LiveBinder : IDisposable
     private readonly Dictionary<string, ILiveBindingHolder> _slots = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IDisposable> _vars = new(StringComparer.Ordinal);
     private readonly Dictionary<ILiveStatus, StatusBinding> _statuses = new(ReferenceEqualityComparer.Instance);
+    private long _mutationSeq;
+    private long _settledMutationSeq;
     private bool _disposed;
 
     /// <summary>Creates a binder for one component.</summary>
@@ -55,8 +57,12 @@ public sealed class LiveBinder : IDisposable
     /// <summary>The error from the most recent faulted mutation passed to <see cref="TrackMutation"/>, or <see langword="null"/>.</summary>
     public Exception? MutationError { get; private set; }
 
-    /// <summary>Clears <see cref="MutationError"/>.</summary>
-    public void ClearMutationError() => MutationError = null;
+    /// <summary>Clears <see cref="MutationError"/> and ignores completions from earlier in-flight mutations.</summary>
+    public void ClearMutationError()
+    {
+        _settledMutationSeq = ++_mutationSeq;
+        MutationError = null;
+    }
 
     /// <summary>
     /// Binds all visible rows of <paramref name="table"/> directly, tracking <paramref name="table"/>'s loading and
@@ -66,6 +72,7 @@ public sealed class LiveBinder : IDisposable
         ILiveTable<TRow, TKey> table,
         IComparer<TRow>? order = null,
         int? limit = null,
+        object? dependencies = null,
         IEqualityComparer<TRow>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
@@ -74,10 +81,11 @@ public sealed class LiveBinder : IDisposable
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
+        object bindingDeps = (table, limit, dependencies);
         return Bind<LiveQueryBinding<TRow, TKey>>(
             SlotKey(key, callerFile, callerLine),
-            table,
-            () => new LiveQueryBinding<TRow, TKey>(table.Connect, [table], order, comparer, table, _invokeAsync, _stateHasChanged, limit));
+            bindingDeps,
+            () => new LiveQueryBinding<TRow, TKey>(table.Connect, [table], order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit));
     }
 
     /// <summary>
@@ -98,13 +106,14 @@ public sealed class LiveBinder : IDisposable
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(query);
+        object bindingDeps = (limit, dependencies);
         return Bind<LiveQueryBinding<TView, TKey>>(
             SlotKey(key, callerFile, callerLine),
-            dependencies,
+            bindingDeps,
             () =>
             {
                 var stream = query() ?? throw new InvalidOperationException("The query factory returned null.");
-                return new LiveQueryBinding<TView, TKey>(() => stream.Changes, stream.Sources, order, comparer, dependencies, _invokeAsync, _stateHasChanged, limit);
+                return new LiveQueryBinding<TView, TKey>(() => stream.Changes, stream.Sources, order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
             });
     }
 
@@ -254,13 +263,15 @@ public sealed class LiveBinder : IDisposable
     {
         ArgumentNullException.ThrowIfNull(transaction);
         ObjectDisposedException.ThrowIf(_disposed, this);
+        var seq = ++_mutationSeq;
         MutationError = null;
         if (transaction.IsPersisted.IsCompletedSuccessfully)
         {
+            _settledMutationSeq = seq;
             return;
         }
 
-        _ = ObserveMutationAsync(transaction.IsPersisted, onError);
+        _ = ObserveMutationAsync(transaction.IsPersisted, seq, onError);
     }
 
     /// <summary>
@@ -321,14 +332,39 @@ public sealed class LiveBinder : IDisposable
         }
     }
 
-    private async Task ObserveMutationAsync(Task persisted, Action<Exception>? onError)
+    private async Task ObserveMutationAsync(Task persisted, long seq, Action<Exception>? onError)
     {
         try
         {
             await persisted.ConfigureAwait(false);
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                await _invokeAsync(() =>
+                {
+                    if (_disposed || seq <= _settledMutationSeq)
+                    {
+                        return;
+                    }
+
+                    _settledMutationSeq = seq;
+                    if (MutationError is not null)
+                    {
+                        MutationError = null;
+                        RenderSafe();
+                    }
+                }).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 #pragma warning disable CA1031 // Surfaced through MutationError and optional callback on the component's dispatcher.
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
 #pragma warning restore CA1031
         {
             if (_disposed)
@@ -345,14 +381,24 @@ public sealed class LiveBinder : IDisposable
                         return;
                     }
 
-                    MutationError = ex;
-                    onError?.Invoke(ex);
-                    try
+                    if (seq > _settledMutationSeq)
                     {
-                        _stateHasChanged();
+                        _settledMutationSeq = seq;
+                        MutationError = ex;
+                        RenderSafe();
                     }
-                    catch (ObjectDisposedException)
+
+                    if (onError is not null)
                     {
+                        try
+                        {
+                            onError(ex);
+                        }
+#pragma warning disable CA1031 // User callback exceptions must not fault an unobserved background task.
+                        catch (Exception)
+#pragma warning restore CA1031
+                        {
+                        }
                     }
                 }).ConfigureAwait(false);
             }
@@ -360,7 +406,15 @@ public sealed class LiveBinder : IDisposable
             {
             }
         }
-        catch (OperationCanceledException)
+    }
+
+    private void RenderSafe()
+    {
+        try
+        {
+            _stateHasChanged();
+        }
+        catch (ObjectDisposedException)
         {
         }
     }

@@ -69,6 +69,17 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         cut.WaitForAssertion(() => Assert.Equal(["a", "B"], cut.Instance.Last.Items.Select(r => r.Title)));
         await cut.InvokeAsync(() => { });
         Assert.Equal(2, cut.Instance.Renders);
+
+        // Increasing Limit across renders expands the window on both table and LiveStream overloads.
+        cut.Render(p => p.Add(x => x.Limit, 3));
+        Assert.Equal(["a", "B", "c-edited"], cut.Instance.Last.Items.Select(r => r.Title));
+
+        var streamCut = _ctx.Render<StreamLimitProbe>(p => p
+            .Add(x => x.Table, _todos)
+            .Add(x => x.Limit, 1));
+        Assert.Equal(["a"], streamCut.Instance.Last!.Items.Select(r => r.Title));
+        streamCut.Render(p => p.Add(x => x.Limit, 2));
+        Assert.Equal(["a", "B"], streamCut.Instance.Last.Items.Select(r => r.Title));
     }
 
     [Fact]
@@ -145,6 +156,108 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
 
         gate.SetResult();
         cut.WaitForAssertion(() => Assert.Equal("err:save boom", cut.Markup));
+    }
+
+    [Fact]
+    public async Task TrackMutation_OrdersOutOfOrderCompletions_AndGuardsThrowingOnError()
+    {
+        var gates = new Dictionary<int, TaskCompletionSource>(capacity: 6);
+        var source = new InMemoryLiveSource<Row, int>(r => r.Id);
+        source.Default.Reset([]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddBlazor()
+            .AddTable<Row, int>(r => r.Id, t => t
+                .InMemory(source)
+                .OnInsert(async ctx =>
+                {
+                    if (gates.TryGetValue(ctx.Key, out var tcs))
+                    {
+                        await tcs.Task;
+                    }
+
+                    if (ctx.Modified!.Title.StartsWith("fail:", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(ctx.Modified.Title);
+                    }
+
+                    source.Default.Upsert([ctx.Modified]);
+                }));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Row, int>>();
+
+        var renders = 0;
+        using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => renders++);
+
+        // 1. Slow failure followed by synchronous/immediate success -> older failure must NOT resurrect MutationError.
+        gates[1] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        binder.TrackMutation(table.Insert(new Row(1, "fail:first")));
+        binder.TrackMutation(table.Insert(new Row(2, "ok-immediate")));
+        gates[1].SetResult();
+        await Task.Delay(30);
+        Assert.Null(binder.MutationError);
+
+        // 2. Earlier failure settles while newer success is still in flight -> newer success clears the error on completion.
+        gates[3] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gates[4] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        binder.TrackMutation(table.Insert(new Row(3, "fail:transient")));
+        binder.TrackMutation(table.Insert(new Row(4, "ok-slow")));
+
+        gates[3].SetResult();
+        for (var i = 0; i < 100 && binder.MutationError is null; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal("fail:transient", binder.MutationError?.Message);
+
+        gates[4].SetResult();
+        for (var i = 0; i < 100 && binder.MutationError is not null; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Null(binder.MutationError);
+
+        // 3. Two failures finishing out of order -> newer fault is preserved, and throwing onError still triggers render.
+        gates[5] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gates[6] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beforeRenders = renders;
+        binder.TrackMutation(table.Insert(new Row(5, "fail:older")));
+        binder.TrackMutation(table.Insert(new Row(6, "fail:newer")), _ => throw new InvalidOperationException("callback boom"));
+
+        gates[6].SetResult();
+        for (var i = 0; i < 100 && binder.MutationError is null; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal("fail:newer", binder.MutationError?.Message);
+        Assert.True(renders > beforeRenders);
+
+        gates[5].SetResult();
+        await Task.Delay(30);
+        Assert.Equal("fail:newer", binder.MutationError?.Message);
+    }
+
+    private sealed class StreamLimitProbe : LiveComponentBase
+    {
+        [Parameter, EditorRequired]
+        public required ILiveTable<Row, int> Table { get; set; }
+
+        [Parameter]
+        public int? Limit { get; set; }
+
+        public LiveQuery<Row>? Last { get; private set; }
+
+        protected override void BuildRenderTree(RenderTreeBuilder builder)
+        {
+            Last = UseLiveQuery(() => Table.Where(r => r.Id > 0), LiveOrder.By((Row r) => r.Id), Limit);
+            builder.AddContent(0, string.Join(",", Last.Items.Select(r => r.Title)));
+        }
     }
 
     private sealed record ParentRow(int Id, string Name);
