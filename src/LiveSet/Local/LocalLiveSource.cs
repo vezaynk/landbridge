@@ -83,69 +83,101 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
     /// </summary>
     public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken) =>
-        WriteAsync(rows =>
+        WriteAsync(rows => ComputeBatch(rows, mutations), cancellationToken);
+
+    /// <summary>
+    /// Phase 1 of a multi-table local commit: acquires the write lock and computes the next dictionary in memory without
+    /// saving or publishing yet, so all participating local tables validate before any store write and can revert cleanly
+    /// if a sibling table's store save fails.
+    /// </summary>
+    public async Task<ILocalPreparedBatch> PrepareBatchAsync(
+        IReadOnlyList<TableMutation<TRow, TKey>> mutations,
+        CancellationToken cancellationToken)
+    {
+        await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var before = new HashSet<TKey>(rows.Keys);
-            var touched = new HashSet<TKey>();
-            foreach (var mutation in mutations)
+            await EnsureLoading().ConfigureAwait(false);
+            if (_loadError is { } loadError)
             {
-                switch (mutation.Kind)
-                {
-                    case LiveMutationKind.Insert:
-                        var inserted = mutation.Modified!;
-                        var insertKey = _keySelector(inserted);
-                        if (!rows.TryAdd(insertKey, inserted))
-                        {
-                            throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{insertKey}' already exists.");
-                        }
+                throw new InvalidOperationException("The local table could not be loaded.", loadError);
+            }
 
-                        touched.Add(insertKey);
-                        break;
+            var previousRows = new Dictionary<TKey, TRow>(_sync.Rows);
+            var nextRows = new Dictionary<TKey, TRow>(previousRows);
+            var batch = ComputeBatch(nextRows, mutations);
+            return new PreparedBatch(this, previousRows, nextRows, batch);
+        }
+        catch
+        {
+            _writes.Release();
+            throw;
+        }
+    }
 
-                    case LiveMutationKind.Update:
-                        if (!rows.TryGetValue(mutation.Key, out var current))
-                        {
-                            throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{mutation.Key}' no longer exists.");
-                        }
+    private SyncBatch<TRow, TKey>? ComputeBatch(Dictionary<TKey, TRow> rows, IReadOnlyList<TableMutation<TRow, TKey>> mutations)
+    {
+        var before = new HashSet<TKey>(rows.Keys);
+        var touched = new HashSet<TKey>();
+        foreach (var mutation in mutations)
+        {
+            switch (mutation.Kind)
+            {
+                case LiveMutationKind.Insert:
+                    var inserted = mutation.Modified!;
+                    var insertKey = _keySelector(inserted);
+                    if (!rows.TryAdd(insertKey, inserted))
+                    {
+                        throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{insertKey}' already exists.");
+                    }
 
-                        var updated = (mutation.Change ?? (_ => mutation.Modified!))(current);
-                        rows[mutation.Key] = updated;
+                    touched.Add(insertKey);
+                    break;
+
+                case LiveMutationKind.Update:
+                    if (!rows.TryGetValue(mutation.Key, out var current))
+                    {
+                        throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{mutation.Key}' no longer exists.");
+                    }
+
+                    var updated = (mutation.Change ?? (_ => mutation.Modified!))(current);
+                    rows[mutation.Key] = updated;
+                    touched.Add(mutation.Key);
+                    break;
+
+                case LiveMutationKind.Delete:
+                    if (rows.Remove(mutation.Key))
+                    {
                         touched.Add(mutation.Key);
-                        break;
+                    }
 
-                    case LiveMutationKind.Delete:
-                        if (rows.Remove(mutation.Key))
-                        {
-                            touched.Add(mutation.Key);
-                        }
-
-                        break;
-                }
+                    break;
             }
+        }
 
-            if (touched.Count == 0)
+        if (touched.Count == 0)
+        {
+            return null;
+        }
+
+        var upserts = new List<TRow>();
+        var deletes = new List<TKey>();
+        foreach (var key in touched)
+        {
+            if (rows.TryGetValue(key, out var finalRow))
             {
-                return null;
+                upserts.Add(finalRow);
             }
-
-            var upserts = new List<TRow>();
-            var deletes = new List<TKey>();
-            foreach (var key in touched)
+            else if (before.Contains(key))
             {
-                if (rows.TryGetValue(key, out var finalRow))
-                {
-                    upserts.Add(finalRow);
-                }
-                else if (before.Contains(key))
-                {
-                    deletes.Add(key);
-                }
+                deletes.Add(key);
             }
+        }
 
-            return upserts.Count == 0 && deletes.Count == 0
-                ? null
-                : new SyncBatch<TRow, TKey>(upserts, deletes, IsReset: false, IsSynced: true);
-        }, cancellationToken);
+        return upserts.Count == 0 && deletes.Count == 0
+            ? null
+            : new SyncBatch<TRow, TKey>(upserts, deletes, IsReset: false, IsSynced: true);
+    }
 
     // Applies the change to a copy, saves the copy, and only then publishes it, so a failed save leaves the rows as they
     // were and LiveSet rolls the optimistic change back. Writes are serialized so saves land in mutation order.
@@ -226,4 +258,77 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    private sealed class PreparedBatch(
+        LocalLiveSource<TRow, TKey> owner,
+        Dictionary<TKey, TRow> previousRows,
+        Dictionary<TKey, TRow> nextRows,
+        SyncBatch<TRow, TKey>? batch) : ILocalPreparedBatch
+    {
+        private bool _savedToStore;
+        private bool _released;
+
+        public async Task SaveStoreAsync(CancellationToken cancellationToken)
+        {
+            if (batch is null || owner._store is null)
+            {
+                return;
+            }
+
+            await owner._store.SaveAsync(nextRows.Values, cancellationToken).ConfigureAwait(false);
+            _savedToStore = true;
+        }
+
+        public void PublishAndRelease()
+        {
+            try
+            {
+                if (batch is not null)
+                {
+                    owner._sync.Push(batch);
+                }
+            }
+            finally
+            {
+                ReleaseOnce();
+            }
+        }
+
+        public async Task RollbackAndReleaseAsync()
+        {
+            try
+            {
+                if (_savedToStore && owner._store is not null)
+                {
+                    await owner._store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            catch (Exception)
+            {
+                // Best-effort store revert; _sync.Push was never called so in-memory truth stays previousRows.
+            }
+            finally
+            {
+                ReleaseOnce();
+            }
+        }
+
+        private void ReleaseOnce()
+        {
+            if (!_released)
+            {
+                _released = true;
+                owner._writes.Release();
+            }
+        }
+    }
+}
+
+internal interface ILocalPreparedBatch
+{
+    Task SaveStoreAsync(CancellationToken cancellationToken);
+
+    void PublishAndRelease();
+
+    Task RollbackAndReleaseAsync();
 }

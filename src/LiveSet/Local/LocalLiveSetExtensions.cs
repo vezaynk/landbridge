@@ -40,7 +40,8 @@ public static class LocalLiveSetExtensions
     private static LiveTableBuilder<TRow, TKey> Configure<TRow, TKey>(
         LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, LocalLiveSource<TRow, TKey>> create)
         where TRow : notnull
-        where TKey : notnull =>
+        where TKey : notnull
+    {
         builder
             .Source(create, ServiceLifetime.Scoped)
             .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services).InsertAsync(ctx.Modified!, ctx.CancellationToken))
@@ -51,6 +52,9 @@ public static class LocalLiveSetExtensions
             })
             .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services).DeleteAsync(ctx.Key, ctx.CancellationToken))
             .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken));
+        builder.Options.IsBuiltInLocalPersistence = true;
+        return builder;
+    }
 
     // The handlers are registered once, but the source is per scope: find this scope's through the table's registration.
     private static LocalLiveSource<TRow, TKey> SourceOf<TRow, TKey>(IServiceProvider services)
