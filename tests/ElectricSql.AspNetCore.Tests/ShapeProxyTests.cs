@@ -616,6 +616,22 @@ public sealed class ShapeProxyTests
             throw new HttpRequestException("connection refused");
     }
 
+    // Cursor (PR #396, RequestQuery.cs:47): a malformed percent-escape threw out of query parsing (an unhandled 500).
+    [Theory]
+    [InlineData("table=runners&offset=-1&where=%zz")]
+    [InlineData("table=runners&offset=-1&x=%")]
+    [InlineData("table=%E0%A4%A&offset=-1")]
+    public async Task Malformed_percent_escapes_are_400(string query)
+    {
+        await using var fixture = await ProxyFixture.StartAsync(PerUser);
+
+        var context = await fixture.SendRawAsync(ProxyFixture.Path, "?" + query);
+
+        Assert.Equal(400, context.Response.StatusCode);
+        Assert.Contains("invalid-parameter", await new StreamReader(context.Response.Body).ReadToEndAsync(), StringComparison.Ordinal);
+        Assert.Empty(fixture.Electric.Requests);
+    }
+
     /// <summary>Waits until cancelled, like a socket handler whose server never sends headers.</summary>
     private sealed class NeverRespondingHandler : HttpMessageHandler
     {

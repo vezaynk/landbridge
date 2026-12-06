@@ -95,6 +95,16 @@ internal sealed class ProxyFixture : IAsyncDisposable
         return client;
     }
 
+    /// <summary>Sends a GET with <paramref name="rawQuery"/> exactly as given (HttpClient would re-escape a stray <c>%</c>).</summary>
+    public Task<HttpContext> SendRawAsync(string path, string rawQuery, string user = "alice") =>
+        _app.GetTestServer().SendAsync(context =>
+        {
+            context.Request.Method = "GET";
+            context.Request.Path = path;
+            context.Request.QueryString = new Microsoft.AspNetCore.Http.QueryString(rawQuery);
+            context.Request.Headers["X-User"] = user;
+        });
+
     /// <summary>A .NET client pointed at the proxy, like a WebAssembly app (no secret).</summary>
     public ElectricClient BrowserClient(string? user = "alice") => new(Browser(user), new ElectricClientOptions
     {
