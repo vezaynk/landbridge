@@ -53,6 +53,37 @@ internal sealed class TxIdTracker
         }
     }
 
+    /// <summary>The committed evidence (remembered txids, oldest first, and snapshots), for a seed.</summary>
+    public (IReadOnlyList<SnapshotMetadata> Snapshots, IReadOnlyList<ulong> TxIds) Export()
+    {
+        lock (_gate)
+        {
+            return ([.. _snapshots], [.. _ring]);
+        }
+    }
+
+    /// <summary>Adds committed evidence carried by a seed, as if its batches had just committed.</summary>
+    public void Import(IEnumerable<SnapshotMetadata> snapshots, IEnumerable<ulong> txIds)
+    {
+        lock (_gate)
+        {
+            foreach (var txid in txIds)
+            {
+                Remember(txid);
+            }
+
+            foreach (var snapshot in snapshots)
+            {
+                if (_snapshots.Count >= MaxRememberedSnapshots)
+                {
+                    _snapshots.Dequeue();
+                }
+
+                _snapshots.Enqueue(snapshot);
+            }
+        }
+    }
+
     public void ResetAll()
     {
         lock (_gate)

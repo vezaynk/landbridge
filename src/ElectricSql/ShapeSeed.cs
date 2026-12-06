@@ -16,4 +16,14 @@ public sealed record ShapeSeed<TRow>(string Handle, Offset Offset, IReadOnlyDict
 
     /// <summary>The rows, keyed by Electric's row key.</summary>
     public IReadOnlyDictionary<string, TRow> Rows { get; init; } = Rows ?? throw new ArgumentNullException(nameof(Rows));
+
+    /// <summary>
+    /// Snapshots (<c>snapshot-end</c> visibility) the rows already reflect. A resumed shape counts them as evidence for
+    /// <see cref="Shape{TRow}.WaitForTxIdAsync"/>, so a transaction visible only through the original snapshot still
+    /// resolves. Set by <see cref="Shape{TRow}.CreateSeed"/>; empty by default.
+    /// </summary>
+    public IReadOnlyList<SnapshotMetadata> Snapshots { get; init; } = [];
+
+    /// <summary>Recently committed transaction ids the rows already include. Set by <see cref="Shape{TRow}.CreateSeed"/>.</summary>
+    public IReadOnlyList<ulong> TxIds { get; init; } = [];
 }
