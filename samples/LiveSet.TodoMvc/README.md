@@ -27,8 +27,8 @@ The point of the sample is local reactivity, the same thing TanStack DB's local 
 - **Auto mode.** A first visit runs on Server while the WebAssembly runtime downloads; later visits run in WebAssembly.
   The table is local and in-memory, with a scoped source: one set of todos per Server circuit or per WebAssembly app,
   so one per tab either way. Todos survive navigating between `/`, `/active` and `/completed`, and are gone on
-  reload. Since nothing persists, nothing has to be handed over between modes, and the prerendered page (empty) matches
-  the interactive one.
+  reload. Since nothing persists, nothing has to be handed over between modes, and the prerendered page (empty, `inert`
+  until interactive) matches the interactive one.
 - **Persistence.** The spec asks for persistence; the sample leaves it out on purpose to show local reactivity with
   nothing else in the way. `LiveSet.BrowserStorage`'s `.LocalStorage("todos-liveset", typeInfo)` (across reloads and
   tabs) or `.SessionStorage(...)` (per tab) swaps it in, but browser storage can't be read while prerendering, so it
