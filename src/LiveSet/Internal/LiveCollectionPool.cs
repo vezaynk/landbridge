@@ -43,8 +43,8 @@ internal sealed class LiveCollectionPool
             {
                 if (entry.IsTerminated())
                 {
-                    // Its source failed or completed: a miss. Its holders keep it until they release it.
-                    _entries.Remove(key);
+                    // Its source failed or completed: a miss. It stays pooled (lookups keep reading what its holders
+                    // see) until the replacement is inserted below; if creating that throws, it stays.
                     entry = null;
                 }
                 else
