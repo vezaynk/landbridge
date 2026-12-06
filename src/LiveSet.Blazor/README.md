@@ -40,12 +40,12 @@ else { @foreach (var todo in todos.Items) { <TodoRow Todo="todo" /> } }
 
 ## Prerender seeding
 
-Call `UsePersistedTable(table)` in `OnInitialized` of an interactive component (one with an `@rendermode`, not a static
-shell when `@rendermode` sits on a child) before any query over the table. That registers the persisting callback on the
-component so Blazor infers its render mode and each callback writes only the tables that component opted into.
-`LiveSeedState.Persist` only arms the table; a closure cannot be associated with a render mode, so a Blazor Web App
-rejects it. While prerendering, the table's seed is persisted with `PersistentComponentState`; on the interactive side
-it is offered to the table (`TrySeed`) before the table connects. Rows are serialized through the table's
-`Persist(JsonTypeInfo)` contract. `PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON
-string (a built-in converter, no reflection over app types); hosts that disable reflection-based `System.Text.Json`
-entirely (`JsonSerializerIsReflectionEnabledByDefault=false`) can't persist component state of any kind on .NET 8/10.
+Call `UsePersistedTable(table)` (or `LiveSeedState.Persist(this, table)` from components that don't inherit
+`LiveComponentBase`) in `OnInitialized` of an interactive component (one with an `@rendermode`, not a static shell when
+`@rendermode` sits on a child) before any query over the table. Each registration is bound to that component and its
+render mode, so each persisting callback writes only the tables that component opted into. While prerendering, the
+table's seed is persisted with `PersistentComponentState`; on the interactive side it is offered to the table
+(`TrySeed`) before the table connects. Rows are serialized through the table's `Persist(JsonTypeInfo)` contract.
+`PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON string (a built-in converter, no
+reflection over app types); hosts that disable reflection-based `System.Text.Json` entirely
+(`JsonSerializerIsReflectionEnabledByDefault=false`) can't persist component state of any kind on .NET 8/10.
