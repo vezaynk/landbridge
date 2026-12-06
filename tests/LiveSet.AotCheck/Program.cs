@@ -4,11 +4,15 @@ using ElectricSql;
 using ElectricSql.AspNetCore;
 using LiveSet;
 using LiveSet.Blazor;
+using LiveSet.BrowserStorage;
 using LiveSet.ElectricSql;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json.Serialization;
 
 // Spec §12.6: one Native AOT publish that actually uses LiveSet, the Electric connector, and LiveSet.Blazor.
 var items = new InMemoryLiveSource<Item, int>(row => row.Id);
@@ -21,7 +25,12 @@ services.AddLiveSet()
         .InMemory(items)
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
     .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
+    .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
+    .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")));
+
+var storage = new MemoryStorage();
+services.AddSingleton<IJSRuntime>(storage);
 
 await using var provider = services.BuildServiceProvider();
 using var scope = provider.CreateScope();
@@ -55,6 +64,18 @@ var ordered = shown.OrderBy(row => row.Id).ToArray();
 if (ordered is not [(1, "alpha", "One"), (2, "beta", "One")])
 {
     throw new InvalidOperationException($"Join/filter produced [{string.Join(", ", ordered)}].");
+}
+
+// Local and browser-storage tables (scoped sources, JSON through source-generated contracts).
+var drafts = scope.ServiceProvider.GetRequiredService<ILiveTable<Draft, int>>();
+using var draftCache = drafts.Connect().AsObservableCache();
+await drafts.Insert(new Draft(2, "second")).IsPersisted;
+var notes = scope.ServiceProvider.GetRequiredService<ILiveTable<Note, int>>();
+using var noteCache = notes.Connect().AsObservableCache();
+await notes.Insert(new Note(7, "saved")).IsPersisted;
+if (draftCache.Count != 2 || !storage.Items.TryGetValue("notes", out var savedNotes) || !savedNotes.Contains("\"saved\"", StringComparison.Ordinal))
+{
+    throw new InvalidOperationException("Local or browser-storage table did not persist.");
 }
 
 var transaction = todos.Update(1, row => row with { Title = "ALPHA" });
@@ -106,3 +127,31 @@ internal sealed record Item(int Id, string Title, int ProjectId);
 internal sealed record Project(int Id, string Name);
 
 internal sealed record ShapeProbe(int Id, string Title);
+
+internal sealed record Draft(int Id, string Text);
+
+internal sealed record Note(int Id, string Text);
+
+[JsonSerializable(typeof(Note))]
+internal sealed partial class AotJson : JsonSerializerContext;
+
+/// <summary>A stand-in for the browser's localStorage.</summary>
+internal sealed class MemoryStorage : IJSRuntime
+{
+    public Dictionary<string, string> Items { get; } = [];
+
+    public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
+        InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+    public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+    {
+        var key = (string)args![0]!;
+        if (identifier == "localStorage.setItem")
+        {
+            Items[key] = (string)args[1]!;
+            return default;
+        }
+
+        return new((TValue)(object?)Items.GetValueOrDefault(key)!);
+    }
+}
