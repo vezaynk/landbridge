@@ -55,6 +55,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
 
         await Task.Run(() => _table.Upsert(new Row(3, "shown")));
         cut.WaitForAssertion(() => Assert.Equal(["a", "shown"], cut.FindAll("span").Select(e => e.TextContent)));
+        await DispatcherIdle(cut);
         Assert.Equal(2, cut.Instance.Renders);
     }
 
@@ -71,6 +72,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
 
         await Task.Run(() => _table.Upsert(new Row(1, "A", Note: "n2")));
         cut.WaitForAssertion(() => Assert.Equal("A", cut.Find("span").TextContent));
+        await DispatcherIdle(cut);
         Assert.Equal(2, cut.Instance.Renders);
     }
 
@@ -82,6 +84,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         var cut = Render<Row>(p => p.Live(() => _table.Connect(), comparer: byId), r => r.Title);
 
         await Task.Run(() => _table.Upsert(new Row(1, "changed")));
+        await DispatcherIdle(cut);
 
         Assert.Equal(1, cut.Instance.Renders);
         Assert.Equal("a", cut.Find("span").TextContent);
@@ -100,6 +103,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         cut.WaitForAssertion(() => Assert.Contains("ready", cut.Markup));
         Assert.False(cut.Instance.Last!.IsLoading);
         Assert.Empty(cut.Instance.Last.Items);
+        await DispatcherIdle(cut);
         Assert.Equal(2, cut.Instance.Renders);
     }
 
@@ -386,7 +390,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         release.Set();
         await busy;
         cut.WaitForAssertion(() => Assert.Equal(50, cut.Instance.Last!.Items.Count));
-        await Task.Delay(50);
+        await DispatcherIdle(cut);
 
         Assert.Equal(before + 1, cut.Instance.Renders);
     }
@@ -467,6 +471,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         Assert.Equal(1, cut.Instance.Renders);
 
         await Task.Run(() => subject.OnNext(1));
+        await DispatcherIdle(cut);
         Assert.Equal(1, cut.Instance.Renders);
 
         await Task.Run(() => subject.OnNext(2));
