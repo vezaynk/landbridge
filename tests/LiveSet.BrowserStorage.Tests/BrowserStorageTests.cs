@@ -48,7 +48,7 @@ public sealed class BrowserStorageTests
     [Theory]
     [InlineData("not json")]
     [InlineData("[1,2,3]")]
-    public async Task UnreadableData_LoadsEmpty(string stored)
+    public async Task UnreadableData_LoadsEmpty_AndIsSetAsideBeforeAnySave(string stored)
     {
         var js = new FakeStorage();
         js.Local["notes"] = stored;
@@ -56,6 +56,56 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Empty(app.Cache.Items);
         Assert.Null(((ILiveStatus)app.Table).Error);
+        Assert.Equal(stored, js.Local["notes.unreadable"]);
+
+        await app.Table.Insert(new Note(1, "new")).IsPersisted;
+        Assert.Equal(stored, js.Local["notes.unreadable"]);
+    }
+
+    [Fact]
+    public async Task UnreadableRow_IsSkipped_AndKeptOnSave()
+    {
+        // Cursor on #400: one bad row used to drop every row, and the next save wrote the empty set back.
+        var js = new FakeStorage();
+        js.Local["notes"] = """{"1":{"Id":1,"Text":"good"},"2":{"Id":"oops","Text":5}}""";
+        using var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+        Assert.Equal("good", Assert.Single(app.Cache.Items).Text);
+
+        await app.Table.Insert(new Note(3, "three")).IsPersisted;
+
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        Assert.Equal("good", saved.RootElement.GetProperty("1").GetProperty("Text").GetString());
+        Assert.Equal("oops", saved.RootElement.GetProperty("2").GetProperty("Id").GetString());
+        Assert.Equal("three", saved.RootElement.GetProperty("3").GetProperty("Text").GetString());
+    }
+
+    [Fact]
+    public async Task KeysWithTheSameStoredName_FailInsteadOfOverwriting()
+    {
+        // Cursor on #400: a key type without its own ToString() stored every row under the type name.
+        var js = new FakeStorage();
+        using var app = App<OpaqueKey>.Start(js, n => new OpaqueKey(n.Id), t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+        await app.Table.Insert(new Note(1, "one")).IsPersisted;
+
+        var clash = app.Table.Insert(new Note(2, "two"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => clash.IsPersisted);
+        Assert.Equal("one", Assert.Single(app.Cache.Items).Text);
+        Assert.Contains("\"one\"", js.Local["notes"], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task KeyFormat_StoresEachKeyUnderItsOwnName()
+    {
+        var js = new FakeStorage();
+        using var app = App<OpaqueKey>.Start(js, n => new OpaqueKey(n.Id), t => t.LocalStorage("notes", TestJson.Default.Note, key => $"k{key.Value}"));
+        await app.Loaded();
+        await app.Table.Insert(new Note(1, "one")).IsPersisted;
+        await app.Table.Insert(new Note(2, "two")).IsPersisted;
+
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        Assert.Equal(["k1", "k2"], saved.RootElement.EnumerateObject().Select(p => p.Name).Order());
     }
 
     [Fact]
@@ -107,6 +157,62 @@ public sealed class BrowserStorageTests
             services.AddSingleton<IJSRuntime>(js);
             services.AddLiveSet().AddTable<Note, int>(n => n.Id, configure);
             return new App(services.BuildServiceProvider());
+        }
+
+        public async Task Loaded()
+        {
+            for (var i = 0; i < 200 && !((ILiveStatus)Table).IsSynced; i++)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.True(((ILiveStatus)Table).IsSynced);
+        }
+
+        public void Dispose()
+        {
+            Cache.Dispose();
+            _scope.Dispose();
+            _root.Dispose();
+        }
+    }
+
+    /// <summary>A key with value equality but no ToString() of its own.</summary>
+    private sealed class OpaqueKey(int value) : IEquatable<OpaqueKey>
+    {
+        public int Value { get; } = value;
+
+        public bool Equals(OpaqueKey? other) => other is not null && other.Value == Value;
+
+        public override bool Equals(object? obj) => Equals(obj as OpaqueKey);
+
+        public override int GetHashCode() => Value;
+    }
+
+    private sealed class App<TKey> : IDisposable
+        where TKey : notnull
+    {
+        private readonly ServiceProvider _root;
+        private readonly IServiceScope _scope;
+
+        private App(ServiceProvider root)
+        {
+            _root = root;
+            _scope = root.CreateScope();
+            Table = _scope.ServiceProvider.GetRequiredService<ILiveTable<Note, TKey>>();
+            Cache = Table.Connect().AsObservableCache();
+        }
+
+        public ILiveTable<Note, TKey> Table { get; }
+
+        public IObservableCache<Note, TKey> Cache { get; }
+
+        public static App<TKey> Start(FakeStorage js, Func<Note, TKey> key, Action<LiveTableBuilder<Note, TKey>> configure)
+        {
+            var services = new ServiceCollection();
+            services.AddSingleton<IJSRuntime>(js);
+            services.AddLiveSet().AddTable(key, configure);
+            return new App<TKey>(services.BuildServiceProvider());
         }
 
         public async Task Loaded()
