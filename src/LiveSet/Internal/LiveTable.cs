@@ -512,7 +512,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private Optional<TRow> ComputeRaw(TKey key, out bool optimistic)
     {
         optimistic = false;
-        var row = _resolved is not null && _attachment is { } a && a.Rows.TryGetValue(key, out var synced)
+        var row = IsCurrent(_attachment) && _attachment!.Rows.TryGetValue(key, out var synced)
             ? Optional.Some(synced)
             : Optional<TRow>.None;
         if (!_transactions.TryGetValue(key, out var list))
@@ -852,12 +852,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var previous = _resolved;
             _resolved = null;
             _identityError = error;
+            _attachError = null;
             if (previous is not null)
             {
                 FailAllTransactions();
             }
 
-            if (_items.Count > 0)
+            if (_attachment is not null)
+            {
+                _deferredRecompute = true;
+            }
+
+            if (_items.Count > 0 || _rows.Count > 0)
             {
                 RecomputeAll();
             }
@@ -898,6 +904,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 FailAllTransactions();
             }
 
+            if (!Equals(previous, resolved))
+            {
+                _attachError = null;
+            }
+
             _principal = user;
             _resolved = resolved;
             _identityError = failure;
@@ -910,14 +921,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     FailAllTransactions();
                 }
 
-                if (_items.Count > 0)
+                if (_attachment is not null)
+                {
+                    _deferredRecompute = true;
+                }
+
+                if (_items.Count > 0 || _rows.Count > 0)
                 {
                     RecomputeAll();
                 }
             }
-            else if (!switching && _attachment is not null && _options.VisibleWhen is not null)
+            else if (IsCurrent(_attachment) && (_deferredRecompute || _options.VisibleWhen is not null))
             {
-                // Equal source (token refresh): only visibility can change, applied as one diff.
+                // Already attached to this user's source (a token refresh, or a switch that swung back before an
+                // in-flight Create finished): reconcile visibility and any deferred changes now.
+                _deferredRecompute = false;
                 RecomputeAll();
             }
 

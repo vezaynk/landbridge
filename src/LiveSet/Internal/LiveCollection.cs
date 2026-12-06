@@ -24,6 +24,7 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     private readonly StatusValue<bool> _isSynced = new(false);
     private readonly StatusValue<Exception?> _error = new(null, ReferenceEqualityComparer.Instance);
     private int _state;
+    private bool _hasBatch;
     private bool _terminated;
     private IDisposable? _subscription;
 
@@ -60,6 +61,9 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     /// <see cref="IsSynced"/> = false, until they release it.
     /// </summary>
     internal bool IsTerminated => Volatile.Read(ref _terminated);
+
+    /// <summary>Whether at least one batch was applied before the collection terminated.</summary>
+    internal bool HasBatch => Volatile.Read(ref _hasBatch);
 
     public IObservable<IChangeSet<TRow, TKey>> Connect() => _cache.Connect();
 
@@ -183,6 +187,7 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
 
             if (failure is null)
             {
+                _hasBatch = true;
                 SetStatus(_isSynced, batch.IsSynced);
                 return;
             }
