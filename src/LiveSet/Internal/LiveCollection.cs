@@ -25,7 +25,6 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
     private readonly StatusValue<Exception?> _error = new(null, ReferenceEqualityComparer.Instance);
     private int _state;
     private bool _terminated;
-    private Exception? _applyError;
     private IDisposable? _subscription;
 
     public LiveCollection(LiveSourceRef sourceRef, LiveSource<TRow, TKey> source, Func<TRow, TKey> keySelector, IEqualityComparer<TRow> comparer, LiveSeed<TRow>? seed)
@@ -166,6 +165,7 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
 
     private void Apply(SyncBatch<TRow, TKey> batch)
     {
+        Exception? failure = null;
         lock (_applyGate)
         {
             if (IsStopped || _terminated)
@@ -173,36 +173,27 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
                 return;
             }
 
-            Exception? failure = null;
             try
             {
                 ApplyCore(batch);
             }
             catch (Exception ex)
             {
-                // A subscriber threw out of the cache's delivery, so some subscribers may have missed this batch. It must
-                // not stop the source from delivering to everyone else, but the collection can't claim to be in sync.
+                // Subscribers are guarded (tables, the singleton views and leases), so this is the cache edit itself
+                // failing: the key selector or the comparer threw. The rows can no longer be trusted.
                 failure = ex;
             }
 
-            if (failure is not null)
+            if (failure is null)
             {
-                _applyError = failure;
-                SetStatus(_error, failure);
-                SetStatus(_isSynced, false);
-            }
-            else
-            {
-                if (_applyError is not null)
-                {
-                    // A later batch applied cleanly; report the source's own state again.
-                    _applyError = null;
-                    SetStatus(_error, null);
-                }
-
                 SetStatus(_isSynced, batch.IsSynced);
+                return;
             }
         }
+
+        // Fail the collection like a source error: Error sticks, IsSynced is false, and the pool evicts it so the next
+        // acquire starts fresh. The source must not see the exception.
+        Terminate(failure);
     }
 
     /// <summary>Sets a status value. A throwing status observer must not escape into the source's delivery.</summary>
@@ -260,10 +251,10 @@ internal sealed class LiveCollection<TRow, TKey> : IDisposable
             }
 
             _terminated = true;
-            _isSynced.Set(false);
+            SetStatus(_isSynced, false);
             if (error is not null)
             {
-                _error.Set(error);
+                SetStatus(_error, error);
             }
         }
 

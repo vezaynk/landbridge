@@ -415,43 +415,180 @@ public sealed class ReviewFindingsTests
         Assert.Equal(0, scope.Todos.PendingCount);
     }
 
-    // Cursor (PR #392, LiveCollection.cs:183): a batch that failed to apply was swallowed and the collection still
-    // reported synced; a throwing status observer escaped into the source's delivery.
+    // Cursor (PR #392, LiveCollection.cs:183, second review): the key selector or comparer failing inside the cache
+    // edit leaves rows that can't be trusted. The error sticks (a later clean batch doesn't clear it) and the pool
+    // evicts the collection.
     [Fact]
-    public void BatchThatFailsToApply_SurfacesAsErrorAndNotSynced()
+    public void CacheEditThatThrows_FailsTheCollection_AndTheErrorSticks()
     {
-        using var host = Host.Create();
+        var armed = false;
+        var comparer = new ThrowingComparer(() => armed);
+        using var host = Host.Create(t => t.Comparer(comparer));
         host.Todos.Default.Reset([new Todo(1, "A")]);
         using var lease = host.Pool.Acquire(host.TodoRegistration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey));
         var collection = lease.Collection;
+        Assert.True(collection.IsSynced);
+
+        armed = true;
+        var escaped = Record.Exception(() => host.Todos.Default.Upsert(new Todo(1, "B")));
+        armed = false;
+        host.Todos.Default.Upsert(new Todo(2, "C"));
+
+        Assert.Null(escaped);
+        Assert.False(collection.IsSynced);
+        Assert.Equal("comparer bug", Assert.IsType<InvalidOperationException>(collection.Error).Message);
+        Assert.Null(host.Pool.Find(host.TodoRegistration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey)));
+    }
+
+    // Cursor (PR #392, LiveTableRegistration.cs:76): a throwing ILiveCollection subscriber registered before a table
+    // threw back into the shared cache, so the table's mirror missed the row.
+    [Fact]
+    public void ThrowingSingletonSubscriber_DoesNotStarveATableSubscribedAfterIt()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
         var armed = false;
-        using var rows = collection.Connect().Subscribe(_ =>
+        using var throwing = collection.Connect().Subscribe(_ =>
         {
             if (armed)
             {
                 throw new InvalidOperationException("subscriber bug");
             }
         });
-        using var status = collection.IsSyncedChanged.Subscribe(_ =>
+        using var throwingStatus = collection.IsSyncedChanged.Subscribe(_ =>
         {
             if (armed)
             {
-                throw new InvalidOperationException("status observer bug");
+                throw new InvalidOperationException("status subscriber bug");
             }
         });
-        Assert.True(collection.IsSynced);
+        using var scope = host.CreateScope();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
 
         armed = true;
-        var escaped = Record.Exception(() => host.Todos.Default.Upsert(new Todo(2, "B")));
+        var escaped = Record.Exception(() =>
+        {
+            host.Todos.Default.Upsert(new Todo(2, "B"));
+            host.Todos.Default.SetSynced(false);
+        });
 
         Assert.Null(escaped);
-        Assert.False(collection.IsSynced);
-        Assert.IsType<InvalidOperationException>(collection.Error);
-
-        armed = false;
-        host.Todos.Default.Upsert(new Todo(3, "C"));
-        Assert.True(collection.IsSynced);
+        Assert.Equal([1, 2], rows.Items.Keys.Order());
         Assert.Null(collection.Error);
+    }
+
+    // Cursor (PR #392, LiveTable.cs:358): a handler finishing while the new identity's collection was being created
+    // completed a transaction the switch had already dropped.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandlerFinishingDuringTheIdentitySwitch_LeavesTheTransactionFailed(bool handlerFaults)
+    {
+        var gate = new TaskCompletionSource();
+        Host? host = null;
+        Recorder<Todo, int>? rows = null;
+        string? shownWhenFinished = null;
+        host = Host.Create(
+            t => t.OnUpdate(_ => gate.Task).Source(_ => new HookedFactory(host!.Todos, key =>
+            {
+                if (key == "bob")
+                {
+                    shownWhenFinished = rows!.Items[1].Title;
+                    if (handlerFaults)
+                    {
+                        gate.SetException(new InvalidOperationException("server said no"));
+                    }
+                    else
+                    {
+                        gate.SetResult();
+                    }
+                }
+            }, null)),
+            userDependent: true,
+            manualIdentity: true);
+        using var _ = host;
+        using var scope = host.CreateScope();
+        host.Todos["alice"].Reset([new Todo(1, "Shared")]);
+        host.Todos["bob"].Reset([new Todo(1, "Shared")]);
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var tx = scope.Todos.Update(1, t => t with { Title = "Optimistic" });
+
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+
+        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("Shared", shownWhenFinished);
+        rows.Dispose();
+    }
+
+    // Cursor (PR #392, LiveTable.cs:812): a faulted identity stream left the last user's rows attached with no error.
+    [Fact]
+    public void IdentityStreamFault_FailsClosed_AndSurfacesTheError()
+    {
+        var identity = new System.Reactive.Subjects.ReplaySubject<ClaimsPrincipal>(1);
+        using var rig = Rig.Create(user => user.Identity!.Name!);
+        rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            new SubjectIdentity(identity),
+            scope.ServiceProvider,
+            TimeProvider.System);
+        identity.OnNext(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([1], rows.Items.Keys);
+
+        var fault = new InvalidOperationException("auth state provider died");
+        identity.OnError(fault);
+
+        Assert.Empty(rows.Items);
+        Assert.False(table.Lookup(1).HasValue);
+        Assert.Same(fault, table.Error);
+        Assert.Equal(0, rig.RefCount("alice"));
+    }
+
+    [Fact]
+    public void IdentityStreamFault_OnAFixedSource_KeepsTheRows()
+    {
+        var identity = new System.Reactive.Subjects.ReplaySubject<ClaimsPrincipal>(1);
+        using var rig = Rig.Create(keyForUser: null);
+        rig.Source.Default.Reset([new Todo(1, "shared")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            new SubjectIdentity(identity),
+            scope.ServiceProvider,
+            TimeProvider.System);
+        identity.OnError(new InvalidOperationException("no authentication state provider"));
+
+        using var rows = new Recorder<Todo, int>(table.Connect());
+
+        Assert.Equal([1], rows.Items.Keys);
+        Assert.Null(table.Error);
+    }
+
+    // Cursor (PR #392, LiveTable.cs:1121): TrySeed claimed a seed was used before the principal was known.
+    [Fact]
+    public void TrySeed_BeforeThePrincipalIsKnown_ReturnsFalse_ButStillSeedsAMatchingFirstAttach()
+    {
+        using var host = Host.Create(userDependent: true, manualIdentity: true);
+        using var scope = host.CreateScope();
+        var seeding = scope.Services.GetRequiredService<ILiveTableSeeding<Todo>>();
+        var seed = new LiveSeed<Todo>("alice", "token", [new LiveSeedRow<Todo>("1", new Todo(1, "Seeded"))]);
+
+        Assert.False(seeding.TrySeed(seed));
+
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        Assert.Null(host.Todos.Creates.Single().Seed);
+    }
+
+    private sealed class ThrowingComparer(Func<bool> armed) : IEqualityComparer<Todo>
+    {
+        public bool Equals(Todo? x, Todo? y) => armed() ? throw new InvalidOperationException("comparer bug") : EqualityComparer<Todo>.Default.Equals(x, y);
+
+        public int GetHashCode(Todo obj) => obj.GetHashCode();
     }
 
     // Cursor (PR #392, LiveCollectionPool.cs:43): an acquire between a collection's termination and its eviction was

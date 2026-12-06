@@ -89,6 +89,8 @@ public interface ILiveTableSeeding<TRow>
     /// <summary>
     /// Offers a seed before the table first connects. Used only if <see cref="LiveSeed{TRow}.SourceKey"/> matches the
     /// source the table resolves and the pool has no collection for it yet; otherwise ignored. Returns whether it was used.
+    /// Before the user is known it returns <see langword="false"/> (it can't tell yet) but keeps the seed: the first
+    /// attach still uses it if the keys match, and a later call replaces it.
     /// </summary>
     bool TrySeed(LiveSeed<TRow> seed);
 }

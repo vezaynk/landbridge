@@ -97,10 +97,13 @@ public sealed class IdentityTests
         Assert.Equal(LiveTransactionState.Failed, tx.State);
         Assert.Equal([1, 3], rows.Items.Keys.Order());
         Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
-        var changes = Assert.Single(rows.ChangeSets);
-        Assert.Equal(1, changes.Removes);
-        Assert.Equal(1, changes.Adds);
-        Assert.Equal(1, changes.Updates);
+        // Two edits, never empty: the dropped overlay first (before the new source attaches, so the failed transaction
+        // is never shown), then the switch as one diff.
+        Assert.Equal(2, rows.ChangeSets.Count);
+        Assert.Equal(1, rows.ChangeSets[0].Updates);
+        Assert.Equal(1, rows.ChangeSets[1].Removes);
+        Assert.Equal(1, rows.ChangeSets[1].Adds);
+        Assert.Equal(0, rows.ChangeSets[1].Updates);
         Assert.Equal(0, scope.Todos.PendingCount);
         Assert.Equal([true, false, true], synced);
 
