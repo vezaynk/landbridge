@@ -41,6 +41,11 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 - `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
+- **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that warns when a
+  `UseLiveQuery` or `UseLiveValue` factory closure captures a mutable parameter, field or local without wrapping it in
+  `UseReactiveVar(...)` (for incremental updates) or listing it in `dependencies` (to rebuild the pipeline when it
+  changes). `[Inject]` services, `ILiveTable`/`ILiveCollection`/`LiveStream`, `ReactiveVar<T>`, `IObservable<T>`,
+  `readonly`/`const`/`static` members, comparers and callbacks are exempt.
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
   `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every
