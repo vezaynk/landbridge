@@ -1,0 +1,128 @@
+@page "/"
+@page "/{Filter}"
+@inherits LiveComponentBase
+@inject ILiveTable<Todo, Guid> Todos
+@inject ILogger<TodoApp> Logger
+
+<PageTitle>Blazor + LiveSet • TodoMVC</PageTitle>
+
+<section class="todoapp">
+    <header class="header">
+        <h1>todos</h1>
+        <input class="new-todo" placeholder="What needs to be done?" autofocus
+               @ref="_newTodo" @bind="_newTitle" @bind:event="oninput" @onkeydown="OnNewTodoKeyDown" />
+    </header>
+    @if (_all!.Count > 0)
+    {
+        <section class="main">
+            <input id="toggle-all" class="toggle-all" type="checkbox" checked="@AllCompleted" @onchange="ToggleAll" />
+            <label for="toggle-all">Mark all as complete</label>
+            <ul class="todo-list">
+                @foreach (var todo in _visible!.Items)
+                {
+                    <TodoItem @key="todo.Id" Todo="todo" OnToggle="Toggle" OnSave="Rename" OnDestroy="Destroy" />
+                }
+            </ul>
+        </section>
+        <TodoFooter ActiveCount="ActiveCount" CompletedCount="_all.Count - ActiveCount" OnClearCompleted="ClearCompleted" />
+    }
+</section>
+
+@code {
+    private const string EnterKey = "Enter";
+
+    private readonly ReactiveVar<TodoFilter> _filter = new(TodoFilter.All);
+    private LiveQuery<Todo>? _all;
+    private LiveQuery<Todo>? _visible;
+    private ElementReference _newTodo;
+    private string _newTitle = "";
+
+    /// <summary>The route segment: <c>active</c>, <c>completed</c>, or none (all).</summary>
+    [Parameter]
+    public string? Filter { get; set; }
+
+    private int ActiveCount => _all!.Items.Count(t => !t.Completed);
+
+    private bool AllCompleted => _all!.Count > 0 && ActiveCount == 0;
+
+    protected override void OnInitialized()
+    {
+        // All todos (counter, toggle-all, footer) and the routed view, filtered on the model, not in markup. Both read
+        // the same local table; every change re-renders only what it affects.
+        _all = UseLiveQuery(() => Todos.Connect(), waitFor: [Todos], order: Todo.Order);
+        _visible = UseLiveQuery(() => Todos.Connect().Filter(_filter, (todo, filter) => filter.Includes(todo)), order: Todo.Order);
+    }
+
+    protected override void OnParametersSet() => _filter.Value = TodoFilterExtensions.FromRoute(Filter);
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        // autofocus only applies to markup present at page load; the app renders after, so focus explicitly.
+        if (firstRender)
+        {
+            await _newTodo.FocusAsync();
+        }
+    }
+
+    private void OnNewTodoKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key != EnterKey)
+        {
+            return;
+        }
+
+        var title = _newTitle.Trim();
+        _newTitle = "";
+        if (title.Length > 0)
+        {
+            Track(Todos.Insert(new Todo(Guid.NewGuid(), title, false, DateTimeOffset.UtcNow)));
+        }
+    }
+
+    private void ToggleAll(ChangeEventArgs e)
+    {
+        var completed = e.Value is true;
+        foreach (var todo in _all!.Items.Where(t => t.Completed != completed))
+        {
+            Track(Todos.Update(todo.Id, t => t with { Completed = completed }));
+        }
+    }
+
+    private void Toggle(Todo todo) => Track(Todos.Update(todo.Id, t => t with { Completed = !t.Completed }));
+
+    private void Rename((Todo Todo, string Title) edit) => Track(Todos.Update(edit.Todo.Id, t => t with { Title = edit.Title }));
+
+    private void Destroy(Todo todo) => Track(Todos.Delete(todo.Id));
+
+    private void ClearCompleted()
+    {
+        foreach (var todo in _all!.Items.Where(t => t.Completed))
+        {
+            Track(Todos.Delete(todo.Id));
+        }
+    }
+
+    // The change is already on screen (optimistic). If the table rejects it (e.g. the todo was already deleted), LiveSet
+    // rolls it back; log why.
+    private async void Track(LiveTransaction transaction)
+    {
+        try
+        {
+            await transaction.IsPersisted;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "A todo change was rolled back.");
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _filter.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+}
