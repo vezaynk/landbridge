@@ -25,14 +25,25 @@ internal sealed class RequestQuery
 
     public IEnumerable<string> Keys => _values.Keys;
 
+    /// <summary>
+    /// True when a key or value had a malformed percent-escape (<c>%zz</c>, a trailing <c>%</c>) or decoded to invalid
+    /// UTF-8. The request is answered 400 before anything else reads the query.
+    /// </summary>
+    public bool HasMalformedEscape { get; private set; }
+
     public static RequestQuery Parse(string? queryString)
     {
         var query = new RequestQuery();
         foreach (var part in (queryString ?? "").TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var eq = part.IndexOf('=', StringComparison.Ordinal);
-            var key = Unescape(eq < 0 ? part : part[..eq]);
-            var value = eq < 0 ? "" : Unescape(part[(eq + 1)..]);
+            if (!TryUnescape(eq < 0 ? part : part[..eq], out var key)
+                || !TryUnescape(eq < 0 ? "" : part[(eq + 1)..], out var value))
+            {
+                query.HasMalformedEscape = true;
+                continue;
+            }
+
             if (!query._values.TryGetValue(key, out var list))
             {
                 query._values[key] = list = [];
@@ -44,7 +55,61 @@ internal sealed class RequestQuery
         return query;
     }
 
-    private static string Unescape(string value) => Uri.UnescapeDataString(value.Replace('+', ' '));
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    /// <summary>
+    /// Form-style unescape (<c>+</c> is a space) that rejects what <c>Uri.UnescapeDataString</c> would silently
+    /// pass through: a <c>%</c> not followed by two hex digits, and escapes that aren't valid UTF-8.
+    /// </summary>
+    private static bool TryUnescape(string text, out string value)
+    {
+        if (text.IndexOf('%', StringComparison.Ordinal) < 0)
+        {
+            value = text.Replace('+', ' ');
+            return true;
+        }
+
+        var bytes = new List<byte>(text.Length);
+        Span<byte> utf8 = stackalloc byte[4];
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '%')
+            {
+                if (i + 2 >= text.Length
+                    || !byte.TryParse(text.AsSpan(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var b))
+                {
+                    value = "";
+                    return false;
+                }
+
+                bytes.Add(b);
+                i += 2;
+            }
+            else if (char.IsSurrogatePair(text, i))
+            {
+                var n = System.Text.Encoding.UTF8.GetBytes(text.AsSpan(i, 2), utf8);
+                bytes.AddRange(utf8[..n].ToArray());
+                i++;
+            }
+            else
+            {
+                var n = System.Text.Encoding.UTF8.GetBytes([c == '+' ? ' ' : c], utf8);
+                bytes.AddRange(utf8[..n].ToArray());
+            }
+        }
+
+        try
+        {
+            value = StrictUtf8.GetString(bytes.ToArray());
+            return true;
+        }
+        catch (System.Text.DecoderFallbackException)
+        {
+            value = "";
+            return false;
+        }
+    }
 
     public bool Contains(string key) => _values.ContainsKey(key);
 
