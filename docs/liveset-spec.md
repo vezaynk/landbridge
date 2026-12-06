@@ -39,6 +39,7 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 | `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 6.1.0, DynamicData 9.5's own floor) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
 | `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (8.0 / 10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
+| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (8.0 / 10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
 implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/ElectricSql.Package.props`
@@ -79,6 +80,10 @@ and produced the same output as the JIT build. Each package's test run repeats t
   not by lookups. When the count reaches zero it stops observing its source; the Electric connector's idle policy then
   disconnects the stream and later evicts the shape (`ElectricClientOptions.Cache`: 30 s / 10 min). The pool drops a
   collection when its source is evicted, so a later lookup builds a fresh one.
+- **Source lifetime.** `Source(factory)` is `Singleton`: the factory is built once from the root provider and its
+  collections live in the process-wide pool, as above. `Source(factory, ServiceLifetime.Scoped)` builds the factory per
+  scope with a pool of its own, so collections are shared by the tables of one scope and by nothing else. Local sources
+  (§9.6) use it: in WebAssembly the app has one scope, on Server each circuit does. `Transient` is rejected.
 - **Invariant: one table, one collection, one shape.** A scoped `LiveTable` reads from exactly one collection at a time;
   LiveSet never merges several sources into one table. Merging would deliver a row that moves between sources as a
   remove from one and an add from another (a flash, or a lost row if the add lands first). When a user's view of a
@@ -515,12 +520,33 @@ without a network fetch.
 
 `ElectricSql.Blazor` is unchanged; its future is open (§11).
 
+### 9.6 Local sources (`LiveSet`, `LiveSet.BrowserStorage`)
+
+TanStack DB's `localOnlyCollectionOptions` and `localStorageCollectionOptions` are connectors like any other; so are
+LiveSet's.
+
+- **`.Local(initialData)`** (core): a scoped source over rows held in memory. It sets the table's insert, update and
+  delete handlers, which apply the change to the local rows and publish it as the synced batch, so the overlay hands off
+  with no fence. An update applies its own `change` to the stored row (not `Modified`, which folds in other pending
+  updates that may still roll back). The rows belong to the scope: a collection's source never ends them, only the
+  scope's end does. An insert of an existing key or an update of a missing key fails the transaction; deleting a missing
+  key succeeds.
+- **`.Local(services => ILocalStore<TRow>)`** (core): the same, backed by a store. `LoadAsync` runs when the table is
+  first used in the scope (the table reports not-synced until it completes; a failure becomes the table's `Error`).
+  `SaveAsync(rows)` runs after each mutation, serialized; the change is published only after the save succeeds, and a
+  failed save rolls the mutation back.
+- **`.LocalStorage(key, typeInfo)` / `.SessionStorage(key, typeInfo)`** (`LiveSet.BrowserStorage`): an `ILocalStore`
+  over JS interop. One storage key holds a JSON object of row key → row, written with the required
+  `JsonTypeInfo<TRow>`; unreadable data loads as empty with a warning. Browser storage can't be read while
+  prerendering, so pages using it render without prerendering or show a loading state. Changes from other tabs are not
+  observed (a later opt-in through the `storage` event).
+
 ## 10. Non-goals for v1
 
 - Manual and multi-mutation transactions, including multi-table transactions (v1.1; §6.3 keeps the rollback rule ready).
 - Mutation pacing and debouncing.
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
-- Local persistence (IndexedDB, SQLite WASM).
+- Local persistence beyond browser storage (IndexedDB, SQLite WASM); cross-tab sync of browser-storage tables.
 - Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
   `IRuntimeVisibility` hook remain available).
 - Merging several sources into one table (§4.1).
