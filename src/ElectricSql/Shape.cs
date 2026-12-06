@@ -100,14 +100,19 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     /// </summary>
     public ShapeSeed<TRow>? CreateSeed()
     {
-        var state = Current;
-        if (!(state.IsUpToDate && state.Error is null && state.Handle is { } handle && Stream.Mode == LogMode.Full))
+        // Under _gate, so the state and the txid evidence describe the same published batch (a seed taken from inside a
+        // subscriber's notification included).
+        lock (_gate)
         {
-            return null;
-        }
+            var state = Current;
+            if (!(state.IsUpToDate && state.Error is null && state.Handle is { } handle && Stream.Mode == LogMode.Full))
+            {
+                return null;
+            }
 
-        var (snapshots, txIds) = _txIds.Export();
-        return new ShapeSeed<TRow>(handle, state.LastOffset, state.Value) { Snapshots = snapshots, TxIds = txIds };
+            var (snapshots, txIds) = _txIds.Export();
+            return new ShapeSeed<TRow>(handle, state.LastOffset, state.Value) { Snapshots = snapshots, TxIds = txIds };
+        }
     }
 
     /// <summary>True until the first sync completes.</summary>
@@ -400,6 +405,13 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
             if (publish)
             {
                 state = CommitState();
+            }
+
+            if (batchCompleted)
+            {
+                // The batch is in Current now: a seed taken from here on carries its evidence. Waiters still resolve
+                // only after observers have it (CommitBatch below).
+                _txIds.Stage();
             }
         }
 

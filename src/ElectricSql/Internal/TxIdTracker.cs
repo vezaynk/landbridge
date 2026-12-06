@@ -16,6 +16,8 @@ internal sealed class TxIdTracker
     private const int MaxRememberedSnapshots = 8;
 
     private readonly List<SnapshotMetadata> _pendingSnapshots = [];
+    private readonly List<SnapshotMetadata> _stagedSnapshots = [];
+    private readonly List<ulong> _staged = [];
     private readonly Queue<SnapshotMetadata> _snapshots = new(MaxRememberedSnapshots);
 
     private readonly object _gate = new();
@@ -53,12 +55,33 @@ internal sealed class TxIdTracker
         }
     }
 
-    /// <summary>The committed evidence (remembered txids, oldest first, and snapshots), for a seed.</summary>
+    /// <summary>
+    /// Marks the current batch as published (its rows are in the state observers are about to receive) without yet
+    /// resolving waiters: <see cref="Export"/> includes it, <see cref="WaitAsync"/> doesn't until <see cref="CommitBatch"/>.
+    /// Waiters resolve only after observers have the rows (fence ordering).
+    /// </summary>
+    public void Stage()
+    {
+        lock (_gate)
+        {
+            _staged.AddRange(_pending);
+            _pending.Clear();
+            _stagedSnapshots.AddRange(_pendingSnapshots);
+            _pendingSnapshots.Clear();
+        }
+    }
+
+    /// <summary>
+    /// The evidence of every published batch (remembered txids, oldest first, and snapshots), for a seed. A batch still
+    /// being applied is not included.
+    /// </summary>
     public (IReadOnlyList<SnapshotMetadata> Snapshots, IReadOnlyList<ulong> TxIds) Export()
     {
         lock (_gate)
         {
-            return ([.. _snapshots], [.. _ring]);
+            var snapshots = _snapshots.Concat(_stagedSnapshots).TakeLast(MaxRememberedSnapshots).ToList();
+            var txIds = _ring.Concat(_staged.Where(t => !_seen.Contains(t))).TakeLast(MaxRememberedTxIds).ToList();
+            return (snapshots, txIds);
         }
     }
 
@@ -92,6 +115,8 @@ internal sealed class TxIdTracker
             _seen.Clear();
             _ring.Clear();
             _pendingSnapshots.Clear();
+            _staged.Clear();
+            _stagedSnapshots.Clear();
             _snapshots.Clear();
         }
     }
@@ -101,13 +126,14 @@ internal sealed class TxIdTracker
         List<TaskCompletionSource>? resolved = null;
         lock (_gate)
         {
-            foreach (var txid in _pending)
+            foreach (var txid in _staged.Concat(_pending))
             {
                 Remember(txid);
             }
 
+            _staged.Clear();
             _pending.Clear();
-            foreach (var snapshot in _pendingSnapshots)
+            foreach (var snapshot in _stagedSnapshots.Concat(_pendingSnapshots))
             {
                 if (_snapshots.Count >= MaxRememberedSnapshots)
                 {
@@ -117,6 +143,7 @@ internal sealed class TxIdTracker
                 _snapshots.Enqueue(snapshot);
             }
 
+            _stagedSnapshots.Clear();
             _pendingSnapshots.Clear();
             if (_waiters.Count == 0)
             {
