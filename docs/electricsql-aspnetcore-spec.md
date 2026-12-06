@@ -113,17 +113,26 @@ public sealed class ElectricShapeAllowList
     public ElectricShapeAllowList Add<TRow>(string name, ShapeDefinition<TRow> shape, Action<ElectricShapeOptions>? configure = null);
 
     /// <summary>
-    /// Adds a per-user shape. <paramref name="factory"/> receives <c>HttpContext.User</c> on every request; pass the
-    /// same delegate as LiveSet's <c>.Shape(Func&lt;ClaimsPrincipal, ShapeDefinition&lt;TRow&gt;&gt;)</c>.
-    /// Throw <see cref="UnauthorizedAccessException"/> to deny the user (403). Validated per request.
+    /// Adds a per-user shape on <paramref name="table"/>, named after it. <paramref name="factory"/> receives
+    /// <c>HttpContext.User</c> on every request for that table; pass the same delegate as LiveSet's
+    /// <c>.Shape(Func&lt;ClaimsPrincipal, ShapeDefinition&lt;TRow&gt;&gt;)</c>. Throw
+    /// <see cref="UnauthorizedAccessException"/> to deny the user (403). Validated per request; a definition for
+    /// another table is a 500.
     /// </summary>
-    public ElectricShapeAllowList Add<TRow>(string name, Func<ClaimsPrincipal, ShapeDefinition<TRow>> factory, Action<ElectricShapeOptions>? configure = null);
+    public ElectricShapeAllowList Add<TRow>(string table, Func<ClaimsPrincipal, ShapeDefinition<TRow>> factory, Action<ElectricShapeOptions>? configure = null);
+
+    /// <summary>Adds a per-user shape on <paramref name="table"/> under an explicit <paramref name="name"/>.</summary>
+    public ElectricShapeAllowList Add<TRow>(string name, string table, Func<ClaimsPrincipal, ShapeDefinition<TRow>> factory, Action<ElectricShapeOptions>? configure = null);
 
     /// <summary>
-    /// Adds a per-request shape whose definition needs I/O (team membership from a database, for example).
-    /// Must produce the same definition the browser's registration produces for the same user (§3.5).
+    /// Adds a per-request shape on <paramref name="table"/>, named after it, whose definition needs I/O (team
+    /// membership from a database, for example). Must produce the same definition the browser's registration
+    /// produces for the same user (§3.5).
     /// </summary>
-    public ElectricShapeAllowList Add<TRow>(string name, Func<HttpContext, CancellationToken, ValueTask<ShapeDefinition<TRow>>> factory, Action<ElectricShapeOptions>? configure = null);
+    public ElectricShapeAllowList Add<TRow>(string table, Func<HttpContext, CancellationToken, ValueTask<ShapeDefinition<TRow>>> factory, Action<ElectricShapeOptions>? configure = null);
+
+    /// <summary>Adds a per-request shape on <paramref name="table"/> under an explicit <paramref name="name"/>.</summary>
+    public ElectricShapeAllowList Add<TRow>(string name, string table, Func<HttpContext, CancellationToken, ValueTask<ShapeDefinition<TRow>>> factory, Action<ElectricShapeOptions>? configure = null);
 }
 
 /// <summary>Per-shape settings.</summary>
@@ -190,18 +199,25 @@ public enum ShapeDefinitionMismatch
 ### 3.4 Names and addressing
 
 - A name is 1–128 characters of `[A-Za-z0-9_.-]`, unique (ordinal) per endpoint. `Add(ShapeDefinition)` uses
-  `Options.Table` (schema-qualified tables like `app.todos` are valid names).
+  `Options.Table`, and `Add(table, factory)` the declared table (schema-qualified tables like `app.todos` are valid
+  names).
+- **Declared tables.** Every entry has its table up front: a fixed definition's `Table`, or the table a factory is
+  added with. Selection only considers entries on the requested table, so factories for other tables never run. A
+  factory result for another table than its declared one is an invalid definition (500).
 - **Selection by definition (default, `Reject` mode).** The browser's request already carries its full definition
   (`table`, `where`, `params[n]`, `columns`, `replica`, custom params), because the WASM client builds it from the same
-  shared definition. The proxy takes the entries whose name or table equals the request's `table`, builds each one's
-  definition for the current user (§4 step 2), and serves the one whose definition equals the browser's (the §6.2
-  comparison). No match → 403. Two entries on one table are told apart by their `where`/params, with nothing added to
-  the definition and nothing extra sent to Electric:
+  shared definition. The proxy takes the entries declared on the request's `table`, builds each one's definition for
+  the current user (§4 step 2), and serves the one whose definition equals the browser's (the §6.2 comparison). If any
+  of them fails to build (an exception other than `UnauthorizedAccessException`, or an invalid definition), the
+  request is a 500 even when another matched: the failed entry may be the one that serves it, or a narrower one (fail
+  closed). Otherwise no match → 403 (`shape-definition-mismatch` if one was built but differed, `shape-denied` if one
+  denied the user). Two entries on one table are told apart by their `where`/params, with nothing added to the
+  definition and nothing extra sent to Electric:
 
   ```csharp
   app.MapElectricShapes("/electric/v1/shape", shapes => shapes
-      .Add("todos", user => AppTables.TodosFor(UserId(user)))                // owner_id = $1
-      .Add("todos-archived", user => AppTables.ArchivedFor(UserId(user))));  // owner_id = $1 AND archived
+      .Add("todos", user => AppTables.TodosFor(UserId(user)))                           // owner_id = $1
+      .Add("todos-archived", "todos", user => AppTables.ArchivedFor(UserId(user))));    // owner_id = $1 AND archived
   ```
 
   Two entries that build identical definitions for a user are the same Electric shape; the first one added wins, and
@@ -210,7 +226,8 @@ public enum ShapeDefinitionMismatch
 - **Selection by path (`Ignore` mode).** Clients that don't send definition parameters (non-.NET clients following
   Electric's own proxy pattern) address an entry by name in the path: `{pattern}/{name}` (for example
   `/electric/v1/shape/todos-archived`). `MapElectricShapes` maps both routes; a request to `{pattern}` with only
-  `table` selects the single entry for that table and is a 403 if there are several.
+  `table` selects the single entry declared on that table and is a 403 (`ambiguous-shape`) if there are several,
+  without running any factory.
 - **Why not a name parameter or a per-shape URL.** A name in the definition's `Params` would reach Electric from the
   server-side client unstripped. A per-shape `ShapeStreamOptions.Url` on the browser only would change LiveSet's pool
   key (it includes the URL), so the browser's key would no longer match the prerender's and resume (liveset-spec §8.3)
@@ -242,7 +259,8 @@ public enum ShapeDefinitionMismatch
 
 For each GET (or allowed POST) request, after the app's auth middleware:
 
-1. **Select.** Resolve the entry by definition or path (§3.4). No matching entry → 403.
+1. **Select.** Resolve the entry by definition or path (§3.4), among the entries declared on the requested table. No
+   matching entry → 403.
 2. **Define.** Fixed entry: the prevalidated definition. Factory: invoke with `HttpContext.User` (or
    `HttpContext, RequestAborted`); validate the result. `UnauthorizedAccessException` → 403; other exceptions → 500.
 3. **Build the server query** with `ShapeRequestBuilder` (§5): base-URL query, definition, client-level `Params`,
@@ -418,7 +436,7 @@ text or server definition values are ever included.
 | Definition mismatch (`Reject`) | 403 `shape-definition-mismatch` |
 | Subset parameters not allowed / POST not allowed | 403 / 405 |
 | Invalid protocol or subset value | 400 |
-| Factory throws anything else, or returns an invalid definition | 500, logged at Error |
+| Factory throws anything else, or returns an invalid definition (including another table than declared) | 500, logged at Error (also when another entry on the table matched) |
 | Upstream 2xx, 304, 400, 409, 429, 5xx | Passed through (409 bodies carry `must-refetch`; 429 keeps `Retry-After`) |
 | Upstream 401/403 (secret wrong or missing) | 502, logged at Error: the browser's auth is not the problem, and a 401 would look like its session expired |
 | Upstream unreachable / `UpstreamResponseTimeout` | 502 / 504 |
@@ -550,8 +568,8 @@ web app (`Electric__Secret`). The sample README's §9.3 paragraph points at the 
 
 - **Idle timeout.** The body loop re-arms `CancellationTokenSource.CancelAfter(UpstreamIdleTimeout)` before each read
   instead of wrapping the stream in `IdleTimeoutStream`; same behavior, no timer plumbing.
-- **Candidates by table.** A factory entry's table is learned on its first call and used to skip it for other tables,
-  so a factory must return the same table for every user (documented on `Add`).
+- **Candidates by table.** Every entry declares its table when added, so candidates are found without running any
+  factory; a factory that returns another table is a 500.
 - **POST subset bodies** may be up to 4 × `MaxExpressionLength` (a body holds several expressions). A non-JSON
   `Content-Type` is 415 and an oversized body 413.
 - **Cache-Control.** Besides `public` → `private`, `private` is added to any upstream `Cache-Control` without

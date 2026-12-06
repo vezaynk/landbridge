@@ -155,7 +155,7 @@ public sealed class ShapeProxyTests
     {
         await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
             .Add("runners", user => Runners(UserId(user)))
-            .Add("idle-runners", user => IdleRunners(UserId(user))));
+            .Add("idle-runners", "runners", user => IdleRunners(UserId(user))));
         using var browser = fixture.Browser("alice");
 
         var idle = await browser.GetAsync(ProxyFixture.Query(IdleRunners("alice").Options));
@@ -218,7 +218,7 @@ public sealed class ShapeProxyTests
         await using var fixture = await ProxyFixture.StartAsync(
             shapes => shapes
                 .Add("runners", user => Runners(UserId(user)))
-                .Add("idle-runners", user => IdleRunners(UserId(user))),
+                .Add("idle-runners", "runners", user => IdleRunners(UserId(user))),
             proxy: o => o.DefinitionMismatch = ShapeDefinitionMismatch.Ignore);
         using var browser = fixture.Browser("alice");
 
@@ -250,7 +250,7 @@ public sealed class ShapeProxyTests
     {
         await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
             .Add("runners", user => Runners(UserId(user)))
-            .Add("broken", ShapeFactoryThatThrows));
+            .Add("broken", "broken_table", ShapeFactoryThatThrows));
         using var anonymous = fixture.Browser(user: null);
         using var browser = fixture.Browser("alice");
 
@@ -263,27 +263,77 @@ public sealed class ShapeProxyTests
         Assert.Contains(fixture.Logs.Entries, e => e.Level == LogLevel.Error && e.Exception?.Message == "database is down");
     }
 
+    // Cursor (PR #396, ShapeProxyHandler.cs:196): entries declare their table, so a factory that throws is known to be
+    // one of the requested table's candidates (fail closed) or never runs.
     [Fact]
-    public async Task An_unrelated_failing_factory_does_not_turn_a_403_into_a_500()
+    public async Task A_failing_factory_on_the_requested_table_is_a_500_even_beside_a_matching_sibling()
     {
+        var calls = 0;
         await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
             .Add("runners", user => Runners(UserId(user)))
-            .Add("broken", ShapeFactoryThatThrows));
+            .Add("broken", "runners", user => { calls++; return ShapeFactoryThatThrows(user); }));
+        using var browser = fixture.Browser("alice");
+
+        var exact = await browser.GetAsync(ProxyFixture.Query(Runners("alice").Options));
+        var tampered = await browser.GetAsync(ProxyFixture.Query(Runners("bob").Options));
+
+        Assert.Equal(HttpStatusCode.InternalServerError, exact.StatusCode);
+        Assert.Equal(HttpStatusCode.InternalServerError, tampered.StatusCode);
+        Assert.Equal(2, calls);
+        Assert.Empty(fixture.Electric.Requests);
+    }
+
+    [Fact]
+    public async Task A_failing_sibling_in_ignore_mode_still_makes_the_table_ambiguous()
+    {
+        await using var fixture = await ProxyFixture.StartAsync(
+            shapes => shapes
+                .Add("runners", user => Runners(UserId(user)))
+                .Add("broken", "runners", ShapeFactoryThatThrows),
+            proxy: o => o.DefinitionMismatch = ShapeDefinitionMismatch.Ignore);
+        using var browser = fixture.Browser("alice");
+
+        var response = await browser.GetAsync($"{ProxyFixture.Path}?table=runners&offset=-1");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("ambiguous-shape", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Empty(fixture.Electric.Requests);
+    }
+
+    [Fact]
+    public async Task A_failing_factory_for_another_table_never_runs()
+    {
+        var calls = 0;
+        await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
+            .Add("runners", user => Runners(UserId(user)))
+            .Add("secrets", user => { calls++; return ShapeFactoryThatThrows(user); }));
         using var browser = fixture.Browser("alice");
         using var anonymous = fixture.Browser(user: null);
 
-        // "broken" hasn't produced a table yet, so it is a candidate for every table, and it throws.
+        var served = await browser.GetAsync(ProxyFixture.Query(Runners("alice").Options));
         var tampered = await browser.GetAsync(ProxyFixture.Query(Runners("bob").Options));
         var denied = await anonymous.GetAsync(ProxyFixture.Query(Runners("alice").Options));
-        var unknown = await browser.GetAsync($"{ProxyFixture.Path}?table=secrets&offset=-1");
+        var unknown = await browser.GetAsync($"{ProxyFixture.Path}?table=other&offset=-1");
 
+        Assert.Equal(HttpStatusCode.OK, served.StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, tampered.StatusCode);
         Assert.Contains("shape-definition-mismatch", await tampered.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         Assert.Contains("shape-denied", await denied.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Forbidden, unknown.StatusCode);
+        Assert.Contains("unknown-shape", await unknown.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(0, calls);
+    }
 
-        // Nothing else answered: the failing factory may be the one that serves this table.
-        Assert.Equal(HttpStatusCode.InternalServerError, unknown.StatusCode);
+    [Fact]
+    public async Task A_factory_returning_another_table_than_declared_is_a_500()
+    {
+        await using var fixture = await ProxyFixture.StartAsync(shapes => shapes.Add("sessions", user => Runners(UserId(user))));
+        using var browser = fixture.Browser("alice");
+
+        var response = await browser.GetAsync($"{ProxyFixture.Path}?table=sessions&offset=-1");
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
         Assert.Empty(fixture.Electric.Requests);
     }
 

@@ -4,23 +4,22 @@ using Microsoft.AspNetCore.Http;
 
 namespace ElectricSql.AspNetCore.Internal;
 
-/// <summary>One allow-listed shape: a fixed definition or a per-request factory.</summary>
+/// <summary>One allow-listed shape on a declared table: a fixed definition or a per-request factory.</summary>
 internal sealed class ShapeEntry(
     string name,
+    string table,
     ElectricShapeOptions options,
     ShapeStreamOptions? fixedDefinition,
     Func<HttpContext, CancellationToken, ValueTask<ShapeStreamOptions?>>? factory)
 {
-    private string? _knownTable = fixedDefinition?.Table;
-
     public string Name { get; } = name;
+
+    /// <summary>The table the entry serves (a fixed definition's, or the one a factory was added with).</summary>
+    public string Table { get; } = table;
 
     public ElectricShapeOptions Options { get; } = options;
 
     public ShapeStreamOptions? Fixed { get; } = fixedDefinition;
-
-    /// <summary>The table this entry produced last (fixed: always), or <see langword="null"/> before a factory first ran.</summary>
-    public string? KnownTable => Volatile.Read(ref _knownTable);
 
     public static bool IsValidName(string? name) =>
         name is { Length: > 0 and <= 128 } && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-');
@@ -82,12 +81,6 @@ internal sealed class ShapeEntry(
             return definition;
         }
 
-        var produced = await factory!(context, context.RequestAborted).ConfigureAwait(false);
-        if (produced?.Table is { Length: > 0 } table)
-        {
-            Volatile.Write(ref _knownTable, table);
-        }
-
-        return produced;
+        return await factory!(context, context.RequestAborted).ConfigureAwait(false);
     }
 }

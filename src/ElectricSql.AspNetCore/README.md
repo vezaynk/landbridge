@@ -22,6 +22,9 @@ app.MapElectricShapes("/electric/v1/shape", shapes => shapes
 - By default the browser's own definition parameters must equal the server's (`ShapeDefinitionMismatch.Reject`), which
   is what the .NET client sends when both sides share the definition. Clients that don't send them use
   `ShapeDefinitionMismatch.Ignore` and address a shape by name: `/electric/v1/shape/{name}`.
+- Every shape declares its table: a fixed definition's own, or the first argument of a factory `Add` (named after
+  it, or `Add(name, table, factory)` for a second shape on the same table). Only the requested table's factories run;
+  if one of them throws, the request is a 500 (fail closed).
 - The upstream query is built by the same code as `ElectricSql`'s `ShapeStream`, so a stream started on the server
   (for example while prerendering) can be resumed by the browser through the proxy.
 - Subset snapshots (`subset__*`) are rejected unless a shape opts in with `ElectricSubsetPolicy`.
