@@ -24,14 +24,16 @@ internal static partial class Log
     [LoggerMessage(5, LogLevel.Error, "Shape '{Shape}' can't be served: {Reason}")]
     public static partial void InvalidDefinition(ILogger logger, string shape, string reason);
 
-    [LoggerMessage(6, LogLevel.Error, "Electric rejected the proxy's credentials with {Status} for {Url}. Check ElectricClientOptions.Secret.")]
-    public static partial void UpstreamRejected(ILogger logger, int status, Uri url);
+    // Warning and Error messages name the shape and the upstream path only: the query carries where and params values
+    // (often user identifiers). The full (redacted) URL is logged at Debug by UpstreamRequest.
+    [LoggerMessage(6, LogLevel.Error, "Electric rejected the proxy's credentials with {Status} for shape '{Shape}' ({Path}). Check ElectricClientOptions.Secret.")]
+    public static partial void UpstreamRejected(ILogger logger, int status, string shape, string path);
 
-    [LoggerMessage(7, LogLevel.Error, "Electric request to {Url} failed.")]
-    public static partial void UpstreamFailed(ILogger logger, Uri url, Exception exception);
+    [LoggerMessage(7, LogLevel.Error, "Electric request for shape '{Shape}' ({Path}) failed.")]
+    public static partial void UpstreamFailed(ILogger logger, string shape, string path, Exception exception);
 
-    [LoggerMessage(8, LogLevel.Warning, "Electric did not respond to {Url} within {Timeout}.")]
-    public static partial void UpstreamTimedOut(ILogger logger, Uri url, TimeSpan timeout);
+    [LoggerMessage(8, LogLevel.Warning, "Electric did not respond for shape '{Shape}' ({Path}) within {Timeout}.")]
+    public static partial void UpstreamTimedOut(ILogger logger, string shape, string path, TimeSpan timeout);
 
     [LoggerMessage(9, LogLevel.Debug, "The client disconnected from shape '{Shape}'.")]
     public static partial void ClientDisconnected(ILogger logger, string shape);
@@ -39,11 +41,14 @@ internal static partial class Log
     [LoggerMessage(10, LogLevel.Debug, "Dropped browser parameter '{Name}'.")]
     public static partial void DroppedParameter(ILogger logger, string name);
 
-    [LoggerMessage(11, LogLevel.Warning, "Streaming shape '{Shape}' from {Url} stopped: {Reason}. The response was aborted.")]
-    public static partial void StreamAborted(ILogger logger, string shape, Uri url, string reason);
+    [LoggerMessage(11, LogLevel.Warning, "Streaming shape '{Shape}' from {Path} stopped: {Reason}. The response was aborted.")]
+    public static partial void StreamAborted(ILogger logger, string shape, string path, string reason);
 
     [LoggerMessage(12, LogLevel.Error, "The proxy's upstream ElectricClientOptions are invalid: {Reason}")]
     public static partial void InvalidUpstream(ILogger logger, string reason);
+
+    [LoggerMessage(13, LogLevel.Debug, "Sending shape '{Shape}' to {Url}.")]
+    public static partial void UpstreamRequest(ILogger logger, string shape, Uri url);
 }
 
 /// <summary>Traces and metrics, under the name <c>ElectricSql.AspNetCore</c>.</summary>
