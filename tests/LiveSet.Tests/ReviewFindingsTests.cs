@@ -103,7 +103,7 @@ public sealed class ReviewFindingsTests
 
     // FINDING 4 (leak, spec §4.1/§8.2): disposing a table while another thread is attaching it (identity resolution or a
     // Hold on a background thread) makes the attaching thread call StatusValue.Set on disposed status values
-    // (ObjectDisposedException). _switching stays true forever and the new lease is never released: the pooled
+    // (ObjectDisposedException). The switch stays Running and the new lease is never released: the pooled
     // collection is pinned for the life of the process.
     [Fact]
     public async Task DisposeDuringAttach_MustReleaseThePoolReference()
@@ -139,9 +139,9 @@ public sealed class ReviewFindingsTests
     }
 
     // FINDING 5 (status, spec §6.1): a collection status change that lands after UpdateAttachment has copied the new
-    // collection's status (2nd lock) but before it clears _switching (3rd lock, after previous.Dispose()) is dropped by
-    // OnCollectionStatus (it ignores changes while _switching). The table then reports IsSynced = false indefinitely
-    // although its collection is synced. Here the change is raised while the old source is disposed.
+    // collection's status (2nd lock) but before it returns the switch to Idle (3rd lock, after previous.Dispose()) is
+    // dropped by OnCollectionStatus (it ignores changes while a switch is running). The table then reports IsSynced
+    // false indefinitely although its collection is synced. Here the change is raised while the old source is disposed.
     [Fact]
     public void StatusChangeWhileOldCollectionIsReleased_MustNotBeLost()
     {
