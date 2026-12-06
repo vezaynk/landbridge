@@ -100,7 +100,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     }
 
     /// <summary>
-    /// Captures the observed shape's rows and resume token (handle and offset), or <see langword="null"/> when the shape
+    /// Captures the observed shape's rows and resume token (handle, offset and the txid evidence the rows reflect), or <see langword="null"/> when the shape
     /// is not up to date, failed, uses <see cref="LogMode.ChangesOnly"/>, or was never observed. The seed's
     /// <see cref="LiveSeed{TRow}.SourceKey"/> is empty; the caller fills it in.
     /// </summary>
@@ -123,7 +123,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
             rows.Add(new LiveSeedRow<TRow>(key, row));
         }
 
-        return new LiveSeed<TRow>(string.Empty, ElectricResumeToken.Encode(seed.Handle, seed.Offset), rows);
+        return new LiveSeed<TRow>(string.Empty, ElectricResumeToken.Encode(seed.Handle, seed.Offset, seed.Snapshots, seed.TxIds), rows);
     }
 
     /// <summary>Completes current subscribers and detaches them from the shape. The shape stays in the client's cache.</summary>
@@ -396,7 +396,12 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
             owner.Remove(this);
         }
 
-        /// <summary>Call under <c>_gate</c>.</summary>
+        /// <summary>
+        /// Call under <c>_gate</c>. The terminal callback never throws out of here: it can run inside
+        /// <c>Shape.Subscribe</c> (a warm shape replays synchronously), and an escaping exception would skip
+        /// <see cref="SetUpstream"/>, which is what releases the shape (System.Reactive's <c>Subscribe(onNext)</c>
+        /// rethrows from <c>OnError</c>).
+        /// </summary>
         private void StopAndNotify(Action<IObserver<SyncBatch<TRow, TKey>>> notify)
         {
             _stopped = true;
@@ -406,6 +411,10 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
             try
             {
                 notify(observer);
+            }
+            catch (Exception)
+            {
+                // The observer has been told the source stopped; its own fault has nowhere else to go.
             }
             finally
             {

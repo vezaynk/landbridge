@@ -96,7 +96,7 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
             || shape.Options.Log != LogMode.Full
             || shape.Options.Offset is not null
             || shape.Options.Handle is not null
-            || !ElectricResumeToken.TryParse(seed.ResumeToken, out var handle, out var offset))
+            || !ElectricResumeToken.TryParse(seed.ResumeToken, out var handle, out var offset, out var snapshots, out var txIds))
         {
             return null;
         }
@@ -112,6 +112,6 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
             rows[row.SourceRowKey] = row.Row;
         }
 
-        return new ShapeSeed<TRow>(handle, offset, rows);
+        return new ShapeSeed<TRow>(handle, offset, rows) { Snapshots = snapshots, TxIds = txIds };
     }
 }
