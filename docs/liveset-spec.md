@@ -290,25 +290,32 @@ source.Filter((status, owner), (row, s, o) => row.Status == s && row.OwnerId == 
 
 implemented on DynamicData's `Filter(IObservable<Func<T, bool>>)`.
 
-### 7.3 Joins
+### 7.3 LINQ operators, `LiveStream`, `LiveOrder` and Joins
 
-No custom join operators. Documented patterns, verified against DynamicData 9.5.0 (child arriving before its parent,
-parent rename, parent delete, several children per parent):
+`LiveStream<T, TKey>` wraps `IObservable<IChangeSet<T, TKey>>` while carrying `IReadOnlyList<ILiveStatus> Sources` across
+query operators so `UseLiveQuery` automatically infers which tables' loading and error status to track.
+
+- **Filtering, projection, ordering, and single-row watch:**
+  - `Where` (static predicate or with 1–3 `IObservable<TVar>` / `ReactiveVar<T>` parameters) and `Select` on tables,
+    collections, `LiveStream<T, TKey>`, and raw DynamicData change sets.
+  - `Watch(key)` returns `IObservable<Optional<TRow>>` for one key (replaying the current `Optional` immediately and
+    suppressing unchanged updates).
+  - `LiveOrder.By` / `ByDescending` / `ThenBy` / `ThenByDescending` / `Reverse` constructs AOT-safe `IComparer<T>` chains.
+- **Incremental many-to-one joins (`LeftJoin`, `LeftJoinOptional`, `InnerJoin`):**
+  Built-in O(1) per-change hash-indexed many-to-one joins keyed by the left (child) stream, handling child-before-parent
+  arrival, parent rename across all matching children in one batch, parent removal, and nullable struct foreign keys
+  (`TFk?`) without sentinel collisions:
 
 ```csharp
-// Many-to-one, keyed by the child. Parent is optional (left lookup).
-parents.Connect()
-    .RightJoinMany(children.Connect(), c => c.ParentId,
-        (parentKey, parent, group) => (Parent: parent.HasValue ? parent.Value : null, Group: group))
-    .TransformMany(g => g.Group.Items.Select(child => new TodoView(child, g.Parent)), v => v.Child.Id);
-
-// Inner lookup: the same, then .Filter(v => v.Project is not null).
-// One-to-many from the parent side: LeftJoinMany / InnerJoinMany.
+todos
+    .Where(search, (t, s) => t.Title.Contains(s, StringComparison.OrdinalIgnoreCase))
+    .LeftJoin(projects, t => t.ProjectId, (t, p) => new TodoView(t, p));
 ```
 
-Don't use `RightJoin` for many-to-one: in DynamicData 9.5.0 a parent rename or delete reaches only one of the parent's
-children (reproduced with plain `SourceCache`s). `tests/LiveSet.Tests/DynamicDataJoinTests.cs` keeps the repro as a skipped
-test; unskip it when upgrading DynamicData.
+For one-to-many grouping from the parent side, DynamicData's `LeftJoinMany` / `InnerJoinMany` / `RightJoinMany` remain
+available on `Connect()`. Don't use DynamicData's `RightJoin` for many-to-one: in DynamicData 9.5.0 a parent rename or
+delete reaches only one of the parent's children (`tests/LiveSet.Tests/DynamicDataJoinTests.cs` keeps the repro as a
+skipped test; unskip it when upgrading DynamicData).
 
 Joins between tables are unaffected by the one-shape-per-table invariant (§4.1): each side is its own table.
 
@@ -322,28 +329,38 @@ that cannot inherit use `LiveBinder`, a disposable helper constructed with the c
 `StateHasChanged`.
 
 ```csharp
+LiveQuery<TRow> UseLiveQuery<TRow, TKey>(ILiveTable<TRow, TKey> table,
+                                         IComparer<TRow>? order = null, int? limit = null, object? dependencies = null);
+LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<LiveStream<TView, TKey>> query,
+                                           IComparer<TView>? order = null, int? limit = null, object? dependencies = null);
 LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
                                            IComparer<TView>? order = null, object? dependencies = null);
 LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
                                            IReadOnlyList<ILiveStatus> waitFor,
                                            IComparer<TView>? order = null, object? dependencies = null);
+LiveRow<TRow> UseLiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
+ReactiveVar<T> UseReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
 LiveValue<T> UseLiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
+void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
 void ObserveStatus(params ILiveStatus[] tables);
 ```
 
-- The pipeline factory runs once per call site; it is rebuilt only when `dependencies` changes. Reactive parameters go
-  through `ReactiveVar<T>`, not dependencies.
-- `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items` and `Exception? Error` (a pipeline error or an error of a
-  `waitFor` table).
-- Every overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`
+- The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
+  watched `table` / `rowKey`) changes. Reactive filter parameters go through `UseReactiveVar<T>` / `ReactiveVar<T>`, not
+  `dependencies`.
+- `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items`, `int Count`, `bool IsLoading` and `Exception? Error`. When
+  `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.
+- Every query overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`
   (§7.1). Projections usually produce a view type the table's row comparer doesn't cover, so the comparer is per query;
   the table's comparer still governs the table itself (`Connect()`, resets, the handoff).
-- Loading is explicit. A pipeline can't report that its sources finished syncing with no rows (an empty sync emits no
-  changeset), so `IsLoading` exists only on the `waitFor` overload: `true` until every listed table reports
-  `IsSynced`, driven by their status streams, so it clears for empty tables too:
-  `UseLiveQuery(() => …, waitFor: [Db.Todos, Db.Projects])`. No ambient capture of the tables a pipeline touches. `IsLoading` latches: once every
-  listed table has synced it stays `false`, so an identity switch (which briefly resets status) doesn't flash a loading
-  state; use `ObserveStatus` for live status.
+- Loading is tracked automatically on the `ILiveTable` and `LiveStream` overloads (via `LiveStream.Sources`) and
+  explicitly on the raw `IChangeSet` `waitFor` overload (on the raw `IChangeSet` overload without `waitFor`, `IsLoading`
+  is `false`). `IsLoading` stays `true` until every tracked table reports `IsSynced`, driven by their status streams so
+  it clears for empty tables too, and latches `false` once synced so an identity switch doesn't flash a loading state;
+  use `ObserveStatus` for live status.
+- `UseLiveRow` binds a single key via `Watch(key)` and exposes `Value`, `HasValue`, `IsLoading` and `Error`.
+- `TrackMutation` observes `LiveTransaction.IsPersisted` without `async void`, surfacing the latest fault in
+  `MutationError` (cleared by newer settled mutations or `ClearMutationError()`).
 - `UseLiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)
   and status streams.
 - `ObserveStatus` re-renders on `IsSynced`, `Error` and `PendingCount` changes of the given tables, including an empty

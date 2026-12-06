@@ -59,18 +59,19 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
     /// <inheritdoc cref="LiveBinder.ClearMutationError"/>
     protected void ClearMutationError() => _binder?.ClearMutationError();
 
-    /// <inheritdoc cref="LiveBinder.UseLiveQuery{TRow, TKey}(ILiveTable{TRow, TKey}, IComparer{TRow}?, int?, IEqualityComparer{TRow}?, string?, string, int)"/>
+    /// <inheritdoc cref="LiveBinder.UseLiveQuery{TRow, TKey}(ILiveTable{TRow, TKey}, IComparer{TRow}?, int?, object?, IEqualityComparer{TRow}?, string?, string, int)"/>
     protected LiveQuery<TRow> UseLiveQuery<TRow, TKey>(
         ILiveTable<TRow, TKey> table,
         IComparer<TRow>? order = null,
         int? limit = null,
+        object? dependencies = null,
         IEqualityComparer<TRow>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0)
         where TRow : notnull
         where TKey : notnull =>
-        Binder.UseLiveQuery(table, order, limit, comparer, key, callerFile, callerLine);
+        Binder.UseLiveQuery(table, order, limit, dependencies, comparer, key, callerFile, callerLine);
 
     /// <inheritdoc cref="LiveBinder.UseLiveQuery{TView, TKey}(Func{LiveStream{TView, TKey}}, IComparer{TView}?, int?, object?, IEqualityComparer{TView}?, string?, string, int)"/>
     protected LiveQuery<TView> UseLiveQuery<TView, TKey>(
