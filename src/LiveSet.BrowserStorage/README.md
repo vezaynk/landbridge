@@ -18,7 +18,8 @@ builder.Services.AddLiveSet()
   (`LocalStorage("todos", typeInfo, key => ...)`). Two keys with the same name fail the save instead of overwriting.
 - **Unreadable data is never discarded.** A row that doesn't deserialize, or whose key doesn't format to the name
   it is stored under (a missing or unbound key field, a row filed under another key), is skipped and written back
-  unchanged on each save. If the whole value is unreadable, it is copied to `"{key}.unreadable"` and the table starts empty.
+  unchanged on each save. If a name appears more than once, only the first occurrence counts, and the original value is
+  copied to `"{key}.unreadable"`. If the whole value is unreadable, it is copied there too and the table starts empty.
 - **One writer per key.** Each save writes this tab's rows over the whole key. Changes from other tabs aren't picked up
   while the table runs, and this tab's next save overwrites them. Use `SessionStorage`, or a key per tab, if several
   tabs edit at once.
