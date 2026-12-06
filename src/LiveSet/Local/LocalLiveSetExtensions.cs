@@ -44,7 +44,11 @@ public static class LocalLiveSetExtensions
         builder
             .Source(create, ServiceLifetime.Scoped)
             .OnInsert(ctx => SourceOf(ctx).InsertAsync(ctx.Modified!, ctx.CancellationToken))
-            .OnUpdate(ctx => SourceOf(ctx).UpdateAsync(ctx.Key, ctx.Modified!, ctx.CancellationToken))
+            .OnUpdate(ctx =>
+            {
+                var modified = ctx.Modified!;
+                return SourceOf(ctx).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken);
+            })
             .OnDelete(ctx => SourceOf(ctx).DeleteAsync(ctx.Key, ctx.CancellationToken));
 
     // The handlers are registered once, but the source is per scope: find this scope's through the table's registration.

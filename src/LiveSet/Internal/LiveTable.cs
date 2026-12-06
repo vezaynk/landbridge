@@ -306,7 +306,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 transaction, key,
                 original.HasValue ? original.Value.Value : default,
                 modified.HasValue ? modified.Value : default,
-                _services, _principal ?? Anonymous, attachment.Collection.Source.Fence, _options.FenceTimeout, _cts.Token);
+                _services, _principal ?? Anonymous, attachment.Collection.Source.Fence, _options.FenceTimeout, _cts.Token)
+            {
+                Change = change,
+            };
         }
 
         var handler = kind switch
