@@ -142,6 +142,48 @@ public sealed class LiveSetPrepTests
     }
 
     [Fact]
+    public async Task SeededShape_ResolvesTxIdsVisibleOnlyThroughThePrerenderSnapshot()
+    {
+        var r1 = Guid.NewGuid();
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query["offset"] == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.Insert("r1", r1, "alpha")},{SnapshotEnd747},{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            if (ctx.Request.Query["live"] != "true")
+            {
+                // The resume's catch-up: nothing new, no snapshot replayed.
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+
+        ShapeSeed<FakeRunnerRow> seed;
+        await using (var prerender = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default))
+        {
+            var shape = prerender.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
+            await shape.GetRowsAsync();
+            seed = shape.CreateSeed()!;
+        }
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var resumed = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"), seed);
+        await resumed.NextStateAsync(s => s.IsUpToDate).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("0_0", server.Requests.Last(r => r["live"] is null)["offset"]);
+
+        await resumed.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        await resumed.Stream.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        var inProgress = resumed.WaitForTxIdAsync(748);
+        await Task.Delay(100);
+        Assert.False(inProgress.IsCompleted);
+    }
+
+    [Fact]
     public async Task SeededShape_ResumesFromTheSeed_WithoutRefetchingTheSnapshot()
     {
         var r1 = Guid.NewGuid();

@@ -66,6 +66,11 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
             {
                 _rows[key] = row;
             }
+
+            // The catch-up never replays the seed's snapshot or changes, so carry their txid evidence over. A
+            // must-refetch resets it along with the rows.
+            _txIds.Import(seed.Snapshots, seed.TxIds);
+            stream.ImportTxIdEvidence(seed.Snapshots, seed.TxIds);
         }
 
         _current = CreateState(0, [], isReset: false);
@@ -96,9 +101,13 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     public ShapeSeed<TRow>? CreateSeed()
     {
         var state = Current;
-        return state.IsUpToDate && state.Error is null && state.Handle is { } handle && Stream.Mode == LogMode.Full
-            ? new ShapeSeed<TRow>(handle, state.LastOffset, state.Value)
-            : null;
+        if (!(state.IsUpToDate && state.Error is null && state.Handle is { } handle && Stream.Mode == LogMode.Full))
+        {
+            return null;
+        }
+
+        var (snapshots, txIds) = _txIds.Export();
+        return new ShapeSeed<TRow>(handle, state.LastOffset, state.Value) { Snapshots = snapshots, TxIds = txIds };
     }
 
     /// <summary>True until the first sync completes.</summary>
@@ -160,10 +169,13 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     }
 
     /// <summary>
-    /// Waits until a batch containing a <see cref="ChangeMessage"/> for Postgres transaction <paramref name="txid"/>
-    /// (for example from <c>pg_current_xact_id()</c>) has been materialized and published into <see cref="Current"/>.
-    /// The mutated row must belong to the shape, and up to the 256 most recent transactions are remembered for callers
-    /// that await shortly after the batch arrives.
+    /// Waits until Postgres transaction <paramref name="txid"/> (for example from <c>pg_current_xact_id()</c>) is known
+    /// to be committed in what has been published into <see cref="Current"/>. Evidence is either a materialized
+    /// <see cref="ChangeMessage"/> carrying the txid (up to the 256 most recent are remembered) or a full snapshot whose
+    /// visibility (<c>xmin</c>/<c>xmax</c>/<c>xip_list</c>) shows the transaction had committed when it was taken. The
+    /// second resolves even for a transaction that changed no row of this shape: it only proves the rows are at least
+    /// that recent. A transaction committed after the snapshot resolves only through a change message, so its row must
+    /// belong to the shape.
     /// </summary>
     public Task WaitForTxIdAsync(ulong txid, CancellationToken cancellationToken = default) =>
         _txIds.WaitAsync(txid, () => Subscribe(_ => { }), cancellationToken);
