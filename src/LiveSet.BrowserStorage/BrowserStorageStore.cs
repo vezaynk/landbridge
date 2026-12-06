@@ -79,8 +79,9 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
     /// <summary>
     /// Reads the stored rows. Missing data loads as empty. Nothing stored is thrown away:
     /// <list type="bullet">
-    /// <item>A row that doesn't deserialize is skipped with a warning and kept as-is, and written back on every save
-    /// unless a row with the same key has replaced it.</item>
+    /// <item>A row that doesn't deserialize, or whose key doesn't format to the property name it is stored under (a
+    /// missing or unbound key field, a row filed under another name), is skipped with a warning and kept as-is, and
+    /// written back on every save unless a row with the same key has replaced it.</item>
     /// <item>Data that isn't a JSON object of rows loads as empty with a warning, after being copied to
     /// <c>"{key}.unreadable"</c> in the same storage area, so the next save can't destroy it.</item>
     /// </list>
@@ -120,11 +121,21 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
                 {
                     if (property.Value.Deserialize(_typeInfo) is { } row)
                     {
-                        rows.Add(row);
-                        continue;
+                        // Only a row stored under its own key's name is loaded. Anything else (a missing or unbound key
+                        // field, a row filed under another name) would be saved back under a different name, and could
+                        // replace the row that really has that key.
+                        var name = _formatKey(_keySelector(row));
+                        if (string.Equals(name, property.Name, StringComparison.Ordinal))
+                        {
+                            rows.Add(row);
+                            continue;
+                        }
+
+                        LogUnreadableRow(_logger, property.Name, _area, _key, new JsonException(
+                            $"The row stored under '{property.Name}' has the key '{name}'. It is kept as stored and not loaded."));
                     }
                 }
-                catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+                catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
                 {
                     LogUnreadableRow(_logger, property.Name, _area, _key, ex);
                 }

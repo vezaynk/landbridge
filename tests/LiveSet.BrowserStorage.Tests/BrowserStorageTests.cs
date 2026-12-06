@@ -80,6 +80,48 @@ public sealed class BrowserStorageTests
         Assert.Equal("three", saved.RootElement.GetProperty("3").GetProperty("Text").GetString());
     }
 
+    // Cursor on #400 (BrowserStorageStore.cs:124): a row whose key doesn't format to its property name was loaded,
+    // and the next save wrote it under another name, replacing or deleting stored rows.
+    [Theory]
+    [InlineData("""{"1":{"Text":"a"},"2":{"Text":"b"}}""", new[] { "1", "2" })]                          // no Id
+    [InlineData("""{"1":{"id":1,"text":"camel"},"2":{"id":2,"text":"case"}}""", new[] { "1", "2" })]      // key field not bound
+    [InlineData("""{"10":{"Id":1,"Text":"only"},"1":{"Id":"bad","Text":"raw"}}""", new[] { "10", "1" })] // wrong name beside a bad row
+    public async Task RowNotStoredUnderItsOwnKey_IsKeptVerbatim_AndNotLoaded(string stored, string[] keptNames)
+    {
+        var js = new FakeStorage();
+        js.Local["notes"] = stored;
+        using var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+        Assert.Empty(app.Cache.Items);
+
+        await app.Table.Insert(new Note(4, "four")).IsPersisted;
+
+        using var original = JsonDocument.Parse(stored);
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        foreach (var name in keptNames)
+        {
+            Assert.Equal(original.RootElement.GetProperty(name).GetRawText(), saved.RootElement.GetProperty(name).GetRawText());
+        }
+
+        Assert.Equal("four", saved.RootElement.GetProperty("4").GetProperty("Text").GetString());
+    }
+
+    [Fact]
+    public async Task TwoRowsWithTheSameKey_LoadOnlyTheOneUnderItsOwnName()
+    {
+        var js = new FakeStorage();
+        js.Local["notes"] = """{"1":{"Id":1,"Text":"keep"},"2":{"Id":1,"Text":"other"}}""";
+        using var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+        Assert.Equal("keep", Assert.Single(app.Cache.Items).Text);
+
+        await app.Table.Insert(new Note(3, "three")).IsPersisted;
+
+        using var saved = JsonDocument.Parse(js.Local["notes"]);
+        Assert.Equal("keep", saved.RootElement.GetProperty("1").GetProperty("Text").GetString());
+        Assert.Equal("other", saved.RootElement.GetProperty("2").GetProperty("Text").GetString());
+    }
+
     [Fact]
     public async Task KeysWithTheSameStoredName_FailInsteadOfOverwriting()
     {
