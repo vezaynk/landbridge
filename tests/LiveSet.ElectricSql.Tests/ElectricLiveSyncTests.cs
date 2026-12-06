@@ -92,9 +92,84 @@ public sealed class ElectricLiveSyncTests
         Assert.Equal("alpha-again", delta.Upserts.Single(r => r.Id == a).Label);
         Assert.Contains(b, delta.Deletes);
         Assert.DoesNotContain(a, delta.Deletes);
+        Assert.DoesNotContain(d, delta.Deletes); // inserted and deleted within the version: never in the collection
 
         var shape = client.GetShape(Runners);
         Assert.Equal(shape.CurrentRows.ToDictionary(r => r.Id), rec.Rows);
+    }
+
+    // Cursor (PR #393, ElectricLiveSync.cs:260): with a non-unique key selector, a delete must not drop a key another
+    // row of the shape still has.
+    [Fact]
+    public async Task NonUniqueKey_InsertThenDeleteInOneVersion_KeepsTheLiveRow()
+    {
+        await using var electric = await ScriptedElectric.StartAsync();
+        await using var client = electric.CreateClient();
+        await using var sync = new ElectricLiveSync<FakeRunnerRow, string>(client, Runners, r => r.Label);
+        var rec = new BatchRecorder<FakeRunnerRow, string> { SelectKey = r => r.Label };
+        var first = rec.NextAsync();
+        using var sub = sync.Batches.Subscribe(rec);
+        var r1 = Guid.NewGuid();
+        electric.Respond(Msg.Insert("r1", r1, "alpha"));
+        await first;
+
+        var next = rec.NextAsync();
+        electric.Respond(Msg.Insert("r2", Guid.NewGuid(), "alpha"), Msg.Delete("r2", Guid.Empty));
+        var delta = await next;
+
+        Assert.DoesNotContain("alpha", delta.Deletes);
+        Assert.Equal(r1, rec.Rows["alpha"].Id);
+    }
+
+    [Fact]
+    public async Task NonUniqueKey_DeletingTheKeptRow_UpsertsTheSurvivor()
+    {
+        await using var electric = await ScriptedElectric.StartAsync();
+        await using var client = electric.CreateClient();
+        await using var sync = new ElectricLiveSync<FakeRunnerRow, string>(client, Runners, r => r.Label);
+        var rec = new BatchRecorder<FakeRunnerRow, string> { SelectKey = r => r.Label };
+        var first = rec.NextAsync();
+        using var sub = sync.Batches.Subscribe(rec);
+        var (r1, r2) = (Guid.NewGuid(), Guid.NewGuid());
+        electric.Respond(Msg.Insert("r1", r1, "alpha"), Msg.Insert("r2", r2, "alpha"));
+        var reset = await first;
+        var kept = Assert.Single(reset.Upserts).Id;
+        var keptKey = kept == r1 ? "r1" : "r2";
+
+        var next = rec.NextAsync();
+        electric.Respond(Msg.Delete(keptKey, kept));
+        var delta = await next;
+
+        Assert.Empty(delta.Deletes);
+        var survivor = Assert.Single(delta.Upserts);
+        Assert.NotEqual(kept, survivor.Id);
+        Assert.Equal(survivor, rec.Rows["alpha"]);
+    }
+
+    // Cursor (PR #393, ElectricLiveSync.cs:335): an observer throwing on the first batch of a warm shape leaked the
+    // shape observer (Subscribe never got the upstream disposable).
+    [Fact]
+    public async Task ObserverThrowingOnAWarmShape_FailsTheSubscription_AndReleasesTheShape()
+    {
+        await using var electric = await ScriptedElectric.StartAsync();
+        await using var client = electric.CreateClient();
+        var shape = client.GetShape(Runners);
+        var warm = shape.NextStateAsync(s => s.IsUpToDate);
+        using (shape.Subscribe(_ => { }))
+        {
+            electric.Respond(Msg.Insert("r1", Guid.NewGuid(), "alpha"));
+            await warm;
+        }
+
+        Assert.Equal(0, shape.SubscriberCount);
+        await using var sync = new ElectricLiveSync<FakeRunnerRow, Guid>(client, Runners, r => r.Id);
+        var rec = Recorder(_ => throw new InvalidOperationException("observer bug"));
+
+        var sub = sync.Batches.Subscribe(rec);
+
+        Assert.Equal(0, shape.SubscriberCount);
+        sub.Dispose();
+        Assert.Equal(0, shape.SubscriberCount);
     }
 
     [Fact]

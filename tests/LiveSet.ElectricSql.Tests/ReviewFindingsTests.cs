@@ -29,4 +29,19 @@ public sealed class ReviewFindingsTests
         Assert.DoesNotContain("PARAM-SECRET", key, StringComparison.Ordinal);
         Assert.DoesNotContain("TOKEN-SECRET", key, StringComparison.Ordinal);
     }
+
+    // Cursor (PR #393, ElectricSourceKey.cs:84): a relative URL's userinfo was copied into the pool key.
+    [Theory]
+    [InlineData("//user:URL-SECRET@electric.example/v1/shape?secret=QUERY-SECRET", "electric.example/v1/shape")]
+    [InlineData("//URL-SECRET@electric.example", "electric.example")]
+    [InlineData("/v1/shape?secret=QUERY-SECRET", "/v1/shape")]
+    public void Key_MustNotContainUserInfoOfARelativeUrl(string url, string kept)
+    {
+        var options = new ShapeStreamOptions { Url = new Uri(url, UriKind.Relative), Table = "runners" };
+        var key = ElectricSourceKey.Create<FakeRunnerRow, Guid>(ShapeDefinition.Create(options, TestElectricJsonContext.Default.FakeRunnerRow), allowDynamicValues: true).Key;
+
+        Assert.DoesNotContain("URL-SECRET", key, StringComparison.Ordinal);
+        Assert.DoesNotContain("QUERY-SECRET", key, StringComparison.Ordinal);
+        Assert.Contains(Uri.EscapeDataString(kept), key, StringComparison.Ordinal);
+    }
 }
