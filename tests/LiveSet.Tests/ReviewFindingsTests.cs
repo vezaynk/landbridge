@@ -575,18 +575,64 @@ public sealed class ReviewFindingsTests
         using var scope = rig.CreateScope();
         scope.Identity.Set(TestIdentity.Principal("alice"));
         var sawEmpty = false;
-        using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items => sawEmpty |= items.Count == 0);
+        var sawPlanted = false;
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items =>
+        {
+            sawEmpty |= items.Count == 0;
+            sawPlanted |= items.Values.Any(t => t.Title == "bob planted");
+        });
         Assert.Equal(2, rows.Items.Count);
 
         var switching = Task.Run(() => scope.Identity.Set(TestIdentity.Principal("bob")));
         Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
         rig.Source["alice"].Upsert(new Todo(1, "alice edited"), new Todo(2, "alice two edited"));
+        rig.Source["alice"].Upsert(new Todo(99, "bob planted"));
         Assert.False(sawEmpty);
+        Assert.False(sawPlanted);
+        Assert.Equal(["alice", "alice two"], rows.Items.Values.Select(t => t.Title).OrderBy(t => t));
         release.Set();
         await switching;
 
         Assert.False(sawEmpty);
+        Assert.False(sawPlanted);
         Assert.Equal("bob", Assert.Single(rows.Items.Values).Title);
+    }
+
+    // Cursor (PR #392, LiveTable.cs:1062): suppressing deltas on _switching dropped batches from the newly installed
+    // collection while previous.Dispose() was still running outside the lock.
+    [Fact]
+    public async Task DeltaOnTheNewSourceWhilePreviousIsDisposing_PublishesImmediately()
+    {
+        using var disposingAlice = new ManualResetEventSlim();
+        using var releaseDispose = new ManualResetEventSlim();
+        using var rig = Rig.Create(
+            u => u.Identity!.Name!,
+            onDispose: key =>
+            {
+                if (key == "alice")
+                {
+                    disposingAlice.Set();
+                    releaseDispose.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["bob"].Reset([new Todo(1, "bob one")]);
+        using var scope = rig.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        Assert.Equal("alice", rows.Items[1].Title);
+
+        var switching = Task.Run(() => scope.Identity.Set(TestIdentity.Principal("bob")));
+        Assert.True(disposingAlice.Wait(TimeSpan.FromSeconds(10)));
+
+        // bob is now _attachment, while _switching is still true until alice finishes disposing.
+        rig.Source["bob"].Upsert(new Todo(2, "bob two"));
+        Assert.True(rows.Items.ContainsKey(2));
+        Assert.Equal("bob two", rows.Items[2].Title);
+
+        releaseDispose.Set();
+        await switching;
+        Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
     }
 
     // Cursor (PR #392, InMemoryLiveSource.cs:61): every create shared one sync, so releasing the failed collection
@@ -644,6 +690,33 @@ public sealed class ReviewFindingsTests
         Assert.Equal("A", collection.Lookup(1).Value.Title);
         release.Set();
         using var lease = await acquiring;
+    }
+
+    [Fact]
+    public void FailedCollection_StaysFindableWhenReplacementCreateThrows()
+    {
+        var creates = 0;
+        using var rig = Rig.Create(null, onCreate: _ =>
+        {
+            if (Interlocked.Increment(ref creates) == 2)
+            {
+                throw new InvalidOperationException("create boom");
+            }
+        });
+        rig.Source.Default.Reset([new Todo(1, "A")]);
+        var collection = rig.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        using var rows = collection.Connect().Subscribe(_ => { });
+        var fault = new InvalidOperationException("source died");
+        rig.Source.Default.Fail(fault);
+
+        var registration = rig.Root.GetRequiredService<LiveTableRegistration<Todo, int>>();
+        var pool = rig.Root.GetRequiredService<LiveCollectionPool>();
+        Assert.Throws<InvalidOperationException>(() =>
+            pool.Acquire(registration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey)));
+
+        Assert.Same(fault, collection.Error);
+        Assert.Equal("A", collection.Lookup(1).Value.Title);
+        Assert.False(collection.IsSynced);
     }
 
     // Cursor (PR #392, LiveTableRegistration.cs:66): a failed source evicted the collection while a Connect still held
@@ -846,12 +919,12 @@ public sealed class ReviewFindingsTests
         public LiveSource<Todo, int> Create(LiveSourceRef source, LiveSeed<Todo>? seed)
         {
             onCreate?.Invoke(source.Key);
-            var sync = inner[source.Key];
-            return new LiveSource<Todo, int>(new HookedSync(sync, () => onDispose?.Invoke(source.Key)), fence: sync);
+            var created = inner.Create(source, seed);
+            return new LiveSource<Todo, int>(new HookedSync(created.Sync, () => onDispose?.Invoke(source.Key)), fence: created.Fence, createSeed: created.CreateSeed);
         }
     }
 
-    private sealed class HookedSync(InMemoryLiveSync<Todo, int> inner, Action onDispose) : ILiveSync<Todo, int>
+    private sealed class HookedSync(ILiveSync<Todo, int> inner, Action onDispose) : ILiveSync<Todo, int>
     {
         public IObservable<SyncBatch<Todo, int>> Batches => inner.Batches;
 

@@ -1059,16 +1059,24 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     return;
                 }
 
-                if (_switching || !Equals(attachment.Source, _resolved))
+                if (!IsCurrent(attachment))
                 {
-                    // Mid-switch: the principal (and so VisibleWhen) is already the next user's, while these rows are
-                    // still the previous source's. Publishing them would flash the next user's view of the wrong rows
-                    // (or none); the switch publishes one diff when it installs the new collection (spec §4.4).
+                    // Outgoing attachment: the principal (and so VisibleWhen) is already the next user's, while these
+                    // rows are still the previous source's. Publishing them would flash the next user's view of the
+                    // wrong rows (or none); the switch publishes one diff when it installs the new collection (spec §4.4).
                     _deferredRecompute = true;
                     return;
                 }
 
-                Recompute(changes.Select(c => c.Key));
+                if (_deferredRecompute)
+                {
+                    _deferredRecompute = false;
+                    RecomputeAll();
+                }
+                else
+                {
+                    Recompute(changes.Select(c => c.Key));
+                }
             }
             catch (Exception ex)
             {
