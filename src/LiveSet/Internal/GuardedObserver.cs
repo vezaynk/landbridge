@@ -43,3 +43,13 @@ internal sealed class GuardedObserver<T>(IObserver<T> inner, Action<Exception> o
         }
     }
 }
+
+/// <summary>Guards subscribers of shared collections that have nowhere to report their faults.</summary>
+internal static class GuardedSubscriber
+{
+    /// <summary>
+    /// Wraps <paramref name="observer"/> so its exceptions stay with it: the fault is dropped and that subscriber's
+    /// delivery goes on; the shared producer never sees it.
+    /// </summary>
+    public static IObserver<T> Wrap<T>(IObserver<T> observer) => new GuardedObserver<T>(observer, static _ => { });
+}

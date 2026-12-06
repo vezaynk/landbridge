@@ -353,9 +353,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 Recompute([entry.Key]);
                 PublishPending();
+                entry.Transaction.TryComplete();
             }
-
-            entry.Transaction.TryComplete();
+            else if (!IsQueuedFailure(entry))
+            {
+                // Not tracked any more (the table was disposed): nothing shows it, so it can complete now. One already
+                // dropped by an identity switch or a rollback stays failed.
+                entry.Transaction.TryComplete();
+            }
         }
 
         UpdateAttachment();
@@ -370,10 +375,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 Recompute([entry.Key]);
             }
-            else
+            else if (!IsQueuedFailure(entry))
             {
-                // No longer tracked (the table was disposed, or the key was already rolled back): nothing is shown for
-                // it, but IsPersisted must still resolve.
+                // No longer tracked (the table was disposed, or already failed): nothing is shown for it, but IsPersisted
+                // must still resolve. One queued by a rollback or an identity switch keeps that error.
                 entry.Transaction.TryFail(error);
             }
         }
@@ -407,6 +412,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return removed;
     }
 
+    private bool IsQueuedFailure(TxEntry entry) => _failed?.Exists(f => ReferenceEquals(f.Entry, entry)) == true;
+
     /// <summary>Fails the transactions <see cref="RollBack"/> removed. Call after the rollback is visible in the caches.</summary>
     private void FlushFailures()
     {
@@ -423,8 +430,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Drops every transaction on an identity switch. Like <see cref="RollBack"/>, the tasks are failed only once the
-    /// caches no longer show the overlay: by the switch's recompute, or by <see cref="OnUser"/> if no switch runs.
+    /// Drops every transaction on an identity switch. The overlay is removed against the still-attached collection (its
+    /// synced rows stay until the switch replaces them) and only then are the tasks failed, before any attach: a handler
+    /// that finishes during the switch finds its transaction already failed. Call under <c>_gate</c>.
     /// </summary>
     private void FailAllTransactions()
     {
@@ -436,6 +444,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             (_failed ??= []).Add((entry, new LiveIdentityChangedException()));
         }
+
+        // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested).
+        RecomputeAll();
     }
 
     private void AddTransaction(TxEntry entry)
@@ -809,7 +820,40 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         // OnUser never throws, so a misbehaving identity stream can't take this table (or its other observers) down.
-        _identitySubscription.Disposable = _identity.User.Subscribe(OnUser, static _ => { });
+        _identitySubscription.Disposable = _identity.User.Subscribe(OnUser, OnIdentityError);
+    }
+
+    /// <summary>
+    /// The identity stream faulted: no later sign-out or switch will arrive, so fail closed like a principal that can't be
+    /// resolved. The rows are detached, pending transactions fail, and the fault is the table's <see cref="Error"/>. A
+    /// fixed source with no visibility rule never depends on the user (see <see cref="Initialize"/>), so it carries on.
+    /// </summary>
+    private void OnIdentityError(Exception error)
+    {
+        if (!_registration.Factory.IsUserDependent && _options.VisibleWhen is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var previous = _resolved;
+            _resolved = null;
+            _identityError = error;
+            if (previous is not null)
+            {
+                FailAllTransactions();
+            }
+
+            PublishStatus();
+        }
+
+        UpdateAttachment();
     }
 
     private void OnUser(ClaimsPrincipal user)
@@ -852,16 +896,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         UpdateAttachment();
-
-        lock (_gate)
-        {
-            // The switch's recompute normally fails them; without a switch (nothing attached) nothing shows them.
-            // A switch still running on another thread fails them after its own recompute.
-            if (!_switching)
-            {
-                FlushFailures();
-            }
-        }
     }
 
     /// <summary>
@@ -1107,16 +1141,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return false;
             }
 
-            if (_resolved is { } resolved)
+            if (_resolved is not { } resolved)
             {
-                if (!string.Equals(resolved.Key, seed.SourceKey, StringComparison.Ordinal)
-                    || _registration.Pool.Find(_registration, resolved) is not null)
-                {
-                    return false;
-                }
+                // The user isn't known yet: keep the seed for the first attach (used only if the keys match), but don't
+                // claim it was used. The caller may offer it again once the principal resolves.
+                _pendingSeed = seed;
+                return false;
             }
 
-            // Either verified, or the user isn't known yet: the seed is used at first attach only if the keys match.
+            if (!string.Equals(resolved.Key, seed.SourceKey, StringComparison.Ordinal)
+                || _registration.Pool.Find(_registration, resolved) is not null)
+            {
+                return false;
+            }
+
             _pendingSeed = seed;
             return true;
         }

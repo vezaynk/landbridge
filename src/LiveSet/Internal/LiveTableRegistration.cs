@@ -73,7 +73,9 @@ internal sealed class PooledLiveCollection<TRow, TKey> : ILiveCollection<TRow, T
             var lease = _registration.Acquire(SourceRef);
             try
             {
-                return new CompositeDisposable(select(lease.Collection).Subscribe(observer), lease);
+                // Guarded like LiveTable.Held: a throwing subscriber must not throw back into the shared cache and
+                // starve the subscribers after it (other tables included).
+                return new CompositeDisposable(select(lease.Collection).Subscribe(GuardedSubscriber.Wrap(observer)), lease);
             }
             catch
             {
@@ -116,7 +118,7 @@ internal sealed class LiveCollectionLease<TRow, TKey> : ILiveCollectionLease<TRo
         Observable.Defer(() =>
         {
             ObjectDisposedException.ThrowIf(_lease.IsDisposed, this);
-            return source;
+            return Observable.Create<T>(observer => source.Subscribe(GuardedSubscriber.Wrap(observer)));
         });
 }
 
