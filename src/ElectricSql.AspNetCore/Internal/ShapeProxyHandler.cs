@@ -198,16 +198,16 @@ internal sealed class ShapeProxyHandler
             }
         }
 
-        // Fail closed: an entry for this table that couldn't be built may be the one that serves the request, or a
-        // narrower one than the entry that did match, so nothing on this table is served.
-        if (failed)
-        {
-            return Rejected(500, "shape-unavailable", "The shape could not be built.");
-        }
-
         if (matched is not null)
         {
             return new Selection(matched, matchedDefinition, null, matched.Name);
+        }
+
+        // No candidate equalled the request, and one failed to build: that failure may be the shape that would have
+        // matched, so answer 500 (the client retries) rather than a 403 that sticks.
+        if (failed)
+        {
+            return Rejected(500, "shape-unavailable", "The shape could not be built.");
         }
 
         if (mismatched is not null)

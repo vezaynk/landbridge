@@ -263,24 +263,49 @@ public sealed class ShapeProxyTests
         Assert.Contains(fixture.Logs.Entries, e => e.Level == LogLevel.Error && e.Exception?.Message == "database is down");
     }
 
-    // Cursor (PR #396, ShapeProxyHandler.cs:196): entries declare their table, so a factory that throws is known to be
-    // one of the requested table's candidates (fail closed) or never runs.
+    // Cursor (PR #396, ShapeProxyHandler.cs:205): an exact match is served even if a sibling factory on the same table
+    // throws or returns an invalid definition; when nothing matches and a candidate failed, the response stays 500 so
+    // the client retries rather than sticking on a 403.
     [Fact]
-    public async Task A_failing_factory_on_the_requested_table_is_a_500_even_beside_a_matching_sibling()
+    public async Task A_failing_sibling_keeps_an_exact_match_200_and_a_non_matching_request_500()
     {
         var calls = 0;
         await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
-            .Add("runners", user => Runners(UserId(user)))
-            .Add("broken", "runners", user => { calls++; return ShapeFactoryThatThrows(user); }));
+            .Add("broken", "runners", user => { calls++; return ShapeFactoryThatThrows(user); })
+            .Add("runners", user => Runners(UserId(user))));
         using var browser = fixture.Browser("alice");
 
         var exact = await browser.GetAsync(ProxyFixture.Query(Runners("alice").Options));
         var tampered = await browser.GetAsync(ProxyFixture.Query(Runners("bob").Options));
 
-        Assert.Equal(HttpStatusCode.InternalServerError, exact.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, exact.StatusCode);
         Assert.Equal(HttpStatusCode.InternalServerError, tampered.StatusCode);
         Assert.Equal(2, calls);
-        Assert.Empty(fixture.Electric.Requests);
+        var upstream = Assert.Single(fixture.Electric.Requests);
+        Assert.Equal("label = $1", upstream["where"]);
+        Assert.Equal("alice", upstream["params[1]"]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_invalid_sibling_definition_keeps_an_exact_match_200_and_a_non_matching_request_500(bool wrongTable)
+    {
+        await using var fixture = await ProxyFixture.StartAsync(shapes => shapes
+            .Add("invalid", "runners", _ => wrongTable
+                ? ShapeDefinition.Create(new ShapeStreamOptions { Table = "sessions" }, RunnerInfo)
+                : ShapeDefinition.Create(new ShapeStreamOptions { Table = "runners", Url = new Uri("http://evil.example/v1/shape") }, RunnerInfo))
+            .Add("runners", user => Runners(UserId(user))));
+        using var browser = fixture.Browser("alice");
+
+        var exact = await browser.GetAsync(ProxyFixture.Query(Runners("alice").Options));
+        var tampered = await browser.GetAsync(ProxyFixture.Query(Runners("bob").Options));
+
+        Assert.Equal(HttpStatusCode.OK, exact.StatusCode);
+        Assert.Equal(HttpStatusCode.InternalServerError, tampered.StatusCode);
+        var upstream = Assert.Single(fixture.Electric.Requests);
+        Assert.Equal("label = $1", upstream["where"]);
+        Assert.Equal("alice", upstream["params[1]"]);
     }
 
     [Fact]
