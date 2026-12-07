@@ -1,10 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk.Razor">
-  <Import Project="..\ElectricSql.Package.props" />
+  <Import Project="..\Package.props" />
   <PropertyGroup>
     <RootNamespace>ElectricSql.Blazor</RootNamespace>
     <PackageId>ElectricSql.Blazor</PackageId>
     <Description>Blazor components for ElectricSQL shapes: hook-style UseShape/UseObservable, ShapeView, CascadingShape and ObservableView. Works in Blazor Server and WebAssembly.</Description>
     <IsAotCompatible>true</IsAotCompatible>
+    <PackageTags>electric;electricsql;postgres;sync;realtime;shapes;local-first;blazor</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <SupportedPlatform Include="browser" />

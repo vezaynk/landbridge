@@ -22,6 +22,8 @@ public static class ElectricServiceCollectionExtensions
     /// attempt, 30 s total) would abort every one of them. The stream already retries transient failures with backoff
     /// and detects hung requests (<see cref="ShapeStreamOptions.LiveRequestTimeout"/>); if you add resilience, disable
     /// its timeouts and retries.
+    /// On .NET 8 the client's default request logging is removed, because it would log the secret in the query
+    /// string; ShapeStream logs its own requests with the URI redacted.
     /// </remarks>
     public static IHttpClientBuilder AddElectricSql(this IServiceCollection services, Action<ElectricClientOptions>? configure = null)
     {
@@ -43,7 +45,13 @@ public static class ElectricServiceCollectionExtensions
         services.TryAddSingleton<IElectricClient>(sp => sp.GetRequiredService<ElectricClient>());
 
         // Timeouts are handled per request by the stream (live requests are long-lived by design).
-        return services.AddHttpClient(HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
+        var builder = services.AddHttpClient(HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
+#if NET8_0
+        // .NET 8's default HttpClient logging writes the full request URI at Information, and the shape URI carries
+        // ElectricClientOptions.Secret in its query string. .NET 9+ redacts query strings by default.
+        builder.RemoveAllLoggers();
+#endif
+        return builder;
     }
 }
 

@@ -1,12 +1,11 @@
 <Project>
-  <!-- Shared NuGet packaging settings for the ElectricSql.* libraries. -->
+  <!-- Shared NuGet packaging settings for the ElectricSql.* and LiveSet.* libraries. Each project sets PackageTags. -->
   <PropertyGroup>
     <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <TargetFramework></TargetFramework>
     <IsPackable>true</IsPackable>
     <Authors>Slava Knyazev</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageTags>electric;electricsql;postgres;sync;realtime;shapes;local-first</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/vezaynk/landbridge</PackageProjectUrl>
     <RepositoryUrl>https://github.com/vezaynk/landbridge</RepositoryUrl>
@@ -21,7 +20,7 @@
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <!-- Public packages document every public member. -->
     <NoWarn>$(NoWarn.Replace('CS1591', ''))</NoWarn>
-    <!-- ShapeStream keeps the name used by every Electric client. -->
+    <!-- ShapeStream keeps the name used by every Electric client; LiveCollection is not a System.Collections type. -->
     <NoWarn>$(NoWarn);CA1711</NoWarn>
     <Version Condition="'$(Version)' == ''">0.1.0-preview.1</Version>
   </PropertyGroup>
