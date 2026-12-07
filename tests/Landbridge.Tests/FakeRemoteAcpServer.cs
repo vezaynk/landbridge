@@ -23,6 +23,14 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
     private WebApplication? _app;
 
     public bool RequirePermissionOnPrompt { get; set; }
+    public string? RequiredAuthMethod { get; set; }
+    public IReadOnlyList<string> DeclaredAuthMethods { get; set; } = [];
+    public Dictionary<string, string[]>? AdvertisedSelectOptions { get; set; }
+    public string[]? AdvertisedModes { get; set; }
+    public ConcurrentQueue<string> AuthenticatedMethods { get; } = new();
+    public ConcurrentDictionary<string, string> PinnedConfigOptions { get; } = new(StringComparer.Ordinal);
+    public string? AppliedSessionMode { get; private set; }
+    public ConcurrentQueue<string> ReceivedDoorbellPrompts { get; } = new();
     public string? LastPermissionOutcomeOptionId { get; private set; }
     public string? LastDoorbellPrompt { get; private set; }
     public IReadOnlyList<string> DoorbellPrompts => _doorbellPrompts.ToArray();
@@ -61,7 +69,29 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
     {
         string? workerMcpUrl = null;
         string? workerAuthHeader = null;
+        bool socketAuthenticated = false;
         var sessionId = $"acp-sess-{Guid.NewGuid():N}"[..16];
+
+        object[]? BuildConfigOptionsPayload() =>
+            AdvertisedSelectOptions is null
+                ? null
+                : AdvertisedSelectOptions.Select(kv => (object)new
+                {
+                    id = kv.Key,
+                    name = kv.Key,
+                    type = "select",
+                    currentValue = PinnedConfigOptions.GetValueOrDefault(kv.Key, kv.Value[0]),
+                    options = kv.Value.Select(v => new { value = v, name = v }).ToArray(),
+                }).ToArray();
+
+        object? BuildModesPayload() =>
+            AdvertisedModes is not { Length: > 0 }
+                ? null
+                : new
+                {
+                    currentModeId = AppliedSessionMode ?? AdvertisedModes[0],
+                    availableModes = AdvertisedModes.Select(m => new { id = m, name = m }).ToArray(),
+                };
         var pendingRpcReplies = new ConcurrentDictionary<string, TaskCompletionSource<JsonElement>>();
         var sendLock = new SemaphoreSlim(1, 1);
         int nextServerReqId = 100;
@@ -139,6 +169,9 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                         {
                             protocolVersion = 1,
                             agentInfo = new { name = "fake-grok-bot-acp", version = "1.0.0" },
+                            authMethods = DeclaredAuthMethods.Count > 0
+                                ? DeclaredAuthMethods.Select(m => new { id = m, name = m }).ToArray()
+                                : null,
                             agentCapabilities = new
                             {
                                 loadSession = true,
@@ -148,8 +181,48 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                     });
                     break;
 
+                case "authenticate":
+                    {
+                        var requestedMethod = @params.TryGetProperty("methodId", out var mid) ? mid.GetString() : null;
+                        if (!string.IsNullOrEmpty(RequiredAuthMethod) && requestedMethod != RequiredAuthMethod)
+                        {
+                            await SendJsonAsync(new
+                            {
+                                jsonrpc = "2.0",
+                                id = reqId,
+                                error = new { code = -32602, message = $"Unsupported auth method '{requestedMethod}'" },
+                            });
+                            break;
+                        }
+
+                        socketAuthenticated = true;
+                        if (!string.IsNullOrEmpty(requestedMethod))
+                        {
+                            AuthenticatedMethods.Enqueue(requestedMethod);
+                        }
+
+                        await SendJsonAsync(new
+                        {
+                            jsonrpc = "2.0",
+                            id = reqId,
+                            result = new { },
+                        });
+                        break;
+                    }
+
                 case "session/new":
                 case "session/load":
+                    if (!string.IsNullOrEmpty(RequiredAuthMethod) && !socketAuthenticated)
+                    {
+                        await SendJsonAsync(new
+                        {
+                            jsonrpc = "2.0",
+                            id = reqId,
+                            error = new { code = -32000, message = "Authentication required" },
+                        });
+                        break;
+                    }
+
                     if (@params.TryGetProperty("mcpServers", out var servers) &&
                         servers.ValueKind == JsonValueKind.Array &&
                         servers.GetArrayLength() > 0)
@@ -172,9 +245,40 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                     {
                         jsonrpc = "2.0",
                         id = reqId,
-                        result = new { sessionId },
+                        result = new
+                        {
+                            sessionId,
+                            configOptions = BuildConfigOptionsPayload(),
+                            modes = BuildModesPayload(),
+                        },
                     });
                     break;
+
+                case "session/set_config_option":
+                    {
+                        var cid = @params.GetProperty("configId").GetString()!;
+                        var cval = @params.GetProperty("value").GetString()!;
+                        PinnedConfigOptions[cid] = cval;
+                        await SendJsonAsync(new
+                        {
+                            jsonrpc = "2.0",
+                            id = reqId,
+                            result = new { configOptions = BuildConfigOptionsPayload() ?? [] },
+                        });
+                        break;
+                    }
+
+                case "session/set_mode":
+                    {
+                        AppliedSessionMode = @params.GetProperty("modeId").GetString();
+                        await SendJsonAsync(new
+                        {
+                            jsonrpc = "2.0",
+                            id = reqId,
+                            result = new { },
+                        });
+                        break;
+                    }
 
                 case "session/prompt":
                     if (@params.TryGetProperty("prompt", out var promptArr) &&
@@ -187,6 +291,11 @@ public sealed class FakeRemoteAcpServer : IAsyncDisposable
                         if (text is not null)
                         {
                             _doorbellPrompts.Enqueue(text);
+                        }
+
+                        if (!string.IsNullOrEmpty(text))
+                        {
+                            ReceivedDoorbellPrompts.Enqueue(text);
                         }
                     }
 

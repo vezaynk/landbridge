@@ -20,13 +20,25 @@ public interface IAcpTransport
 public sealed record AcpTransportTarget(
     string Harness,
     string Cwd,
-    IReadOnlyList<string>? CommandArgv = null,
     string? WebSocketUrl = null,
-    string? AuthHeader = null);
+    string? AuthHeader = null,
+    AcpHarnessProfile? Profile = null,
+    AcpSpawnContext? SpawnContext = null);
 
-public sealed class CompositeAcpTransport(
-    Func<string, IReadOnlyList<string>?> resolveHarnessArgv) : IAcpTransport
+public sealed class CompositeAcpTransport : IAcpTransport
 {
+    private readonly IReadOnlyDictionary<string, AcpHarnessProfile> _profiles;
+    private readonly Func<string, string?>? _getHostEnv;
+
+    public CompositeAcpTransport(
+        IReadOnlyDictionary<string, AcpHarnessProfile> profiles,
+        Func<string, string?>? getHostEnv = null)
+    {
+        ArgumentNullException.ThrowIfNull(profiles);
+        _profiles = profiles;
+        _getHostEnv = getHostEnv;
+    }
+
     public async Task<IAcpSessionStream> ConnectAsync(AcpTransportTarget target, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(target.WebSocketUrl))
@@ -40,9 +52,15 @@ public sealed class CompositeAcpTransport(
             return await WebSocketAcpSessionStream.ConnectAsync(target.Harness, target.AuthHeader, ct);
         }
 
-        var argv = target.CommandArgv ?? resolveHarnessArgv(target.Harness)
+        var profile = target.Profile ?? _profiles.GetValueOrDefault(target.Harness);
+        var argv = profile?.Command
             ?? throw new InvalidOperationException($"No ACP command configured in runner.json for harness '{target.Harness}'.");
-        return StdioAcpSessionStream.Start(argv, target.Cwd);
+        return StdioAcpSessionStream.Start(
+            argv,
+            target.Cwd,
+            profile,
+            target.SpawnContext,
+            _getHostEnv);
     }
 }
 
@@ -60,15 +78,31 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
     public Stream Incoming { get; }
     public Stream Outgoing { get; }
 
-    public static StdioAcpSessionStream Start(IReadOnlyList<string> argv, string cwd)
+    public static StdioAcpSessionStream Start(
+        IReadOnlyList<string> argv,
+        string cwd,
+        AcpHarnessProfile? profile = null,
+        AcpSpawnContext? spawnContext = null,
+        Func<string, string?>? getHostEnv = null)
     {
         if (argv.Count == 0)
         {
             throw new ArgumentException("ACP command argv cannot be empty.", nameof(argv));
         }
 
-        var workDir = Directory.Exists(cwd) ? cwd : Environment.CurrentDirectory;
-        var psi = new ProcessStartInfo(argv[0])
+        var workDir = AcpSpawnEnvironment.ResolveWorkDir(
+            cwd,
+            spawnContext?.SessionId ?? Guid.Empty,
+            profile?.ScratchRoot,
+            getHostEnv);
+
+        var resolvedArgv = new string[argv.Count];
+        for (int i = 0; i < argv.Count; i++)
+        {
+            resolvedArgv[i] = AcpSpawnEnvironment.ExpandHostEnvTokens(argv[i], getHostEnv);
+        }
+
+        var psi = new ProcessStartInfo(resolvedArgv[0])
         {
             WorkingDirectory = workDir,
             RedirectStandardInput = true,
@@ -78,13 +112,24 @@ public sealed class StdioAcpSessionStream : IAcpSessionStream
             CreateNoWindow = true,
         };
 
-        for (int i = 1; i < argv.Count; i++)
+        AcpSpawnEnvironment.ApplyToProcessStartInfo(psi, profile, spawnContext, getHostEnv);
+
+        psi.Environment.TryGetValue("PATH", out var effectivePath);
+        IReadOnlyList<string> launchArgv = AcpSpawnEnvironment.TryNormalizeLaunchableArgv(
+            resolvedArgv,
+            out var normalizedLaunchArgv,
+            effectivePath)
+            ? normalizedLaunchArgv
+            : resolvedArgv;
+
+        psi.FileName = launchArgv[0];
+        for (int i = 1; i < launchArgv.Count; i++)
         {
-            psi.ArgumentList.Add(argv[i]);
+            psi.ArgumentList.Add(launchArgv[i]);
         }
 
         var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException($"Failed to spawn ACP process '{argv[0]}'.");
+            ?? throw new InvalidOperationException($"Failed to spawn ACP process '{psi.FileName}'.");
 
         // Drain stderr quietly so pipe buffer never blocks child process.
         _ = Task.Run(async () =>
