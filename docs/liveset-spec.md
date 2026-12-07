@@ -357,6 +357,42 @@ skipped test; unskip it when upgrading DynamicData).
 
 Joins between tables are unaffected by the one-shape-per-table invariant (§4.1): each side is its own table.
 
+### 7.4 Equality indexes
+
+`LiveIndex<TRow, TValue>` declares an equality index on one value of a row, like TanStack DB's `createIndex`. Declare
+it once and query with `Where(index, value)` on a table or collection, with a fixed value or an `IObservable<TValue>`
+/ `ReactiveVar<T>`:
+
+```csharp
+static readonly LiveIndex<Todo, Guid> ByProject = new(t => t.ProjectId);
+
+todos.Where(ByProject, projectId);   // LiveStream<Todo, Guid>
+todos.Where(ByProject, selected);    // follows a ReactiveVar<Guid>
+```
+
+- **What it buys.** A predicate `Where` runs every row change through every live query's filter, and re-filters every
+  row when its parameter changes. An index groups the rows by value once (DynamicData `Group`); each query subscribes
+  to one group, so a row change touches only the groups it leaves and joins, and switching the value swaps one group's
+  rows for another's. With 100k rows, 1,000 values and 200 live per-value queries:
+
+  | | `Where` (JIT / WASM) | Index (JIT / WASM) |
+  | --- | --- | --- |
+  | Build the index (once) | n/a | ~40 ms / ~125 ms |
+  | Create 200 per-value queries | ~670 ms / ~6.4 s | ~4 ms / ~16 ms |
+  | One row update, 200 queries live | ~55–100 µs / ~320 µs | ~4 µs / ~36 µs |
+  | Switch a reactive value | ~3.3 ms / ~16 ms | ~0.01 ms / ~0.1 ms |
+
+  It does not help a query that matches a large share of the table: the change is that large either way.
+- **Lifetime.** Each table or collection instance builds an index the first time a query on it uses the index, shares
+  it between all such queries, and drops it when the last one unsubscribes. Identity is the `LiveIndex` instance, so
+  share one (a `static readonly` field) rather than creating one per query.
+- **What it indexes.** On a table, the effective rows (§6): visible rows with this scope's optimistic changes, so the
+  index lives per scope like the table's own rows. On an `ILiveCollection`, the synced rows of the pooled collection,
+  shared by every caller of that collection instance.
+- **Not yet.** `Where(t => t.ProjectId == p)` does not pick an index automatically; TanStack does this by inspecting
+  its query expressions, which needs the expression-based `Where` in issue #409. Range and ordered indexes are not
+  provided.
+
 ## 8. Blazor (`LiveSet.Blazor`)
 
 ### 8.1 Hooks
