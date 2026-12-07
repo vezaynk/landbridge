@@ -107,6 +107,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public (string Prop, object? Value)[]? EpochDiffs { get; set; }
 
+        public ModelOwnPropDiff[]? EpochOwnDiffs { get; set; }
+
         public bool MatchesInitialSynced { get; set; }
 
         public bool EpochMatchesInitialSynced { get; set; }
@@ -118,6 +120,17 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         public bool IsCompletedOverlay { get; set; }
 
         public LiveTransaction? Transaction { get; set; }
+    }
+
+    private sealed class ModelOwnPropDiff(string prop, object? expectedValue, bool matchesBaseline)
+    {
+        public string Prop { get; } = prop;
+
+        public object? ExpectedValue { get; } = expectedValue;
+
+        public bool MatchesBaseline { get; set; } = matchesBaseline;
+
+        public bool PropEchoObserved { get; set; }
     }
 
     private sealed class FuzzFailure() : Exception("handler failed");
@@ -306,6 +319,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             _host.Todos[_user].Delete(keys);
             foreach (var k in existed)
             {
+                ClearCompletedTombstonesOnUpstreamRemove(k);
                 ObserveUpstream(k);
             }
         }
@@ -336,6 +350,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 var hadBefore = before.TryGetValue(k, out var bRow);
                 var hasAfter = afterById.TryGetValue(k, out var aRow);
+                if (hadBefore && !hasAfter)
+                {
+                    ClearCompletedTombstonesOnUpstreamRemove(k);
+                }
+
                 if (hadBefore != hasAfter || (hadBefore && bRow != aRow))
                 {
                     ObserveUpstream(k);
@@ -426,13 +445,20 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var expectedPost = change.Change(effectiveBefore!);
                 var hasBase = HasSyncedUpdateBase(key, out var syncedBase);
                 var diffs = hasBase ? ComputeTodoDiffs(syncedBase!, effectiveBefore!, expectedPost) : null;
-                var epochDiffs = !hasBase && TryGetInsertEpochBase(key, out var insertBase)
+                Todo? insertBase = null;
+                var hasInsertBase = !hasBase && TryGetInsertEpochBase(key, out insertBase);
+                var epochDiffs = hasInsertBase
                     ? ComputeTodoDiffs(insertBase!, effectiveBefore!, expectedPost)
+                    : null;
+                _host.Todos[_user].Rows.TryGetValue(key, out var initSynced);
+                var epochOwnDiffs = hasInsertBase
+                    ? ComputeOwnEpochTodoDiffs(insertBase!, initSynced, effectiveBefore!, expectedPost)
                     : null;
                 model.ExpectedPostImage = expectedPost;
                 model.ExpectedDiffs = diffs;
                 model.EpochDiffs = epochDiffs;
-                if (_host.Todos[_user].Rows.TryGetValue(key, out var initSynced))
+                model.EpochOwnDiffs = epochOwnDiffs;
+                if (initSynced is not null)
                 {
                     model.MatchesInitialSynced = initSynced == expectedPost || MatchesTodoDiffs(initSynced, diffs);
                     model.EpochMatchesInitialSynced = MatchesTodoDiffs(initSynced, epochDiffs);
@@ -512,6 +538,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
             var tx = fences[_rng.Next(fences.Count)];
             var sync = _host.Todos[_user];
+            var hadKeyBeforeMirror = sync.Rows.ContainsKey(tx.Key);
             var mirror = Effective(tx.Key).Row;
             var variant = _rng.Next(10);
             Record($"commit fence #{tx.Order} key={tx.Key} token={tx.Token} variant={variant} mirror={mirror}");
@@ -519,6 +546,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 // The write syncs first, then its token: compare in between (the transaction is still pending).
                 WriteMirror(sync, tx.Key, mirror);
+                if (hadKeyBeforeMirror && mirror is null)
+                {
+                    ClearCompletedTombstonesOnUpstreamRemove(tx.Key);
+                }
+
                 ObserveUpstream(tx.Key);
                 Verify("mirror written, fence pending");
                 Count("mirror-two-step");
@@ -527,6 +559,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             else if (variant < 8)
             {
                 WriteMirror(sync, tx.Key, mirror, tx.Token);
+                if (hadKeyBeforeMirror && mirror is null)
+                {
+                    ClearCompletedTombstonesOnUpstreamRemove(tx.Key);
+                }
+
                 ObserveUpstream(tx.Key);
             }
             else
@@ -625,7 +662,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             }
         }
 
-        private bool HasActiveTombstone(List<ModelTx> list, int index)
+        private static bool HasActiveTombstone(List<ModelTx> list, int index)
         {
             var entry = list[index];
             if (entry.Kind != Kind.Delete || !entry.SupersedesPendingInsert)
@@ -641,15 +678,24 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 }
             }
 
-            for (var p = 0; p < index; p++)
+            return true;
+        }
+
+        private void ClearCompletedTombstonesOnUpstreamRemove(int key)
+        {
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            var hasPrecedingActive = false;
+            foreach (var entry in list)
             {
-                if (!list[p].IsCompletedOverlay)
+                if (!entry.IsCompletedOverlay)
                 {
-                    return true;
+                    hasPrecedingActive = true;
+                }
+                else if (!hasPrecedingActive && entry.Kind == Kind.Delete && entry.SupersedesPendingInsert)
+                {
+                    entry.SupersedesPendingInsert = false;
                 }
             }
-
-            return _host.Todos[_user].Rows.ContainsKey(entry.Key);
         }
 
         private bool TryGetInsertEpochBase(int key, out Todo? insertBase)
@@ -735,6 +781,52 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 list[i].EchoObserved = true;
             }
+
+            if (retireUpTo >= 0)
+            {
+                startIndex = retireUpTo + 1;
+            }
+
+            for (var i = startIndex; i < list.Count; i++)
+            {
+                var candidate = list[i];
+                if (candidate.Kind != Kind.Update)
+                {
+                    if (!candidate.IsCompletedOverlay || HasActiveTombstone(list, i))
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (candidate.EpochOwnDiffs is not { Length: > 0 } ownProps)
+                {
+                    continue;
+                }
+
+                foreach (var d in ownProps)
+                {
+                    if (d.MatchesBaseline || !Equals(GetTodoProp(synced, d.Prop), d.ExpectedValue))
+                    {
+                        continue;
+                    }
+
+                    for (var k = 0; k <= i; k++)
+                    {
+                        if (list[k].EpochOwnDiffs is { } earlierProps)
+                        {
+                            foreach (var ep in earlierProps)
+                            {
+                                if (ep.Prop == d.Prop)
+                                {
+                                    ep.PropEchoObserved = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // ---- oracle ---------------------------------------------------------------------------------------------
@@ -774,6 +866,46 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
             return true;
         }
+
+        private static ModelOwnPropDiff[] ComputeOwnEpochTodoDiffs(Todo insertBase, Todo? initSynced, Todo before, Todo after)
+        {
+            var list = new List<ModelOwnPropDiff>();
+            void Check(string prop, object? baseVal, object? initVal, object? bVal, object? aVal)
+            {
+                if (!Equals(bVal, aVal))
+                {
+                    var matchesBase = Equals(baseVal, aVal) || (initSynced is not null && Equals(initVal, aVal));
+                    list.Add(new ModelOwnPropDiff(prop, aVal, matchesBase));
+                }
+            }
+
+            Check("Title", insertBase.Title, initSynced?.Title, before.Title, after.Title);
+            Check("Done", insertBase.Done, initSynced?.Done, before.Done, after.Done);
+            Check("ProjectId", insertBase.ProjectId, initSynced?.ProjectId, before.ProjectId, after.ProjectId);
+            Check("Secret", insertBase.Secret, initSynced?.Secret, before.Secret, after.Secret);
+            Check("Value", insertBase.Value, initSynced?.Value, before.Value, after.Value);
+            return [.. list];
+        }
+
+        private static object? GetTodoProp(Todo row, string prop) => prop switch
+        {
+            "Title" => row.Title,
+            "Done" => row.Done,
+            "ProjectId" => row.ProjectId,
+            "Secret" => row.Secret,
+            "Value" => row.Value,
+            _ => null,
+        };
+
+        private static Todo SetTodoProp(Todo row, string prop, object? value) => prop switch
+        {
+            "Title" => row with { Title = (string)value! },
+            "Done" => row with { Done = (bool)value! },
+            "ProjectId" => row with { ProjectId = (int)value! },
+            "Secret" => row with { Secret = (bool)value! },
+            "Value" => row with { Value = (int)value! },
+            _ => row,
+        };
 
         private static (string Prop, object? Value)[] ComputeTodoDiffs(Todo syncedBase, Todo before, Todo after)
         {
@@ -822,6 +954,13 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 {
                     tx.MatchesInitialSynced = false;
                     tx.EpochMatchesInitialSynced = false;
+                    if (tx.EpochOwnDiffs is { } ownProps)
+                    {
+                        foreach (var d in ownProps)
+                        {
+                            d.MatchesBaseline = false;
+                        }
+                    }
                 }
 
                 PruneCompletedOverlays(key);
@@ -848,6 +987,17 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 if (candidate.EpochMatchesInitialSynced && !MatchesTodoDiffs(synced, candidate.EpochDiffs))
                 {
                     candidate.EpochMatchesInitialSynced = false;
+                }
+
+                if (candidate.EpochOwnDiffs is { } candOwnProps)
+                {
+                    foreach (var d in candOwnProps)
+                    {
+                        if (d.MatchesBaseline && !Equals(GetTodoProp(synced, d.Prop), d.ExpectedValue))
+                        {
+                            d.MatchesBaseline = false;
+                        }
+                    }
                 }
 
                 if (!candidate.MatchesInitialSynced && matches)
@@ -903,7 +1053,32 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
                         break;
                     case Kind.Update when row is not null:
-                        row = tx.Change!(row);
+                        var ownProps = !replacedSyncedRow ? tx.EpochOwnDiffs : null;
+                        var observedCount = ownProps?.Count(d => d.PropEchoObserved) ?? 0;
+                        if (ownProps is { Length: > 0 } && observedCount == ownProps.Length)
+                        {
+                            if (!tx.IsCompletedOverlay)
+                            {
+                                optimistic = true;
+                            }
+
+                            break;
+                        }
+
+                        var beforeRow = row;
+                        var changed = tx.Change!(beforeRow);
+                        if (observedCount > 0 && ownProps is not null)
+                        {
+                            foreach (var d in ownProps)
+                            {
+                                if (d.PropEchoObserved)
+                                {
+                                    changed = SetTodoProp(changed, d.Prop, GetTodoProp(beforeRow, d.Prop));
+                                }
+                            }
+                        }
+
+                        row = changed;
                         if (!tx.IsCompletedOverlay)
                         {
                             optimistic = true;
