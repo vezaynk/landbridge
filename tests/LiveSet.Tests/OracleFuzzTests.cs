@@ -416,7 +416,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             if (kind == Kind.Update)
             {
                 var expectedPost = change.Change(effectiveBefore!);
-                var diffs = ComputeTodoDiffs(effectiveBefore!, expectedPost);
+                var hasBase = HasSyncedUpdateBase(key, out var syncedBase);
+                var diffs = hasBase ? ComputeTodoDiffs(syncedBase!, effectiveBefore!, expectedPost) : null;
                 model.ExpectedPostImage = expectedPost;
                 model.ExpectedDiffs = diffs;
                 model.MatchesInitialSynced = _host.Todos[_user].Rows.TryGetValue(key, out var initSynced) &&
@@ -563,14 +564,38 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         private bool IsVisible(Todo row) => !row.Secret || _admin;
 
-        private static (string Prop, object? Value)[] ComputeTodoDiffs(Todo before, Todo after)
+        private bool HasSyncedUpdateBase(int key, out Todo? syncedBase)
+        {
+            if (!_host.Todos[_user].Rows.TryGetValue(key, out syncedBase))
+            {
+                return false;
+            }
+
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            for (var i = list.Count - 1; i >= 0; i--)
+            {
+                if (list[i].EchoObserved)
+                {
+                    break;
+                }
+
+                if (list[i].Kind != Kind.Update)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static (string Prop, object? Value)[] ComputeTodoDiffs(Todo syncedBase, Todo before, Todo after)
         {
             var list = new List<(string, object?)>();
-            if (before.Title != after.Title) list.Add(("Title", after.Title));
-            if (before.Done != after.Done) list.Add(("Done", after.Done));
-            if (before.ProjectId != after.ProjectId) list.Add(("ProjectId", after.ProjectId));
-            if (before.Secret != after.Secret) list.Add(("Secret", after.Secret));
-            if (before.Value != after.Value) list.Add(("Value", after.Value));
+            if (syncedBase.Title != after.Title || before.Title != after.Title) list.Add(("Title", after.Title));
+            if (syncedBase.Done != after.Done || before.Done != after.Done) list.Add(("Done", after.Done));
+            if (syncedBase.ProjectId != after.ProjectId || before.ProjectId != after.ProjectId) list.Add(("ProjectId", after.ProjectId));
+            if (syncedBase.Secret != after.Secret || before.Secret != after.Secret) list.Add(("Secret", after.Secret));
+            if (syncedBase.Value != after.Value || before.Value != after.Value) list.Add(("Value", after.Value));
             return [.. list];
         }
 
@@ -614,7 +639,6 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 return;
             }
 
-            var fullMatchUpTo = -1;
             for (var i = 0; i < list.Count; i++)
             {
                 var candidate = list[i];
@@ -631,50 +655,33 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                     candidate.MatchesInitialSynced = false;
                 }
 
-                if (!candidate.MatchesInitialSynced && exact)
-                {
-                    fullMatchUpTo = i;
-                }
-
                 if (!candidate.MatchesInitialSynced && matches)
                 {
                     candidate.EchoObserved = true;
-                    if (candidate.ExpectedDiffs is { Length: > 0 } covered)
-                    {
-                        var coveredNames = covered.Select(c => c.Prop).ToHashSet();
-                        for (var k = 0; k < i; k++)
-                        {
-                            var earlier = list[k];
-                            if (earlier.Kind == Kind.Update &&
-                                earlier.ExpectedDiffs is { Length: > 0 } eDiffs &&
-                                eDiffs.All(d => coveredNames.Contains(d.Prop)))
-                            {
-                                earlier.EchoObserved = true;
-                            }
-                        }
-                    }
                 }
-            }
-
-            for (var i = 0; i <= fullMatchUpTo; i++)
-            {
-                list[i].EchoObserved = true;
             }
         }
 
-        /// <summary>§6.3 + §6.4 from scratch: synced row, retiring echoed updates, then remaining active transactions in creation order.</summary>
+        /// <summary>§6.3 + §6.4 from scratch: synced row, retiring echoed updates and earlier entries, then remaining active transactions in creation order.</summary>
         private (Todo? Row, bool Optimistic) Effective(int key)
         {
             var row = _host.Todos[_user].Rows.TryGetValue(key, out var synced) ? synced : null;
             var optimistic = false;
-            foreach (var tx in _active.Where(t => t.Key == key).OrderBy(t => t.Order))
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            var startIndex = 0;
+            for (var i = list.Count - 1; i >= 0; i--)
             {
-                if (tx.EchoObserved)
+                if (list[i].EchoObserved)
                 {
                     optimistic = true;
-                    continue;
+                    startIndex = i + 1;
+                    break;
                 }
+            }
 
+            for (var i = startIndex; i < list.Count; i++)
+            {
+                var tx = list[i];
                 switch (tx.Kind)
                 {
                     case Kind.Insert:

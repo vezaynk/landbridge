@@ -474,7 +474,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         var mutations = new List<TableMutation<TRow, TKey>>(operations.Count);
         var touchedKeys = new HashSet<TKey>(_keyComparer);
         var poisonedKeys = new HashSet<TKey>(_keyComparer);
-        var beforeTxByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+        var syncedBaseByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
         try
         {
             foreach (var op in operations)
@@ -483,7 +483,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 var visibleBefore = rawBefore.HasValue && IsVisible(rawBefore.Value)
                     ? Optional.Some(rawBefore.Value)
                     : Optional<TRow>.None;
-                beforeTxByKey.TryAdd(op.Key, visibleBefore);
+                if (!syncedBaseByKey.ContainsKey(op.Key))
+                {
+                    syncedBaseByKey[op.Key] = HasSyncedUpdateBaseUnderGate(attachment, op.Key, out var initBase)
+                        ? Optional.Some(initBase)
+                        : Optional<TRow>.None;
+                }
 
                 MutationKind internalKind;
                 Optional<TRow> expectedPostImage = Optional<TRow>.None;
@@ -496,6 +501,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{op.Key}' would not be visible to the current user.");
                         }
 
+                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
                         internalKind = MutationKind.Insert;
                         break;
 
@@ -512,7 +518,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         }
 
                         expectedPostImage = Optional.Some(probe);
-                        expectedDiffs = ComputePropertyDiffs(visibleBefore.Value, probe);
+                        if (syncedBaseByKey[op.Key].HasValue)
+                        {
+                            expectedDiffs = ComputePropertyDiffs(syncedBaseByKey[op.Key].Value, visibleBefore.Value, probe);
+                        }
+
                         internalKind = MutationKind.Update;
                         break;
 
@@ -522,12 +532,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
                         }
 
+                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
                         internalKind = MutationKind.Delete;
                         break;
                 }
 
                 var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
                 {
+                    OptimisticBefore = visibleBefore,
                     ExpectedPostImage = expectedPostImage,
                     ExpectedDiffs = expectedDiffs,
                 };
@@ -588,9 +600,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 if (staged.Kind == MutationKind.Update && finalByKey.TryGetValue(staged.Key, out var finalPost))
                 {
                     staged.TransactionFinalPostImage = finalPost;
-                    if (finalPost.HasValue && beforeTxByKey.TryGetValue(staged.Key, out var beforeTx) && beforeTx.HasValue)
+                    if (finalPost.HasValue && syncedBaseByKey.TryGetValue(staged.Key, out var syncedBase) && syncedBase.HasValue && staged.OptimisticBefore.HasValue)
                     {
-                        staged.FinalDiffs = ComputePropertyDiffs(beforeTx.Value, finalPost.Value);
+                        staged.FinalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value);
                     }
 
                     if (attachment.Rows.TryGetValue(staged.Key, out var initSynced))
@@ -815,11 +827,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
             transaction.SetState(LiveTransactionState.Persisting);
-            var expectedDiffs = kind == MutationKind.Update && original.HasValue && expectedPostImage.HasValue
-                ? ComputePropertyDiffs(original.Value.Value, expectedPostImage.Value)
+            var expectedDiffs = kind == MutationKind.Update &&
+                                original.HasValue &&
+                                expectedPostImage.HasValue &&
+                                HasSyncedUpdateBaseUnderGate(attachment, key, out var syncedBase)
+                ? ComputePropertyDiffs(syncedBase, original.Value.Value, expectedPostImage.Value)
                 : null;
             entry = new TxEntry(transaction, key, kind, row, change)
             {
+                OptimisticBefore = original.HasValue ? Optional.Some(original.Value.Value) : Optional<TRow>.None,
                 ExpectedPostImage = expectedPostImage,
                 TransactionFinalPostImage = expectedPostImage,
                 ExpectedDiffs = expectedDiffs,
@@ -1204,8 +1220,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return row;
         }
 
-        foreach (var entry in list)
+        var startIndex = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
         {
+            var entry = list[i];
             if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
             {
                 continue;
@@ -1213,10 +1231,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             if (entry.EchoObserved)
             {
-                // Synced has observed this entry's post-image on any thread: keep the synced row (and any subsequent
-                // upstream column updates) without re-applying relative update lambdas, while remaining optimistic until
-                // the transaction completes (spec §6.4).
+                // Synced has observed the post-image up through this entry: retire this entry and every earlier
+                // entry in the stack so neither an earlier insert nor an earlier update overwrites the server row,
+                // while remaining optimistic until the transactions complete (spec §6.4).
                 optimistic = true;
+                startIndex = i + 1;
+                break;
+            }
+        }
+
+        for (var i = startIndex; i < list.Count; i++)
+        {
+            var entry = list[i];
+            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            {
                 continue;
             }
 
@@ -2043,6 +2071,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public Func<TRow, TRow>? Change { get; } = change;
 
+        public Optional<TRow> OptimisticBefore { get; init; }
+
         public Optional<TRow> ExpectedPostImage { get; init; }
 
         public Optional<TRow> TransactionFinalPostImage { get; set; }
@@ -2060,7 +2090,41 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public bool EchoObserved { get; set; }
     }
 
-    private (PropertyInfo Property, object? ExpectedValue)[]? ComputePropertyDiffs(TRow before, TRow after)
+    private bool HasSyncedUpdateBaseUnderGate(Attachment attachment, TKey key, out TRow syncedBase)
+    {
+        if (!attachment.Rows.TryGetValue(key, out syncedBase!))
+        {
+            return false;
+        }
+
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return true;
+        }
+
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var entry = list[i];
+            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            {
+                continue;
+            }
+
+            if (entry.EchoObserved)
+            {
+                break;
+            }
+
+            if (entry.Kind != MutationKind.Update)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private (PropertyInfo Property, object? ExpectedValue)[]? ComputePropertyDiffs(TRow syncedBase, TRow optimisticBefore, TRow after)
     {
         var props = _options.ReadableProperties;
         if (props.Length == 0)
@@ -2073,11 +2137,60 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             try
             {
-                var beforeVal = prop.GetValue(before);
+                var baseVal = prop.GetValue(syncedBase);
+                var beforeVal = prop.GetValue(optimisticBefore);
                 var afterVal = prop.GetValue(after);
-                if (!Equals(beforeVal, afterVal))
+                if (!Equals(baseVal, afterVal) || !Equals(beforeVal, afterVal))
                 {
                     (diffs ??= []).Add((prop, afterVal));
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return diffs?.ToArray();
+    }
+
+    private (PropertyInfo Property, object? ExpectedValue)[]? ComputeFinalPropertyDiffs(
+        TRow syncedBase,
+        List<TxEntry> stagedEntries,
+        TKey key,
+        TRow finalAfter)
+    {
+        var props = _options.ReadableProperties;
+        if (props.Length == 0)
+        {
+            return null;
+        }
+
+        List<(PropertyInfo Property, object? ExpectedValue)>? diffs = null;
+        foreach (var prop in props)
+        {
+            try
+            {
+                var finalVal = prop.GetValue(finalAfter);
+                var changed = !Equals(prop.GetValue(syncedBase), finalVal);
+                if (!changed)
+                {
+                    foreach (var op in stagedEntries)
+                    {
+                        if (op.Kind == MutationKind.Update &&
+                            _keyComparer.Equals(op.Key, key) &&
+                            op.ExpectedDiffs is { Length: > 0 } opDiffs &&
+                            Array.Exists(opDiffs, d => ReferenceEquals(d.Property, prop) || d.Property == prop))
+                        {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (changed)
+                {
+                    (diffs ??= []).Add((prop, finalVal));
                 }
             }
             catch
@@ -2122,31 +2235,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return true;
     }
 
-    private static bool ArePropertiesSubset(
-        (PropertyInfo Property, object? ExpectedValue)[] candidateSubset,
-        (PropertyInfo Property, object? ExpectedValue)[] superset)
-    {
-        foreach (var (prop, _) in candidateSubset)
-        {
-            var found = false;
-            foreach (var (otherProp, _) in superset)
-            {
-                if (ReferenceEquals(prop, otherProp) || prop == otherProp)
-                {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     private void ObserveUpstreamEcho(Attachment attachment, TKey key)
     {
         if (!_transactions.TryGetValue(key, out var list))
@@ -2165,7 +2253,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        var fullMatchUpTo = -1;
         for (var i = 0; i < list.Count; i++)
         {
             var candidate = list[i];
@@ -2195,40 +2282,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var triggeredExpected = !candidate.ExpectedMatchesInitialSynced && matchesExpected;
             var triggeredFinal = !candidate.FinalMatchesInitialSynced && matchesFinal;
 
-            if ((!candidate.ExpectedMatchesInitialSynced && exactExpected) ||
-                (!candidate.FinalMatchesInitialSynced && exactFinal))
-            {
-                fullMatchUpTo = i;
-            }
-
             if (triggeredExpected || triggeredFinal)
             {
                 candidate.EchoObserved = true;
-                var coveredProps = triggeredFinal && candidate.FinalDiffs is { Length: > 0 }
-                    ? candidate.FinalDiffs
-                    : candidate.ExpectedDiffs;
-                var retireSameTransaction = triggeredFinal || (triggeredExpected && candidate.IsLastOpForTransactionOnKey);
-                for (var k = 0; k < i; k++)
+                if (triggeredFinal)
                 {
-                    var earlier = list[k];
-                    if (retireSameTransaction && ReferenceEquals(earlier.Transaction, candidate.Transaction))
+                    for (var k = i + 1; k < list.Count; k++)
                     {
-                        earlier.EchoObserved = true;
-                    }
-                    else if (earlier.Kind == MutationKind.Update &&
-                             earlier.ExpectedDiffs is { Length: > 0 } &&
-                             coveredProps is { Length: > 0 } &&
-                             ArePropertiesSubset(earlier.ExpectedDiffs, coveredProps))
-                    {
-                        earlier.EchoObserved = true;
+                        if (ReferenceEquals(list[k].Transaction, candidate.Transaction))
+                        {
+                            list[k].EchoObserved = true;
+                        }
                     }
                 }
             }
-        }
-
-        for (var i = 0; i <= fullMatchUpTo; i++)
-        {
-            list[i].EchoObserved = true;
         }
     }
 
