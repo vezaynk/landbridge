@@ -35,6 +35,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     where TKey : notnull
 {
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
+    private static readonly Func<object, object> ShallowCloneObject = (Func<object, object>)Delegate.CreateDelegate(
+        typeof(Func<object, object>),
+        typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic)!);
 
     [ThreadStatic]
     private static bool t_reportingLocalError;
@@ -1287,27 +1290,68 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
         }
 
-        return true;
+        if (!entry.UpstreamRemoveObserved)
+        {
+            return true;
+        }
+
+        for (var k = 0; k < index; k++)
+        {
+            if (!list[k].IsCompletedOverlay && !list[k].EchoObserved)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
-    private void ClearCompletedTombstonesOnUpstreamRemoveUnderGate(TKey key)
+    private void RecordUpstreamRemoveUnderGate(TKey key)
     {
         if (!_transactions.TryGetValue(key, out var list))
         {
             return;
         }
 
-        var hasPrecedingActive = false;
         for (var i = 0; i < list.Count; i++)
         {
             var entry = list[i];
-            if (!entry.IsCompletedOverlay)
+            if (entry.Kind == MutationKind.Delete && !entry.UpstreamRemoveObserved)
             {
-                hasPrecedingActive = true;
+                entry.UpstreamRemoveObserved = true;
+                break;
             }
-            else if (!hasPrecedingActive && entry.Kind == MutationKind.Delete && entry.SupersedesPendingInsert)
+        }
+    }
+
+    private void ResetTombstoneRemoveObservationOnUpsertUnderGate(TKey key)
+    {
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        for (var i = 0; i < list.Count; i++)
+        {
+            var entry = list[i];
+            if (entry.Kind != MutationKind.Delete || !entry.SupersedesPendingInsert || !entry.UpstreamRemoveObserved)
             {
-                entry.SupersedesPendingInsert = false;
+                continue;
+            }
+
+            var hasSubsequentReplace = false;
+            for (var k = i + 1; k < list.Count; k++)
+            {
+                if (list[k].Kind != MutationKind.Update)
+                {
+                    hasSubsequentReplace = true;
+                    break;
+                }
+            }
+
+            if (!hasSubsequentReplace)
+            {
+                entry.UpstreamRemoveObserved = false;
             }
         }
     }
@@ -1530,10 +1574,44 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         }
 
                         var beforeRow = row.Value;
+                        var inputRow = beforeRow;
+                        if (observedOwnCount > 0 && ownProps is not null)
+                        {
+                            object? boxedInput = null;
+                            for (var p = 0; p < ownProps.Length; p++)
+                            {
+                                var d = ownProps[p];
+                                if (!d.PropEchoObserved || !d.Property.CanWrite)
+                                {
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    if (!Equals(d.Property.GetValue(beforeRow), d.PreValue))
+                                    {
+                                        boxedInput ??= typeof(TRow).IsValueType
+                                            ? (object)beforeRow!
+                                            : ShallowCloneObject(beforeRow!);
+                                        d.Property.SetValue(boxedInput, d.PreValue);
+                                    }
+                                }
+                                catch
+                                {
+                                    // Leave inputRow as beforeRow if reflection write fails.
+                                }
+                            }
+
+                            if (boxedInput is not null)
+                            {
+                                inputRow = (TRow)boxedInput;
+                            }
+                        }
+
                         TRow changed;
                         try
                         {
-                            changed = entry.Change!(beforeRow);
+                            changed = entry.Change!(inputRow);
                             if (!_keyComparer.Equals(_options.KeySelector(changed), key))
                             {
                                 // Rolled back like a throwing change, rather than silently skipped while still pending.
@@ -1561,7 +1639,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                                     var keepVal = d.Property.GetValue(beforeRow);
                                     if (!Equals(d.Property.GetValue(changed), keepVal))
                                     {
-                                        boxed ??= changed;
+                                        boxed ??= typeof(TRow).IsValueType || !ReferenceEquals(changed, beforeRow)
+                                            ? (object)changed!
+                                            : ShallowCloneObject(changed!);
                                         d.Property.SetValue(boxed, keepVal);
                                     }
                                 }
@@ -2192,7 +2272,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 {
                     if (change.Reason == ChangeReason.Remove)
                     {
-                        ClearCompletedTombstonesOnUpstreamRemoveUnderGate(change.Key);
+                        RecordUpstreamRemoveUnderGate(change.Key);
+                    }
+                    else
+                    {
+                        ResetTombstoneRemoveObservationOnUpsertUnderGate(change.Key);
                     }
 
                     ObserveUpstreamEcho(attachment, change.Key);
@@ -2437,14 +2521,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public bool SupersedesPendingInsert { get; set; }
 
+        public bool UpstreamRemoveObserved { get; set; }
+
         public bool EchoObserved { get; set; }
 
         public bool IsCompletedOverlay { get; set; }
     }
 
-    private sealed class OwnPropDiff(PropertyInfo property, object? expectedValue)
+    private sealed class OwnPropDiff(PropertyInfo property, object? preValue, object? expectedValue)
     {
         public PropertyInfo Property { get; } = property;
+
+        public object? PreValue { get; } = preValue;
 
         public object? ExpectedValue { get; } = expectedValue;
 
@@ -2472,7 +2560,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 {
                     var matchesBase = Equals(prop.GetValue(insertEpochBase), afterVal) ||
                                       (initialSynced.HasValue && Equals(prop.GetValue(initialSynced.Value), afterVal));
-                    (diffs ??= []).Add(new OwnPropDiff(prop, afterVal) { MatchesBaseline = matchesBase });
+                    (diffs ??= []).Add(new OwnPropDiff(prop, beforeVal, afterVal) { MatchesBaseline = matchesBase });
                 }
             }
             catch

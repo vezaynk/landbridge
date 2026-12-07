@@ -22,6 +22,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
     private static readonly (string Name, Func<Todo, Todo> Change)[] Changes =
     [
         ("Value+1", t => t with { Value = t.Value + 1 }),
+        ("Value+1&DerivedTitle", t => t with { Value = t.Value + 1, Title = $"n{t.Value + 1}" }),
         ("Title+!", t => t with { Title = t.Title + "!" }),
         ("Done!", t => t with { Done = !t.Done }),
         ("Project+1", t => t with { ProjectId = (t.ProjectId + 1) % 4 }),
@@ -115,6 +116,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public bool SupersedesPendingInsert { get; set; }
 
+        public bool UpstreamRemoveObserved { get; set; }
+
         public bool EchoObserved { get; set; }
 
         public bool IsCompletedOverlay { get; set; }
@@ -122,9 +125,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         public LiveTransaction? Transaction { get; set; }
     }
 
-    private sealed class ModelOwnPropDiff(string prop, object? expectedValue, bool matchesBaseline)
+    private sealed class ModelOwnPropDiff(string prop, object? preValue, object? expectedValue, bool matchesBaseline)
     {
         public string Prop { get; } = prop;
+
+        public object? PreValue { get; } = preValue;
 
         public object? ExpectedValue { get; } = expectedValue;
 
@@ -299,13 +304,18 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         private void UpstreamUpsert(string source)
         {
             var rows = Enumerable.Range(0, _rng.Next(1, 4)).Select(_ => RandomRow()).DistinctBy(r => r.Id).ToList();
+            var prevById = source == _user ? new Dictionary<int, Todo>(_host.Todos[source].Rows) : null;
             Record($"upsert[{source}] {string.Join(", ", rows)}");
             _host.Todos[source].Upsert(rows);
             if (source == _user)
             {
                 foreach (var r in rows)
                 {
-                    ObserveUpstream(r.Id);
+                    if (!prevById!.TryGetValue(r.Id, out var prev) || prev != r)
+                    {
+                        ResetTombstoneRemoveObservationOnUpsert(r.Id);
+                        ObserveUpstream(r.Id);
+                    }
                 }
             }
         }
@@ -319,7 +329,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             _host.Todos[_user].Delete(keys);
             foreach (var k in existed)
             {
-                ClearCompletedTombstonesOnUpstreamRemove(k);
+                RecordUpstreamRemove(k);
                 ObserveUpstream(k);
             }
         }
@@ -352,7 +362,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var hasAfter = afterById.TryGetValue(k, out var aRow);
                 if (hadBefore && !hasAfter)
                 {
-                    ClearCompletedTombstonesOnUpstreamRemove(k);
+                    RecordUpstreamRemove(k);
+                }
+                else if (hasAfter && (!hadBefore || bRow != aRow))
+                {
+                    ResetTombstoneRemoveObservationOnUpsert(k);
                 }
 
                 if (hadBefore != hasAfter || (hadBefore && bRow != aRow))
@@ -538,7 +552,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
             var tx = fences[_rng.Next(fences.Count)];
             var sync = _host.Todos[_user];
-            var hadKeyBeforeMirror = sync.Rows.ContainsKey(tx.Key);
+            var hadKeyBeforeMirror = sync.Rows.TryGetValue(tx.Key, out var rowBeforeMirror);
             var mirror = Effective(tx.Key).Row;
             var variant = _rng.Next(10);
             Record($"commit fence #{tx.Order} key={tx.Key} token={tx.Token} variant={variant} mirror={mirror}");
@@ -548,10 +562,15 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 WriteMirror(sync, tx.Key, mirror);
                 if (hadKeyBeforeMirror && mirror is null)
                 {
-                    ClearCompletedTombstonesOnUpstreamRemove(tx.Key);
+                    RecordUpstreamRemove(tx.Key);
+                    ObserveUpstream(tx.Key);
+                }
+                else if (mirror is not null && (!hadKeyBeforeMirror || rowBeforeMirror != mirror))
+                {
+                    ResetTombstoneRemoveObservationOnUpsert(tx.Key);
+                    ObserveUpstream(tx.Key);
                 }
 
-                ObserveUpstream(tx.Key);
                 Verify("mirror written, fence pending");
                 Count("mirror-two-step");
                 sync.CompleteTx(tx.Token);
@@ -561,10 +580,14 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 WriteMirror(sync, tx.Key, mirror, tx.Token);
                 if (hadKeyBeforeMirror && mirror is null)
                 {
-                    ClearCompletedTombstonesOnUpstreamRemove(tx.Key);
+                    RecordUpstreamRemove(tx.Key);
+                    ObserveUpstream(tx.Key);
                 }
-
-                ObserveUpstream(tx.Key);
+                else if (mirror is not null && (!hadKeyBeforeMirror || rowBeforeMirror != mirror))
+                {
+                    ResetTombstoneRemoveObservationOnUpsert(tx.Key);
+                    ObserveUpstream(tx.Key);
+                }
             }
             else
             {
@@ -678,22 +701,59 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 }
             }
 
-            return true;
+            if (!entry.UpstreamRemoveObserved)
+            {
+                return true;
+            }
+
+            for (var k = 0; k < index; k++)
+            {
+                if (!list[k].IsCompletedOverlay && !list[k].EchoObserved)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
-        private void ClearCompletedTombstonesOnUpstreamRemove(int key)
+        private void RecordUpstreamRemove(int key)
         {
             var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
-            var hasPrecedingActive = false;
             foreach (var entry in list)
             {
-                if (!entry.IsCompletedOverlay)
+                if (entry.Kind == Kind.Delete && !entry.UpstreamRemoveObserved)
                 {
-                    hasPrecedingActive = true;
+                    entry.UpstreamRemoveObserved = true;
+                    break;
                 }
-                else if (!hasPrecedingActive && entry.Kind == Kind.Delete && entry.SupersedesPendingInsert)
+            }
+        }
+
+        private void ResetTombstoneRemoveObservationOnUpsert(int key)
+        {
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            for (var i = 0; i < list.Count; i++)
+            {
+                var entry = list[i];
+                if (entry.Kind != Kind.Delete || !entry.SupersedesPendingInsert || !entry.UpstreamRemoveObserved)
                 {
-                    entry.SupersedesPendingInsert = false;
+                    continue;
+                }
+
+                var hasSubsequentReplace = false;
+                for (var k = i + 1; k < list.Count; k++)
+                {
+                    if (list[k].Kind != Kind.Update)
+                    {
+                        hasSubsequentReplace = true;
+                        break;
+                    }
+                }
+
+                if (!hasSubsequentReplace)
+                {
+                    entry.UpstreamRemoveObserved = false;
                 }
             }
         }
@@ -875,7 +935,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 if (!Equals(bVal, aVal))
                 {
                     var matchesBase = Equals(baseVal, aVal) || (initSynced is not null && Equals(initVal, aVal));
-                    list.Add(new ModelOwnPropDiff(prop, aVal, matchesBase));
+                    list.Add(new ModelOwnPropDiff(prop, bVal, aVal, matchesBase));
                 }
             }
 
@@ -1066,7 +1126,19 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                         }
 
                         var beforeRow = row;
-                        var changed = tx.Change!(beforeRow);
+                        var inputRow = beforeRow;
+                        if (observedCount > 0 && ownProps is not null)
+                        {
+                            foreach (var d in ownProps)
+                            {
+                                if (d.PropEchoObserved)
+                                {
+                                    inputRow = SetTodoProp(inputRow, d.Prop, d.PreValue);
+                                }
+                            }
+                        }
+
+                        var changed = tx.Change!(inputRow);
                         if (observedCount > 0 && ownProps is not null)
                         {
                             foreach (var d in ownProps)

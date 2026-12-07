@@ -2225,6 +2225,195 @@ public sealed class BatchAndActionTests
             source.Default.Upsert([new Todo(1, "server", Value: 1)]);
             Assert.False(cache.Lookup(1).HasValue);
         }
+
+        // 17. Derived-property multi-field update on an insert epoch when only Value is echoed ({server, 11} / {server, 21}):
+        //     (a) Insert {local, 1}, then Value = Value + 10, Title = $"n{Value + 10}"; upsert {server, 11} with insert token -> {n11, 11};
+        //     (b) Insert {local, 1}, then Value + 10, then Value = Value + 10, Title = $"n{Value + 10}"; upsert {server, 21} with insert token -> {n21, 21}.
+        {
+            var insWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1901L);
+                            insWaiting.TrySetResult();
+                            await w;
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1902L);
+                            updWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txDerived = table.Update(1, r => r with { Value = r.Value + 10, Title = $"n{r.Value + 10}" });
+            await Task.WhenAll(insWaiting.Task, updWaiting.Task);
+            Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1901L));
+            await txIns.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(1902L);
+            await txDerived.IsPersisted;
+        }
+
+        {
+            var insWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var u1Waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var u2Waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var call = 0;
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1911L);
+                            insWaiting.TrySetResult();
+                            await w;
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var idx = Interlocked.Increment(ref call);
+                            if (idx == 1)
+                            {
+                                var w = ctx.WaitForTxAsync(1912L);
+                                u1Waiting.TrySetResult();
+                                await w;
+                            }
+                            else
+                            {
+                                var w = ctx.WaitForTxAsync(1913L);
+                                u2Waiting.TrySetResult();
+                                await w;
+                            }
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txFirst = table.Update(1, r => r with { Value = r.Value + 10 });
+            var txDerived = table.Update(1, r => r with { Value = r.Value + 10, Title = $"n{r.Value + 10}" });
+            await Task.WhenAll(insWaiting.Task, u1Waiting.Task, u2Waiting.Task);
+            Assert.Equal(("n21", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 21)], 1911L));
+            await txIns.IsPersisted;
+            Assert.Equal(2, table.PendingCount);
+            Assert.Equal(("n21", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(1912L);
+            source.Default.CompleteTx(1913L);
+            await Task.WhenAll(txFirst.IsPersisted, txDerived.IsPersisted);
+        }
+
+        // 18. Upstream removal recorded while Delete is inside WaitForTxAsync or while an earlier Insert is still blocked:
+        //     (a) Insert & Delete both inside WaitForTxAsync; Upsert row, then Delete([1], deleteToken); complete both -> Upsert {recreated, 9} is visible;
+        //     (b) Insert blocked, Delete (no handler) already completed; Upsert row, then Delete([1]) while Insert still blocked; release Insert -> Upsert {recreated, 7} is visible.
+        {
+            var insWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(2001L);
+                            insWaiting.TrySetResult();
+                            await w;
+                        })
+                        .OnDelete(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(2002L);
+                            delWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txDel = table.Delete(1);
+            await Task.WhenAll(insWaiting.Task, delWaiting.Task);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 2001L));
+            Assert.False(cache.Lookup(1).HasValue);
+
+            await Task.Run(() => source.Default.Delete([1], 2002L));
+            await Task.WhenAll(txIns.IsPersisted, txDel.IsPersisted);
+            Assert.Equal(0, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            source.Default.Upsert([new Todo(1, "recreated", Value: 9)]);
+            Assert.Equal(("recreated", 9), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
+
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(_ => insertGate.Task));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txDel = table.Delete(1);
+            await txDel.IsPersisted;
+            Assert.False(cache.Lookup(1).HasValue);
+
+            source.Default.Upsert([new Todo(1, "server", Value: 1)]);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            source.Default.Delete([1]);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            insertGate.TrySetResult();
+            await txIns.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            source.Default.Upsert([new Todo(1, "recreated", Value: 7)]);
+            Assert.Equal(("recreated", 7), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
     }
 
     private sealed class AlwaysThrowingSaveStore<TRow>(IReadOnlyList<TRow> initial) : ILocalStore<TRow>
