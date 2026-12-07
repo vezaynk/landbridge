@@ -1739,6 +1739,110 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
         }
     }
 
+    [Fact]
+    public async Task RunnerHarnessConfig_NeverAutoDetectsPath_ValidatesExecutables_AndPreservesLastValidMapOnReloadErrors()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("landbridge-runner-harnesses-").FullName;
+        var fakePathDir = Directory.CreateTempSubdirectory("landbridge-fake-path-").FullName;
+        try
+        {
+            // Place real executable files in fakePathDir ("claude-agent-acp", "opencode") and in tempDir/bin
+            var pathClaude = Path.Combine(fakePathDir, OperatingSystem.IsWindows() ? "claude-agent-acp.exe" : "claude-agent-acp");
+            var pathOpencode = Path.Combine(fakePathDir, OperatingSystem.IsWindows() ? "opencode.exe" : "opencode");
+            await File.WriteAllTextAsync(pathClaude, "#!/bin/sh\nexit 0\n");
+            await File.WriteAllTextAsync(pathOpencode, "#!/bin/sh\nexit 0\n");
+
+            var localBinDir = Directory.CreateDirectory(Path.Combine(tempDir, "bin")).FullName;
+            var explicitClaude = Path.Combine(localBinDir, OperatingSystem.IsWindows() ? "claude-agent-acp.exe" : "claude-agent-acp");
+            await File.WriteAllTextAsync(explicitClaude, "#!/bin/sh\nexit 0\n");
+
+            var warnings = new List<string>();
+            var reloader = Landbridge.Runner.RunnerHarnessReloader.LoadInitial(
+                tempDir,
+                warnings.Add,
+                pathEnvOverride: fakePathDir);
+
+            // 1. Without runner.json, LoadInitial warns and advertises ZERO harnesses even though claude-agent-acp & opencode exist on PATH!
+            Assert.Empty(reloader.Current);
+            Assert.Contains(warnings, w => w.Contains("No runner.json found", StringComparison.Ordinal));
+
+            var transport = new Landbridge.Acp.CompositeAcpTransport(h => reloader.ReloadSafe().GetValueOrDefault(h));
+            await using var acpModule = new Landbridge.Acp.AcpRunnerModule(
+                transport,
+                () => reloader.ReloadSafe().Keys);
+
+            var initialCaps = acpModule.GetCapabilities();
+            Assert.Equal(0, initialCaps.GetProperty("harnesses").GetArrayLength());
+
+            var missingEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                transport.ConnectAsync(new Landbridge.Acp.AcpTransportTarget("claude", tempDir), CancellationToken.None));
+            Assert.Contains("configured in runner.json", missingEx.Message, StringComparison.Ordinal);
+
+            // 2. Malformed JSON throws JsonException on direct/startup load
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{ broken json");
+            Assert.ThrowsAny<JsonException>(() =>
+                Landbridge.Runner.RunnerHarnessReloader.LoadInitial(tempDir, pathEnvOverride: fakePathDir));
+
+            // 3. Valid runner.json with comments + trailing commas loads real executables (both rooted path & bare command resolved on PATH)
+            //    while warning & skipping placeholder paths ("/full/path/to/codex-acp") and blank argv entries!
+            warnings.Clear();
+            var escapedClaude = explicitClaude.Replace("\\", "\\\\", StringComparison.Ordinal);
+            await File.WriteAllTextAsync(
+                Path.Combine(tempDir, "runner.json"),
+                $$$"""
+                {
+                  // Agent-generated runner.json with comments & trailing commas
+                  "harnesses": {
+                    "claude": ["{{{escapedClaude}}}", "--model", "claude-opus-4-6",],
+                    "opencode": ["opencode", "acp",],
+                    "placeholder_broken": ["/full/path/to/codex-acp"],
+                    "ignored_empty": [],
+                    "ignored_blank": ["   "],
+                  },
+                }
+                """);
+
+            var loaded = reloader.ReloadSafe();
+            Assert.Equal(2, loaded.Count);
+            Assert.Equal([explicitClaude, "--model", "claude-opus-4-6"], loaded["claude"]);
+            Assert.Equal(["opencode", "acp"], loaded["opencode"]);
+            Assert.Contains(warnings, w => w.Contains("placeholder_broken", StringComparison.Ordinal));
+            Assert.Contains(warnings, w => w.Contains("ignored_empty", StringComparison.Ordinal));
+            Assert.Contains(warnings, w => w.Contains("ignored_blank", StringComparison.Ordinal));
+
+            var liveCaps = acpModule.GetCapabilities();
+            var advertised = liveCaps.GetProperty("harnesses").EnumerateArray().Select(x => x.GetString()!).ToArray();
+            Assert.Contains("claude", advertised);
+            Assert.Contains("opencode", advertised);
+            Assert.Equal(2, advertised.Length);
+
+            // 4. Reload resilience: malformed JSON, missing file (atomic delete-and-replace), {}, and {"harnesses": null}
+            //    all preserve the last valid harness configuration instead of dropping capabilities!
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{ truncated");
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            File.Delete(Path.Combine(tempDir, "runner.json"));
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), "{}");
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"harnesses": null}""");
+            Assert.Equal(2, reloader.ReloadSafe().Count);
+
+            // 5. Explicitly writing {"harnesses": {}} clears the live set intentionally and logs a warning
+            warnings.Clear();
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "runner.json"), """{"harnesses": {}}""");
+            Assert.Empty(reloader.ReloadSafe());
+            Assert.Contains(warnings, w => w.Contains("zero valid harnesses", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+            Directory.Delete(fakePathDir, recursive: true);
+        }
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
