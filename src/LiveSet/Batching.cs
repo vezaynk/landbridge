@@ -236,6 +236,16 @@ public interface ILiveTransactions
     LiveAction<TInput> CreateAction<TInput>(
         Action<TInput, ILiveTransactionBuilder> mutate,
         Func<TInput, LiveTransactionContext, Task>? persist = null);
+
+    /// <summary>
+    /// Creates paced optimistic mutations (TanStack DB's <c>createPacedMutations</c>): each call applies
+    /// <paramref name="onMutate"/>'s changes at once, and <paramref name="strategy"/> decides when
+    /// <paramref name="persist"/> runs (debounce and throttle merge calls into one persist). Dispose the result when done.
+    /// </summary>
+    LivePacedMutations<TInput> CreatePacedMutations<TInput>(
+        Action<TInput, ILiveTransactionBuilder> onMutate,
+        Func<LivePacedContext, Task> persist,
+        LivePacingStrategy strategy);
 }
 
 /// <summary>
@@ -433,6 +443,18 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         ArgumentNullException.ThrowIfNull(mutate);
         ObjectDisposedException.ThrowIf(_disposed, this);
         return new LiveAction<TInput>(this, mutate, persist);
+    }
+
+    public LivePacedMutations<TInput> CreatePacedMutations<TInput>(
+        Action<TInput, ILiveTransactionBuilder> onMutate,
+        Func<LivePacedContext, Task> persist,
+        LivePacingStrategy strategy)
+    {
+        ArgumentNullException.ThrowIfNull(onMutate);
+        ArgumentNullException.ThrowIfNull(persist);
+        ArgumentNullException.ThrowIfNull(strategy);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return new LivePacedMutations<TInput>(this, onMutate, persist, strategy, time);
     }
 
     public LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null)
