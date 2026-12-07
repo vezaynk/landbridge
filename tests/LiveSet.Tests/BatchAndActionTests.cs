@@ -1714,6 +1714,273 @@ public sealed class BatchAndActionTests
             Assert.Equal(0, table.PendingCount);
             Assert.False(cache.Lookup(1).HasValue);
         }
+
+        // 11. Echoed Insert + Update stack ({local, 11} already in synced, PendingCount == 2), followed by Delete:
+        //     (a) no OnDelete -> emits absence once and stays hidden (never re-emitting {local, 11} before returning);
+        //     (b) OnDelete awaiting fence -> CompleteTx on delete token without removing key upstream stays hidden.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(_ => insertGate.Task)
+                        .OnUpdate(_ => updateGate.Task));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var events = new List<ChangeReason>();
+            using var sub = table.Connect().Subscribe(cs =>
+            {
+                foreach (var c in cs)
+                {
+                    events.Add(c.Reason);
+                }
+            });
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
+            source.Default.Upsert([new Todo(1, "local", Value: 11)]);
+            Assert.Equal(2, table.PendingCount);
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            events.Clear();
+            var txDel = table.Delete(1);
+            await txDel.IsPersisted;
+            Assert.Equal([ChangeReason.Remove], events);
+            Assert.Equal(2, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            insertGate.TrySetResult();
+            updateGate.TrySetResult();
+            await Task.WhenAll(txIns.IsPersisted, txUpd.IsPersisted);
+            Assert.Equal(0, table.PendingCount);
+            Assert.Empty(await table.PendingKeys.FirstAsync());
+            Assert.False(cache.Lookup(1).HasValue);
+        }
+
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var deleteWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(_ => insertGate.Task)
+                        .OnUpdate(_ => updateGate.Task)
+                        .OnDelete(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1103L);
+                            deleteWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
+            source.Default.Upsert([new Todo(1, "local", Value: 11)]);
+            Assert.Equal(2, table.PendingCount);
+
+            var txDel = table.Delete(1);
+            await deleteWaiting.Task;
+            Assert.False(cache.Lookup(1).HasValue);
+
+            source.Default.CompleteTx(1103L);
+            await txDel.IsPersisted;
+            Assert.Equal(2, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            insertGate.TrySetResult();
+            updateGate.TrySetResult();
+            await Task.WhenAll(txIns.IsPersisted, txUpd.IsPersisted);
+            Assert.Equal(0, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+        }
+
+        // 12. Delete completes while OnInsert is blocked; OnInsert then upserts Modified ({local, 1}) and completes ->
+        //     tombstone hides {local, 1} until key 1 is actually absent upstream, then prunes cleanly.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            source.Default.Upsert([ctx.Modified!]);
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txDel = table.Delete(1);
+            await txDel.IsPersisted;
+            Assert.False(cache.Lookup(1).HasValue);
+
+            insertGate.TrySetResult();
+            await txIns.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.Empty(await table.PendingKeys.FirstAsync());
+            Assert.False(cache.Lookup(1).HasValue);
+
+            // Once upstream actually deletes key 1, the tombstone prunes so a subsequent upstream upsert is visible.
+            source.Default.Delete([1]);
+            source.Default.Upsert([new Todo(1, "recreated", Value: 9)]);
+            Assert.Equal(("recreated", 9), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
+
+        // 13. Insert inside WaitForTxAsync(1301L), Delete already completed, then upsert {server, 1} with token 1301L ->
+        //     row stays hidden across fence satisfaction and Insert completion.
+        {
+            var insertWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1301L);
+                            insertWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            await insertWaiting.Task;
+            var txDel = table.Delete(1);
+            await txDel.IsPersisted;
+            Assert.False(cache.Lookup(1).HasValue);
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 1301L));
+            await txIns.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.Empty(await table.PendingKeys.FirstAsync());
+            Assert.False(cache.Lookup(1).HasValue);
+        }
+
+        // 14. Insert {local, 1} and Update Value + 10 both inside WaitForTxAsync:
+        //     (a) Upsert {server, 11} with ONLY the insert token -> stays {server, 11} (does not double-add to 21);
+        //     (b) Upsert {server, 1} with ONLY the insert token -> applies increment once ({server, 11}).
+        {
+            var insWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1401L);
+                            insWaiting.TrySetResult();
+                            await w;
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1402L);
+                            updWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
+            await Task.WhenAll(insWaiting.Task, updWaiting.Task);
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1401L));
+            await txIns.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(1402L);
+            await txUpd.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
+
+        {
+            var insWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1411L);
+                            insWaiting.TrySetResult();
+                            await w;
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(1412L);
+                            updWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
+            await Task.WhenAll(insWaiting.Task, updWaiting.Task);
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 1411L));
+            await txIns.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1412L));
+            await txUpd.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
     }
 
     private sealed class AlwaysThrowingSaveStore<TRow>(IReadOnlyList<TRow> initial) : ILocalStore<TRow>

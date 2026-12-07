@@ -105,7 +105,13 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public (string Prop, object? Value)[]? ExpectedDiffs { get; set; }
 
+        public (string Prop, object? Value)[]? EpochDiffs { get; set; }
+
         public bool MatchesInitialSynced { get; set; }
+
+        public bool EpochMatchesInitialSynced { get; set; }
+
+        public bool SupersedesPendingInsert { get; set; }
 
         public bool EchoObserved { get; set; }
 
@@ -420,10 +426,21 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var expectedPost = change.Change(effectiveBefore!);
                 var hasBase = HasSyncedUpdateBase(key, out var syncedBase);
                 var diffs = hasBase ? ComputeTodoDiffs(syncedBase!, effectiveBefore!, expectedPost) : null;
+                var epochDiffs = !hasBase && TryGetInsertEpochBase(key, out var insertBase)
+                    ? ComputeTodoDiffs(insertBase!, effectiveBefore!, expectedPost)
+                    : null;
                 model.ExpectedPostImage = expectedPost;
                 model.ExpectedDiffs = diffs;
-                model.MatchesInitialSynced = _host.Todos[_user].Rows.TryGetValue(key, out var initSynced) &&
-                    (initSynced == expectedPost || MatchesTodoDiffs(initSynced, diffs));
+                model.EpochDiffs = epochDiffs;
+                if (_host.Todos[_user].Rows.TryGetValue(key, out var initSynced))
+                {
+                    model.MatchesInitialSynced = initSynced == expectedPost || MatchesTodoDiffs(initSynced, diffs);
+                    model.EpochMatchesInitialSynced = MatchesTodoDiffs(initSynced, epochDiffs);
+                }
+            }
+            else if (kind == Kind.Delete)
+            {
+                model.SupersedesPendingInsert = _active.Any(t => t.Key == key && !t.IsCompletedOverlay && t.Kind == Kind.Insert);
             }
 
             var tx = kind switch
@@ -440,6 +457,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                     Assert.Equal(LiveTransactionState.Completed, tx.State);
                     model.IsCompletedOverlay = true;
                     _active.Add(model);
+                    TryRetireSettledEpochEchoes(key);
                     PruneCompletedOverlays(key);
                     break;
                 case Plan.Throw:
@@ -572,6 +590,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 _active.RemoveAll(o => o.Key == tx.Key && !o.IsCompletedOverlay && o.Transaction!.State == LiveTransactionState.Pending);
             }
 
+            TryRetireSettledEpochEchoes(tx.Key);
             PruneCompletedOverlays(tx.Key);
         }
 
@@ -594,7 +613,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var entry = list[i];
                 if (entry.IsCompletedOverlay)
                 {
-                    if (i < startIndex || !hasPrecedingReplace)
+                    if ((i < startIndex || !hasPrecedingReplace) && !HasActiveTombstone(list, i))
                     {
                         _active.Remove(entry);
                     }
@@ -603,6 +622,118 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 {
                     hasPrecedingReplace = true;
                 }
+            }
+        }
+
+        private bool HasActiveTombstone(List<ModelTx> list, int index)
+        {
+            var entry = list[index];
+            if (entry.Kind != Kind.Delete || !entry.SupersedesPendingInsert)
+            {
+                return false;
+            }
+
+            for (var k = index + 1; k < list.Count; k++)
+            {
+                if (list[k].Kind != Kind.Update)
+                {
+                    return false;
+                }
+            }
+
+            for (var p = 0; p < index; p++)
+            {
+                if (!list[p].IsCompletedOverlay)
+                {
+                    return true;
+                }
+            }
+
+            return _host.Todos[_user].Rows.ContainsKey(entry.Key);
+        }
+
+        private bool TryGetInsertEpochBase(int key, out Todo? insertBase)
+        {
+            insertBase = null;
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            var startIndex = 0;
+            for (var i = list.Count - 1; i >= 0; i--)
+            {
+                if (list[i].EchoObserved)
+                {
+                    startIndex = i + 1;
+                    break;
+                }
+            }
+
+            var replaced = false;
+            Todo? current = null;
+            for (var i = startIndex; i < list.Count; i++)
+            {
+                var tx = list[i];
+                var retainTombstone = HasActiveTombstone(list, i);
+                if (tx.IsCompletedOverlay && !replaced && !retainTombstone)
+                {
+                    continue;
+                }
+
+                if (tx.Kind == Kind.Insert)
+                {
+                    replaced = true;
+                    current = tx.Row;
+                }
+                else if (tx.Kind == Kind.Delete)
+                {
+                    replaced = true;
+                    current = null;
+                }
+            }
+
+            insertBase = current;
+            return current is not null;
+        }
+
+        private void TryRetireSettledEpochEchoes(int key)
+        {
+            if (!_host.Todos[_user].Rows.TryGetValue(key, out var synced))
+            {
+                return;
+            }
+
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            var startIndex = 0;
+            for (var i = list.Count - 1; i >= 0; i--)
+            {
+                if (list[i].EchoObserved)
+                {
+                    startIndex = i + 1;
+                    break;
+                }
+            }
+
+            var retireUpTo = -1;
+            for (var i = startIndex; i < list.Count; i++)
+            {
+                var candidate = list[i];
+                if (candidate.Kind != Kind.Update)
+                {
+                    if (!candidate.IsCompletedOverlay || HasActiveTombstone(list, i))
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (!candidate.EpochMatchesInitialSynced && MatchesTodoDiffs(synced, candidate.EpochDiffs))
+                {
+                    retireUpTo = i;
+                }
+            }
+
+            for (var i = 0; i <= retireUpTo; i++)
+            {
+                list[i].EchoObserved = true;
             }
         }
 
@@ -623,6 +754,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 if (list[i].EchoObserved)
                 {
                     break;
+                }
+
+                if (HasActiveTombstone(list, i))
+                {
+                    return false;
                 }
 
                 if (list[i].IsCompletedOverlay)
@@ -685,8 +821,10 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 foreach (var tx in list)
                 {
                     tx.MatchesInitialSynced = false;
+                    tx.EpochMatchesInitialSynced = false;
                 }
 
+                PruneCompletedOverlays(key);
                 return;
             }
 
@@ -707,6 +845,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                     candidate.MatchesInitialSynced = false;
                 }
 
+                if (candidate.EpochMatchesInitialSynced && !MatchesTodoDiffs(synced, candidate.EpochDiffs))
+                {
+                    candidate.EpochMatchesInitialSynced = false;
+                }
+
                 if (!candidate.MatchesInitialSynced && matches)
                 {
                     retireUpTo = i;
@@ -718,10 +861,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 list[i].EchoObserved = true;
             }
 
-            if (retireUpTo >= 0)
-            {
-                PruneCompletedOverlays(key);
-            }
+            TryRetireSettledEpochEchoes(key);
+            PruneCompletedOverlays(key);
         }
 
         /// <summary>§6.3 + §6.4 from scratch: synced row, retiring echoed updates and earlier entries, then remaining active transactions in creation order.</summary>
@@ -745,7 +886,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             for (var i = startIndex; i < list.Count; i++)
             {
                 var tx = list[i];
-                if (tx.IsCompletedOverlay && !replacedSyncedRow)
+                if (tx.IsCompletedOverlay && !replacedSyncedRow && !HasActiveTombstone(list, i))
                 {
                     continue;
                 }
