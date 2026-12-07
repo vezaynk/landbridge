@@ -88,12 +88,13 @@ public static class FetchLiveSetExtensions
             throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support RefreshAsync.");
         }
 
-        return participant.RefreshParticipantAsync(cancellationToken);
+        return participant.RefreshParticipantAsync(new LiveFetchRefresh(LiveSequence.Next()), cancellationToken);
     }
 
     /// <summary>
-    /// Triggers a fresh fetch on this table's <c>.Fetch(...)</c> source after a backend write and awaits until the
-    /// post-mutation snapshot is applied, providing glitch-free optimistic handoff for REST endpoints.
+    /// Triggers a fresh fetch on this table's <c>.Fetch(...)</c> source after a backend write (reconnecting first if an
+    /// earlier load failed) and awaits until the post-mutation snapshot is applied, providing glitch-free optimistic
+    /// handoff for REST endpoints.
     /// </summary>
     public static Task RefetchAsync<TRow, TKey>(
         this MutationContext<TRow, TKey> context,
@@ -102,13 +103,16 @@ public static class FetchLiveSetExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(context);
+        var token = new LiveFetchRefresh(LiveSequence.Next());
         var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : context.CancellationToken;
-        return context.WaitForTxAsync(new LiveFetchRefresh(LiveSequence.Next()), effectiveToken);
+        return context.Participant is { } participant
+            ? participant.RefreshParticipantAsync(token, effectiveToken, context.Transaction)
+            : context.WaitForTxAsync(token, effectiveToken);
     }
 
     /// <summary>
-    /// Triggers a fresh fetch on this table's <c>.Fetch(...)</c> source after a batch write and awaits until the
-    /// post-mutation snapshot is applied.
+    /// Triggers a fresh fetch on this table's <c>.Fetch(...)</c> source after a batch write (reconnecting first if an
+    /// earlier load failed) and awaits until the post-mutation snapshot is applied.
     /// </summary>
     public static Task RefetchAsync<TRow, TKey>(
         this BatchMutationContext<TRow, TKey> context,
@@ -117,12 +121,16 @@ public static class FetchLiveSetExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(context);
-        return context.WaitForTxAsync(new LiveFetchRefresh(LiveSequence.Next()), cancellationToken);
+        var token = new LiveFetchRefresh(LiveSequence.Next());
+        var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : context.CancellationToken;
+        return context.Participant is { } participant
+            ? participant.RefreshParticipantAsync(token, effectiveToken, context.Transaction)
+            : context.WaitForTxAsync(token, effectiveToken);
     }
 
     /// <summary>
-    /// Triggers a fresh fetch on <paramref name="table"/>'s <c>.Fetch(...)</c> source inside a multi-table transaction and
-    /// awaits until the post-mutation snapshot is applied.
+    /// Triggers a fresh fetch on <paramref name="table"/>'s <c>.Fetch(...)</c> source inside a multi-table transaction
+    /// (reconnecting first if an earlier load failed) and awaits until the post-mutation snapshot is applied.
     /// </summary>
     public static Task RefetchAsync<TRow, TKey>(
         this LiveTransactionContext context,
@@ -133,7 +141,11 @@ public static class FetchLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(table);
-        return context.WaitForTxAsync(table, new LiveFetchRefresh(LiveSequence.Next()), cancellationToken);
+        var token = new LiveFetchRefresh(LiveSequence.Next());
+        var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : context.CancellationToken;
+        return table is ILiveTransactionParticipant participant
+            ? participant.RefreshParticipantAsync(token, effectiveToken, context.Transaction)
+            : context.WaitForTxAsync(table, token, effectiveToken);
     }
 
     private static LiveFetchOptions BuildOptions(Action<LiveFetchOptions>? configure)

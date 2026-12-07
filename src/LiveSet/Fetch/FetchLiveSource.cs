@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Security.Claims;
@@ -21,6 +22,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
+    private readonly ConcurrentDictionary<string, PrincipalSlot> _principals = new(StringComparer.Ordinal);
 
     public FetchLiveSource(
         IServiceProvider services,
@@ -56,23 +58,51 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             throw new InvalidOperationException("The Fetch source key for the current user must not be null or empty.");
         }
 
-        return new LiveSourceRef($"fetch:{key}", user);
+        var fullKey = $"fetch:{key}";
+        var slot = _principals.GetOrAdd(fullKey, static (_, u) => new PrincipalSlot(u), user);
+        slot.Current = user;
+        return new LiveSourceRef(fullKey, slot);
     }
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
     {
         ArgumentNullException.ThrowIfNull(source);
-        var principal = source.State as ClaimsPrincipal ?? Anonymous;
+        Func<ClaimsPrincipal> getPrincipal;
+        if (_keyForUser is null)
+        {
+            getPrincipal = static () => Anonymous;
+        }
+        else if (source.State is PrincipalSlot slot)
+        {
+            getPrincipal = () => slot.Current;
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"The user-dependent Fetch source '{source.Key}' requires a LiveSourceRef produced by Resolve(user).");
+        }
+
         var sync = new FetchLiveSync<TRow, TKey>(
             _services,
             _createScopePerFetch,
             _keySelector,
-            principal,
+            getPrincipal,
             _fetch,
             _options,
             _time,
             seed);
         return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+    }
+
+    private sealed class PrincipalSlot(ClaimsPrincipal initial)
+    {
+        private ClaimsPrincipal _current = initial;
+
+        public ClaimsPrincipal Current
+        {
+            get => Volatile.Read(ref _current);
+            set => Volatile.Write(ref _current, value);
+        }
     }
 }
 
@@ -85,7 +115,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private readonly IServiceProvider _services;
     private readonly bool _createScopePerFetch;
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly ClaimsPrincipal _principal;
+    private readonly Func<ClaimsPrincipal> _getPrincipal;
     private readonly Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
@@ -101,13 +131,15 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private TaskCompletionSource<bool>? _wakeSignal;
     private Exception? _terminatedError;
     private bool _disposed;
+    private bool _loopFinished;
+    private bool _ctsDisposed;
     private Task? _loopTask;
 
     public FetchLiveSync(
         IServiceProvider services,
         bool createScopePerFetch,
         Func<TRow, TKey> keySelector,
-        ClaimsPrincipal principal,
+        Func<ClaimsPrincipal> getPrincipal,
         Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
@@ -116,7 +148,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         _services = services;
         _createScopePerFetch = createScopePerFetch;
         _keySelector = keySelector;
-        _principal = principal;
+        _getPrincipal = getPrincipal;
         _fetch = fetch;
         _options = options;
         _time = time;
@@ -198,6 +230,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     {
         List<TaskCompletionSource> waiters;
         TaskCompletionSource<bool>? wake;
+        bool canCancel;
         bool disposeCtsNow;
         lock (_gate)
         {
@@ -211,15 +244,26 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             waiters = _waiters.ConvertAll(w => w.Tcs);
             _waiters.Clear();
             wake = _wakeSignal;
-            disposeCtsNow = _loopTask is null;
+            canCancel = !_ctsDisposed;
+            disposeCtsNow = (_loopTask is null || _loopFinished) && !_ctsDisposed;
+            if (disposeCtsNow)
+            {
+                _ctsDisposed = true;
+            }
         }
 
-        try
+        if (canCancel)
         {
-            _disposeCts.Cancel();
-        }
-        catch (AggregateException)
-        {
+            try
+            {
+                _disposeCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (AggregateException)
+            {
+            }
         }
 
         wake?.TrySetResult(false);
@@ -357,31 +401,46 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         }
         finally
         {
-            _disposeCts.Dispose();
+            bool disposeCtsNow;
+            lock (_gate)
+            {
+                _loopFinished = true;
+                disposeCtsNow = _disposed && !_ctsDisposed;
+                if (disposeCtsNow)
+                {
+                    _ctsDisposed = true;
+                }
+            }
+
+            if (disposeCtsNow)
+            {
+                _disposeCts.Dispose();
+            }
         }
     }
 
     private async Task<IReadOnlyList<TRow>> InvokeFetchAsync(CancellationToken ct)
     {
-        IEnumerable<TRow>? result;
+        var principal = _getPrincipal();
         if (_createScopePerFetch)
         {
             var scope = _services.CreateAsyncScope();
             await using (scope.ConfigureAwait(false))
             {
-                result = await _fetch(scope.ServiceProvider, _principal, ct).ConfigureAwait(false);
+                var scopedResult = await _fetch(scope.ServiceProvider, principal, ct).ConfigureAwait(false);
+                return Materialize(scopedResult);
             }
         }
-        else
-        {
-            result = await _fetch(_services, _principal, ct).ConfigureAwait(false);
-        }
 
-        return result switch
+        var directResult = await _fetch(_services, principal, ct).ConfigureAwait(false);
+        return Materialize(directResult);
+
+        static IReadOnlyList<TRow> Materialize(IEnumerable<TRow>? items) => items switch
         {
             null => [],
-            IReadOnlyList<TRow> readOnly => readOnly,
-            _ => [.. result],
+            TRow[] array => array,
+            List<TRow> list => list,
+            _ => [.. items],
         };
     }
 

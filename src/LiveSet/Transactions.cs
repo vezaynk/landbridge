@@ -181,6 +181,8 @@ public sealed class MutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
+    internal ILiveTransactionParticipant? Participant { get; init; }
+
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
 

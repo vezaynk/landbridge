@@ -95,6 +95,8 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
+    internal ILiveTransactionParticipant? Participant { get; init; }
+
     /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
     {
@@ -394,7 +396,7 @@ internal interface ILiveTransactionParticipant
 
     Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken);
 
-    Task RefreshParticipantAsync(CancellationToken cancellationToken);
+    Task RefreshParticipantAsync(LiveFetchRefresh token, CancellationToken cancellationToken, LiveTransaction? transaction = null);
 }
 
 internal interface ILiveTableBatchTarget<TRow, TKey> : ILiveTransactionParticipant

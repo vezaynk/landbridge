@@ -11,6 +11,12 @@ public sealed class FetchSourceTests
     {
         public bool IsDisposed { get; private set; }
 
+        public string ReadActivePrefix()
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            return "hello";
+        }
+
         public void Dispose() => IsDisposed = true;
     }
 
@@ -312,7 +318,7 @@ public sealed class FetchSourceTests
     }
 
     [Fact]
-    public async Task Fetch_UserDependent_PartitionsByUserAndCreatesPerFetchScopeUnderValidateScopes()
+    public async Task Fetch_UserDependent_UpdatesPrincipalOnSameKeyTokenRefresh_AndMaterializesDeferredEnumerableBeforeScopeDispose()
     {
         var disposedScopes = new List<ScopedCounter>();
         var services = new ServiceCollection();
@@ -331,24 +337,87 @@ public sealed class FetchSourceTests
                     }
 
                     await Task.Yield();
-                    var who = user.Identity?.Name ?? "anon";
-                    return [new Todo(1, $"hello-{who}")];
+                    return YieldDeferred(scoped, user);
                 }));
 
+        static IEnumerable<Todo> YieldDeferred(ScopedCounter scoped, ClaimsPrincipal user)
+        {
+            var prefix = scoped.ReadActivePrefix();
+            var who = user.Identity?.Name ?? "anon";
+            var token = user.FindFirst("token")?.Value ?? "none";
+            yield return new Todo(1, $"{prefix}-{who}:{token}");
+        }
+
         using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+        var sourceStore = root.GetRequiredService<ILiveCollectionSource<Todo, int>>();
+        Assert.Throws<InvalidOperationException>(() => sourceStore.Acquire(new LiveSourceRef("fetch:unseeded")));
+
         using var scope = root.CreateScope();
         var identity = scope.ServiceProvider.GetRequiredService<TestIdentity>();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
 
-        identity.Set(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice")], "test")));
+        identity.Set(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice"), new Claim("token", "t1")], "test")));
         using var cache = table.Connect().AsObservableCache();
 
         await WaitUntilAsync(() => table.IsSynced);
-        Assert.Equal("hello-alice", cache.Lookup(1).Value.Title);
+        Assert.Equal("hello-alice:t1", cache.Lookup(1).Value.Title);
         Assert.All(disposedScopes, s => Assert.True(s.IsDisposed));
 
-        identity.Set(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "bob")], "test")));
-        await WaitUntilAsync(() => cache.Lookup(1).HasValue && cache.Lookup(1).Value.Title == "hello-bob");
+        // Same keyForUser ("alice") with refreshed token ("t2"): next refresh uses the updated ClaimsPrincipal!
+        identity.Set(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice"), new Claim("token", "t2")], "test")));
+        await AsyncAssert.Within(table.RefreshAsync());
+        Assert.Equal("hello-alice:t2", cache.Lookup(1).Value.Title);
+
+        identity.Set(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "bob"), new Claim("token", "b1")], "test")));
+        await WaitUntilAsync(() => cache.Lookup(1).HasValue && cache.Lookup(1).Value.Title == "hello-bob:b1");
+    }
+
+    [Fact]
+    public async Task Fetch_InitialFailure_MutationRefetchAsyncReconnects_AndTerminatedDisposeAsyncDoesNotThrow()
+    {
+        var shouldFail = true;
+        var serverRows = new List<Todo>();
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Fetch(async (_, _) =>
+                {
+                    await Task.Yield();
+                    if (shouldFail)
+                    {
+                        throw new HttpRequestException("503 offline");
+                    }
+
+                    lock (serverRows)
+                    {
+                        return serverRows.ToArray();
+                    }
+                })
+                .OnInsert(async ctx =>
+                {
+                    lock (serverRows)
+                    {
+                        serverRows.Add(ctx.Modified!);
+                    }
+
+                    await ctx.RefetchAsync();
+                }));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+
+        await WaitUntilAsync(() => table.Error is not null);
+        Assert.False(table.IsSynced);
+
+        // Backend comes back up; a mutation's ctx.RefetchAsync() reconnects the terminated collection and hands off cleanly!
+        shouldFail = false;
+        await AsyncAssert.Within(table.Insert(new Todo(10, "inserted-after-recovery")).IsPersisted);
+        Assert.Null(table.Error);
+        Assert.True(table.IsSynced);
+        Assert.Equal("inserted-after-recovery", Assert.Single(cache.Items).Title);
     }
 
     [Fact]
