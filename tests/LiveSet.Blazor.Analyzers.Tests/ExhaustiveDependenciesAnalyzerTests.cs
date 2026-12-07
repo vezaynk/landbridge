@@ -935,6 +935,90 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task MemberAssignmentLocals_LocalFunctions_CoalesceAssignment_BaseProperties_AndReactiveVarHelpers_AreVerified()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class LambdaEq(Func<Todo, Todo, bool> eq) : IEqualityComparer<Todo>
+            {
+                public bool Equals(Todo? x, Todo? y) => x is not null && y is not null && eq(x, y);
+                public int GetHashCode(Todo obj) => 0;
+            }
+
+            public abstract class BaseStreamComponent : LiveComponentBase
+            {
+                protected LiveStream<Todo, int>? InheritedStream { get; set; }
+            }
+
+            public sealed class DerivedStreamComponent : BaseStreamComponent
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public int Bucket { get; set; } = 1;
+                [Parameter] public string Search { get; set; } = "";
+
+                private LiveStream<Todo, int>? _sLocal;
+                private LiveStream<Todo, int>? _sLocalFunc;
+                private LiveStream<Todo, int>? _sDelegateLocal;
+                private LiveStream<Todo, int>? _sParam;
+                private LiveStream<Todo, int>? _sCoalesce;
+                private IEqualityComparer<Todo>? _cmp;
+
+                private ReactiveVar<string> MakeSearchVar() => UseReactiveVar(Search);
+
+                private void Load(int paramId)
+                {
+                    LiveStream<Todo, int> Build() => Todos.Where(t => t.ProjectId == ProjectId);
+                    Func<LiveStream<Todo, int>> buildDel = () => Todos.Where(t => t.ProjectId == ProjectId);
+
+                    _sLocalFunc = Build();
+                    _sDelegateLocal = buildDel();
+                    _sParam = Todos.Where(t => t.ProjectId == paramId);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    var id = ProjectId;
+                    _sLocal = Todos.Where(t => t.ProjectId == id);
+                    _sCoalesce ??= Todos.Where(t => t.ProjectId == ProjectId);
+                    InheritedStream = Todos.Where(t => t.ProjectId == ProjectId);
+
+                    var bucket = Bucket;
+                    _cmp = new LambdaEq((a, b) => (a.Priority / bucket) == (b.Priority / bucket));
+
+                    _ = UseLiveQuery(() => _sLocal!);
+                    _ = UseLiveQuery(() => _sLocalFunc!);
+                    _ = UseLiveQuery(() => _sDelegateLocal!);
+                    _ = UseLiveQuery(() => _sParam!);
+                    _ = UseLiveQuery(() => _sCoalesce!);
+                    _ = UseLiveQuery(() => InheritedStream!);
+                    _ = UseLiveRow(Todos, 1, comparer: _cmp);
+
+                    // Render-site helper returning UseReactiveVar(Search) stays quiet; calling it inside the factory warns.
+                    var search = MakeSearchVar();
+                    _ = UseLiveQuery(() => Todos.Where(search, (t, s) => t.Title == s));
+                    _ = UseLiveQuery(() => Todos.Where(MakeSearchVar(), (t, s) => t.Title == s));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(8, diagnostics.Length);
+        Assert.Equal(
+            [
+                "_sLocal",
+                "_sLocalFunc",
+                "_sDelegateLocal",
+                "_sParam",
+                "_sCoalesce",
+                "InheritedStream",
+                "_cmp",
+                "MakeSearchVar()",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
