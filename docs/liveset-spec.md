@@ -278,6 +278,28 @@ one:
 
 Overlays are per scope: two circuits of the same user share a collection but not each other's pending changes.
 
+### 6.5 Paced mutations
+
+`ILiveTransactions.CreatePacedMutations(onMutate, persist, strategy)` mirrors TanStack DB's `createPacedMutations`
+(`LiveBinder.UsePacedMutations` / `LiveComponentBase.UsePacedMutations` mirror `usePacedMutations`, disposed with the
+component). Each `Mutate(input)` runs `onMutate` through `Execute`, so its optimistic changes apply at once; only
+persistence is paced. The returned transaction completes or fails when its persist does.
+
+- **`LivePacingStrategy.Debounce(wait, leading = false, trailing = true)`:** calls merge into one pending transaction,
+  persisted once no call has arrived for `wait`. With `leading`, the first call of a burst persists at once; a call that
+  is neither leading nor trailing is dropped.
+- **`LivePacingStrategy.Throttle(wait, leading = true, trailing = true)`:** at most one persist per window; calls inside a
+  window merge into the trailing run, which starts the next window. Without `trailing` they are dropped.
+- **`LivePacingStrategy.Queue(wait, order, maxSize)`:** each call persists on its own, one at a time, FIFO or LIFO,
+  `wait` apart; a failure fails only that call. Calls beyond `maxSize` waiting are dropped.
+
+`persist` receives a `LivePacedContext` with every merged call's `LiveTransactionContext` (`MutationsFor(table)` concatenates
+them in call order; several may change the same key, so persist the intent, usually the latest value). Merged calls
+complete or fail, and roll back, together. Persists never overlap: a call made while one is in flight joins the next
+run, which starts after it settles. A dropped call returns a failed transaction (`LivePacedCallDroppedException`)
+without applying anything; a validation error throws, as with `Execute`. Disposing persists what is pending and rejects
+new calls; timers run on the scope's `TimeProvider`.
+
 ## 7. Query extensions (`LiveSet`)
 
 ### 7.1 `DistinctRecords`
@@ -617,7 +639,6 @@ TanStack DB's `queryCollectionOptions` is covered in core `LiveSet` by `.Fetch(.
 ## 10. Non-goals for v1
 
 - Deferred manual staging (`tx.commit()` decoupled from `Execute` / `Batch`).
-- Mutation pacing and debouncing.
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
 - Local persistence beyond browser storage (IndexedDB, SQLite WASM); cross-tab sync of browser-storage tables.
 - Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
