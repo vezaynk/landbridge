@@ -25,7 +25,7 @@ public sealed class AcpRunnerModule : IRunnerModule
               "Carry out the work without re-submitting an already-approved plan unless asked, and call `landbridge_send_message` to report results or questions.";
 
     private readonly IAcpTransport _transport;
-    private readonly IReadOnlyList<string> _advertisedHarnesses;
+    private readonly Func<IReadOnlyList<string>> _resolveAdvertisedHarnesses;
     private readonly ILogger<AcpRunnerModule> _logger;
     private readonly ConcurrentDictionary<Guid, ManagedSession> _sessions = new();
     private readonly ConcurrentDictionary<Guid, byte> _initializedDoorbellSessions = new();
@@ -37,7 +37,19 @@ public sealed class AcpRunnerModule : IRunnerModule
         ILogger<AcpRunnerModule>? logger = null)
     {
         _transport = transport;
-        _advertisedHarnesses = advertisedHarnesses?.ToList() ?? [];
+        var snapshot = advertisedHarnesses?.ToList() ?? [];
+        _resolveAdvertisedHarnesses = () => snapshot;
+        _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
+    }
+
+    public AcpRunnerModule(
+        IAcpTransport transport,
+        Func<IEnumerable<string>> resolveAdvertisedHarnesses,
+        ILogger<AcpRunnerModule>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(resolveAdvertisedHarnesses);
+        _transport = transport;
+        _resolveAdvertisedHarnesses = () => resolveAdvertisedHarnesses().ToList();
         _logger = logger ?? NullLogger<AcpRunnerModule>.Instance;
     }
 
@@ -45,16 +57,13 @@ public sealed class AcpRunnerModule : IRunnerModule
 
     public JsonElement GetCapabilities()
     {
-        var dict = new Dictionary<string, List<string>>
-        {
-            ["harnesses"] = [.. _advertisedHarnesses],
-        };
+        var harnesses = _resolveAdvertisedHarnesses().ToList();
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {
             writer.WriteStartObject();
             writer.WritePropertyName("harnesses");
-            JsonSerializer.Serialize(writer, dict["harnesses"], LandbridgeJsonContext.Default.ListString);
+            JsonSerializer.Serialize(writer, harnesses, LandbridgeJsonContext.Default.ListString);
             writer.WriteEndObject();
         }
 
