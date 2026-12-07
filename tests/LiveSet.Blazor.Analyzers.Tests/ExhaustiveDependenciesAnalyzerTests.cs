@@ -1941,6 +1941,249 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task SetParametersEarlyReturns_AndValueTaskWrappingTaskConstructors_AreVerified()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class TaskWrappedSyncDisp : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => new ValueTask(Task.CompletedTask);
+            }
+
+            public sealed class TaskWrappedYieldDisp : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync() => new ValueTask(Task.Delay(1));
+            }
+
+            public sealed class ValueTaskFromTaskCtorComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private LiveStream<Todo, int>? _afterTaskDisp;
+                private LiveStream<Todo, int>? _afterValueTaskOfTaskFromResult;
+                private LiveStream<Todo, int>? _afterYieldingTaskDisp;
+                private LiveStream<Todo, int>? _afterYieldingValueTaskOfTask;
+
+                private static async Task<int> YieldingIntAsync()
+                {
+                    await Task.Yield();
+                    return 1;
+                }
+
+                protected override async Task OnParametersSetAsync()
+                {
+                    await using (var d = new TaskWrappedSyncDisp())
+                    {
+                        _ = d;
+                    }
+
+                    _afterTaskDisp = Todos.Where(t => t.ProjectId == ProjectId);
+
+                    var n = await new ValueTask<int>(Task.FromResult(1));
+                    _ = n;
+                    await new ValueTask(Task.CompletedTask);
+                    _afterValueTaskOfTaskFromResult = Todos.Where(t => t.ProjectId == ProjectId);
+
+                    if (ProjectId < 0)
+                    {
+                        await using (var yd = new TaskWrappedYieldDisp())
+                        {
+                            _ = yd;
+                        }
+
+                        _afterYieldingTaskDisp = Todos.Where(t => t.ProjectId == ProjectId);
+                    }
+                    else
+                    {
+                        _ = await new ValueTask<int>(YieldingIntAsync());
+                        _afterYieldingValueTaskOfTask = Todos.Where(t => t.ProjectId == ProjectId);
+                    }
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _afterTaskDisp!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _afterValueTaskOfTaskFromResult!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _afterYieldingTaskDisp!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _afterYieldingValueTaskOfTask!, dependencies: ProjectId);
+                }
+            }
+
+            public sealed class SetParametersIfEarlyReturnComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                public bool Flag { get; set; }
+                public bool SkipRender { get; set; }
+
+                private LiveStream<Todo, int>? _early;
+                private LiveStream<Todo, int>? _sometimes;
+                private LiveStream<Todo, int>? _sometimesViaParamView;
+                private LiveStream<Todo, int>? _partialStale;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    if (SkipRender)
+                    {
+                        return Task.CompletedTask;
+                    }
+
+                    if (Flag)
+                    {
+                        parameters.SetParameterProperties(this);
+                        var localId = ProjectId;
+                        _early = Todos.Where(t => t.ProjectId == localId);
+                        _sometimes = Todos.Where(t => t.ProjectId == ProjectId);
+                        _sometimesViaParamView = Todos.Where(t => t.ProjectId == parameters.GetValueOrDefault<int>(nameof(ProjectId)));
+                        _partialStale = Todos.Where(t => t.ProjectId == ProjectId);
+                        return base.SetParametersAsync(ParameterView.Empty);
+                    }
+
+                    _partialStale = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _early = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _early!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sometimes!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sometimesViaParamView!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _partialStale!, dependencies: ProjectId);
+                }
+            }
+
+            public sealed class SetParametersSwitchEarlyReturnComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                public int Mode { get; set; }
+
+                private LiveStream<Todo, int>? _switchedAllBase;
+                private LiveStream<Todo, int>? _switchedMissingArm;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    switch (Mode)
+                    {
+                        case 0:
+                            parameters.SetParameterProperties(this);
+                            _switchedAllBase = Todos.Where(t => t.ProjectId == ProjectId);
+                            _switchedMissingArm = Todos.Where(t => t.ProjectId == ProjectId);
+                            return base.SetParametersAsync(ParameterView.Empty);
+                        case 1:
+                            return Task.CompletedTask;
+                        default:
+                            parameters.SetParameterProperties(this);
+                            _switchedAllBase = Todos.Where(t => t.ProjectId == ProjectId);
+                            return base.SetParametersAsync(ParameterView.Empty);
+                    }
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _switchedAllBase!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _switchedMissingArm!, dependencies: ProjectId);
+                }
+            }
+
+            public sealed class SetParametersNonExhaustiveSwitchComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                public int Mode { get; set; }
+
+                private LiveStream<Todo, int>? _nonExhaustive;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    switch (Mode)
+                    {
+                        case 0:
+                            parameters.SetParameterProperties(this);
+                            _nonExhaustive = Todos.Where(t => t.ProjectId == ProjectId);
+                            return base.SetParametersAsync(ParameterView.Empty);
+                        case 1:
+                            parameters.SetParameterProperties(this);
+                            _nonExhaustive = Todos.Where(t => t.ProjectId == ProjectId);
+                            return base.SetParametersAsync(ParameterView.Empty);
+                    }
+
+                    return base.SetParametersAsync(parameters);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _nonExhaustive!, dependencies: ProjectId);
+                }
+            }
+
+            public enum FilterTab
+            {
+                Active,
+                Completed,
+            }
+
+            public sealed class SetParametersEnumSwitchAndGotoComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                public FilterTab Tab { get; set; }
+                public bool JumpToBase { get; set; }
+
+                private LiveStream<Todo, int>? _enumExhaustive;
+                private LiveStream<Todo, int>? _skippedByGoto;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    switch (Tab)
+                    {
+                        case FilterTab.Active:
+                            parameters.SetParameterProperties(this);
+                            _enumExhaustive = Todos.Where(t => !t.Done && t.ProjectId == ProjectId);
+                            break;
+                        case FilterTab.Completed:
+                            parameters.SetParameterProperties(this);
+                            _enumExhaustive = Todos.Where(t => t.Done && t.ProjectId == ProjectId);
+                            break;
+                    }
+
+                    if (JumpToBase)
+                    {
+                        goto CallBase;
+                    }
+
+                    _skippedByGoto = Todos.Where(t => t.ProjectId == ProjectId);
+                CallBase:
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _enumExhaustive!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _skippedByGoto!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(
+            [
+                "_afterYieldingTaskDisp",
+                "_afterYieldingValueTaskOfTask",
+                "_sometimes",
+                "_sometimesViaParamView",
+                "_partialStale",
+                "_switchedMissingArm",
+                "_nonExhaustive",
+                "_skippedByGoto",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")

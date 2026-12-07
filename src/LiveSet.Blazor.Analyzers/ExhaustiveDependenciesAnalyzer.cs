@@ -99,7 +99,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 visitedMethods,
                 visitedLocals,
                 visitedMembers,
-                context);
+                context,
+                staleComponentParameters: lifecycle.IsStaleParameterOperation(invocation));
         }
     }
 
@@ -643,17 +644,179 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public HashSet<SyntaxNode> FreshNodes = [];
     }
 
+    private const int MaxSetParamsOpenPaths = 64;
+
+    private sealed class SetParamsTracePath
+    {
+        public bool AppliedParameters;
+        public HashSet<SyntaxNode> ExecutedNodes = [];
+        public Dictionary<ISymbol, HashSet<SyntaxNode>> MemberWriteNodes = new(SymbolEqualityComparer.Default);
+
+        public SetParamsTracePath Clone()
+        {
+            var copy = new SetParamsTracePath
+            {
+                AppliedParameters = AppliedParameters,
+                ExecutedNodes = new HashSet<SyntaxNode>(ExecutedNodes),
+            };
+            foreach (var kvp in MemberWriteNodes)
+            {
+                copy.MemberWriteNodes[kvp.Key] = new HashSet<SyntaxNode>(kvp.Value);
+            }
+
+            return copy;
+        }
+
+        public void AddMemberWrite(ISymbol canonicalMember, SyntaxNode writeSyntax)
+        {
+            if (!MemberWriteNodes.TryGetValue(canonicalMember, out var nodes))
+            {
+                nodes = [];
+                MemberWriteNodes[canonicalMember] = nodes;
+            }
+
+            nodes.Add(writeSyntax);
+        }
+
+        public bool HasSameSignature(SetParamsTracePath other)
+        {
+            if (AppliedParameters != other.AppliedParameters ||
+                MemberWriteNodes.Count != other.MemberWriteNodes.Count)
+            {
+                return false;
+            }
+
+            foreach (var key in MemberWriteNodes.Keys)
+            {
+                if (!other.MemberWriteNodes.ContainsKey(key))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public void MergeExactFrom(SetParamsTracePath other)
+        {
+            ExecutedNodes.UnionWith(other.ExecutedNodes);
+            foreach (var kvp in other.MemberWriteNodes)
+            {
+                if (MemberWriteNodes.TryGetValue(kvp.Key, out var existing))
+                {
+                    existing.UnionWith(kvp.Value);
+                }
+            }
+        }
+
+        public void WidenConservativelyFrom(SetParamsTracePath other)
+        {
+            AppliedParameters &= other.AppliedParameters;
+            ExecutedNodes.UnionWith(other.ExecutedNodes);
+            List<ISymbol>? toRemove = null;
+            foreach (var kvp in MemberWriteNodes)
+            {
+                if (other.MemberWriteNodes.TryGetValue(kvp.Key, out var otherNodes))
+                {
+                    kvp.Value.UnionWith(otherNodes);
+                }
+                else
+                {
+                    (toRemove ??= []).Add(kvp.Key);
+                }
+            }
+
+            if (toRemove is not null)
+            {
+                foreach (var key in toRemove)
+                {
+                    MemberWriteNodes.Remove(key);
+                }
+            }
+        }
+    }
+
+    private sealed class SetParamsTargetAccumulator
+    {
+        public bool HasAnyPath;
+        public HashSet<SyntaxNode> ExecutedNodes = [];
+        public HashSet<ISymbol> GuaranteedMembers = new(SymbolEqualityComparer.Default);
+        public Dictionary<ISymbol, HashSet<SyntaxNode>> AllMemberWriteNodes = new(SymbolEqualityComparer.Default);
+
+        public void Record(SetParamsTracePath path)
+        {
+            ExecutedNodes.UnionWith(path.ExecutedNodes);
+            foreach (var kvp in path.MemberWriteNodes)
+            {
+                if (!AllMemberWriteNodes.TryGetValue(kvp.Key, out var set))
+                {
+                    set = [];
+                    AllMemberWriteNodes[kvp.Key] = set;
+                }
+
+                set.UnionWith(kvp.Value);
+            }
+
+            if (!HasAnyPath)
+            {
+                HasAnyPath = true;
+                foreach (var key in path.MemberWriteNodes.Keys)
+                {
+                    GuaranteedMembers.Add(key);
+                }
+            }
+            else
+            {
+                GuaranteedMembers.RemoveWhere(key => !path.MemberWriteNodes.ContainsKey(key));
+            }
+        }
+    }
+
+    private sealed class SetParamsCallFrame
+    {
+        public SetParamsCallFrame(IOperation bodyRootOp, List<SetParamsTracePath> openPaths)
+        {
+            BodyRootOp = bodyRootOp;
+            OpenPaths = openPaths;
+        }
+
+        public IOperation BodyRootOp { get; }
+
+        public List<SetParamsTracePath> OpenPaths { get; set; }
+
+        public List<SetParamsTracePath> ReturnedPaths { get; } = [];
+
+        public List<SetParamsTracePath> ThrownPaths { get; } = [];
+
+        public List<SetParamsTracePath> YieldedPaths { get; } = [];
+
+        public Dictionary<ILabelSymbol, List<SetParamsTracePath>> PendingBranches { get; } = new(SymbolEqualityComparer.Default);
+    }
+
+    private sealed class SetParamsTraceContext
+    {
+        public SetParamsTargetAccumulator ReachedRoot { get; } = new();
+
+        public SetParamsTargetAccumulator ReachedBase { get; } = new();
+    }
+
     private sealed class LifecycleContext
     {
         private readonly Dictionary<SyntaxTree, SemanticModel> _models;
+        private readonly HashSet<SyntaxNode> _setParamsLocalPreHookNodes;
+        private readonly Dictionary<ISymbol, HashSet<SyntaxNode>> _setParamsGuaranteedMemberWrites;
 
         public LifecycleContext(
             HashSet<SyntaxNode> preHookSyntaxNodes,
+            HashSet<SyntaxNode> setParamsLocalPreHookNodes,
+            Dictionary<ISymbol, HashSet<SyntaxNode>> setParamsGuaranteedMemberWrites,
             HashSet<SyntaxNode> staleParameterSyntaxNodes,
             HashSet<SyntaxNode> factorySyntaxNodes,
             Dictionary<SyntaxTree, SemanticModel> models)
         {
             PreHookSyntaxNodes = preHookSyntaxNodes;
+            _setParamsLocalPreHookNodes = setParamsLocalPreHookNodes;
+            _setParamsGuaranteedMemberWrites = setParamsGuaranteedMemberWrites;
             StaleParameterSyntaxNodes = staleParameterSyntaxNodes;
             FactorySyntaxNodes = factorySyntaxNodes;
             _models = models;
@@ -666,7 +829,25 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public HashSet<SyntaxNode> FactorySyntaxNodes { get; }
 
         public bool IsPreHookOperation(IOperation? operation) =>
-            operation?.Syntax is { } syntax && PreHookSyntaxNodes.Contains(syntax);
+            operation?.Syntax is { } syntax &&
+            (PreHookSyntaxNodes.Contains(syntax) || _setParamsLocalPreHookNodes.Contains(syntax));
+
+        public bool IsPreHookMemberWrite(ISymbol targetMember, IOperation? writeOperation)
+        {
+            if (writeOperation?.Syntax is not { } syntax)
+            {
+                return false;
+            }
+
+            if (PreHookSyntaxNodes.Contains(syntax))
+            {
+                return true;
+            }
+
+            var canonical = CanonicalizeMemberSymbol(targetMember);
+            return _setParamsGuaranteedMemberWrites.TryGetValue(canonical, out var memberNodes) &&
+                   memberNodes.Contains(syntax);
+        }
 
         public bool IsStaleParameterOperation(IOperation? operation) =>
             operation?.Syntax is { } syntax && StaleParameterSyntaxNodes.Contains(syntax);
@@ -676,6 +857,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         public bool ReEvaluatesOnRebuild(IOperation? operation) =>
             IsPreHookOperation(operation) || IsFactoryOperation(operation);
+
+        public bool ReEvaluatesMemberWriteOnRebuild(ISymbol targetMember, IOperation? writeOperation) =>
+            IsPreHookMemberWrite(targetMember, writeOperation) || IsFactoryOperation(writeOperation);
 
         public SemanticModel GetSemanticModel(Compilation compilation, SyntaxTree tree)
         {
@@ -703,6 +887,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var freshPreHookNodes = new HashSet<SyntaxNode>();
+        var setParamsLocalPreHookNodes = new HashSet<SyntaxNode>();
+        var setParamsGuaranteedMemberWrites = new Dictionary<ISymbol, HashSet<SyntaxNode>>(SymbolEqualityComparer.Default);
         var preSetParamsNodes = new HashSet<SyntaxNode>();
         var factoryNodes = new HashSet<SyntaxNode>();
         var activeStack = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
@@ -773,19 +959,18 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         {
             if (entry.IsSetParams)
             {
-                var setParamsState = new SetParametersTraceState();
                 TraceSetParametersEntry(
                     entry.Method,
                     stopAtRootInvocation: entry.StopAtRoot,
-                    setParamsState,
                     rootInvocation,
                     known,
                     context,
                     models,
+                    setParamsLocalPreHookNodes,
+                    setParamsGuaranteedMemberWrites,
                     preSetParamsNodes,
                     activeStack,
                     helperCache);
-                freshPreHookNodes.UnionWith(setParamsState.FreshNodes);
             }
             else
             {
@@ -823,8 +1008,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var preHookNodes = new HashSet<SyntaxNode>(freshPreHookNodes);
-        preHookNodes.UnionWith(preSetParamsNodes);
-
         var staleParamNodes = new HashSet<SyntaxNode>(preSetParamsNodes);
 
         var factoryCache = new Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)>(HelperTraceKeyComparer.Instance);
@@ -833,18 +1016,25 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             TraceFactoryArgument(arg.Value, rootInvocation, known, context, models, factoryNodes, activeStack, factoryCache);
         }
 
-        return new LifecycleContext(preHookNodes, staleParamNodes, factoryNodes, models);
+        return new LifecycleContext(
+            preHookNodes,
+            setParamsLocalPreHookNodes,
+            setParamsGuaranteedMemberWrites,
+            staleParamNodes,
+            factoryNodes,
+            models);
     }
 
     private static void TraceSetParametersEntry(
         IMethodSymbol methodDef,
         bool stopAtRootInvocation,
-        SetParametersTraceState setParamsState,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
         OperationAnalysisContext context,
         Dictionary<SyntaxTree, SemanticModel> models,
-        HashSet<SyntaxNode> preSetParamsNodes,
+        HashSet<SyntaxNode> setParamsLocalPreHookNodes,
+        Dictionary<ISymbol, HashSet<SyntaxNode>> setParamsGuaranteedMemberWrites,
+        HashSet<SyntaxNode> staleParamNodes,
         HashSet<IMethodSymbol> activeStack,
         Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)> helperCache)
     {
@@ -855,31 +1045,44 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         try
         {
-            foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+            foreach (var bodyOp in GetCallableBodyOperations(methodDef, rootInvocation, context, models))
             {
-                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-                if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
-                {
-                    model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
-                    models[syntaxRef.SyntaxTree] = model;
-                }
+                var traceCtx = new SetParamsTraceContext();
+                var initialPaths = new List<SetParamsTracePath> { new() };
+                var frame = new SetParamsCallFrame(bodyOp, initialPaths);
+                TraceSetParametersOperation(
+                    bodyOp,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait: false,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
 
-                foreach (var bodyOp in GetOperationsForSyntax(syntax, model, context.CancellationToken))
+                var chosenTarget = stopAtRootInvocation && traceCtx.ReachedRoot.HasAnyPath
+                    ? traceCtx.ReachedRoot
+                    : traceCtx.ReachedBase;
+                if (chosenTarget.HasAnyPath)
                 {
-                    setParamsState.AppliedParameters = false;
-                    TraceSynchronousExecution(
-                        bodyOp,
-                        stopAtRootInvocation,
-                        stopAtAwait: false,
-                        stopAtBaseSetParameters: true,
-                        setParamsState,
-                        rootInvocation,
-                        known,
-                        context,
-                        models,
-                        preSetParamsNodes,
-                        activeStack,
-                        helperCache);
+                    setParamsLocalPreHookNodes.UnionWith(chosenTarget.ExecutedNodes);
+                    foreach (var member in chosenTarget.GuaranteedMembers)
+                    {
+                        if (chosenTarget.AllMemberWriteNodes.TryGetValue(member, out var writeNodes))
+                        {
+                            if (!setParamsGuaranteedMemberWrites.TryGetValue(member, out var dest))
+                            {
+                                dest = [];
+                                setParamsGuaranteedMemberWrites[member] = dest;
+                            }
+
+                            dest.UnionWith(writeNodes);
+                        }
+                    }
                 }
             }
         }
@@ -887,6 +1090,2334 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         {
             activeStack.Remove(methodDef);
         }
+    }
+
+    private static IEnumerable<IOperation> GetCallableBodyOperations(
+        IMethodSymbol methodDef,
+        IInvocationOperation rootInvocation,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models)
+    {
+        foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+        {
+            var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+            if (syntax is BaseMethodDeclarationSyntax mDecl && mDecl.Body is null && mDecl.ExpressionBody is null)
+            {
+                continue;
+            }
+
+            if (syntax is AccessorDeclarationSyntax aDecl && aDecl.Body is null && aDecl.ExpressionBody is null)
+            {
+                continue;
+            }
+
+            if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
+            {
+                model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
+                models[syntaxRef.SyntaxTree] = model;
+            }
+
+            if (model.GetOperation(syntax, context.CancellationToken) is IMethodBodyBaseOperation methodBody)
+            {
+                var body = methodBody.BlockBody ?? methodBody.ExpressionBody;
+                if (body is not null)
+                {
+                    yield return body;
+                }
+
+                continue;
+            }
+
+            if (syntax is BaseMethodDeclarationSyntax { Body: { } blockSyntax } &&
+                model.GetOperation(blockSyntax, context.CancellationToken) is { } blockOp)
+            {
+                yield return blockOp;
+                continue;
+            }
+
+            if (syntax is BaseMethodDeclarationSyntax { ExpressionBody.Expression: { } exprSyntax } &&
+                model.GetOperation(exprSyntax, context.CancellationToken) is { } exprOp)
+            {
+                yield return exprOp;
+                continue;
+            }
+
+            if (syntax is AccessorDeclarationSyntax { Body: { } accBlockSyntax } &&
+                model.GetOperation(accBlockSyntax, context.CancellationToken) is { } accBlockOp)
+            {
+                yield return accBlockOp;
+                continue;
+            }
+
+            if (syntax is AccessorDeclarationSyntax { ExpressionBody.Expression: { } accExprSyntax } &&
+                model.GetOperation(accExprSyntax, context.CancellationToken) is { } accExprOp)
+            {
+                yield return accExprOp;
+                continue;
+            }
+
+            foreach (var fallbackOp in GetOperationsForSyntax(syntax, model, context.CancellationToken))
+            {
+                yield return fallbackOp;
+            }
+        }
+    }
+
+    private static List<SetParamsTracePath> CloneSetParamsPaths(List<SetParamsTracePath> source)
+    {
+        var list = new List<SetParamsTracePath>(source.Count);
+        foreach (var path in source)
+        {
+            list.Add(path.Clone());
+        }
+
+        return list;
+    }
+
+    private static void CompactOpenPaths(List<SetParamsTracePath> paths)
+    {
+        if (paths.Count <= 1)
+        {
+            return;
+        }
+
+        for (var i = 0; i < paths.Count; i++)
+        {
+            var keeper = paths[i];
+            for (var j = paths.Count - 1; j > i; j--)
+            {
+                if (keeper.HasSameSignature(paths[j]))
+                {
+                    keeper.MergeExactFrom(paths[j]);
+                    paths.RemoveAt(j);
+                }
+            }
+        }
+
+        while (paths.Count > MaxSetParamsOpenPaths)
+        {
+            var last = paths[paths.Count - 1];
+            paths.RemoveAt(paths.Count - 1);
+            paths[paths.Count - 1].WidenConservativelyFrom(last);
+        }
+    }
+
+    private static void RecordSyntaxOnOpenPaths(
+        SyntaxNode syntax,
+        List<SetParamsTracePath> openPaths,
+        HashSet<SyntaxNode> staleParamNodes)
+    {
+        var anyStale = false;
+        foreach (var path in openPaths)
+        {
+            path.ExecutedNodes.Add(syntax);
+            if (!path.AppliedParameters)
+            {
+                anyStale = true;
+            }
+        }
+
+        if (anyStale)
+        {
+            staleParamNodes.Add(syntax);
+        }
+    }
+
+    private static void AddPendingBranchPaths(
+        Dictionary<ILabelSymbol, List<SetParamsTracePath>> pendingBranches,
+        ILabelSymbol targetLabel,
+        List<SetParamsTracePath> paths)
+    {
+        if (paths.Count == 0)
+        {
+            return;
+        }
+
+        if (!pendingBranches.TryGetValue(targetLabel, out var list))
+        {
+            list = [];
+            pendingBranches[targetLabel] = list;
+        }
+
+        list.AddRange(paths);
+        CompactOpenPaths(list);
+    }
+
+    private static void TraceSetParametersOperation(
+        IOperation? node,
+        SetParamsCallFrame frame,
+        SetParamsTraceContext traceCtx,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> staleParamNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)> helperCache)
+    {
+        if (node is null ||
+            (frame.OpenPaths.Count == 0 &&
+             !(frame.PendingBranches.Count > 0 && node is ILabeledOperation or IBlockOperation)))
+        {
+            return;
+        }
+
+        context.CancellationToken.ThrowIfCancellationRequested();
+
+        if (stopAtRootInvocation && node == rootInvocation)
+        {
+            foreach (var child in node.ChildOperations)
+            {
+                TraceSetParametersOperation(
+                    child,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation: false,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+
+            RecordSyntaxOnOpenPaths(node.Syntax, frame.OpenPaths, staleParamNodes);
+            foreach (var path in frame.OpenPaths)
+            {
+                traceCtx.ReachedRoot.Record(path);
+            }
+
+            frame.OpenPaths.Clear();
+            return;
+        }
+
+        if (node is IAnonymousFunctionOperation anonFunc)
+        {
+            if (stopAtRootInvocation && IsDescendantOf(rootInvocation, anonFunc))
+            {
+                TraceSetParametersOperation(
+                    anonFunc.Body,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation: true,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                return;
+            }
+
+            RecordSyntaxOnOpenPaths(node.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is ILocalFunctionOperation)
+        {
+            return;
+        }
+
+        if (node is IMethodBodyBaseOperation methodBody)
+        {
+            TraceSetParametersOperation(
+                methodBody.BlockBody ?? methodBody.ExpressionBody,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            return;
+        }
+
+        if (node is ILabeledOperation labeledOp)
+        {
+            if (frame.PendingBranches.TryGetValue(labeledOp.Label, out var arriving))
+            {
+                frame.PendingBranches.Remove(labeledOp.Label);
+                frame.OpenPaths.AddRange(arriving);
+                CompactOpenPaths(frame.OpenPaths);
+            }
+
+            TraceSetParametersOperation(
+                labeledOp.Operation,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            RecordSyntaxOnOpenPaths(labeledOp.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is IBlockOperation blockOp)
+        {
+            var hasYieldingAsyncUsingDecl = false;
+            foreach (var stmt in blockOp.Operations)
+            {
+                if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                {
+                    break;
+                }
+
+                if (stmt is ILabeledOperation)
+                {
+                    TraceSetParametersOperation(
+                        stmt,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    continue;
+                }
+
+                if (frame.OpenPaths.Count == 0)
+                {
+                    continue;
+                }
+
+                if (stmt is IUsingDeclarationOperation { IsAsynchronous: true } asyncUsingDecl)
+                {
+                    TraceSetParametersOperation(
+                        asyncUsingDecl.DeclarationGroup,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    RecordSyntaxOnOpenPaths(asyncUsingDecl.Syntax, frame.OpenPaths, staleParamNodes);
+                    if (stopAtAwait &&
+                        !IsKnownSynchronouslyDisposedResources(asyncUsingDecl.DeclarationGroup, rootInvocation, known, context, models, activeStack, helperCache))
+                    {
+                        hasYieldingAsyncUsingDecl = true;
+                    }
+
+                    continue;
+                }
+
+                TraceSetParametersOperation(
+                    stmt,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+
+            RecordSyntaxOnOpenPaths(blockOp.Syntax, frame.OpenPaths, staleParamNodes);
+            if (stopAtAwait && hasYieldingAsyncUsingDecl && frame.OpenPaths.Count > 0)
+            {
+                frame.YieldedPaths.AddRange(frame.OpenPaths);
+                frame.OpenPaths.Clear();
+            }
+
+            return;
+        }
+
+        if (node is IReturnOperation returnOp)
+        {
+            TraceSetParametersOperation(
+                returnOp.ReturnedValue,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count > 0)
+            {
+                RecordSyntaxOnOpenPaths(returnOp.Syntax, frame.OpenPaths, staleParamNodes);
+                frame.ReturnedPaths.AddRange(frame.OpenPaths);
+                frame.OpenPaths.Clear();
+            }
+
+            return;
+        }
+
+        if (node is IThrowOperation throwOp)
+        {
+            TraceSetParametersOperation(
+                throwOp.Exception,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count > 0)
+            {
+                RecordSyntaxOnOpenPaths(throwOp.Syntax, frame.OpenPaths, staleParamNodes);
+                frame.ThrownPaths.AddRange(frame.OpenPaths);
+                frame.OpenPaths.Clear();
+            }
+
+            return;
+        }
+
+        if (node is IBranchOperation branchOp)
+        {
+            RecordSyntaxOnOpenPaths(branchOp.Syntax, frame.OpenPaths, staleParamNodes);
+            if (branchOp.Target is { } targetLabel)
+            {
+                AddPendingBranchPaths(frame.PendingBranches, targetLabel, frame.OpenPaths);
+            }
+
+            frame.OpenPaths.Clear();
+            return;
+        }
+
+        if (node is IConditionalOperation conditional)
+        {
+            TraceSetParametersOperation(
+                conditional.Condition,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+
+            if (conditional.Condition.ConstantValue is { HasValue: true, Value: bool constCond })
+            {
+                var takenBranch = constCond ? conditional.WhenTrue : conditional.WhenFalse;
+                if (takenBranch is not null)
+                {
+                    TraceSetParametersOperation(
+                        takenBranch,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                }
+
+                RecordSyntaxOnOpenPaths(conditional.Syntax, frame.OpenPaths, staleParamNodes);
+                return;
+            }
+
+            var falsePaths = CloneSetParamsPaths(frame.OpenPaths);
+            TraceSetParametersOperation(
+                conditional.WhenTrue,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            var trueOpen = frame.OpenPaths;
+
+            if (conditional.WhenFalse is not null)
+            {
+                frame.OpenPaths = falsePaths;
+                TraceSetParametersOperation(
+                    conditional.WhenFalse,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                falsePaths = frame.OpenPaths;
+            }
+
+            trueOpen.AddRange(falsePaths);
+            CompactOpenPaths(trueOpen);
+            frame.OpenPaths = trueOpen;
+            RecordSyntaxOnOpenPaths(conditional.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is IBinaryOperation { OperatorKind: BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr } shortCircuitBin)
+        {
+            TraceSetParametersOperation(
+                shortCircuitBin.LeftOperand,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+
+            if (shortCircuitBin.LeftOperand.ConstantValue is { HasValue: true, Value: bool leftConst })
+            {
+                var evalRight = shortCircuitBin.OperatorKind == BinaryOperatorKind.ConditionalAnd ? leftConst : !leftConst;
+                if (evalRight)
+                {
+                    TraceSetParametersOperation(
+                        shortCircuitBin.RightOperand,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                }
+
+                RecordSyntaxOnOpenPaths(shortCircuitBin.Syntax, frame.OpenPaths, staleParamNodes);
+                return;
+            }
+
+            var skipRightPaths = CloneSetParamsPaths(frame.OpenPaths);
+            TraceSetParametersOperation(
+                shortCircuitBin.RightOperand,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            frame.OpenPaths.AddRange(skipRightPaths);
+            CompactOpenPaths(frame.OpenPaths);
+            RecordSyntaxOnOpenPaths(shortCircuitBin.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is ICoalesceOperation coalesceOp)
+        {
+            TraceSetParametersOperation(
+                coalesceOp.Value,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+
+            var nonNullPaths = CloneSetParamsPaths(frame.OpenPaths);
+            TraceSetParametersOperation(
+                coalesceOp.WhenNull,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            frame.OpenPaths.AddRange(nonNullPaths);
+            CompactOpenPaths(frame.OpenPaths);
+            RecordSyntaxOnOpenPaths(coalesceOp.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is IConditionalAccessOperation condAccessOp)
+        {
+            TraceSetParametersOperation(
+                condAccessOp.Operation,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+
+            var nullReceiverPaths = CloneSetParamsPaths(frame.OpenPaths);
+            TraceSetParametersOperation(
+                condAccessOp.WhenNotNull,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            frame.OpenPaths.AddRange(nullReceiverPaths);
+            CompactOpenPaths(frame.OpenPaths);
+            RecordSyntaxOnOpenPaths(condAccessOp.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is ISwitchOperation switchOp)
+        {
+            TraceSetParametersOperation(
+                switchOp.Value,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+
+            var preSwitchPaths = frame.OpenPaths;
+            var postSwitchPaths = new List<SetParamsTracePath>();
+            var isExhaustive = IsExhaustiveSwitchStatement(switchOp);
+
+            foreach (var switchCase in switchOp.Cases)
+            {
+                var clauseOpenPaths = new List<SetParamsTracePath>();
+                var hasReachableClause = false;
+                foreach (var clause in switchCase.Clauses)
+                {
+                    if (clause is IPatternCaseClauseOperation { Guard.ConstantValue: { HasValue: true, Value: false } })
+                    {
+                        continue;
+                    }
+
+                    hasReachableClause = true;
+                    frame.OpenPaths = CloneSetParamsPaths(preSwitchPaths);
+                    TraceSetParametersOperation(
+                        clause,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    clauseOpenPaths.AddRange(frame.OpenPaths);
+                }
+
+                if (!hasReachableClause)
+                {
+                    continue;
+                }
+
+                CompactOpenPaths(clauseOpenPaths);
+                frame.OpenPaths = clauseOpenPaths;
+                foreach (var bodyStmt in switchCase.Body)
+                {
+                    if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                    {
+                        break;
+                    }
+
+                    if (frame.OpenPaths.Count == 0 && bodyStmt is not ILabeledOperation)
+                    {
+                        continue;
+                    }
+
+                    TraceSetParametersOperation(
+                        bodyStmt,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                }
+
+                postSwitchPaths.AddRange(frame.OpenPaths);
+                if (frame.PendingBranches.TryGetValue(switchOp.ExitLabel, out var breakPaths))
+                {
+                    frame.PendingBranches.Remove(switchOp.ExitLabel);
+                    postSwitchPaths.AddRange(breakPaths);
+                }
+            }
+
+            if (!isExhaustive)
+            {
+                postSwitchPaths.AddRange(CloneSetParamsPaths(preSwitchPaths));
+            }
+
+            CompactOpenPaths(postSwitchPaths);
+            frame.OpenPaths = postSwitchPaths;
+            RecordSyntaxOnOpenPaths(switchOp.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is ISwitchExpressionOperation switchExpr)
+        {
+            TraceSetParametersOperation(
+                switchExpr.Value,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0 || switchExpr.Arms.IsEmpty)
+            {
+                return;
+            }
+
+            var preExprPaths = frame.OpenPaths;
+            var postArmPaths = new List<SetParamsTracePath>();
+            foreach (var arm in switchExpr.Arms)
+            {
+                if (arm.Guard?.ConstantValue is { HasValue: true, Value: false })
+                {
+                    continue;
+                }
+
+                frame.OpenPaths = CloneSetParamsPaths(preExprPaths);
+                TraceSetParametersOperation(
+                    arm,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                postArmPaths.AddRange(frame.OpenPaths);
+            }
+
+            CompactOpenPaths(postArmPaths);
+            frame.OpenPaths = postArmPaths;
+            RecordSyntaxOnOpenPaths(switchExpr.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is ITryOperation tryOp)
+        {
+            var preTryPaths = !tryOp.Catches.IsEmpty ? CloneSetParamsPaths(frame.OpenPaths) : null;
+            var outerReturnedCount = frame.ReturnedPaths.Count;
+            var outerThrownCount = frame.ThrownPaths.Count;
+
+            TraceSetParametersOperation(
+                tryOp.Body,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+
+            var postTryOpen = frame.OpenPaths;
+            List<SetParamsTracePath>? bodyThrown = null;
+            if (!tryOp.Catches.IsEmpty && frame.ThrownPaths.Count > outerThrownCount)
+            {
+                bodyThrown = frame.ThrownPaths.GetRange(outerThrownCount, frame.ThrownPaths.Count - outerThrownCount);
+                frame.ThrownPaths.RemoveRange(outerThrownCount, frame.ThrownPaths.Count - outerThrownCount);
+            }
+
+            foreach (var catchClause in tryOp.Catches)
+            {
+                var catchEntry = CloneSetParamsPaths(preTryPaths!);
+                if (bodyThrown is not null)
+                {
+                    catchEntry.AddRange(CloneSetParamsPaths(bodyThrown));
+                    CompactOpenPaths(catchEntry);
+                }
+
+                frame.OpenPaths = catchEntry;
+                TraceSetParametersOperation(
+                    catchClause,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                postTryOpen.AddRange(frame.OpenPaths);
+            }
+
+            CompactOpenPaths(postTryOpen);
+            frame.OpenPaths = postTryOpen;
+
+            if (tryOp.Finally is not null)
+            {
+                if (frame.OpenPaths.Count > 0)
+                {
+                    TraceSetParametersOperation(
+                        tryOp.Finally,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                }
+
+                if (frame.ReturnedPaths.Count > outerReturnedCount)
+                {
+                    var pendingReturns = frame.ReturnedPaths.GetRange(outerReturnedCount, frame.ReturnedPaths.Count - outerReturnedCount);
+                    frame.ReturnedPaths.RemoveRange(outerReturnedCount, frame.ReturnedPaths.Count - outerReturnedCount);
+                    var savedOpen = frame.OpenPaths;
+                    frame.OpenPaths = pendingReturns;
+                    TraceSetParametersOperation(
+                        tryOp.Finally,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    frame.ReturnedPaths.AddRange(frame.OpenPaths);
+                    frame.OpenPaths = savedOpen;
+                }
+
+                if (frame.ThrownPaths.Count > outerThrownCount)
+                {
+                    var pendingThrows = frame.ThrownPaths.GetRange(outerThrownCount, frame.ThrownPaths.Count - outerThrownCount);
+                    frame.ThrownPaths.RemoveRange(outerThrownCount, frame.ThrownPaths.Count - outerThrownCount);
+                    var savedOpen = frame.OpenPaths;
+                    frame.OpenPaths = pendingThrows;
+                    TraceSetParametersOperation(
+                        tryOp.Finally,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    frame.ThrownPaths.AddRange(frame.OpenPaths);
+                    frame.OpenPaths = savedOpen;
+                }
+            }
+
+            RecordSyntaxOnOpenPaths(tryOp.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is ILoopOperation loopOp)
+        {
+            if (loopOp is IForEachLoopOperation forEachLoop)
+            {
+                TraceSetParametersOperation(
+                    forEachLoop.Collection,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+
+                if (forEachLoop.IsAsynchronous &&
+                    stopAtAwait &&
+                    !IsKnownSynchronouslyCompletedAsyncEnumerable(
+                        forEachLoop.Collection,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        activeStack,
+                        helperCache,
+                        depth: 0))
+                {
+                    frame.YieldedPaths.AddRange(frame.OpenPaths);
+                    frame.OpenPaths.Clear();
+                    return;
+                }
+
+                var zeroIterPaths = CloneSetParamsPaths(frame.OpenPaths);
+                TraceSetParametersOperation(
+                    forEachLoop.Body,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.PendingBranches.TryGetValue(forEachLoop.ContinueLabel, out var feCont))
+                {
+                    frame.PendingBranches.Remove(forEachLoop.ContinueLabel);
+                    frame.OpenPaths.AddRange(feCont);
+                }
+
+                if (frame.PendingBranches.TryGetValue(forEachLoop.ExitLabel, out var feBreak))
+                {
+                    frame.PendingBranches.Remove(forEachLoop.ExitLabel);
+                    frame.OpenPaths.AddRange(feBreak);
+                }
+
+                frame.OpenPaths.AddRange(zeroIterPaths);
+                CompactOpenPaths(frame.OpenPaths);
+                RecordSyntaxOnOpenPaths(forEachLoop.Syntax, frame.OpenPaths, staleParamNodes);
+                return;
+            }
+
+            if (loopOp is IWhileLoopOperation whileLoop)
+            {
+                if (whileLoop.ConditionIsTop)
+                {
+                    TraceSetParametersOperation(
+                        whileLoop.Condition,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    if (frame.OpenPaths.Count == 0)
+                    {
+                        return;
+                    }
+
+                    if (whileLoop.Condition?.ConstantValue is { HasValue: true, Value: false })
+                    {
+                        RecordSyntaxOnOpenPaths(whileLoop.Syntax, frame.OpenPaths, staleParamNodes);
+                        return;
+                    }
+
+                    var alwaysEnters = whileLoop.Condition?.ConstantValue is { HasValue: true, Value: true };
+                    var postWhilePaths = alwaysEnters ? new List<SetParamsTracePath>() : CloneSetParamsPaths(frame.OpenPaths);
+                    TraceSetParametersOperation(
+                        whileLoop.Body,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    if (frame.PendingBranches.TryGetValue(whileLoop.ContinueLabel, out var wCont))
+                    {
+                        frame.PendingBranches.Remove(whileLoop.ContinueLabel);
+                        frame.OpenPaths.AddRange(wCont);
+                    }
+
+                    if (frame.PendingBranches.TryGetValue(whileLoop.ExitLabel, out var wBreak))
+                    {
+                        frame.PendingBranches.Remove(whileLoop.ExitLabel);
+                        postWhilePaths.AddRange(wBreak);
+                    }
+
+                    if (!alwaysEnters)
+                    {
+                        postWhilePaths.AddRange(frame.OpenPaths);
+                    }
+
+                    CompactOpenPaths(postWhilePaths);
+                    frame.OpenPaths = postWhilePaths;
+                    RecordSyntaxOnOpenPaths(whileLoop.Syntax, frame.OpenPaths, staleParamNodes);
+                    return;
+                }
+                else
+                {
+                    var postDoPaths = new List<SetParamsTracePath>();
+                    TraceSetParametersOperation(
+                        whileLoop.Body,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    if (frame.PendingBranches.TryGetValue(whileLoop.ContinueLabel, out var doCont))
+                    {
+                        frame.PendingBranches.Remove(whileLoop.ContinueLabel);
+                        frame.OpenPaths.AddRange(doCont);
+                    }
+
+                    if (frame.PendingBranches.TryGetValue(whileLoop.ExitLabel, out var doBreak))
+                    {
+                        frame.PendingBranches.Remove(whileLoop.ExitLabel);
+                        postDoPaths.AddRange(doBreak);
+                    }
+
+                    TraceSetParametersOperation(
+                        whileLoop.Condition,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    if (whileLoop.Condition?.ConstantValue is not { HasValue: true, Value: true })
+                    {
+                        postDoPaths.AddRange(frame.OpenPaths);
+                    }
+
+                    CompactOpenPaths(postDoPaths);
+                    frame.OpenPaths = postDoPaths;
+                    RecordSyntaxOnOpenPaths(whileLoop.Syntax, frame.OpenPaths, staleParamNodes);
+                    return;
+                }
+            }
+
+            if (loopOp is IForLoopOperation forLoop)
+            {
+                foreach (var before in forLoop.Before)
+                {
+                    TraceSetParametersOperation(
+                        before,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                }
+
+                TraceSetParametersOperation(
+                    forLoop.Condition,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+
+                if (forLoop.Condition?.ConstantValue is { HasValue: true, Value: false })
+                {
+                    RecordSyntaxOnOpenPaths(forLoop.Syntax, frame.OpenPaths, staleParamNodes);
+                    return;
+                }
+
+                var alwaysEnters = forLoop.Condition is null || forLoop.Condition.ConstantValue is { HasValue: true, Value: true };
+                var postForPaths = alwaysEnters ? new List<SetParamsTracePath>() : CloneSetParamsPaths(frame.OpenPaths);
+                TraceSetParametersOperation(
+                    forLoop.Body,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.PendingBranches.TryGetValue(forLoop.ContinueLabel, out var fCont))
+                {
+                    frame.PendingBranches.Remove(forLoop.ContinueLabel);
+                    frame.OpenPaths.AddRange(fCont);
+                    CompactOpenPaths(frame.OpenPaths);
+                }
+
+                foreach (var atBottom in forLoop.AtLoopBottom)
+                {
+                    TraceSetParametersOperation(
+                        atBottom,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                }
+
+                if (frame.PendingBranches.TryGetValue(forLoop.ExitLabel, out var fBreak))
+                {
+                    frame.PendingBranches.Remove(forLoop.ExitLabel);
+                    postForPaths.AddRange(fBreak);
+                }
+
+                if (!alwaysEnters)
+                {
+                    postForPaths.AddRange(frame.OpenPaths);
+                }
+
+                CompactOpenPaths(postForPaths);
+                frame.OpenPaths = postForPaths;
+                RecordSyntaxOnOpenPaths(forLoop.Syntax, frame.OpenPaths, staleParamNodes);
+                return;
+            }
+        }
+
+        if (node is IUsingOperation usingOp)
+        {
+            TraceSetParametersOperation(
+                usingOp.Resources,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            TraceSetParametersOperation(
+                usingOp.Body,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            RecordSyntaxOnOpenPaths(usingOp.Syntax, frame.OpenPaths, staleParamNodes);
+            if (usingOp.IsAsynchronous &&
+                stopAtAwait &&
+                frame.OpenPaths.Count > 0 &&
+                !IsKnownSynchronouslyDisposedResources(usingOp.Resources, rootInvocation, known, context, models, activeStack, helperCache))
+            {
+                frame.YieldedPaths.AddRange(frame.OpenPaths);
+                frame.OpenPaths.Clear();
+            }
+
+            return;
+        }
+
+        if (node is IAwaitOperation awaitOp)
+        {
+            TraceSetParametersOperation(
+                awaitOp.Operation,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+
+            if (stopAtAwait &&
+                !IsKnownSynchronouslyCompletedAwait(
+                    awaitOp.Operation,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    activeStack,
+                    helperCache,
+                    depth: 0))
+            {
+                frame.YieldedPaths.AddRange(frame.OpenPaths);
+                frame.OpenPaths.Clear();
+                return;
+            }
+
+            RecordSyntaxOnOpenPaths(awaitOp.Syntax, frame.OpenPaths, staleParamNodes);
+            return;
+        }
+
+        if (node is IInvocationOperation call)
+        {
+            foreach (var child in call.ChildOperations)
+            {
+                TraceSetParametersOperation(
+                    child,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+            }
+
+            if (call.TargetMethod.Name == "SetParameterProperties" &&
+                call.TargetMethod.ContainingType?.Name == "ParameterView" &&
+                (call.Arguments.IsEmpty ||
+                 UnwrapValueConversions(call.Arguments[0].Value) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance }))
+            {
+                foreach (var path in frame.OpenPaths)
+                {
+                    path.AppliedParameters = true;
+                }
+
+                CompactOpenPaths(frame.OpenPaths);
+            }
+
+            if (call.TargetMethod.Name == "SetParametersAsync" &&
+                UnwrapParentheses(call.Instance) is null or IInstanceReferenceOperation &&
+                (call.Instance?.Syntax is BaseExpressionSyntax || !call.IsVirtual))
+            {
+                foreach (var path in frame.OpenPaths)
+                {
+                    traceCtx.ReachedBase.Record(path);
+                }
+
+                frame.OpenPaths.Clear();
+                return;
+            }
+
+            var isDirectlyAwaited = IsDirectlyAwaitedInvocation(call);
+            if (!call.TargetMethod.IsStatic && ShouldInspectHelperMethod(call.TargetMethod, call.Instance, scopeMethod: null))
+            {
+                var calleeStopAtAwait = stopAtAwait || !isDirectlyAwaited;
+                TraceSetParametersInvokedCallable(
+                    call.TargetMethod,
+                    call,
+                    call.Instance,
+                    isVirtualCall: call.IsVirtual,
+                    isDirectlyAwaited,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    calleeStopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+
+            if (frame.OpenPaths.Count > 0)
+            {
+                var wroteAnyArgMember = false;
+                foreach (var arg in call.Arguments)
+                {
+                    if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } outOrRefParam &&
+                        (outOrRefParam.RefKind == RefKind.Out || DoesCallDefinitelyWriteRefParameter(call, outOrRefParam, rootInvocation, known, context, models)) &&
+                        TryResolveDefiniteInstanceMemberWriteTarget(arg.Value, frame.BodyRootOp, rootInvocation, known, context, out var argMember) &&
+                        argMember is not null)
+                    {
+                        foreach (var path in frame.OpenPaths)
+                        {
+                            path.AddMemberWrite(argMember, call.Syntax);
+                        }
+
+                        wroteAnyArgMember = true;
+                    }
+                }
+
+                if (wroteAnyArgMember)
+                {
+                    CompactOpenPaths(frame.OpenPaths);
+                }
+
+                RecordSyntaxOnOpenPaths(call.Syntax, frame.OpenPaths, staleParamNodes);
+            }
+
+            return;
+        }
+
+        if (node is IPropertyReferenceOperation propRef &&
+            !propRef.Property.IsStatic &&
+            !propRef.Property.IsIndexer &&
+            propRef.Arguments.IsEmpty &&
+            UnwrapParentheses(propRef.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            if (propRef.Instance is not null)
+            {
+                TraceSetParametersOperation(
+                    propRef.Instance,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+            }
+
+            var isPureSimpleWriteTarget = propRef.Parent is ISimpleAssignmentOperation { IsRef: false } simpleAssign && simpleAssign.Target == propRef;
+            if (!isPureSimpleWriteTarget && propRef.Property.GetMethod is { IsImplicitlyDeclared: false } getter)
+            {
+                TraceSetParametersInvokedCallable(
+                    getter,
+                    propRef,
+                    propRef.Instance,
+                    isVirtualCall: propRef.Instance?.Syntax is not BaseExpressionSyntax,
+                    isDirectlyAwaited: false,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+
+            if (frame.OpenPaths.Count > 0)
+            {
+                RecordSyntaxOnOpenPaths(propRef.Syntax, frame.OpenPaths, staleParamNodes);
+            }
+
+            return;
+        }
+
+        if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation)
+        {
+            foreach (var child in assignment.ChildOperations)
+            {
+                TraceSetParametersOperation(
+                    child,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+            }
+
+            RecordSyntaxOnOpenPaths(assignment.Syntax, frame.OpenPaths, staleParamNodes);
+
+            if (assignment is not ISimpleAssignmentOperation { IsRef: true } &&
+                UnwrapParentheses(assignment.Target) is IPropertyReferenceOperation
+                {
+                    Property: { IsStatic: false, IsIndexer: false, SetMethod: { IsImplicitlyDeclared: false } setter },
+                    Arguments.IsEmpty: true,
+                } setterPropRef &&
+                UnwrapParentheses(setterPropRef.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+            {
+                TraceSetParametersInvokedCallable(
+                    setter,
+                    assignment,
+                    setterPropRef.Instance,
+                    isVirtualCall: setterPropRef.Instance?.Syntax is not BaseExpressionSyntax,
+                    isDirectlyAwaited: false,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+
+            if (frame.OpenPaths.Count > 0 &&
+                assignment is not ISimpleAssignmentOperation { IsRef: true } and not ICoalesceAssignmentOperation &&
+                TryResolveDefiniteInstanceMemberWriteTarget(assignment.Target, frame.BodyRootOp, rootInvocation, known, context, out var assignedMember) &&
+                assignedMember is not null)
+            {
+                foreach (var path in frame.OpenPaths)
+                {
+                    path.AddMemberWrite(assignedMember, assignment.Syntax);
+                }
+
+                CompactOpenPaths(frame.OpenPaths);
+            }
+
+            return;
+        }
+
+        if (node is IDeconstructionAssignmentOperation deconOp)
+        {
+            foreach (var child in deconOp.ChildOperations)
+            {
+                TraceSetParametersOperation(
+                    child,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+            }
+
+            if (deconOp.Syntax is AssignmentExpressionSyntax deconSyntax)
+            {
+                if (!models.TryGetValue(deconSyntax.SyntaxTree, out var deconModel))
+                {
+                    deconModel = deconOp.SemanticModel ?? GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, deconSyntax.SyntaxTree);
+                    models[deconSyntax.SyntaxTree] = deconModel;
+                }
+
+                TraceSetParametersDeconstructionMethods(
+                    deconModel.GetDeconstructionInfo(deconSyntax),
+                    deconOp,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+
+            if (frame.OpenPaths.Count > 0)
+            {
+                RecordSyntaxOnOpenPaths(deconOp.Syntax, frame.OpenPaths, staleParamNodes);
+                var leafTargets = new List<IOperation>();
+                CollectDeconstructionTargetLeaves(deconOp.Target, leafTargets);
+                var wroteAnyDeconMember = false;
+                foreach (var leaf in leafTargets)
+                {
+                    if (leaf is IPropertyReferenceOperation
+                        {
+                            Property: { IsStatic: false, IsIndexer: false, SetMethod: { IsImplicitlyDeclared: false } leafSetter },
+                            Arguments.IsEmpty: true,
+                        } leafPropRef &&
+                        UnwrapParentheses(leafPropRef.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+                    {
+                        TraceSetParametersInvokedCallable(
+                            leafSetter,
+                            deconOp,
+                            leafPropRef.Instance,
+                            isVirtualCall: leafPropRef.Instance?.Syntax is not BaseExpressionSyntax,
+                            isDirectlyAwaited: false,
+                            frame,
+                            traceCtx,
+                            stopAtRootInvocation,
+                            stopAtAwait,
+                            rootInvocation,
+                            known,
+                            context,
+                            models,
+                            staleParamNodes,
+                            activeStack,
+                            helperCache);
+                    }
+
+                    if (frame.OpenPaths.Count > 0 &&
+                        TryResolveDefiniteInstanceMemberWriteTarget(leaf, frame.BodyRootOp, rootInvocation, known, context, out var deconMember) &&
+                        deconMember is not null)
+                    {
+                        foreach (var path in frame.OpenPaths)
+                        {
+                            path.AddMemberWrite(deconMember, deconOp.Syntax);
+                        }
+
+                        wroteAnyDeconMember = true;
+                    }
+                }
+
+                if (wroteAnyDeconMember)
+                {
+                    CompactOpenPaths(frame.OpenPaths);
+                }
+            }
+
+            return;
+        }
+
+        if (node is IEventAssignmentOperation eventAssign)
+        {
+            foreach (var child in eventAssign.ChildOperations)
+            {
+                TraceSetParametersOperation(
+                    child,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0)
+                {
+                    return;
+                }
+            }
+
+            RecordSyntaxOnOpenPaths(eventAssign.Syntax, frame.OpenPaths, staleParamNodes);
+            if (eventAssign.Adds &&
+                TryResolveDefiniteInstanceMemberWriteTarget(eventAssign.EventReference, frame.BodyRootOp, rootInvocation, known, context, out var evMember) &&
+                evMember is not null)
+            {
+                foreach (var path in frame.OpenPaths)
+                {
+                    path.AddMemberWrite(evMember, eventAssign.Syntax);
+                }
+
+                CompactOpenPaths(frame.OpenPaths);
+            }
+
+            return;
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            TraceSetParametersOperation(
+                child,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+            if (frame.OpenPaths.Count == 0)
+            {
+                return;
+            }
+        }
+
+        RecordSyntaxOnOpenPaths(node.Syntax, frame.OpenPaths, staleParamNodes);
+    }
+
+    private static void TraceSetParametersDeconstructionMethods(
+        DeconstructionInfo info,
+        IOperation callSite,
+        SetParamsCallFrame frame,
+        SetParamsTraceContext traceCtx,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> staleParamNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)> helperCache)
+    {
+        if (info.Method is { IsStatic: false } deconMethod &&
+            ShouldInspectHelperMethod(deconMethod, instance: null, scopeMethod: null))
+        {
+            TraceSetParametersInvokedCallable(
+                deconMethod,
+                callSite,
+                instance: null,
+                isVirtualCall: deconMethod.IsVirtual || deconMethod.IsOverride || deconMethod.IsAbstract,
+                isDirectlyAwaited: false,
+                frame,
+                traceCtx,
+                stopAtRootInvocation,
+                stopAtAwait,
+                rootInvocation,
+                known,
+                context,
+                models,
+                staleParamNodes,
+                activeStack,
+                helperCache);
+        }
+
+        if (!info.Nested.IsDefault)
+        {
+            foreach (var nested in info.Nested)
+            {
+                TraceSetParametersDeconstructionMethods(
+                    nested,
+                    callSite,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+            }
+        }
+    }
+
+    private static void TraceSetParametersInvokedCallable(
+        IMethodSymbol targetMethod,
+        IOperation callSite,
+        IOperation? instance,
+        bool isVirtualCall,
+        bool isDirectlyAwaited,
+        SetParamsCallFrame callerFrame,
+        SetParamsTraceContext traceCtx,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> staleParamNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)> helperCache)
+    {
+        if (callerFrame.OpenPaths.Count == 0)
+        {
+            return;
+        }
+
+        var def = targetMethod.OriginalDefinition;
+        if (def.MethodKind == MethodKind.LocalFunction)
+        {
+            var localFunc = FindEnclosingLocalFunctionOperation(callSite, def);
+            if (localFunc?.Body is null || !activeStack.Add(def))
+            {
+                return;
+            }
+
+            try
+            {
+                var calleeFrame = new SetParamsCallFrame(localFunc.Body, callerFrame.OpenPaths);
+                TraceSetParametersOperation(
+                    localFunc.Body,
+                    calleeFrame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                var resumedOpen = calleeFrame.OpenPaths;
+                resumedOpen.AddRange(calleeFrame.ReturnedPaths);
+                if (!isDirectlyAwaited)
+                {
+                    resumedOpen.AddRange(calleeFrame.YieldedPaths);
+                }
+                else
+                {
+                    callerFrame.YieldedPaths.AddRange(calleeFrame.YieldedPaths);
+                }
+
+                callerFrame.ThrownPaths.AddRange(calleeFrame.ThrownPaths);
+                CompactOpenPaths(resumedOpen);
+                callerFrame.OpenPaths = resumedOpen;
+            }
+            finally
+            {
+                activeStack.Remove(def);
+            }
+
+            return;
+        }
+
+        var candidates = new List<IMethodSymbol>();
+        if (!def.IsAbstract && !def.IsImplicitlyDeclared && !def.DeclaringSyntaxReferences.IsEmpty)
+        {
+            candidates.Add(def);
+        }
+
+        if ((isVirtualCall || def.IsAbstract) && (def.IsAbstract || def.IsVirtual || def.IsOverride))
+        {
+            var receiverType = instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
+            if (receiverType is not null)
+            {
+                foreach (var ov in known.GetOverridingMethods(def, receiverType))
+                {
+                    var ovDef = ov.OriginalDefinition;
+                    if (!ovDef.IsAbstract && !ovDef.IsImplicitlyDeclared && !ovDef.DeclaringSyntaxReferences.IsEmpty &&
+                        !candidates.Contains(ovDef, SymbolEqualityComparer.Default))
+                    {
+                        candidates.Add(ovDef);
+                    }
+                }
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var entryPaths = callerFrame.OpenPaths;
+        var mergedOpen = new List<SetParamsTracePath>();
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            var candidateInput = i == candidates.Count - 1 ? entryPaths : CloneSetParamsPaths(entryPaths);
+            if (!activeStack.Add(candidate))
+            {
+                mergedOpen.AddRange(candidateInput);
+                continue;
+            }
+
+            try
+            {
+                var currentCandidateOpen = candidateInput;
+                foreach (var bodyOp in GetCallableBodyOperations(candidate, rootInvocation, context, models))
+                {
+                    var calleeFrame = new SetParamsCallFrame(bodyOp, currentCandidateOpen);
+                    TraceSetParametersOperation(
+                        bodyOp,
+                        calleeFrame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    var nextOpen = calleeFrame.OpenPaths;
+                    nextOpen.AddRange(calleeFrame.ReturnedPaths);
+                    if (!isDirectlyAwaited)
+                    {
+                        nextOpen.AddRange(calleeFrame.YieldedPaths);
+                    }
+                    else
+                    {
+                        callerFrame.YieldedPaths.AddRange(calleeFrame.YieldedPaths);
+                    }
+
+                    callerFrame.ThrownPaths.AddRange(calleeFrame.ThrownPaths);
+                    currentCandidateOpen = nextOpen;
+                }
+
+                mergedOpen.AddRange(currentCandidateOpen);
+            }
+            finally
+            {
+                activeStack.Remove(candidate);
+            }
+        }
+
+        CompactOpenPaths(mergedOpen);
+        callerFrame.OpenPaths = mergedOpen;
+    }
+
+    private static void CollectDeconstructionTargetLeaves(IOperation? target, List<IOperation> leaves)
+    {
+        var unwrapped = UnwrapDeconstructionTarget(target);
+        if (unwrapped is null)
+        {
+            return;
+        }
+
+        if (unwrapped is ITupleOperation tuple)
+        {
+            foreach (var elem in tuple.Elements)
+            {
+                CollectDeconstructionTargetLeaves(elem, leaves);
+            }
+
+            return;
+        }
+
+        leaves.Add(unwrapped);
+    }
+
+    private static bool TryResolveDefiniteInstanceMemberWriteTarget(
+        IOperation? rawTarget,
+        IOperation methodRootOp,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        out ISymbol? canonicalMember)
+    {
+        canonicalMember = null;
+        var resolvedTargets = new List<IOperation>();
+        ResolveEffectiveWriteTargets(
+            rawTarget,
+            methodRootOp,
+            rootInvocation,
+            known,
+            context,
+            resolvedTargets,
+            new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+            new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
+        if (resolvedTargets.Count == 0)
+        {
+            return false;
+        }
+
+        ISymbol? common = null;
+        foreach (var effTarget in resolvedTargets)
+        {
+            var member = TryGetInstanceMemberSymbol(effTarget);
+            if (member is null)
+            {
+                return false;
+            }
+
+            var currentCanonical = CanonicalizeMemberSymbol(member);
+            if (common is null)
+            {
+                common = currentCanonical;
+            }
+            else if (!SymbolEqualityComparer.Default.Equals(common, currentCanonical))
+            {
+                return false;
+            }
+        }
+
+        canonicalMember = common;
+        return common is not null;
+    }
+
+    private static ISymbol? TryGetInstanceMemberSymbol(IOperation? target)
+    {
+        if (target is IFieldReferenceOperation fieldTarget &&
+            !fieldTarget.Field.IsStatic &&
+            UnwrapParentheses(fieldTarget.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return fieldTarget.Field;
+        }
+
+        if (target is IPropertyReferenceOperation propTarget &&
+            !propTarget.Property.IsStatic &&
+            !propTarget.Property.IsIndexer &&
+            propTarget.Arguments.IsEmpty &&
+            UnwrapParentheses(propTarget.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return propTarget.Property;
+        }
+
+        if (target is IEventReferenceOperation evTarget &&
+            !evTarget.Event.IsStatic &&
+            UnwrapParentheses(evTarget.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return evTarget.Event;
+        }
+
+        return null;
+    }
+
+    private static bool DoesCallDefinitelyWriteRefParameter(
+        IInvocationOperation call,
+        IParameterSymbol refParameter,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models)
+    {
+        var def = call.TargetMethod.OriginalDefinition;
+        var targetOrdinal = refParameter.OriginalDefinition.Ordinal;
+        if (def.MethodKind == MethodKind.LocalFunction)
+        {
+            var localFunc = FindEnclosingLocalFunctionOperation(call, def);
+            if (localFunc?.Body is null || targetOrdinal >= def.Parameters.Length)
+            {
+                return false;
+            }
+
+            var (canRetUnw, canFallUnw) = TraceParameterDefiniteWrite(localFunc.Body, def.Parameters[targetOrdinal].OriginalDefinition, canFallThroughUnwritten: true);
+            return !canRetUnw && !canFallUnw;
+        }
+
+        if (def.IsImplicitlyDeclared || (def.IsAbstract && !call.IsVirtual))
+        {
+            return false;
+        }
+
+        var candidates = new List<IMethodSymbol>();
+        if (!def.IsAbstract)
+        {
+            if (def.DeclaringSyntaxReferences.IsEmpty)
+            {
+                return false;
+            }
+
+            candidates.Add(def);
+        }
+
+        if ((call.IsVirtual || def.IsAbstract) && (def.IsAbstract || def.IsVirtual || def.IsOverride))
+        {
+            var receiverType = call.Instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
+            if (receiverType is null)
+            {
+                return false;
+            }
+
+            foreach (var ov in known.GetOverridingMethods(def, receiverType))
+            {
+                var ovDef = ov.OriginalDefinition;
+                if (ovDef.IsAbstract)
+                {
+                    continue;
+                }
+
+                if (ovDef.IsImplicitlyDeclared || ovDef.DeclaringSyntaxReferences.IsEmpty)
+                {
+                    return false;
+                }
+
+                candidates.Add(ovDef);
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (targetOrdinal >= candidate.Parameters.Length)
+            {
+                return false;
+            }
+
+            var mappedParam = candidate.Parameters[targetOrdinal].OriginalDefinition;
+            var matchedBody = false;
+            foreach (var bodyOp in GetCallableBodyOperations(candidate, rootInvocation, context, models))
+            {
+                matchedBody = true;
+                var (canRetUnw, canFallUnw) = TraceParameterDefiniteWrite(bodyOp, mappedParam, canFallThroughUnwritten: true);
+                if (canRetUnw || canFallUnw)
+                {
+                    return false;
+                }
+            }
+
+            if (!matchedBody)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static (bool CanReturnUnwritten, bool CanFallThroughUnwritten) TraceParameterDefiniteWrite(
+        IOperation? node,
+        IParameterSymbol targetParam,
+        bool canFallThroughUnwritten)
+    {
+        if (node is null)
+        {
+            return (false, canFallThroughUnwritten);
+        }
+
+        switch (node)
+        {
+            case IMethodBodyBaseOperation mb:
+                return TraceParameterDefiniteWrite(mb.BlockBody ?? mb.ExpressionBody, targetParam, canFallThroughUnwritten);
+
+            case IExpressionStatementOperation exprStmt:
+                return TraceParameterDefiniteWrite(exprStmt.Operation, targetParam, canFallThroughUnwritten);
+
+            case IBlockOperation block:
+            {
+                var anyRetUnw = false;
+                var fallUnw = canFallThroughUnwritten;
+                foreach (var stmt in block.Operations)
+                {
+                    var (stmtRetUnw, stmtFallUnw) = TraceParameterDefiniteWrite(stmt, targetParam, fallUnw);
+                    anyRetUnw |= stmtRetUnw;
+                    fallUnw = stmtFallUnw;
+                }
+
+                return (anyRetUnw, fallUnw);
+            }
+
+            case IAssignmentOperation assign and not IDeconstructionAssignmentOperation and not ISimpleAssignmentOperation { IsRef: true } and not ICoalesceAssignmentOperation:
+                if (UnwrapParentheses(assign.Target) is IParameterReferenceOperation paramRef &&
+                    SymbolEqualityComparer.Default.Equals(paramRef.Parameter.OriginalDefinition, targetParam))
+                {
+                    return (false, false);
+                }
+
+                return (false, canFallThroughUnwritten);
+
+            case IReturnOperation:
+                return (canFallThroughUnwritten, false);
+
+            case IThrowOperation:
+                return (false, false);
+
+            case IConditionalOperation cond:
+            {
+                if (cond.Condition.ConstantValue is { HasValue: true, Value: bool cb })
+                {
+                    return TraceParameterDefiniteWrite(cb ? cond.WhenTrue : cond.WhenFalse, targetParam, canFallThroughUnwritten);
+                }
+
+                var (tRet, tFall) = TraceParameterDefiniteWrite(cond.WhenTrue, targetParam, canFallThroughUnwritten);
+                var (fRet, fFall) = cond.WhenFalse is not null
+                    ? TraceParameterDefiniteWrite(cond.WhenFalse, targetParam, canFallThroughUnwritten)
+                    : (false, canFallThroughUnwritten);
+                return (tRet || fRet, tFall || fFall);
+            }
+
+            case ILocalFunctionOperation or IAnonymousFunctionOperation:
+                return (false, canFallThroughUnwritten);
+
+            default:
+                if (!canFallThroughUnwritten)
+                {
+                    return (false, false);
+                }
+
+                foreach (var child in node.ChildOperations)
+                {
+                    if (ContainsReturnOrBranch(child))
+                    {
+                        return (true, true);
+                    }
+                }
+
+                return (false, true);
+        }
+    }
+
+    private static bool ContainsReturnOrBranch(IOperation node)
+    {
+        if (node is IAnonymousFunctionOperation or ILocalFunctionOperation)
+        {
+            return false;
+        }
+
+        if (node is IReturnOperation or IBranchOperation)
+        {
+            return true;
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            if (ContainsReturnOrBranch(child))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsExhaustiveSwitchStatement(ISwitchOperation switchOp)
+    {
+        var valueType = switchOp.Value.Type;
+        var hasBoolTrue = false;
+        var hasBoolFalse = false;
+        HashSet<object>? remainingEnumValues = null;
+        if (valueType is INamedTypeSymbol { TypeKind: TypeKind.Enum } enumType && !HasFlagsAttribute(enumType))
+        {
+            foreach (var member in enumType.GetMembers())
+            {
+                if (member is IFieldSymbol { IsConst: true, HasConstantValue: true, ConstantValue: { } enumVal })
+                {
+                    (remainingEnumValues ??= []).Add(enumVal);
+                }
+            }
+        }
+
+        foreach (var switchCase in switchOp.Cases)
+        {
+            foreach (var clause in switchCase.Clauses)
+            {
+                if (clause is IDefaultCaseClauseOperation)
+                {
+                    return true;
+                }
+
+                if (clause is ISingleValueCaseClauseOperation { Value.ConstantValue: { HasValue: true, Value: var singleConst } })
+                {
+                    if (singleConst is true)
+                    {
+                        hasBoolTrue = true;
+                    }
+                    else if (singleConst is false)
+                    {
+                        hasBoolFalse = true;
+                    }
+
+                    if (singleConst is not null)
+                    {
+                        remainingEnumValues?.Remove(singleConst);
+                    }
+                }
+                else if (clause is IPatternCaseClauseOperation { Guard: null or { ConstantValue: { HasValue: true, Value: true } } } patClause)
+                {
+                    if (IsCatchAllSwitchPattern(patClause.Pattern, valueType))
+                    {
+                        return true;
+                    }
+
+                    if (patClause.Pattern is IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: var patConst } })
+                    {
+                        if (patConst is true)
+                        {
+                            hasBoolTrue = true;
+                        }
+                        else if (patConst is false)
+                        {
+                            hasBoolFalse = true;
+                        }
+
+                        if (patConst is not null)
+                        {
+                            remainingEnumValues?.Remove(patConst);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (valueType?.SpecialType == SpecialType.System_Boolean && hasBoolTrue && hasBoolFalse)
+        {
+            return true;
+        }
+
+        if (remainingEnumValues is { Count: 0 })
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsCatchAllSwitchPattern(IPatternOperation pattern, ITypeSymbol? inputType)
+    {
+        if (pattern is IDiscardPatternOperation)
+        {
+            return true;
+        }
+
+        if (pattern is IDeclarationPatternOperation { MatchesNull: true } declPat &&
+            inputType is not null &&
+            (declPat.MatchedType is null ||
+             SymbolEqualityComparer.Default.Equals(inputType, declPat.MatchedType) ||
+             declPat.MatchedType.SpecialType == SpecialType.System_Object))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasFlagsAttribute(INamedTypeSymbol enumType)
+    {
+        foreach (var attr in enumType.GetAttributes())
+        {
+            if (attr.AttributeClass is { Name: "FlagsAttribute" } attrClass &&
+                attrClass.ContainingNamespace?.ToDisplayString() == "System")
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private sealed class HelperTraceKeyComparer : IEqualityComparer<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams)>
@@ -2155,14 +4686,92 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         if (unwrapped is IObjectCreationOperation { Type: INamedTypeSymbol { Name: "ValueTask" } ctorVt } vtCreate &&
-            ctorVt.ContainingNamespace?.ToDisplayString() == "System.Threading.Tasks" &&
-            (vtCreate.Arguments.IsEmpty ||
-             (ctorVt.IsGenericType &&
-              ctorVt.TypeArguments.Length == 1 &&
-              vtCreate.Arguments.Length == 1 &&
-              SymbolEqualityComparer.Default.Equals(vtCreate.Arguments[0].Parameter?.Type, ctorVt.TypeArguments[0]))))
+            ctorVt.ContainingNamespace?.ToDisplayString() == "System.Threading.Tasks")
         {
-            return true;
+            if (vtCreate.Arguments.IsEmpty ||
+                (ctorVt.IsGenericType &&
+                 ctorVt.TypeArguments.Length == 1 &&
+                 vtCreate.Arguments.Length == 1 &&
+                 SymbolEqualityComparer.Default.Equals(vtCreate.Arguments[0].Parameter?.Type, ctorVt.TypeArguments[0])))
+            {
+                return true;
+            }
+
+            if (vtCreate.Arguments.Length == 1 &&
+                vtCreate.Arguments[0].Parameter?.Type is INamedTypeSymbol { Name: "Task" } taskParamType &&
+                taskParamType.ContainingNamespace?.ToDisplayString() == "System.Threading.Tasks" &&
+                (!ctorVt.IsGenericType
+                    ? !taskParamType.IsGenericType
+                    : taskParamType.IsGenericType &&
+                      taskParamType.TypeArguments.Length == 1 &&
+                      ctorVt.TypeArguments.Length == 1 &&
+                      SymbolEqualityComparer.Default.Equals(taskParamType.TypeArguments[0], ctorVt.TypeArguments[0])))
+            {
+                return IsKnownSynchronouslyCompletedAwait(
+                    vtCreate.Arguments[0].Value,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    activeStack,
+                    helperCache,
+                    depth + 1);
+            }
+        }
+
+        if (unwrapped is ILocalReferenceOperation { Local.IsRef: false } localTask &&
+            TryGetSingleAssignedLocalExpression(localTask.Local, rootInvocation.SemanticModel, context.Compilation, out var localTaskInit, context.CancellationToken) &&
+            localTaskInit is not null)
+        {
+            return IsKnownSynchronouslyCompletedAwait(
+                localTaskInit,
+                rootInvocation,
+                known,
+                context,
+                models,
+                activeStack,
+                helperCache,
+                depth + 1);
+        }
+
+        if (unwrapped is IConditionalOperation condTask)
+        {
+            if (condTask.Condition.ConstantValue is { HasValue: true, Value: bool constTaskCond })
+            {
+                return IsKnownSynchronouslyCompletedAwait(
+                    constTaskCond ? condTask.WhenTrue : condTask.WhenFalse,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    activeStack,
+                    helperCache,
+                    depth + 1);
+            }
+
+            return condTask.WhenFalse is not null &&
+                   IsKnownSynchronouslyCompletedAwait(condTask.WhenTrue, rootInvocation, known, context, models, activeStack, helperCache, depth + 1) &&
+                   IsKnownSynchronouslyCompletedAwait(condTask.WhenFalse, rootInvocation, known, context, models, activeStack, helperCache, depth + 1);
+        }
+
+        if (unwrapped is ISwitchExpressionOperation switchTask && !switchTask.Arms.IsEmpty)
+        {
+            var anyReachableArm = false;
+            foreach (var arm in switchTask.Arms)
+            {
+                if (arm.Guard?.ConstantValue is { HasValue: true, Value: false })
+                {
+                    continue;
+                }
+
+                anyReachableArm = true;
+                if (!IsKnownSynchronouslyCompletedAwait(arm.Value, rootInvocation, known, context, models, activeStack, helperCache, depth + 1))
+                {
+                    return false;
+                }
+            }
+
+            return anyReachableArm;
         }
 
         if (unwrapped is IInvocationOperation { IsVirtual: false, TargetMethod: { Name: "OnParametersSetAsync" } baseOnParamMethod } &&
@@ -3379,11 +5988,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 if (IsMatchingInstanceMemberTarget(effTarget, targetMember))
                 {
                     var isExemptPreHook = assignment is ISimpleAssignmentOperation &&
-                                          IsPreHookUseReactiveVarWrite(assignment, assignment.Value, rootInvocation, lifecycle, known, context);
+                                          IsPreHookUseReactiveVarWrite(assignment, assignment.Value, rootInvocation, lifecycle, known, context, targetMember);
                     if (!isExemptPreHook)
                     {
                         var derivedLoc = isStrictlyDerived ? assignment.Target.Syntax.GetLocation() : null;
-                        var canRebuild = lifecycle.ReEvaluatesOnRebuild(assignment) && assignment is not ICoalesceAssignmentOperation;
+                        var canRebuild = lifecycle.ReEvaluatesMemberWriteOnRebuild(targetMember, assignment) && assignment is not ICoalesceAssignmentOperation;
                         var activeSetter = assignment is not ICoalesceAssignmentOperation && setterSyncNodes?.Contains(assignment.Syntax) == true
                             ? setterProp
                             : null;
@@ -3398,10 +6007,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             CollectDeconstructionWrites(
                 deconstruction,
                 methodRootOp,
-                reEvaluatesOnRebuild: lifecycle.ReEvaluatesOnRebuild(deconstruction),
+                reEvaluatesOnRebuild: lifecycle.ReEvaluatesMemberWriteOnRebuild(targetMember, deconstruction),
                 setterProperty: activeSetter,
                 staleComponentParameters: lifecycle.IsStaleParameterOperation(deconstruction),
-                allowPreHookReactiveVarExemption: lifecycle.IsPreHookOperation(deconstruction) && !IsDescendantOf(deconstruction, rootInvocation),
+                allowPreHookReactiveVarExemption: lifecycle.IsPreHookMemberWrite(targetMember, deconstruction) && !IsDescendantOf(deconstruction, rootInvocation),
                 isMemberWrite: true,
                 outerSubstitutions: null,
                 targetMatcher: effTarget => IsMatchingInstanceMemberTarget(effTarget, targetMember),
@@ -3418,7 +6027,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             if (IsMatchingInstanceMemberTarget(evTarget, targetMember))
             {
                 var derivedLoc = isStrictlyDerived ? evTarget!.Syntax.GetLocation() : null;
-                var canRebuild = lifecycle.ReEvaluatesOnRebuild(eventAssignment);
+                var canRebuild = lifecycle.ReEvaluatesMemberWriteOnRebuild(targetMember, eventAssignment);
                 var activeSetter = setterSyncNodes?.Contains(eventAssignment.Syntax) == true ? setterProp : null;
                 results.Add(new AssignedValueEntry(eventAssignment.HandlerValue, scopeMethod: null, derivedLoc, parameterSubstitutions: null, reEvaluatesOnRebuild: canRebuild, activeSetter, lifecycle.IsStaleParameterOperation(eventAssignment)));
             }
@@ -3449,7 +6058,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                 call,
                                 outParam,
                                 derivedLoc,
-                                reEvaluatesOnRebuild: lifecycle.ReEvaluatesOnRebuild(call),
+                                reEvaluatesOnRebuild: lifecycle.ReEvaluatesMemberWriteOnRebuild(targetMember, call),
                                 setterProperty: activeSetter,
                                 staleComponentParameters: lifecycle.IsStaleParameterOperation(call),
                                 isMemberWrite: true,
@@ -4884,9 +7493,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         IInvocationOperation rootInvocation,
         LifecycleContext lifecycle,
         KnownSymbols known,
-        OperationAnalysisContext context)
+        OperationAnalysisContext context,
+        ISymbol? targetMember = null)
     {
-        if (IsDescendantOf(writeOperation, rootInvocation) || !lifecycle.IsPreHookOperation(writeOperation))
+        var isPreHook = targetMember is not null
+            ? lifecycle.IsPreHookMemberWrite(targetMember, writeOperation)
+            : lifecycle.IsPreHookOperation(writeOperation);
+        if (IsDescendantOf(writeOperation, rootInvocation) || !isPreHook)
         {
             return false;
         }
