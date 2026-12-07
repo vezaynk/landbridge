@@ -95,8 +95,6 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
-    internal Action? NotifyFenceWait { get; init; }
-
     /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
     {
@@ -105,7 +103,6 @@ public sealed class BatchMutationContext<TRow, TKey>
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
         }
 
-        NotifyFenceWait?.Invoke();
         if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
         {
             RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));

@@ -101,19 +101,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public DateTimeOffset Deadline { get; init; }
 
-        public Todo? InitialSyncedRow { get; set; }
-
         public Todo? ExpectedPostImage { get; set; }
 
         public (string Prop, object? Value)[]? ExpectedDiffs { get; set; }
 
-        public (string Prop, object? Value)[]? OwnDiffs { get; set; }
-
         public bool MatchesInitialSynced { get; set; }
-
-        public bool OwnMatchesInitialSynced { get; set; }
-
-        public bool OwnEchoObserved { get; set; }
 
         public bool EchoObserved { get; set; }
 
@@ -428,15 +420,10 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var expectedPost = change.Change(effectiveBefore!);
                 var hasBase = HasSyncedUpdateBase(key, out var syncedBase);
                 var diffs = hasBase ? ComputeTodoDiffs(syncedBase!, effectiveBefore!, expectedPost) : null;
-                var ownDiffs = ComputeTodoDiffs(effectiveBefore!, effectiveBefore!, expectedPost);
                 model.ExpectedPostImage = expectedPost;
                 model.ExpectedDiffs = diffs;
-                model.OwnDiffs = ownDiffs;
                 model.MatchesInitialSynced = _host.Todos[_user].Rows.TryGetValue(key, out var initSynced) &&
                     (initSynced == expectedPost || MatchesTodoDiffs(initSynced, diffs));
-                model.InitialSyncedRow = _host.Todos[_user].Rows.TryGetValue(key, out var initRow) ? initRow : null;
-                model.OwnMatchesInitialSynced = model.InitialSyncedRow is not null &&
-                    MatchesTodoDiffs(model.InitialSyncedRow, ownDiffs);
             }
 
             var tx = kind switch
@@ -451,6 +438,9 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 case Plan.Succeed:
                     Assert.Equal(LiveTransactionState.Completed, tx.State);
+                    model.IsCompletedOverlay = true;
+                    _active.Add(model);
+                    PruneCompletedOverlays(key);
                     break;
                 case Plan.Throw:
                     Assert.Equal(LiveTransactionState.Failed, tx.State);
@@ -564,16 +554,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             }
         }
 
-        /// <summary>Model of completion and rollback: remove the transaction (and, on failure, other Pending ones on its key).</summary>
+        /// <summary>Model of completion and rollback: retain completed overlays only behind an active insert/delete.</summary>
         private void Settle(ModelTx tx)
         {
             Count(tx.Transaction!.State == LiveTransactionState.Failed ? (tx.Transaction.IsPersisted.Exception?.InnerException is TimeoutException ? "timeout" : "failed") : "completed");
-            if (tx.Transaction!.State == LiveTransactionState.Completed &&
-                tx.Plan == Plan.Fence &&
-                tx.Kind == Kind.Update &&
-                tx.OwnEchoObserved &&
-                _host.Todos[_user].Rows.TryGetValue(tx.Key, out var synced) &&
-                MatchesTodoDiffs(synced, tx.OwnDiffs))
+            if (tx.Transaction!.State == LiveTransactionState.Completed)
             {
                 tx.IsCompletedOverlay = true;
             }
@@ -700,8 +685,6 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 foreach (var tx in list)
                 {
                     tx.MatchesInitialSynced = false;
-                    tx.OwnMatchesInitialSynced = false;
-                    tx.OwnEchoObserved = false;
                 }
 
                 return;
@@ -714,22 +697,6 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 if (candidate.Kind != Kind.Update)
                 {
                     continue;
-                }
-
-                var matchesOwn = MatchesTodoDiffs(synced, candidate.OwnDiffs);
-                if (candidate.OwnMatchesInitialSynced &&
-                    (!matchesOwn || candidate.InitialSyncedRow is null || synced != candidate.InitialSyncedRow))
-                {
-                    candidate.OwnMatchesInitialSynced = false;
-                }
-
-                if (!candidate.OwnMatchesInitialSynced && matchesOwn)
-                {
-                    candidate.OwnEchoObserved = true;
-                }
-                else if (!matchesOwn)
-                {
-                    candidate.OwnEchoObserved = false;
                 }
 
                 var exact = candidate.ExpectedPostImage is not null && synced == candidate.ExpectedPostImage;

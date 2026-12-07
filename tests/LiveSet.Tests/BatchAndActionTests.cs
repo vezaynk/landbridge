@@ -1510,6 +1510,210 @@ public sealed class BatchAndActionTests
             Assert.Equal([("server", 11)], observedAfterStaging);
             Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
         }
+
+        // 7. Insert {local, 1} blocked; Update1 (Title = "A1", Value + 10) then Update2 (Title = "B") both in WaitForTxAsync;
+        //    upsert {B, Done: true, Value: 11} with later token 703L, then complete earlier token 702L -> stays {B, 11}.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var u1Waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var u2Waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var call = 0;
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            await ctx.WaitForTxAsync(701L);
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var idx = Interlocked.Increment(ref call);
+                            if (idx == 1)
+                            {
+                                var w = ctx.WaitForTxAsync(702L);
+                                u1Waiting.TrySetResult();
+                                await w;
+                            }
+                            else
+                            {
+                                var w = ctx.WaitForTxAsync(703L);
+                                u2Waiting.TrySetResult();
+                                await w;
+                            }
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Insert(new Todo(1, "local", Value: 1));
+            var tx2 = table.Update(1, r => r with { Title = "A1", Value = r.Value + 10 });
+            var tx3 = table.Update(1, r => r with { Title = "B" });
+            await Task.WhenAll(u1Waiting.Task, u2Waiting.Task);
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 703L));
+            await tx3.IsPersisted;
+            Assert.Equal(2, table.PendingCount);
+            Assert.Equal(("B", 11, false), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+
+            source.Default.CompleteTx(702L);
+            await tx2.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("B", 11, false), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+
+            source.Default.CompleteTx(701L);
+            insertGate.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+        }
+
+        // 8. Insert {local, 1} blocked; two separate Value + 10 updates both in WaitForTxAsync;
+        //    upsert {server, 21} with later token 803L, then complete earlier token 802L -> stays {local, 21}.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var u1Waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var u2Waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var call = 0;
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            await ctx.WaitForTxAsync(801L);
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var idx = Interlocked.Increment(ref call);
+                            if (idx == 1)
+                            {
+                                var w = ctx.WaitForTxAsync(802L);
+                                u1Waiting.TrySetResult();
+                                await w;
+                            }
+                            else
+                            {
+                                var w = ctx.WaitForTxAsync(803L);
+                                u2Waiting.TrySetResult();
+                                await w;
+                            }
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Insert(new Todo(1, "local", Value: 1));
+            var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
+            var tx3 = table.Update(1, r => r with { Value = r.Value + 10 });
+            await Task.WhenAll(u1Waiting.Task, u2Waiting.Task);
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 21)], 803L));
+            await tx3.IsPersisted;
+            Assert.Equal(("local", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(802L);
+            await tx2.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("local", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(801L);
+            insertGate.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(("server", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
+
+        // 9. Insert {local, 1} blocked; Update (Title = "edited", Value + 10) in WaitForTxAsync(902L);
+        //    server normalizes Title to "server" ({server, 11}, 902L) -> stays {edited, 11} while Insert is pending.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            await ctx.WaitForTxAsync(901L);
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var w = ctx.WaitForTxAsync(902L);
+                            updateWaiting.TrySetResult();
+                            await w;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Insert(new Todo(1, "local", Value: 1));
+            var tx2 = table.Update(1, r => r with { Title = "edited", Value = r.Value + 10 });
+            await updateWaiting.Task;
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 902L));
+            await tx2.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("edited", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(901L);
+            insertGate.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
+
+        // 10. Delete stacked on a still-pending Insert (both without OnDelete and with OnDelete awaiting a fence)
+        //     keeps the tombstone until the Insert finishes rather than popping the row back on Delete completion.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(_ => insertGate.Task));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            Assert.True(cache.Lookup(1).HasValue);
+
+            var txDel = table.Delete(1);
+            await txDel.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            insertGate.TrySetResult();
+            await txIns.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue);
+        }
     }
 
     private sealed class AlwaysThrowingSaveStore<TRow>(IReadOnlyList<TRow> initial) : ILocalStore<TRow>
