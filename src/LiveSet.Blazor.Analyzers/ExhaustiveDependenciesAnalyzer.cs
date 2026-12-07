@@ -75,7 +75,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return;
         }
 
-        var dependencyPaths = ExtractDependencies(invocation, known);
+        var dependencyPaths = ExtractDependencies(invocation, known, context);
         var reportedPaths = new HashSet<CapturePath>();
         var visitedMethods = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
         var visitedLocals = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
@@ -127,7 +127,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return results;
     }
 
-    private static List<CapturePath> ExtractDependencies(IInvocationOperation invocation, KnownSymbols known)
+    private static List<CapturePath> ExtractDependencies(IInvocationOperation invocation, KnownSymbols known, OperationAnalysisContext context)
     {
         var paths = new List<CapturePath>();
         foreach (var argument in invocation.Arguments)
@@ -139,14 +139,19 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             if (argument.Parameter?.Name is "dependencies" or "limit" or "table" or "rowKey")
             {
-                CollectDependencyPaths(argument.Value, known, paths);
+                CollectDependencyPaths(argument.Value, invocation, known, context, paths);
             }
         }
 
         return paths;
     }
 
-    private static void CollectDependencyPaths(IOperation? operation, KnownSymbols known, List<CapturePath> results)
+    private static void CollectDependencyPaths(
+        IOperation? operation,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        List<CapturePath> results)
     {
         var current = UnwrapValueConversions(operation);
         if (current is null || (current.ConstantValue.HasValue && current.ConstantValue.Value is null))
@@ -159,7 +164,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             case ITupleOperation tuple:
                 foreach (var element in tuple.Elements)
                 {
-                    CollectDependencyPaths(element, known, results);
+                    CollectDependencyPaths(element, rootInvocation, known, context, results);
                 }
 
                 return;
@@ -169,11 +174,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 {
                     if (initializer is ISimpleAssignmentOperation assignment)
                     {
-                        CollectDependencyPaths(assignment.Value, known, results);
+                        CollectDependencyPaths(assignment.Value, rootInvocation, known, context, results);
                     }
                     else
                     {
-                        CollectDependencyPaths(initializer, known, results);
+                        CollectDependencyPaths(initializer, rootInvocation, known, context, results);
                     }
                 }
 
@@ -182,7 +187,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             case IObjectCreationOperation objectCreation when KnownSymbols.IsTupleConstruction(objectCreation.Type):
                 foreach (var arg in objectCreation.Arguments)
                 {
-                    CollectDependencyPaths(arg.Value, known, results);
+                    CollectDependencyPaths(arg.Value, rootInvocation, known, context, results);
                 }
 
                 return;
@@ -190,19 +195,26 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             case IInvocationOperation tupleCreate when known.IsTupleFactoryMethod(tupleCreate.TargetMethod):
                 foreach (var arg in tupleCreate.Arguments)
                 {
-                    CollectDependencyPaths(arg.Value, known, results);
+                    CollectDependencyPaths(arg.Value, rootInvocation, known, context, results);
                 }
 
                 return;
 
             case IConditionalAccessOperation conditionalAccess:
-                CollectDependencyPaths(conditionalAccess.WhenNotNull, known, results);
+                CollectDependencyPaths(conditionalAccess.WhenNotNull, rootInvocation, known, context, results);
                 return;
 
             default:
                 if (TryExtractMemberChain(current, scopeMethod: null, out var chain, out _))
                 {
                     results.Add(new CapturePath(chain));
+                    if (chain.Length == 1 &&
+                        chain[0] is ILocalSymbol depLocal &&
+                        TryGetSingleAssignedLocalExpression(depLocal, rootInvocation.SemanticModel, context.Compilation, out var localRhs, context.CancellationToken))
+                    {
+                        CollectDependencyPaths(localRhs, rootInvocation, known, context, results);
+                    }
+
                     return;
                 }
 
@@ -288,7 +300,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return;
         }
 
-        if (operation is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IPropertyReferenceOperation)
+        if (operation is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IPropertyReferenceOperation or IEventReferenceOperation)
         {
             if (operation is ILocalReferenceOperation localRef &&
                 (scopeMethod is null || !IsDeclaredWithin(localRef.Local, scopeMethod)) &&
@@ -316,9 +328,28 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                      known.ShouldInspectLocalInitializer(fieldRef.Field.Type))
             {
                 TryAnalyzeMemberInitializerAndAssignments(
-                    fieldRef.Field.OriginalDefinition,
+                    CanonicalizeMemberSymbol(fieldRef.Field),
                     fieldReceiver.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType,
                     locationOverride ?? fieldRef.Syntax.GetLocation(),
+                    rootInvocation,
+                    known,
+                    dependencyPaths,
+                    reportedPaths,
+                    visitedMethods,
+                    visitedLocals,
+                    visitedMembers,
+                    context);
+            }
+            else if (operation is IEventReferenceOperation eventRef &&
+                     !eventRef.Event.IsStatic &&
+                     UnwrapParentheses(eventRef.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } eventReceiver &&
+                     !known.IsIntrinsicOrAmbientSymbol(eventRef.Event) &&
+                     known.ShouldInspectLocalInitializer(eventRef.Event.Type))
+            {
+                TryAnalyzeMemberInitializerAndAssignments(
+                    CanonicalizeMemberSymbol(eventRef.Event),
+                    eventReceiver.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType,
+                    locationOverride ?? eventRef.Syntax.GetLocation(),
                     rootInvocation,
                     known,
                     dependencyPaths,
@@ -337,7 +368,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                      known.ShouldInspectLocalInitializer(propRef.Property.Type))
             {
                 var propReportLocation = locationOverride ?? propRef.Syntax.GetLocation();
-                if (propRef.Property.GetMethod is { IsImplicitlyDeclared: false } getter)
+                if (propRef.Property.GetMethod is { } getter &&
+                    (!getter.IsImplicitlyDeclared || getter.IsAbstract || getter.IsVirtual || getter.IsOverride))
                 {
                     TryAnalyzeReferencedMethod(
                         getter,
@@ -355,7 +387,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 }
 
                 TryAnalyzeMemberInitializerAndAssignments(
-                    propRef.Property.OriginalDefinition,
+                    CanonicalizeMemberSymbol(propRef.Property),
                     propReceiver.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType,
                     propReportLocation,
                     rootInvocation,
@@ -372,7 +404,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 !IsPrefixOfLargerMemberChain(operation) &&
                 TryExtractMemberChain(operation, scopeMethod, out var chain, out var chainLocation))
             {
-                if (!known.IsExemptChain(chain) && !IsSatisfiedByDependencies(chain, dependencyPaths, known))
+                if (!known.IsExemptChain(chain) &&
+                    !IsSatisfiedByDependencies(chain, dependencyPaths, rootInvocation.SemanticModel, context.Compilation, known, depth: 0, context.CancellationToken))
                 {
                     var capturePath = new CapturePath(chain);
                     if (reportedPaths.Add(capturePath))
@@ -483,13 +516,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return;
         }
 
-        var assignedExpressions = new List<IOperation>();
+        var assignedExpressions = new List<AssignedValueEntry>();
         CollectLocalAssignedValues(outermostRoot, local, rootInvocation, known, context, assignedExpressions);
-        foreach (var expr in assignedExpressions)
+        foreach (var entry in assignedExpressions)
         {
             WalkOperation(
-                expr,
-                scopeMethod: null,
+                entry.Expression,
+                entry.ScopeMethod,
                 reportLocation,
                 rootInvocation,
                 known,
@@ -502,27 +535,69 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
+    private readonly struct AssignedValueEntry
+    {
+        public AssignedValueEntry(IOperation expression, IMethodSymbol? scopeMethod, Location? derivedReportLocation)
+        {
+            Expression = expression;
+            ScopeMethod = scopeMethod;
+            DerivedReportLocation = derivedReportLocation;
+        }
+
+        public IOperation Expression { get; }
+
+        public IMethodSymbol? ScopeMethod { get; }
+
+        public Location? DerivedReportLocation { get; }
+    }
+
     private static void CollectLocalAssignedValues(
         IOperation node,
         ILocalSymbol target,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
         OperationAnalysisContext context,
-        List<IOperation> results)
+        List<AssignedValueEntry> results)
     {
         if (node is IVariableDeclaratorOperation declarator &&
             SymbolEqualityComparer.Default.Equals(declarator.Symbol, target) &&
             declarator.Initializer?.Value is { } initValue &&
             !IsRenderSiteUseReactiveVarCall(initValue, rootInvocation, known, context))
         {
-            results.Add(initValue);
+            results.Add(new AssignedValueEntry(initValue, scopeMethod: null, derivedReportLocation: null));
         }
         else if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation &&
                  UnwrapParentheses(assignment.Target) is ILocalReferenceOperation localTarget &&
                  SymbolEqualityComparer.Default.Equals(localTarget.Local, target) &&
-                 !IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known, context))
+                 !(assignment is ISimpleAssignmentOperation && IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known, context)))
         {
-            results.Add(assignment.Value);
+            results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation: null));
+        }
+        else if (node is IDeconstructionAssignmentOperation deconstruction)
+        {
+            var pairs = new List<(IOperation TargetLeaf, IOperation ValueExpr)>();
+            CollectDeconstructionPairs(deconstruction.Target, deconstruction.Value, pairs);
+            foreach (var pair in pairs)
+            {
+                if (pair.TargetLeaf is ILocalReferenceOperation localLeaf &&
+                    SymbolEqualityComparer.Default.Equals(localLeaf.Local, target) &&
+                    !IsRenderSiteUseReactiveVarCall(pair.ValueExpr, rootInvocation, known, context))
+                {
+                    results.Add(new AssignedValueEntry(pair.ValueExpr, scopeMethod: null, derivedReportLocation: null));
+                }
+            }
+        }
+        else if (node is IInvocationOperation call)
+        {
+            foreach (var arg in call.Arguments)
+            {
+                if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } outParam &&
+                    UnwrapDeconstructionTarget(arg.Value) is ILocalReferenceOperation outLocal &&
+                    SymbolEqualityComparer.Default.Equals(outLocal.Local, target))
+                {
+                    CollectOutParameterAssignedValues(call, outParam, derivedReportLocation: null, rootInvocation, known, context, results);
+                }
+            }
         }
 
         foreach (var child in node.ChildOperations)
@@ -550,33 +625,61 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var rootModel = rootInvocation.SemanticModel;
-        var assignedExpressions = new List<IOperation>();
+        var baseReceiverDef = (receiverType ?? declaringType).OriginalDefinition;
+        var assignedExpressions = new List<AssignedValueEntry>();
 
         foreach (var syntaxRef in member.DeclaringSyntaxReferences)
         {
             var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-#pragma warning disable RS1030 // Partial components (.razor + .razor.cs) declare members across syntax trees in the same compilation.
-            var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
-                ? rootModel
-                : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
-#pragma warning restore RS1030
-            CollectMemberInitializerValuesFromSyntax(syntax, targetModel, rootInvocation, known, context, assignedExpressions);
+            var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
+            CollectMemberInitializerValuesFromSyntax(syntax, targetModel, derivedReportLocation: null, assignedExpressions, context.CancellationToken);
         }
 
-        var scannedTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        var hierarchyAndSelfTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
         for (var currentType = receiverType ?? declaringType;
              currentType is not null && currentType.SpecialType != SpecialType.System_Object && !known.IsHookHost(currentType);
              currentType = currentType.BaseType)
         {
-            scannedTypes.Add(currentType.OriginalDefinition);
+            hierarchyAndSelfTypes.Add(currentType.OriginalDefinition);
         }
 
-        scannedTypes.Add(declaringType.OriginalDefinition);
+        hierarchyAndSelfTypes.Add(declaringType.OriginalDefinition);
 
-        foreach (var candidateType in scannedTypes)
+        var derivedTypes = known.GetStrictlyDerivedTypes(baseReceiverDef);
+        var allCandidateTypes = new List<(INamedTypeSymbol Type, bool IsStrictlyDerived)>();
+        foreach (var t in hierarchyAndSelfTypes)
         {
+            allCandidateTypes.Add((t, false));
+        }
+
+        foreach (var d in derivedTypes)
+        {
+            if (!hierarchyAndSelfTypes.Contains(d))
+            {
+                allCandidateTypes.Add((d, true));
+            }
+        }
+
+        foreach (var entry in allCandidateTypes)
+        {
+            var candidateType = entry.Type;
+            var isStrictlyDerived = entry.IsStrictlyDerived;
+
             foreach (var typeMember in candidateType.GetMembers())
             {
+                if (isStrictlyDerived &&
+                    typeMember is IPropertySymbol or IEventSymbol &&
+                    AreEquivalentMemberSymbols(typeMember, member))
+                {
+                    var memberLoc = typeMember.Locations.FirstOrDefault(static l => l.IsInSource);
+                    foreach (var syntaxRef in typeMember.DeclaringSyntaxReferences)
+                    {
+                        var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+                        var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
+                        CollectMemberInitializerValuesFromSyntax(syntax, targetModel, memberLoc, assignedExpressions, context.CancellationToken);
+                    }
+                }
+
                 if (typeMember is not IMethodSymbol method || method.IsImplicitlyDeclared)
                 {
                     continue;
@@ -587,29 +690,37 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
                 {
                     var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-#pragma warning disable RS1030
-                    var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
-                        ? rootModel
-                        : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
-#pragma warning restore RS1030
+                    var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
                     foreach (var rootOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
                     {
-                        CollectMemberAssignedValuesInOperation(rootOp, member, insideFactoryHelper, rootInvocation, known, context, assignedExpressions);
+                        CollectMemberAssignedValuesInOperation(
+                            rootOp,
+                            member,
+                            insideFactoryHelper,
+                            isStrictlyDerived,
+                            rootInvocation,
+                            known,
+                            context,
+                            assignedExpressions);
                     }
                 }
             }
         }
 
-        foreach (var expr in assignedExpressions)
+        foreach (var entry in assignedExpressions)
         {
+            var effectiveReportLocation = entry.DerivedReportLocation ?? reportLocation;
+            var effectiveReportedPaths = entry.DerivedReportLocation is not null
+                ? new HashSet<CapturePath>(reportedPaths)
+                : reportedPaths;
             WalkOperation(
-                expr,
-                scopeMethod: null,
-                reportLocation,
+                entry.Expression,
+                entry.ScopeMethod,
+                effectiveReportLocation,
                 rootInvocation,
                 known,
                 dependencyPaths,
-                reportedPaths,
+                effectiveReportedPaths,
                 visitedMethods,
                 visitedLocals,
                 visitedMembers,
@@ -620,35 +731,26 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     private static void CollectMemberInitializerValuesFromSyntax(
         SyntaxNode syntax,
         SemanticModel model,
-        IInvocationOperation rootInvocation,
-        KnownSymbols known,
-        OperationAnalysisContext context,
-        List<IOperation> results)
+        Location? derivedReportLocation,
+        List<AssignedValueEntry> results,
+        CancellationToken cancellationToken)
     {
-        var op = model.GetOperation(syntax, context.CancellationToken);
+        var op = model.GetOperation(syntax, cancellationToken);
         if (op is ISymbolInitializerOperation initializer)
         {
-            if (!IsRenderSiteUseReactiveVarCall(initializer.Value, rootInvocation, known, context))
-            {
-                results.Add(initializer.Value);
-            }
-
+            results.Add(new AssignedValueEntry(initializer.Value, scopeMethod: null, derivedReportLocation));
             return;
         }
 
         if (op is IVariableDeclaratorOperation { Initializer.Value: { } varInit })
         {
-            if (!IsRenderSiteUseReactiveVarCall(varInit, rootInvocation, known, context))
-            {
-                results.Add(varInit);
-            }
-
+            results.Add(new AssignedValueEntry(varInit, scopeMethod: null, derivedReportLocation));
             return;
         }
 
         foreach (var child in syntax.ChildNodes())
         {
-            CollectMemberInitializerValuesFromSyntax(child, model, rootInvocation, known, context, results);
+            CollectMemberInitializerValuesFromSyntax(child, model, derivedReportLocation, results, cancellationToken);
         }
     }
 
@@ -656,31 +758,303 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         IOperation node,
         ISymbol targetMember,
         bool insideFactoryHelper,
+        bool isStrictlyDerived,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
         OperationAnalysisContext context,
-        List<IOperation> results)
+        List<AssignedValueEntry> results)
     {
         if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation)
         {
             var target = UnwrapParentheses(assignment.Target);
-            var matched =
-                (target is IFieldReferenceOperation fieldTarget &&
-                 UnwrapParentheses(fieldTarget.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
-                 SymbolEqualityComparer.Default.Equals(fieldTarget.Field.OriginalDefinition, targetMember)) ||
-                (target is IPropertyReferenceOperation propTarget &&
-                 UnwrapParentheses(propTarget.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
-                 AreEquivalentMemberSymbols(propTarget.Property, targetMember));
-
-            if (matched && (insideFactoryHelper || !IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known, context)))
+            if (IsMatchingInstanceMemberTarget(target, targetMember))
             {
-                results.Add(assignment.Value);
+                var isExemptRenderHook = !insideFactoryHelper &&
+                                         !isStrictlyDerived &&
+                                         assignment is ISimpleAssignmentOperation &&
+                                         IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known, context);
+                if (!isExemptRenderHook)
+                {
+                    var derivedLoc = isStrictlyDerived ? target!.Syntax.GetLocation() : null;
+                    results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedLoc));
+                }
+            }
+        }
+        else if (node is IDeconstructionAssignmentOperation deconstruction)
+        {
+            var pairs = new List<(IOperation TargetLeaf, IOperation ValueExpr)>();
+            CollectDeconstructionPairs(deconstruction.Target, deconstruction.Value, pairs);
+            foreach (var pair in pairs)
+            {
+                if (IsMatchingInstanceMemberTarget(pair.TargetLeaf, targetMember))
+                {
+                    var isExemptRenderHook = !insideFactoryHelper &&
+                                             !isStrictlyDerived &&
+                                             IsRenderSiteUseReactiveVarCall(pair.ValueExpr, rootInvocation, known, context);
+                    if (!isExemptRenderHook)
+                    {
+                        var derivedLoc = isStrictlyDerived ? pair.TargetLeaf.Syntax.GetLocation() : null;
+                        results.Add(new AssignedValueEntry(pair.ValueExpr, scopeMethod: null, derivedLoc));
+                    }
+                }
+            }
+        }
+        else if (node is IEventAssignmentOperation { Adds: true } eventAssignment)
+        {
+            var evTarget = UnwrapParentheses(eventAssignment.EventReference);
+            if (IsMatchingInstanceMemberTarget(evTarget, targetMember))
+            {
+                var derivedLoc = isStrictlyDerived ? evTarget!.Syntax.GetLocation() : null;
+                results.Add(new AssignedValueEntry(eventAssignment.HandlerValue, scopeMethod: null, derivedLoc));
+            }
+        }
+        else if (node is IInvocationOperation call)
+        {
+            foreach (var arg in call.Arguments)
+            {
+                if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } outParam)
+                {
+                    var refTarget = UnwrapDeconstructionTarget(arg.Value);
+                    if (IsMatchingInstanceMemberTarget(refTarget, targetMember))
+                    {
+                        var derivedLoc = isStrictlyDerived ? refTarget!.Syntax.GetLocation() : null;
+                        CollectOutParameterAssignedValues(call, outParam, derivedLoc, rootInvocation, known, context, results);
+                    }
+                }
             }
         }
 
         foreach (var child in node.ChildOperations)
         {
-            CollectMemberAssignedValuesInOperation(child, targetMember, insideFactoryHelper, rootInvocation, known, context, results);
+            CollectMemberAssignedValuesInOperation(child, targetMember, insideFactoryHelper, isStrictlyDerived, rootInvocation, known, context, results);
+        }
+    }
+
+    private static bool IsMatchingInstanceMemberTarget(IOperation? target, ISymbol targetMember)
+    {
+        if (target is IFieldReferenceOperation fieldTarget &&
+            UnwrapParentheses(fieldTarget.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return AreEquivalentMemberSymbols(fieldTarget.Field, targetMember);
+        }
+
+        if (target is IPropertyReferenceOperation propTarget &&
+            UnwrapParentheses(propTarget.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return AreEquivalentMemberSymbols(propTarget.Property, targetMember);
+        }
+
+        if (target is IEventReferenceOperation evTarget &&
+            UnwrapParentheses(evTarget.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return AreEquivalentMemberSymbols(evTarget.Event, targetMember);
+        }
+
+        return false;
+    }
+
+    private static void CollectDeconstructionPairs(
+        IOperation? target,
+        IOperation? value,
+        List<(IOperation TargetLeaf, IOperation ValueExpr)> pairs)
+    {
+        var unwrappedTarget = UnwrapDeconstructionTarget(target);
+        var unwrappedValue = UnwrapValueConversions(value);
+        if (unwrappedTarget is null || unwrappedValue is null)
+        {
+            return;
+        }
+
+        if (unwrappedTarget is ITupleOperation targetTuple)
+        {
+            if (unwrappedValue is ITupleOperation valueTuple && targetTuple.Elements.Length == valueTuple.Elements.Length)
+            {
+                for (var i = 0; i < targetTuple.Elements.Length; i++)
+                {
+                    CollectDeconstructionPairs(targetTuple.Elements[i], valueTuple.Elements[i], pairs);
+                }
+            }
+            else
+            {
+                foreach (var elem in targetTuple.Elements)
+                {
+                    CollectDeconstructionPairs(elem, unwrappedValue, pairs);
+                }
+            }
+
+            return;
+        }
+
+        pairs.Add((unwrappedTarget, unwrappedValue));
+    }
+
+    private static IOperation? UnwrapDeconstructionTarget(IOperation? op)
+    {
+        var current = op;
+        while (current is not null)
+        {
+            switch (current)
+            {
+                case IParenthesizedOperation p:
+                    current = p.Operand;
+                    break;
+                case IConversionOperation c:
+                    current = c.Operand;
+                    break;
+                case IDeclarationExpressionOperation d:
+                    current = d.Expression;
+                    break;
+                default:
+                    return current;
+            }
+        }
+
+        return null;
+    }
+
+    private static void CollectOutParameterAssignedValues(
+        IInvocationOperation call,
+        IParameterSymbol outParameter,
+        Location? derivedReportLocation,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        List<AssignedValueEntry> results)
+    {
+        var definition = call.TargetMethod.OriginalDefinition;
+        if (definition.DeclaringSyntaxReferences.IsEmpty)
+        {
+            return;
+        }
+
+        var targetOutParam = outParameter.OriginalDefinition;
+        var candidateMethods = new List<IMethodSymbol> { definition };
+        if (!definition.IsStatic && (definition.IsAbstract || definition.IsVirtual || definition.IsOverride))
+        {
+            var receiverType = call.Instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
+            if (receiverType is not null)
+            {
+                foreach (var ov in known.GetOverridingMethods(definition, receiverType))
+                {
+                    candidateMethods.Add(ov);
+                }
+            }
+        }
+
+        var rootModel = rootInvocation.SemanticModel;
+        var beforeCount = results.Count;
+
+        foreach (var candidateMethod in candidateMethods)
+        {
+            var mappedParam = candidateMethod.Parameters.Length > targetOutParam.Ordinal
+                ? candidateMethod.Parameters[targetOutParam.Ordinal].OriginalDefinition
+                : targetOutParam;
+
+            if (candidateMethod.MethodKind == MethodKind.LocalFunction)
+            {
+                var localFunc = FindEnclosingLocalFunctionOperation(call, candidateMethod);
+                if (localFunc?.Body is not null)
+                {
+                    CollectParameterWritesInBody(localFunc.Body, mappedParam, candidateMethod, derivedReportLocation, rootInvocation, known, context, results);
+                }
+            }
+            else if (!candidateMethod.IsAbstract)
+            {
+                foreach (var syntaxRef in candidateMethod.DeclaringSyntaxReferences)
+                {
+                    var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+                    var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
+                    foreach (var bodyOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+                    {
+                        CollectParameterWritesInBody(bodyOp, mappedParam, candidateMethod, derivedReportLocation, rootInvocation, known, context, results);
+                    }
+                }
+            }
+        }
+
+        if (results.Count > beforeCount)
+        {
+            var referencedInputOrdinals = new HashSet<int>();
+            for (var i = beforeCount; i < results.Count; i++)
+            {
+                CollectReferencedParameterOrdinals(results[i].Expression, results[i].ScopeMethod, referencedInputOrdinals);
+            }
+
+            foreach (var inArg in call.Arguments)
+            {
+                if (inArg.ArgumentKind != ArgumentKind.DefaultValue &&
+                    inArg.Parameter is { RefKind: RefKind.None or RefKind.In or RefKind.RefReadOnly } inParam &&
+                    referencedInputOrdinals.Contains(inParam.Ordinal))
+                {
+                    results.Add(new AssignedValueEntry(inArg.Value, scopeMethod: null, derivedReportLocation));
+                }
+            }
+        }
+    }
+
+    private static void CollectParameterWritesInBody(
+        IOperation node,
+        IParameterSymbol targetParam,
+        IMethodSymbol enclosingMethod,
+        Location? derivedReportLocation,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        List<AssignedValueEntry> results)
+    {
+        if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation &&
+            UnwrapParentheses(assignment.Target) is IParameterReferenceOperation paramTarget &&
+            SymbolEqualityComparer.Default.Equals(paramTarget.Parameter.OriginalDefinition, targetParam))
+        {
+            results.Add(new AssignedValueEntry(assignment.Value, enclosingMethod, derivedReportLocation));
+        }
+        else if (node is IDeconstructionAssignmentOperation deconstruction)
+        {
+            var pairs = new List<(IOperation TargetLeaf, IOperation ValueExpr)>();
+            CollectDeconstructionPairs(deconstruction.Target, deconstruction.Value, pairs);
+            foreach (var pair in pairs)
+            {
+                if (pair.TargetLeaf is IParameterReferenceOperation paramLeaf &&
+                    SymbolEqualityComparer.Default.Equals(paramLeaf.Parameter.OriginalDefinition, targetParam))
+                {
+                    results.Add(new AssignedValueEntry(pair.ValueExpr, enclosingMethod, derivedReportLocation));
+                }
+            }
+        }
+        else if (node is IInvocationOperation nestedCall && !SymbolEqualityComparer.Default.Equals(nestedCall.TargetMethod.OriginalDefinition, enclosingMethod))
+        {
+            foreach (var arg in nestedCall.Arguments)
+            {
+                if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } nestedOut &&
+                    UnwrapDeconstructionTarget(arg.Value) is IParameterReferenceOperation forwardedParam &&
+                    SymbolEqualityComparer.Default.Equals(forwardedParam.Parameter.OriginalDefinition, targetParam))
+                {
+                    CollectOutParameterAssignedValues(nestedCall, nestedOut, derivedReportLocation, rootInvocation, known, context, results);
+                }
+            }
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            CollectParameterWritesInBody(child, targetParam, enclosingMethod, derivedReportLocation, rootInvocation, known, context, results);
+        }
+    }
+
+    private static void CollectReferencedParameterOrdinals(IOperation? node, IMethodSymbol? method, HashSet<int> ordinals)
+    {
+        if (node is null || method is null)
+        {
+            return;
+        }
+
+        if (node is IParameterReferenceOperation paramRef && IsDeclaredWithin(paramRef.Parameter, method))
+        {
+            ordinals.Add(paramRef.Parameter.Ordinal);
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            CollectReferencedParameterOrdinals(child, method, ordinals);
         }
     }
 
@@ -698,17 +1072,62 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
         }
 
-        return IsUseReactiveVarOrWrapperInvocation(expr, rootInvocation, known, context, depth: 0);
+        if (!SameOutermostOperationRoot(expr, rootInvocation))
+        {
+            return false;
+        }
+
+        return IsUseReactiveVarOrWrapperInvocation(expr, bodyRoot: GetOutermostOperationRoot(expr), rootInvocation, known, context, depth: 0);
     }
+
+    private static IOperation GetOutermostOperationRoot(IOperation op)
+    {
+        var current = op;
+        while (current.Parent is not null)
+        {
+            current = current.Parent;
+        }
+
+        return current;
+    }
+
+    private static bool SameOutermostOperationRoot(IOperation a, IOperation b) =>
+        GetOutermostOperationRoot(a) == GetOutermostOperationRoot(b);
 
     private static bool IsUseReactiveVarOrWrapperInvocation(
         IOperation? expr,
+        IOperation? bodyRoot,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
         OperationAnalysisContext context,
         int depth)
     {
-        if (depth > 4 || UnwrapValueConversions(expr) is not IInvocationOperation inv)
+        if (depth > 5)
+        {
+            return false;
+        }
+
+        var unwrapped = UnwrapValueConversions(expr);
+        if (unwrapped is ILocalReferenceOperation localRef && bodyRoot is not null)
+        {
+            var localWrites = new List<IOperation>();
+            if (!TryCollectSimpleLocalWrites(bodyRoot, localRef.Local, localWrites) || localWrites.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var writeExpr in localWrites)
+            {
+                if (!IsUseReactiveVarOrWrapperInvocation(writeExpr, bodyRoot, rootInvocation, known, context, depth + 1))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (unwrapped is not IInvocationOperation inv)
         {
             return false;
         }
@@ -726,13 +1145,18 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var definition = inv.TargetMethod.OriginalDefinition;
-        var returnValues = new List<IOperation>();
+        var returnValues = new List<(IOperation Expr, IOperation BodyRoot)>();
         if (definition.MethodKind == MethodKind.LocalFunction)
         {
             var localFunc = FindEnclosingLocalFunctionOperation(inv, definition);
             if (localFunc?.Body is not null)
             {
-                CollectBodyReturnValues(localFunc.Body, returnValues);
+                var temp = new List<IOperation>();
+                CollectBodyReturnValues(localFunc.Body, temp);
+                foreach (var r in temp)
+                {
+                    returnValues.Add((r, localFunc.Body));
+                }
             }
         }
         else
@@ -741,14 +1165,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             foreach (var syntaxRef in definition.DeclaringSyntaxReferences)
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-#pragma warning disable RS1030
-                var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
-                    ? rootModel
-                    : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
-#pragma warning restore RS1030
+                var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
                 foreach (var bodyOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
                 {
-                    CollectBodyReturnValues(bodyOp, returnValues);
+                    var temp = new List<IOperation>();
+                    CollectBodyReturnValues(bodyOp, temp);
+                    foreach (var r in temp)
+                    {
+                        returnValues.Add((r, bodyOp));
+                    }
                 }
             }
         }
@@ -760,7 +1185,71 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         foreach (var ret in returnValues)
         {
-            if (!IsUseReactiveVarOrWrapperInvocation(ret, rootInvocation, known, context, depth + 1))
+            if (!IsUseReactiveVarOrWrapperInvocation(ret.Expr, ret.BodyRoot, rootInvocation, known, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryCollectSimpleLocalWrites(IOperation node, ILocalSymbol target, List<IOperation> writes)
+    {
+        if (node is IVariableDeclaratorOperation declarator &&
+            SymbolEqualityComparer.Default.Equals(declarator.Symbol, target))
+        {
+            if (declarator.Initializer?.Value is { } initVal)
+            {
+                writes.Add(initVal);
+            }
+        }
+        else if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation &&
+                 UnwrapParentheses(assignment.Target) is ILocalReferenceOperation localTarget &&
+                 SymbolEqualityComparer.Default.Equals(localTarget.Local, target))
+        {
+            if (assignment is not ISimpleAssignmentOperation)
+            {
+                return false;
+            }
+
+            writes.Add(assignment.Value);
+        }
+        else if (node is IDeconstructionAssignmentOperation deconstruction)
+        {
+            var pairs = new List<(IOperation TargetLeaf, IOperation ValueExpr)>();
+            CollectDeconstructionPairs(deconstruction.Target, deconstruction.Value, pairs);
+            foreach (var pair in pairs)
+            {
+                if (pair.TargetLeaf is ILocalReferenceOperation localLeaf &&
+                    SymbolEqualityComparer.Default.Equals(localLeaf.Local, target))
+                {
+                    writes.Add(pair.ValueExpr);
+                }
+            }
+        }
+        else if (node is IIncrementOrDecrementOperation incDec &&
+                 UnwrapParentheses(incDec.Target) is ILocalReferenceOperation incTarget &&
+                 SymbolEqualityComparer.Default.Equals(incTarget.Local, target))
+        {
+            return false;
+        }
+        else if (node is IInvocationOperation call)
+        {
+            foreach (var arg in call.Arguments)
+            {
+                if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } &&
+                    UnwrapDeconstructionTarget(arg.Value) is ILocalReferenceOperation refLocal &&
+                    SymbolEqualityComparer.Default.Equals(refLocal.Local, target))
+                {
+                    return false;
+                }
+            }
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            if (!TryCollectSimpleLocalWrites(child, target, writes))
             {
                 return false;
             }
@@ -865,30 +1354,82 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var rootModel = rootInvocation.SemanticModel;
-        foreach (var syntaxRef in definition.DeclaringSyntaxReferences)
+        if (!definition.IsAbstract && !definition.IsImplicitlyDeclared)
         {
-            var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-#pragma warning disable RS1030 // Partial components (.razor + .razor.cs) declare helper methods across syntax trees in the same compilation.
-            var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
-                ? rootModel
-                : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
-#pragma warning restore RS1030
-            foreach (var bodyOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+            foreach (var syntaxRef in definition.DeclaringSyntaxReferences)
             {
-                WalkOperation(
-                    bodyOp,
-                    definition,
-                    reportLocation,
-                    rootInvocation,
-                    known,
-                    dependencyPaths,
-                    reportedPaths,
-                    visitedMethods,
-                    visitedLocals,
-                    visitedMembers,
-                    context);
+                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+                var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
+                foreach (var bodyOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+                {
+                    WalkOperation(
+                        bodyOp,
+                        definition,
+                        reportLocation,
+                        rootInvocation,
+                        known,
+                        dependencyPaths,
+                        reportedPaths,
+                        visitedMethods,
+                        visitedLocals,
+                        visitedMembers,
+                        context);
+                }
             }
         }
+
+        if (definition.IsAbstract || definition.IsVirtual || definition.IsOverride)
+        {
+            var receiverType = instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
+            if (receiverType is not null)
+            {
+                foreach (var overrideMethod in known.GetOverridingMethods(definition, receiverType))
+                {
+                    var overrideDef = overrideMethod.OriginalDefinition;
+                    if (!visitedMethods.Add(overrideDef) || overrideDef.IsAbstract || overrideDef.IsImplicitlyDeclared)
+                    {
+                        continue;
+                    }
+
+                    var overrideSymbol = overrideDef.AssociatedSymbol ?? overrideDef;
+                    var overrideReportLoc = overrideSymbol.Locations.FirstOrDefault(static l => l.IsInSource) ?? reportLocation;
+                    var overrideReportedPaths = new HashSet<CapturePath>(reportedPaths);
+
+                    foreach (var syntaxRef in overrideDef.DeclaringSyntaxReferences)
+                    {
+                        var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+                        var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
+                        foreach (var bodyOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+                        {
+                            WalkOperation(
+                                bodyOp,
+                                overrideDef,
+                                overrideReportLoc,
+                                rootInvocation,
+                                known,
+                                dependencyPaths,
+                                overrideReportedPaths,
+                                visitedMethods,
+                                visitedLocals,
+                                visitedMembers,
+                                context);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static SemanticModel GetSemanticModelForTree(Compilation compilation, SemanticModel? hintModel, SyntaxTree tree)
+    {
+        if (hintModel is not null && hintModel.SyntaxTree == tree)
+        {
+            return hintModel;
+        }
+
+#pragma warning disable RS1030 // Partial components and base/derived components span syntax trees within the compilation.
+        return compilation.GetSemanticModel(tree);
+#pragma warning restore RS1030
     }
 
     private static ILocalFunctionOperation? FindEnclosingLocalFunctionOperation(IOperation start, IMethodSymbol targetLocalFunction)
@@ -1079,6 +1620,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         return false;
                     }
 
+                    if (paramRef.Parameter.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.PropertySet, AssociatedSymbol: IPropertySymbol setterProp } &&
+                        !setterProp.IsStatic &&
+                        !setterProp.IsIndexer &&
+                        setterProp.Parameters.IsEmpty)
+                    {
+                        reversed.Add(setterProp);
+                        current = null;
+                        break;
+                    }
+
                     reversed.Add(paramRef.Parameter);
                     current = null;
                     break;
@@ -1191,7 +1742,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return false;
     }
 
-    private static bool IsSatisfiedByDependencies(ImmutableArray<ISymbol> capturedChain, List<CapturePath> dependencies, KnownSymbols known)
+    private static bool IsSatisfiedByDependencies(
+        ImmutableArray<ISymbol> capturedChain,
+        List<CapturePath> dependencies,
+        SemanticModel? hintModel,
+        Compilation compilation,
+        KnownSymbols known,
+        int depth,
+        CancellationToken cancellationToken)
     {
         foreach (var dep in dependencies)
         {
@@ -1215,7 +1773,103 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return true;
         }
 
+        if (depth < 6 &&
+            capturedChain.Length > 0 &&
+            capturedChain[0] is ILocalSymbol local &&
+            TryGetSingleAssignedLocalExpression(local, hintModel, compilation, out var rhs, cancellationToken) &&
+            rhs is not null)
+        {
+            var unwrappedRhs = UnwrapValueConversions(rhs);
+            if (unwrappedRhs is not null && TryExtractMemberChain(unwrappedRhs, scopeMethod: null, out var aliasChain, out _))
+            {
+                var builder = ImmutableArray.CreateBuilder<ISymbol>(aliasChain.Length + capturedChain.Length - 1);
+                builder.AddRange(aliasChain);
+                for (var i = 1; i < capturedChain.Length; i++)
+                {
+                    builder.Add(capturedChain[i]);
+                }
+
+                return IsSatisfiedByDependencies(builder.ToImmutable(), dependencies, hintModel, compilation, known, depth + 1, cancellationToken);
+            }
+
+            if (capturedChain.Length == 1 && unwrappedRhs is not null && IsPureDeterministicExpression(unwrappedRhs))
+            {
+                var innerCandidates = new HashSet<CapturePath>();
+                CollectCandidateChainsInExpression(unwrappedRhs, known, innerCandidates);
+                if (innerCandidates.Count > 0)
+                {
+                    foreach (var candidate in innerCandidates)
+                    {
+                        if (!IsSatisfiedByDependencies(candidate.Symbols, dependencies, hintModel, compilation, known, depth + 1, cancellationToken))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+            }
+        }
+
         return false;
+    }
+
+    private static bool TryGetSingleAssignedLocalExpression(
+        ILocalSymbol local,
+        SemanticModel? hintModel,
+        Compilation compilation,
+        out IOperation? singleExpression,
+        CancellationToken cancellationToken)
+    {
+        singleExpression = null;
+        if (local.DeclaringSyntaxReferences.IsEmpty)
+        {
+            return false;
+        }
+
+        var declSyntax = local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken);
+        var model = GetSemanticModelForTree(compilation, hintModel, declSyntax.SyntaxTree);
+        SyntaxNode rootSyntax = declSyntax;
+        while (rootSyntax.Parent is not null &&
+               rootSyntax.Parent.GetType().Name is not ("ClassDeclarationSyntax" or "StructDeclarationSyntax" or "RecordDeclarationSyntax" or "CompilationUnitSyntax" or "NamespaceDeclarationSyntax" or "FileScopedNamespaceDeclarationSyntax"))
+        {
+            rootSyntax = rootSyntax.Parent;
+        }
+
+        var writes = new List<IOperation>();
+        foreach (var op in GetOperationsForSyntax(rootSyntax, model, cancellationToken))
+        {
+            if (!TryCollectSimpleLocalWrites(op, local, writes))
+            {
+                return false;
+            }
+        }
+
+        if (writes.Count != 1)
+        {
+            return false;
+        }
+
+        singleExpression = writes[0];
+        return true;
+    }
+
+    private static bool IsPureDeterministicExpression(IOperation operation)
+    {
+        if (operation is IInvocationOperation or IObjectCreationOperation or IDynamicInvocationOperation or IAwaitOperation)
+        {
+            return false;
+        }
+
+        foreach (var child in operation.ChildOperations)
+        {
+            if (!IsPureDeterministicExpression(child))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool IsPrefixMatch(ImmutableArray<ISymbol> prefix, ImmutableArray<ISymbol> full)
@@ -1231,6 +1885,26 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return true;
     }
 
+    private static ISymbol CanonicalizeMemberSymbol(ISymbol symbol)
+    {
+        if (symbol is IFieldSymbol { AssociatedSymbol: IEventSymbol assocEvent })
+        {
+            return GetRootEventDefinition(assocEvent);
+        }
+
+        if (symbol is IEventSymbol ev)
+        {
+            return GetRootEventDefinition(ev);
+        }
+
+        if (symbol is IPropertySymbol prop)
+        {
+            return GetRootPropertyDefinition(prop);
+        }
+
+        return symbol.OriginalDefinition;
+    }
+
     private static bool AreEquivalentMemberSymbols(ISymbol left, ISymbol right)
     {
         if (SymbolEqualityComparer.Default.Equals(left, right))
@@ -1238,12 +1912,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return true;
         }
 
-        if (left is IPropertySymbol leftProp && right is IPropertySymbol rightProp)
-        {
-            return SymbolEqualityComparer.Default.Equals(GetRootPropertyDefinition(leftProp), GetRootPropertyDefinition(rightProp));
-        }
-
-        return false;
+        return SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(left), CanonicalizeMemberSymbol(right));
     }
 
     private static IPropertySymbol GetRootPropertyDefinition(IPropertySymbol property)
@@ -1252,6 +1921,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         while (current.OverriddenProperty is not null)
         {
             current = current.OverriddenProperty;
+        }
+
+        return current.OriginalDefinition;
+    }
+
+    private static IEventSymbol GetRootEventDefinition(IEventSymbol eventSymbol)
+    {
+        var current = eventSymbol;
+        while (current.OverriddenEvent is not null)
+        {
+            current = current.OverriddenEvent;
         }
 
         return current.OriginalDefinition;
@@ -1340,7 +2020,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 var hash = 17;
                 foreach (var symbol in Symbols)
                 {
-                    var canonical = symbol is IPropertySymbol prop ? GetRootPropertyDefinition(prop) : symbol;
+                    var canonical = CanonicalizeMemberSymbol(symbol);
                     hash = (hash * 31) + SymbolEqualityComparer.Default.GetHashCode(canonical);
                 }
 
@@ -1427,6 +2107,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         private readonly ImmutableHashSet<ISymbol> _liveStreamPropertyTypes;
         private readonly ImmutableHashSet<ISymbol> _localBuilderTypes;
         private readonly ImmutableHashSet<ISymbol> _ambientServiceTypes;
+        private readonly ImmutableArray<INamedTypeSymbol> _sourceTypes;
 
         private KnownSymbols(
             INamedTypeSymbol? liveComponentBase,
@@ -1441,7 +2122,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             ImmutableHashSet<ISymbol> directOnlyExemptTypes,
             ImmutableHashSet<ISymbol> liveStreamPropertyTypes,
             ImmutableHashSet<ISymbol> localBuilderTypes,
-            ImmutableHashSet<ISymbol> ambientServiceTypes)
+            ImmutableHashSet<ISymbol> ambientServiceTypes,
+            ImmutableArray<INamedTypeSymbol> sourceTypes)
         {
             _liveComponentBase = liveComponentBase;
             _liveBinder = liveBinder;
@@ -1456,6 +2138,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             _liveStreamPropertyTypes = liveStreamPropertyTypes;
             _localBuilderTypes = localBuilderTypes;
             _ambientServiceTypes = ambientServiceTypes;
+            _sourceTypes = sourceTypes;
         }
 
         public static KnownSymbols? TryCreate(Compilation compilation)
@@ -1466,6 +2149,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 return null;
             }
+
+            var sourceTypes = ImmutableArray.CreateBuilder<INamedTypeSymbol>();
+            CollectSourceTypes(compilation.GlobalNamespace, sourceTypes);
 
             return new KnownSymbols(
                 liveComponentBase,
@@ -1480,7 +2166,90 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 ResolveTypeSet(compilation, DirectOnlyExemptMetadataNames),
                 ResolveTypeSet(compilation, LiveStreamPropertyMetadataNames),
                 ResolveTypeSet(compilation, LocalBuilderInspectMetadataNames),
-                ResolveTypeSet(compilation, AmbientServiceMetadataNames));
+                ResolveTypeSet(compilation, AmbientServiceMetadataNames),
+                sourceTypes.ToImmutable());
+        }
+
+        private static void CollectSourceTypes(INamespaceSymbol ns, ImmutableArray<INamedTypeSymbol>.Builder results)
+        {
+            foreach (var type in ns.GetTypeMembers())
+            {
+                CollectNestedSourceTypes(type, results);
+            }
+
+            foreach (var childNs in ns.GetNamespaceMembers())
+            {
+                CollectSourceTypes(childNs, results);
+            }
+        }
+
+        private static void CollectNestedSourceTypes(INamedTypeSymbol type, ImmutableArray<INamedTypeSymbol>.Builder results)
+        {
+            if (!type.DeclaringSyntaxReferences.IsEmpty)
+            {
+                results.Add(type.OriginalDefinition);
+            }
+
+            foreach (var nested in type.GetTypeMembers())
+            {
+                CollectNestedSourceTypes(nested, results);
+            }
+        }
+
+        public List<INamedTypeSymbol> GetStrictlyDerivedTypes(INamedTypeSymbol baseType)
+        {
+            var baseDef = baseType.OriginalDefinition;
+            var results = new List<INamedTypeSymbol>();
+            foreach (var candidate in _sourceTypes)
+            {
+                if (SymbolEqualityComparer.Default.Equals(candidate, baseDef))
+                {
+                    continue;
+                }
+
+                for (var current = candidate.BaseType; current is not null; current = current.BaseType)
+                {
+                    if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, baseDef))
+                    {
+                        results.Add(candidate);
+                        break;
+                    }
+                }
+            }
+
+            return results;
+        }
+
+        public List<IMethodSymbol> GetOverridingMethods(IMethodSymbol baseMethod, INamedTypeSymbol receiverType)
+        {
+            var targetRoot = GetRootMethodDefinition(baseMethod);
+            var derivedTypes = GetStrictlyDerivedTypes(receiverType);
+            var results = new List<IMethodSymbol>();
+            foreach (var derived in derivedTypes)
+            {
+                foreach (var member in derived.GetMembers())
+                {
+                    if (member is IMethodSymbol candidate &&
+                        candidate.IsOverride &&
+                        SymbolEqualityComparer.Default.Equals(GetRootMethodDefinition(candidate), targetRoot))
+                    {
+                        results.Add(candidate.OriginalDefinition);
+                    }
+                }
+            }
+
+            return results;
+        }
+
+        private static IMethodSymbol GetRootMethodDefinition(IMethodSymbol method)
+        {
+            var current = method;
+            while (current.OverriddenMethod is not null)
+            {
+                current = current.OverriddenMethod;
+            }
+
+            return current.OriginalDefinition;
         }
 
         private static ImmutableHashSet<ISymbol> ResolveTypeSet(Compilation compilation, string[] metadataNames)

@@ -1019,6 +1019,138 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task DerivedOverrides_DerivedAssignments_CoalesceReactiveVar_Deconstruction_OutLocal_EventAdd_SetterValue_AndLocalAlias_AreVerified()
+    {
+        const string source = CommonPreamble + """
+
+            public abstract class BaseHookComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+
+                protected abstract LiveStream<Todo, int> Build();
+                protected virtual LiveStream<Todo, int> Stream => Todos.Query();
+                protected LiveStream<Todo, int>? AssignedStream { get; set; }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(Build);
+                    _ = UseLiveQuery(() => Stream);
+                    _ = UseLiveQuery(() => AssignedStream!);
+                }
+            }
+
+            public sealed class DerivedHookComponent : BaseHookComponent
+            {
+                [Parameter] public int ProjectId { get; set; }
+
+                protected override LiveStream<Todo, int> Build() =>
+                    Todos.Where(t => t.ProjectId == ProjectId);
+
+                protected override LiveStream<Todo, int> Stream =>
+                    Todos.Where(t => t.ProjectId == ProjectId);
+
+                protected override void OnInitialized()
+                {
+                    AssignedStream = Todos.Where(t => t.ProjectId == ProjectId);
+                }
+            }
+
+            public sealed class RoundFiveWritesComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public string Search { get; set; } = "";
+
+                private int _setterProjectId;
+                private LiveStream<Todo, int>? _fromSetter;
+
+                [Parameter]
+                public int SetterProjectId
+                {
+                    get => _setterProjectId;
+                    set
+                    {
+                        _setterProjectId = value;
+                        _fromSetter = Todos.Where(t => t.ProjectId == value);
+                    }
+                }
+
+                private ReactiveVar<string>? _coalescedSearch;
+                private ReactiveVar<string>? _simpleSearch;
+                private LiveStream<Todo, int>? _deconStream;
+                private int _deconNum;
+                private LiveStream<Todo, int>? _aliasedStream;
+                private event Func<LiveStream<Todo, int>>? _evt;
+
+                private ReactiveVar<string> MakeLocalSearchVar()
+                {
+                    var localVar = UseReactiveVar(Search);
+                    return localVar;
+                }
+
+                private void Load(out LiveStream<Todo, int> local)
+                {
+                    local = Todos.Where(t => t.ProjectId == ProjectId);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    // 1. Coalesce assignment of UseReactiveVar only runs while null -> warns! Simple render assignment stays quiet.
+                    _coalescedSearch ??= UseReactiveVar(Search);
+                    _ = UseLiveQuery(() => Todos.Where(_coalescedSearch, (t, s) => t.Title == s));
+
+                    _simpleSearch = UseReactiveVar(Search);
+                    _ = UseLiveQuery(() => Todos.Where(_simpleSearch, (t, s) => t.Title == s));
+
+                    // 2. Deconstruction, out local, and event += writes -> warn!
+                    (_deconStream, _deconNum) = (Todos.Where(t => t.ProjectId == ProjectId), 1);
+                    _ = UseLiveQuery(() => _deconStream!);
+
+                    Load(out var outLocal);
+                    _ = UseLiveQuery(() => outLocal!);
+
+                    _evt += () => Todos.Where(t => t.ProjectId == ProjectId);
+                    _ = UseLiveQuery(() => _evt!.Invoke());
+
+                    // 3. Property setter 'value' reports 'SetterProjectId' when untracked, and clears with dependencies: SetterProjectId!
+                    _ = UseLiveQuery(() => _fromSetter!);
+                    _ = UseLiveQuery(() => _fromSetter!, dependencies: SetterProjectId);
+
+                    // 4. Single-assignment local alias clears with BOTH dependencies: id AND dependencies: ProjectId!
+                    var id = ProjectId;
+                    _aliasedStream = Todos.Where(t => t.ProjectId == id);
+                    _ = UseLiveQuery(() => _aliasedStream!, dependencies: id);
+                    _ = UseLiveQuery(() => _aliasedStream!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == id), dependencies: ProjectId);
+
+                    // 5. Render-site helper returning a local holding UseReactiveVar(Search) stays quiet; inside factory warns!
+                    var helperVar = MakeLocalSearchVar();
+                    _ = UseLiveQuery(() => Todos.Where(helperVar, (t, s) => t.Title == s));
+                    _ = UseLiveQuery(() => Todos.Where(MakeLocalSearchVar(), (t, s) => t.Title == s));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(9, diagnostics.Length);
+        Assert.Equal(
+            [
+                "Build",
+                "Stream",
+                "AssignedStream",
+                "_coalescedSearch",
+                "_deconStream",
+                "outLocal",
+                "_evt",
+                "_fromSetter",
+                "MakeLocalSearchVar()",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Contains("'SetterProjectId'", diagnostics[7].GetMessage(), StringComparison.Ordinal);
+        Assert.DoesNotContain("'value'", diagnostics[7].GetMessage(), StringComparison.Ordinal);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
