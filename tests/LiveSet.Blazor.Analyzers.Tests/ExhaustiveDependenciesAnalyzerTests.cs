@@ -860,6 +860,81 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task LocalLiveMembers_LivePropertiesAndFields_RawReactiveVarLocals_UseLiveRowComparer_AndStructPrefixes_AreVerified()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class LambdaTodoEq(Func<Todo, Todo, bool> eq) : IEqualityComparer<Todo>
+            {
+                public bool Equals(Todo? x, Todo? y) => x is not null && y is not null && eq(x, y);
+                public int GetHashCode(Todo obj) => 0;
+            }
+
+            public sealed class Round3EdgeCasesComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public int Bucket { get; set; } = 1;
+                [Parameter] public string Search { get; set; } = "";
+                [Parameter] public CancellationToken Cancellation { get; set; }
+                [Parameter] public EventCallback<int> OnChanged { get; set; }
+
+                private LiveStream<Todo, int> Filtered => Todos.Where(t => t.ProjectId == ProjectId);
+                private IObservable<int> ProjectStream => Observable.Return(ProjectId);
+                private LiveStream<Todo, int>? _fieldStream;
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    // 1. Live member on a local still inspects the local's initializer (stream.Changes, stream!.Changes, stream?.Changes).
+                    var s1 = Todos.Where(t => t.ProjectId == ProjectId);
+                    LiveStream<Todo, int>? s2 = Todos.Where(t => t.ProjectId == ProjectId);
+                    LiveStream<Todo, int>? s3 = Todos.Where(t => t.ProjectId == ProjectId);
+                    _ = UseLiveQuery(() => s1.Changes);
+                    _ = UseLiveQuery(() => s2!.Changes);
+                    _ = UseLiveQuery(() => s3?.Changes ?? Observable.Empty<IChangeSet<Todo, int>>());
+
+                    // 2. Computed live properties and assigned mutable live fields are walked.
+                    _fieldStream = Todos.Where(t => t.ProjectId == ProjectId);
+                    _ = UseLiveQuery(() => Filtered);
+                    _ = UseLiveValue(() => ProjectStream, 0);
+                    _ = UseLiveQuery(() => _fieldStream!);
+
+                    // 3. Direct 'new ReactiveVar<T>(Search)' local is NOT a hook and flags Search, while UseReactiveVar(Search) stays quiet.
+                    var created = new ReactiveVar<string>(Search);
+                    _ = UseLiveQuery(() => Todos.Where(created, (t, s) => t.Title == s));
+                    var tracked = UseReactiveVar(Search);
+                    _ = UseLiveQuery(() => Todos.Where(tracked, (t, s) => t.Title == s));
+
+                    // 4. UseLiveRow inspects comparer (while rowKey is already in its rebuild key).
+                    _ = UseLiveRow(Todos, ProjectId, comparer: new LambdaTodoEq((a, b) => (a.Priority / Bucket) == (b.Priority / Bucket)));
+                    _ = UseLiveRow(Todos, ProjectId, comparer: new LambdaTodoEq((a, b) => a.ProjectId == ProjectId && b.ProjectId == ProjectId));
+
+                    // 5. Cancellation.IsCancellationRequested still warns under dependencies: Cancellation, while
+                    //    Cancellation.CanBeCanceled and OnChanged.HasDelegate are covered by their struct prefixes.
+                    _ = UseLiveQuery(() => Todos.Where(t => !Cancellation.IsCancellationRequested), dependencies: Cancellation);
+                    _ = UseLiveQuery(() => Todos.Where(t => Cancellation.CanBeCanceled || OnChanged.HasDelegate), dependencies: (Cancellation, OnChanged));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(9, diagnostics.Length);
+        Assert.Equal(
+            [
+                "s1",
+                "s2",
+                "s3",
+                "Filtered",
+                "ProjectStream",
+                "_fieldStream",
+                "created",
+                "Bucket",
+                "Cancellation.IsCancellationRequested",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
