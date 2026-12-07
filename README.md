@@ -140,7 +140,13 @@ sequenceDiagram
 | Project | Role |
 |---|---|
 | `src/ElectricSql` | Standalone AOT-compatible C# + `System.Reactive.Linq` client for ElectricSQL v1 Shapes (`/v1/shape` + `live_sse`). Zero ASP.NET or Landbridge dependencies. |
+| `src/ElectricSql.AspNetCore` | ASP.NET Core authorizing shape proxy (`MapElectricShapes`) that attaches `ELECTRIC_SECRET` server-side, enforces server-owned shape definitions per `ClaimsPrincipal`, and preserves prerender resume offsets. |
 | `src/ElectricSql.Blazor` | `<RxView>` Razor component binding `IObservable<T>` streams cleanly to Blazor components. |
+| `src/LiveSet` | Reactive normalized client tables for `.NET 10` (`DynamicData` + `System.Reactive` 7): pooled collections, scoped optimistic overlays, `Batch` / `ILiveTransactions` / `LiveAction<T>`, incremental joins & LINQ queries, `.Fetch(...)` and `.Local(...)` sources. |
+| `src/LiveSet.ElectricSql` | ElectricSQL connector for `LiveSet` (`.Shape(...)`, `ITxFence<ulong>` + `ITxFenceDeliveryProbe<ulong>`, shape-keyed pooling, prerender seed resume). |
+| `src/LiveSet.Blazor` | Blazor Server, WebAssembly & Auto bindings (`LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveRow`, `UseReactiveVar`, `AuthenticationStateLiveIdentity`, `PersistentComponentState` seeding). |
+| `src/LiveSet.Blazor.Analyzers` | Bundled Roslyn analyzer (`LIVESET001`) verifying exhaustive reactive/rebuild dependencies on `UseLiveQuery`, `UseLiveRow`, and `UseLiveValue`. |
+| `src/LiveSet.BrowserStorage` | Trimming- and AOT-safe `localStorage` / `sessionStorage` persistence connector for `LiveSet` tables. |
 | `src/Landbridge.Contracts` | Shared AOT-clean wire envelopes, shape row DTOs, Device OAuth DTOs, and `IRunnerModule` plugin contract. |
 | `src/Landbridge.Acp` | Isolated `IRunnerModule` driving ACP v1 agents over either local stdio (`StdioAcpTransport`) or concurrent outbound WebSockets (`WebSocketAcpTransport`, e.g. `grok-bot-acp`). |
 | `src/Landbridge.Runner.Tunnel` | Isolated `IRunnerModule` splicing local runner TCP ports through `Landbridge.Relay`. |

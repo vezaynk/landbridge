@@ -34,9 +34,9 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 
 | Package | Depends on | Contents |
 | --- | --- | --- |
-| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
-| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
-| `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
+| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, `Batch` / `ILiveTransactions` / `LiveAction<TInput>`, `.Fetch(...)` & `.Local(...)` sources, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
+| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0), `LiveSet.Blazor.Analyzers` | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveRow`, `UseLiveValue`, `UseReactiveVar`, status observation, identity stream, prerender seeding, bundled `LIVESET001` analyzer |
+| `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>` + `ITxFenceDeliveryProbe<ulong>`, DI registration |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
@@ -219,8 +219,16 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   `api.SetDone(ctx.Key, ctx.Modified.Done)`), never `Modified` as a whole row. Documented prominently; a
   source-generated change diff that makes this automatic is a v1.1 candidate.
 - **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Task IsPersisted` (faults with the
-  handler's exception) and an id. v1 transactions auto-commit: `Insert`/`Update`/`Delete` apply the optimistic change
-  and start persisting immediately. Manual multi-mutation transactions are v1.1 (§10).
+  handler's exception) and an id. Transactions apply their optimistic changes synchronously and begin persistence
+  immediately:
+  - **Single-row mutations:** `table.Insert(row)`, `table.Update(key, change)` and `table.Delete(key)` invoke `OnInsert`,
+    `OnUpdate` and `OnDelete`.
+  - **Single-table batches:** `table.Batch(mutate, persist?)` stages multiple inserts/updates/deletes in one atomic diff
+    and persists them via `persist` or the table's `OnBatch` handler, rolling back every staged entry on failure.
+  - **Cross-table transactions & domain actions:** `ILiveTransactions.Execute(mutate, persist?)` and reusable
+    `LiveAction<TInput>` (`CreateAction` / `AddAction<TInput>`) stage mutations atomically across one or more tables
+    (using two-phase commit automatically when all touched tables are `.Local(...)` / browser-storage sources, or an
+    explicit `persist` callback for custom backend APIs) and coordinate cross-table rollback on failure or identity switch.
 
 ### 6.3 Overlay rules
 
@@ -242,11 +250,14 @@ exact.
   them until the overlay drops). Update lambdas must be pure and cheap; they run on every recompute of their key.
 - **Example.** Synced `{ Title = "A", Done = false }`; Tx1 sets `Done = true`; Tx2 sets `Title = "B"`; Tx1 fails. The
   overlay replays only Tx2 over the synced row: `{ Title = "B", Done = false }`.
-- **Rollback.** When a transaction fails (handler throws, fence times out, identity changes), it is removed, and so is
-  every other transaction still in `Pending` state that touches any of its keys (one level, no cascade). In v1 every
-  transaction is persisting immediately, so in practice only the failing one rolls back; the rule exists for v1.1
-  manual transactions. Affected keys are then recomputed.
-- **Stacking.** Several transactions on one key coexist; each drops independently when it completes or fails.
+- **Rollback.** When a transaction fails (handler throws, fence times out, identity changes), it is removed across all
+  participating tables, and so is every other transaction still in `Pending` state that touches any of its keys (one
+  level, no cascade). Affected keys are then recomputed.
+- **Stacking & upstream echo retirement.** Several transactions on one key coexist; each drops independently when it
+  completes or fails. When an upstream `SyncBatch` delivers the synced echo of a persisting mutation before its fence
+  continuation completes (or delivers a server-normalized post-image in the batch identified by
+  `ITxFenceDeliveryProbe<TTxToken>`), `ObserveUpstreamEcho` retires that mutation's replay step so relative updates
+  (such as `x => x with { Count = x.Count + 1 }`) are never double-applied over their own synced echo.
 
 ### 6.4 Handoff
 
@@ -340,7 +351,7 @@ LiveRow<TRow> UseLiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
 ReactiveVar<T> UseReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
 LiveValue<T> UseLiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
 void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
-void ObserveStatus(params ILiveStatus[] tables);
+void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ```
 
 - The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
@@ -569,9 +580,25 @@ LiveSet's.
   `MaximumReceiveMessageSize`. Each save overwrites the key; changes from other tabs are not observed and are
   overwritten (cross-tab sync through the `storage` event is a later opt-in).
 
+### 9.7 Fetch / HTTP pull sources (`LiveSet`)
+
+TanStack DB's `queryCollectionOptions` is covered in core `LiveSet` by `.Fetch(...)`:
+
+- **Fixed and user-partitioned pull sources:** `.Fetch((sp, ct) => ...)` and `.Fetch(keyForUser, (sp, user, ct) => ...)`
+  pull full snapshots from any async delegate (such as `HttpClient.GetFromJsonAsync`), apply updates atomically through
+  `EditDiff` using the table's row comparer, and optionally poll while active subscribers exist via
+  `LiveFetchOptions.PollEvery(interval)` (driven by `TimeProvider`).
+- **Scoping:** Defaults to `ServiceLifetime.Singleton` (pooled across scopes by key, creating a fresh `AsyncServiceScope`
+  per fetch invocation so scoped `HttpClient` / auth handlers resolve cleanly), or `ServiceLifetime.Scoped` when desired.
+- **Refetch fence & prerender revalidation:** `await ctx.RefetchAsync()` inside mutation/batch/transaction handlers (and
+  `await table.RefreshAsync()` from components) triggers a fresh fetch started at or after a monotonic sequence token
+  (`LiveFetchRefresh` via `ITxFence<LiveFetchRefresh>`) and completes after the post-write snapshot is applied. When
+  seeded from prerendering (`RevalidateSeed = true`), seeded rows render immediately (`IsSynced = true`) while a
+  background revalidation fetch runs.
+
 ## 10. Non-goals for v1
 
-- Manual and multi-mutation transactions, including multi-table transactions (v1.1; §6.3 keeps the rollback rule ready).
+- Deferred manual staging (`tx.commit()` decoupled from `Execute` / `Batch`).
 - Mutation pacing and debouncing.
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
 - Local persistence beyond browser storage (IndexedDB, SQLite WASM); cross-tab sync of browser-storage tables.
