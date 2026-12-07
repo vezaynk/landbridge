@@ -42,7 +42,8 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
-  `UseLiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`) and `UseLiveValue` (`value`, `initial`) and warns
+  `UseLiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue`
+  (`value`, `initial`) and warns
   when an argument captures an untracked parameter, mutable field/property or local without wrapping it in
   `UseReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
   `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence

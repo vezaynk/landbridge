@@ -350,7 +350,7 @@ void ObserveStatus(params ILiveStatus[] tables);
   `dependencies`.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` ships a bundled Roslyn analyzer
   (`ExhaustiveDependenciesAnalyzer` in `analyzers/dotnet/cs`) that inspects `UseLiveQuery` (`query`/`pipeline`,
-  `waitFor`, `order`, `comparer`) and `UseLiveValue` (`value`, `initial`) arguments (including `.razor` markup via
+  `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue` (`value`, `initial`) arguments (including `.razor` markup via
   source-generated `#line` mappings) and warns (`LIVESET001`) when an outer parameter, mutable field/property or local is
   captured without wrapping it in `UseReactiveVar(...)` at the render site or passing it in `dependencies` (single value,
   tuple or anonymous object; member-access prefixes such as `Filter` cover `Filter.CategoryId`, stopping at stable
