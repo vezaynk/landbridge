@@ -1,0 +1,149 @@
+using System.Security.Claims;
+
+namespace LiveSet;
+
+/// <summary>States of a <see cref="LiveTransaction"/> (spec §6.2).</summary>
+public enum LiveTransactionState
+{
+    /// <summary>Created, not yet persisting (v1.1 manual transactions only; v1 starts persisting immediately).</summary>
+    Pending,
+
+    /// <summary>The handler is running or awaiting its fence.</summary>
+    Persisting,
+
+    /// <summary>Persisted and handed off to synced data.</summary>
+    Completed,
+
+    /// <summary>The handler threw, the fence timed out, or the identity changed. Rolled back.</summary>
+    Failed,
+}
+
+/// <summary>An optimistic mutation. v1 transactions auto-commit (spec §6.2).</summary>
+public sealed class LiveTransaction
+{
+    private readonly TaskCompletionSource _persisted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _state;
+
+    internal LiveTransaction(long sequence, DateTimeOffset createdAt)
+    {
+        Sequence = sequence;
+        CreatedAt = createdAt;
+    }
+
+    /// <summary>Unique id.</summary>
+    public Guid Id { get; } = Guid.NewGuid();
+
+    /// <summary>Creation time; transactions on a key apply in (<see cref="CreatedAt"/>, <see cref="Sequence"/>) order.</summary>
+    public DateTimeOffset CreatedAt { get; }
+
+    /// <summary>Monotonic sequence number within the process.</summary>
+    public long Sequence { get; }
+
+    /// <summary>Current state.</summary>
+    public LiveTransactionState State => (LiveTransactionState)Volatile.Read(ref _state);
+
+    /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveIdentityChangedException"/>.</summary>
+    public Task IsPersisted => _persisted.Task;
+
+    internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
+
+    /// <summary>Moves to <see cref="LiveTransactionState.Completed"/> unless already completed or failed.</summary>
+    internal bool TryComplete() => TryFinish(LiveTransactionState.Completed) && _persisted.TrySetResult();
+
+    /// <summary>Moves to <see cref="LiveTransactionState.Failed"/> unless already completed or failed.</summary>
+    internal bool TryFail(Exception error) => TryFinish(LiveTransactionState.Failed) && _persisted.TrySetException(error);
+
+    private bool TryFinish(LiveTransactionState final)
+    {
+        var current = Volatile.Read(ref _state);
+        while (current is (int)LiveTransactionState.Pending or (int)LiveTransactionState.Persisting)
+        {
+            var seen = Interlocked.CompareExchange(ref _state, (int)final, current);
+            if (seen == current)
+            {
+                return true;
+            }
+
+            current = seen;
+        }
+
+        return false;
+    }
+}
+
+/// <summary>What a persistence handler receives (spec §6.2). Persist the intent, not <see cref="Modified"/> as a whole row.</summary>
+public sealed class MutationContext<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly object? _fence;
+    private readonly TimeSpan _fenceTimeout;
+
+    internal MutationContext(
+        LiveTransaction transaction, TKey key, TRow? original, TRow? modified, IServiceProvider services,
+        ClaimsPrincipal user, object? fence, TimeSpan fenceTimeout, CancellationToken cancellationToken)
+    {
+        Transaction = transaction;
+        Key = key;
+        Original = original;
+        Modified = modified;
+        Services = services;
+        User = user;
+        _fence = fence;
+        _fenceTimeout = fenceTimeout;
+        CancellationToken = cancellationToken;
+    }
+
+    /// <summary>The transaction being persisted.</summary>
+    public LiveTransaction Transaction { get; }
+
+    /// <summary>The row key.</summary>
+    public TKey Key { get; }
+
+    /// <summary>The effective row the mutation was made against (<see langword="null"/>/default for an insert of a new key).</summary>
+    public TRow? Original { get; }
+
+    /// <summary>The effective row right after the mutation (default for a delete). May include other pending changes.</summary>
+    public TRow? Modified { get; }
+
+    /// <summary>The scope's services, for resolving API clients.</summary>
+    public IServiceProvider Services { get; }
+
+    /// <summary>The user the mutation was made as.</summary>
+    public ClaimsPrincipal User { get; }
+
+    /// <summary>Cancelled when the scope is disposed.</summary>
+    public CancellationToken CancellationToken { get; }
+
+    /// <summary>
+    /// Waits until the write identified by <paramref name="token"/> has been synced into the collection, with the
+    /// table's fence timeout. Throws <see cref="InvalidOperationException"/> if the source has no fence for
+    /// <typeparamref name="TTxToken"/>.
+    /// </summary>
+    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
+        _fence is ITxFence<TTxToken> fence
+            ? fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken)
+            : throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+}
+
+/// <summary>Thrown into pending transactions when the table switches to another identity's source (spec §4.4).</summary>
+public sealed class LiveIdentityChangedException : Exception
+{
+    /// <summary>Creates the exception.</summary>
+    public LiveIdentityChangedException()
+        : base("The user changed while the transaction was pending; it was rolled back.")
+    {
+    }
+
+    /// <summary>Creates the exception with a message.</summary>
+    public LiveIdentityChangedException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Creates the exception with a message and inner exception.</summary>
+    public LiveIdentityChangedException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
