@@ -23,6 +23,10 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly ILocalStore<TRow>? _store;
     private readonly IReadOnlyList<TRow> _initialData;
     private readonly InMemoryLiveSync<TRow, TKey> _sync;
+
+    // The committed rows: what the store holds and what has been published. Changed only under _writes (and by the load,
+    // which runs before any write gets past EnsureLoading).
+    private readonly Dictionary<TKey, TRow> _rows = [];
     private Task? _load;
     private Exception? _loadError;
 
@@ -55,8 +59,6 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         {
             throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{key}' already exists.");
         }
-
-        return new SyncBatch<TRow, TKey>([row], [], IsReset: false, IsSynced: true);
     }, cancellationToken, beforePublish);
 
     /// <summary>
@@ -70,25 +72,23 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{key}' no longer exists.");
         }
 
-        var row = change(current);
-        rows[key] = row;
-        return new SyncBatch<TRow, TKey>([row], [], IsReset: false, IsSynced: true);
+        rows[key] = change(current);
     }, cancellationToken, beforePublish);
 
-    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
-        rows.Remove(key) ? new SyncBatch<TRow, TKey>([], [key], IsReset: false, IsSynced: true) : null, cancellationToken, beforePublish);
+    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null) =>
+        WriteAsync(rows => rows.Remove(key), cancellationToken, beforePublish);
 
     /// <summary>
     /// Applies a sequence of mutations atomically, calling <see cref="ILocalStore{TRow}.SaveAsync"/> once and publishing
     /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
     /// </summary>
     public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null) =>
-        WriteAsync(rows => ComputeBatch(rows, mutations), cancellationToken, beforePublish);
+        WriteAsync(rows => Apply(rows, mutations), cancellationToken, beforePublish);
 
     /// <summary>
-    /// Phase 1 of a multi-table local commit: acquires the write lock and computes the next dictionary in memory without
-    /// saving or publishing yet, so all participating local tables validate before any store write and can revert cleanly
-    /// if a sibling table's store save fails.
+    /// Phase 1 of a multi-table local commit: acquires the write lock and stages the changes without saving or
+    /// publishing yet, so all participating local tables validate before any store write and can revert cleanly if a
+    /// sibling table's store save fails.
     /// </summary>
     public async Task<ILocalPreparedBatch> PrepareBatchAsync(
         IReadOnlyList<TableMutation<TRow, TKey>> mutations,
@@ -104,10 +104,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 throw new InvalidOperationException("The local table could not be loaded.", loadError);
             }
 
-            var previousRows = new Dictionary<TKey, TRow>(_sync.Rows);
-            var nextRows = new Dictionary<TKey, TRow>(previousRows);
-            var batch = ComputeBatch(nextRows, mutations);
-            return new PreparedBatch(this, previousRows, nextRows, batch, beforePublish);
+            var changes = new RowChanges(_rows);
+            Apply(changes, mutations);
+            return new PreparedBatch(this, changes, beforePublish);
         }
         catch
         {
@@ -116,10 +115,8 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
     }
 
-    private SyncBatch<TRow, TKey>? ComputeBatch(Dictionary<TKey, TRow> rows, IReadOnlyList<TableMutation<TRow, TKey>> mutations)
+    private void Apply(RowChanges rows, IReadOnlyList<TableMutation<TRow, TKey>> mutations)
     {
-        var before = new HashSet<TKey>(rows.Keys);
-        var touched = new HashSet<TKey>();
         foreach (var mutation in mutations)
         {
             switch (mutation.Kind)
@@ -132,7 +129,6 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                         throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{insertKey}' already exists.");
                     }
 
-                    touched.Add(insertKey);
                     break;
 
                 case LiveMutationKind.Update:
@@ -141,49 +137,21 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                         throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{mutation.Key}' no longer exists.");
                     }
 
-                    var updated = (mutation.Change ?? (_ => mutation.Modified!))(current);
-                    rows[mutation.Key] = updated;
-                    touched.Add(mutation.Key);
+                    rows[mutation.Key] = (mutation.Change ?? (_ => mutation.Modified!))(current);
                     break;
 
                 case LiveMutationKind.Delete:
-                    if (rows.Remove(mutation.Key))
-                    {
-                        touched.Add(mutation.Key);
-                    }
-
+                    rows.Remove(mutation.Key);
                     break;
             }
         }
-
-        if (touched.Count == 0)
-        {
-            return null;
-        }
-
-        var upserts = new List<TRow>();
-        var deletes = new List<TKey>();
-        foreach (var key in touched)
-        {
-            if (rows.TryGetValue(key, out var finalRow))
-            {
-                upserts.Add(finalRow);
-            }
-            else if (before.Contains(key))
-            {
-                deletes.Add(key);
-            }
-        }
-
-        return upserts.Count == 0 && deletes.Count == 0
-            ? null
-            : new SyncBatch<TRow, TKey>(upserts, deletes, IsReset: false, IsSynced: true);
     }
 
-    // Applies the change to a copy, saves the copy, and only then publishes it, so a failed save leaves the rows as they
-    // were and LiveSet rolls the optimistic change back. Writes are serialized so saves land in mutation order.
+    // Stages the change over the committed rows (no copy), saves the staged view, and only then commits and publishes
+    // it, so a failed save leaves the rows as they were and LiveSet rolls the optimistic change back. This is TanStack
+    // DB's order (handler / save first, then the synced write). Writes are serialized so saves land in mutation order.
     private async Task WriteAsync(
-        Func<Dictionary<TKey, TRow>, SyncBatch<TRow, TKey>?> change,
+        Action<RowChanges> change,
         CancellationToken cancellationToken,
         Action? beforePublish = null)
     {
@@ -196,15 +164,17 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 throw new InvalidOperationException("The local table could not be loaded.", loadError);
             }
 
-            var previousRows = new Dictionary<TKey, TRow>(_sync.Rows);
-            var rows = new Dictionary<TKey, TRow>(previousRows);
-            if (change(rows) is not { } batch)
+            var rows = new RowChanges(_rows);
+            change(rows);
+            if (rows.ToBatch() is not { } batch)
             {
                 return;
             }
 
             if (_store is not null)
             {
+                // Until the commit below, _rows still holds the previous state, so reverting saves _rows.Values.
+                var previousRows = _rows.Values;
                 try
                 {
                     await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
@@ -213,7 +183,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 {
                     try
                     {
-                        await _store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                        await _store.SaveAsync(previousRows, CancellationToken.None).ConfigureAwait(false);
                     }
                     catch (Exception revertEx)
                     {
@@ -231,7 +201,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 {
                     try
                     {
-                        await _store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                        await _store.SaveAsync(previousRows, CancellationToken.None).ConfigureAwait(false);
                     }
                     catch (Exception revertEx)
                     {
@@ -247,6 +217,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             }
 
             beforePublish?.Invoke();
+            rows.CommitTo(_rows);
             _sync.Push(batch);
         }
         finally
@@ -288,6 +259,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     {
         if (_store is null)
         {
+            Load(_initialData);
             _sync.Reset(_initialData, isSynced: true);
             return;
         }
@@ -295,7 +267,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         try
         {
             var rows = await _store.LoadAsync(CancellationToken.None).ConfigureAwait(false);
-            _sync.Reset([.. _initialData, .. rows], isSynced: true);
+            TRow[] all = [.. _initialData, .. rows];
+            Load(all);
+            _sync.Reset(all, isSynced: true);
         }
         catch (Exception ex)
         {
@@ -303,6 +277,15 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             // that is only read doesn't leave an unobserved exception behind.
             _loadError = ex;
             _sync.Fail(ex);
+        }
+    }
+
+    private void Load(IEnumerable<TRow> rows)
+    {
+        _rows.Clear();
+        foreach (var row in rows)
+        {
+            _rows[_keySelector(row)] = row;
         }
     }
 
@@ -316,25 +299,24 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
     private sealed class PreparedBatch(
         LocalLiveSource<TRow, TKey> owner,
-        Dictionary<TKey, TRow> previousRows,
-        Dictionary<TKey, TRow> nextRows,
-        SyncBatch<TRow, TKey>? batch,
+        RowChanges changes,
         Action? beforePublish) : ILocalPreparedBatch
     {
+        private readonly SyncBatch<TRow, TKey>? _batch = changes.ToBatch();
+        private RowChanges? _undo;
         private bool _savedToStore;
-        private bool _published;
         private bool _released;
 
         public async Task SaveStoreAsync(CancellationToken cancellationToken)
         {
-            if (batch is null || owner._store is null)
+            if (_batch is null || owner._store is null)
             {
                 return;
             }
 
             try
             {
-                await owner._store.SaveAsync(nextRows.Values, cancellationToken).ConfigureAwait(false);
+                await owner._store.SaveAsync(changes.Values, cancellationToken).ConfigureAwait(false);
                 _savedToStore = true;
             }
             catch (Exception ex) when (cancellationToken.IsCancellationRequested || ex is OperationCanceledException)
@@ -348,11 +330,11 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         {
             try
             {
-                if (batch is not null)
+                if (_batch is not null)
                 {
                     beforePublish?.Invoke();
-                    owner._sync.Push(batch);
-                    _published = true;
+                    _undo = changes.CommitTo(owner._rows);
+                    owner._sync.Push(_batch);
                 }
             }
             finally
@@ -365,16 +347,23 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         {
             try
             {
-                if (_published)
+                if (_undo is not null)
                 {
-                    owner._sync.Reset(previousRows.Values, isSynced: true);
+                    // Published: put the previous rows back and publish the inverse change.
+                    var inverse = _undo.ToBatch();
+                    _undo.CommitTo(owner._rows);
+                    _undo = null;
+                    if (inverse is not null)
+                    {
+                        owner._sync.Push(inverse);
+                    }
                 }
 
                 if (_savedToStore && owner._store is not null)
                 {
                     try
                     {
-                        await owner._store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                        await owner._store.SaveAsync(owner._rows.Values, CancellationToken.None).ConfigureAwait(false);
                     }
                     catch (Exception revertEx)
                     {
@@ -397,6 +386,142 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 owner.ReleaseWriteLock();
             }
         }
+    }
+
+    /// <summary>
+    /// Changes staged over the committed rows without copying them: reads fall through to the committed rows unless the
+    /// key was changed here. <see cref="Values"/> is the rows as they would be after the commit, enumerated lazily (for
+    /// the store's save). Costs O(changed keys), not O(rows).
+    /// </summary>
+    private sealed class RowChanges(Dictionary<TKey, TRow> committed)
+    {
+        // Key -> the staged row, or absent (HasValue false) for a staged delete.
+        private readonly Dictionary<TKey, (bool HasValue, TRow Row)> _changes = [];
+
+        public IReadOnlyCollection<TRow> Values => new StagedValues(committed, _changes);
+
+        public bool TryGetValue(TKey key, out TRow row)
+        {
+            if (_changes.TryGetValue(key, out var staged))
+            {
+                row = staged.Row;
+                return staged.HasValue;
+            }
+
+            return committed.TryGetValue(key, out row!);
+        }
+
+        public bool TryAdd(TKey key, TRow row)
+        {
+            if (TryGetValue(key, out _))
+            {
+                return false;
+            }
+
+            _changes[key] = (true, row);
+            return true;
+        }
+
+        public TRow this[TKey key]
+        {
+            set => _changes[key] = (true, value);
+        }
+
+        public void Remove(TKey key)
+        {
+            if (TryGetValue(key, out _))
+            {
+                _changes[key] = (false, default!);
+            }
+        }
+
+        /// <summary>The change as a sync batch, or <see langword="null"/> when nothing differs from the committed rows' keys.</summary>
+        public SyncBatch<TRow, TKey>? ToBatch()
+        {
+            List<TRow> upserts = [];
+            List<TKey> deletes = [];
+            foreach (var (key, staged) in _changes)
+            {
+                if (staged.HasValue)
+                {
+                    upserts.Add(staged.Row);
+                }
+                else if (committed.ContainsKey(key))
+                {
+                    deletes.Add(key);
+                }
+            }
+
+            return upserts.Count == 0 && deletes.Count == 0
+                ? null
+                : new SyncBatch<TRow, TKey>(upserts, deletes, IsReset: false, IsSynced: true);
+        }
+
+        /// <summary>Applies the staged changes to <paramref name="rows"/> and returns the changes that undo it.</summary>
+        public RowChanges CommitTo(Dictionary<TKey, TRow> rows)
+        {
+            var undo = new RowChanges(rows);
+            foreach (var (key, staged) in _changes)
+            {
+                undo._changes[key] = rows.TryGetValue(key, out var previous) ? (true, previous) : (false, default!);
+                if (staged.HasValue)
+                {
+                    rows[key] = staged.Row;
+                }
+                else
+                {
+                    rows.Remove(key);
+                }
+            }
+
+            return undo;
+        }
+    }
+
+    /// <summary>The committed rows with staged changes applied, without materializing them.</summary>
+    private sealed class StagedValues(Dictionary<TKey, TRow> committed, Dictionary<TKey, (bool HasValue, TRow Row)> changes)
+        : IReadOnlyCollection<TRow>
+    {
+        public int Count
+        {
+            get
+            {
+                var count = committed.Count;
+                foreach (var (key, staged) in changes)
+                {
+                    var existed = committed.ContainsKey(key);
+                    count += (staged.HasValue, existed) switch
+                    {
+                        (true, false) => 1,
+                        (false, true) => -1,
+                        _ => 0,
+                    };
+                }
+
+                return count;
+            }
+        }
+
+        public IEnumerator<TRow> GetEnumerator()
+        {
+            foreach (var (key, row) in committed)
+            {
+                if (!changes.ContainsKey(key))
+                {
+                    yield return row;
+                }
+            }
+
+            foreach (var (_, staged) in changes)
+            {
+                if (staged.HasValue)
+                {
+                    yield return staged.Row;
+                }
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }
 

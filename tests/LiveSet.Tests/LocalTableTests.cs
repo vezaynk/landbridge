@@ -213,6 +213,96 @@ public sealed class LocalTableTests
         Assert.IsType<IOException>(write.InnerException);
     }
 
+    [Fact]
+    public async Task Store_EachSave_SeesTheRowsAfterThatWrite()
+    {
+        // Writes are staged over the committed rows rather than copied; the store still gets the whole table each time.
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        store.CompleteLoad([new Todo(1, "one"), new Todo(2, "two")]);
+
+        await table.Insert(new Todo(3, "three")).IsPersisted;
+        await table.Update(1, t => t with { Done = true }).IsPersisted;
+        await table.Delete(2).IsPersisted;
+
+        Assert.Equal(3, store.Saves.Count);
+        Assert.Equal([1, 2, 3], store.Saves[0].Select(t => t.Id).Order());
+        Assert.Equal([1, 2, 3], store.Saves[1].Select(t => t.Id).Order());
+        Assert.True(store.Saves[1].Single(t => t.Id == 1).Done);
+        Assert.Equal([1, 3], store.Saves[2].Select(t => t.Id).Order());
+        Assert.Equal([1, 3], cache.Items.Select(t => t.Id).Order());
+    }
+
+    [Fact]
+    public async Task Store_FailedSave_CommitsNothing_SoTheNextSaveOmitsIt()
+    {
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        store.CompleteLoad([new Todo(1, "one")]);
+        await WaitUntil(() => cache.Count == 1);
+
+        store.FailNextSave = true;
+        await Assert.ThrowsAsync<IOException>(() => table.Update(1, t => t with { Title = "lost" }).IsPersisted);
+        Assert.Equal("one", Assert.Single(cache.Items).Title);
+
+        await table.Insert(new Todo(2, "two")).IsPersisted;
+        var saved = Assert.Single(store.Saves);
+        Assert.Equal("one", saved.Single(t => t.Id == 1).Title);
+        Assert.Equal([1, 2], saved.Select(t => t.Id).Order());
+    }
+
+    [Fact]
+    public async Task Batch_InsertThenDeleteOfTheSameNewKey_PublishesNothing_AndSavesNothing()
+    {
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        store.CompleteLoad([new Todo(1, "one")]);
+        await WaitUntil(() => cache.Count == 1);
+
+        await table.Batch(b =>
+        {
+            b.Insert(new Todo(2, "temp"));
+            b.Delete(2);
+        }).IsPersisted;
+
+        Assert.Empty(store.Saves);
+        Assert.Equal([1], cache.Items.Select(t => t.Id));
+    }
+
+    [Fact]
+    public async Task UnobservedTable_StaysAttachedForTheScope_SoWritesDontReplayEveryRow()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "one")]));
+        LiveTableRegistration<Todo, int> registration;
+        using (var scope = root.CreateScope())
+        {
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            registration = scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
+            var source = new LiveSourceRef(LocalLiveSource<Todo, int>.Key);
+
+            await table.Update(1, t => t with { Done = true }).IsPersisted;
+            var collection = registration.Pool.Find(registration, source);
+            Assert.NotNull(collection);
+            Assert.Equal(1, registration.Pool.ReferenceCount(registration, source));
+
+            // Nobody subscribes, yet the next write reuses the same collection rather than building (and loading) a new one.
+            await table.Update(1, t => t with { Title = "uno" }).IsPersisted;
+            Assert.Same(collection, registration.Pool.Find(registration, source));
+            Assert.Equal("uno", table.Lookup(1).Value.Title);
+        }
+
+        Assert.Equal(0, registration.Pool.Count);
+    }
+
     private static async Task WaitUntil(Func<bool> condition)
     {
         for (var i = 0; i < 200 && !condition(); i++)

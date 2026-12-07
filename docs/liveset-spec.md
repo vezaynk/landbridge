@@ -390,7 +390,14 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ### 8.2 Threading and rendering
 
 - **Snapshot swap.** The pipeline maintains its list off the render thread; `Items` is an immutable snapshot replaced on
-  the renderer's dispatcher, so `@foreach (var item in query.Items)` never observes a mutation.
+  the renderer's dispatcher, so `@foreach (var item in query.Items)` never observes a mutation. The snapshot is built on
+  the first read after a change (O(rows)), not on every change, so several changes before a render cost one build (as in
+  TanStack DB's `useLiveQuery`); repeated reads in one render return the same instance. A `limit` query keeps its eager
+  O(limit) slice, which is what lets it skip renders for edits outside the window.
+- **Ordering.** An ordered query keeps a sorted list: a small change set re-places each row with a binary search and one
+  shift (an edit that keeps its sort key is replaced in place, keeping its place among ties). A change set of more than
+  16 changes takes the moved rows out and merges them back, sorted, in one pass (O(rows + k log k); TanStack DB's
+  `SortedMap.restoreOrder` does the same), so a large load or a filter flip doesn't cost one O(rows) shift per row.
 - **Synchronous fast path.** A change raised on the dispatcher during an event handler or an initial render (an
   optimistic mutation, a `ReactiveVar` set from `@oninput`, a synchronously replaying subscription) is applied inline
   with no extra dispatch, so it shows in the same render. Ported from `LiveValue` in `ElectricSql.Blazor`.
@@ -565,11 +572,15 @@ LiveSet's.
   with no fence. An update applies its own `change` to the stored row (not `Modified`, which folds in other pending
   updates that may still roll back). The rows belong to the scope: a collection's source never ends them, only the
   scope's end does. An insert of an existing key or an update of a missing key fails the transaction; deleting a missing
-  key succeeds.
+  key succeeds. A write costs O(changed rows): changes are staged over the committed rows (no copy) and committed after
+  the handler's save, in TanStack DB's order (save first, then the synced write). Once attached, a local table stays
+  attached for the rest of its scope even when nothing observes it, so a write to an unobserved table doesn't reload
+  every row.
 - **`.Local(services => ILocalStore<TRow>)`** (core): the same, backed by a store. `LoadAsync` runs when the table is
   first used in the scope (the table reports not-synced until it completes; a failure becomes the table's `Error`).
-  `SaveAsync(rows)` runs after each mutation, serialized; the change is published only after the save succeeds, and a
-  failed save rolls the mutation back.
+  `SaveAsync(rows)` runs after each mutation, serialized; it receives the rows as they will be after the change (a view
+  over the committed rows, not a copy). The change is committed and published only after the save succeeds, and a failed
+  save rolls the mutation back.
 - **`.LocalStorage(key, typeInfo)` / `.SessionStorage(key, typeInfo)`** (`LiveSet.BrowserStorage`): an `ILocalStore`
   over JS interop. One storage key holds a JSON object of row key → row, written with the required
   `JsonTypeInfo<TRow>`; row keys must format to unique property names (an optional key format covers types without a
