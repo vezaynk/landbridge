@@ -4,7 +4,7 @@ Reactive, normalized client tables for `.NET 10` in the spirit of [TanStack DB](
 
 - **Pluggable sync sources:** ElectricSQL shapes (`LiveSet.ElectricSql`), HTTP/REST pull & polling (`.Fetch`), in-memory/custom stores (`.Local`), and `localStorage`/`sessionStorage` (`LiveSet.BrowserStorage`).
 - **Shared truth, scoped intent:** Synced rows live in ref-counted, value-keyed collections; optimistic mutations, `VisibleWhen` rules, and user identity live in scoped `ILiveTable<TRow, TKey>` views.
-- **Incremental relational queries:** `Where` (static or bound to `ReactiveVar<T>`), `Select`, O(1) hash-indexed `LeftJoin` / `LeftJoinOptional` / `InnerJoin`, `Watch(key)`, and AOT-safe `LiveOrder`.
+- **Incremental relational queries:** `Where` (static or bound to `ReactiveVar<T>`), equality indexes (`LiveIndex`), `Select`, O(1) hash-indexed `LeftJoin` / `LeftJoinOptional` / `InnerJoin`, `Watch(key)`, and AOT-safe `LiveOrder`.
 - **Exact optimistic replay:** Pending updates store pure `Func<TRow, TRow>` transforms rather than full-row snapshots, so mid-stack rollbacks and concurrent upstream edits to untouched columns resolve accurately.
 - **Trimming & Native AOT clean:** Targets `net10.0` with `IsAotCompatible=true` and zero runtime expression compilation.
 
@@ -66,6 +66,19 @@ IComparer<TodoRowView> order = LiveOrder
 // Single-row observation (replays current Optional<TRow> immediately):
 IObservable<Optional<Todo>> one = todos.Watch(todoId);
 ```
+
+### Equality indexes
+
+Many live queries that each pick one value (one project's todos, one thread's messages) are cheaper through an index
+than through a predicate: the rows are grouped once and each query reads only its group.
+
+```csharp
+static readonly LiveIndex<Todo, Guid> ByProject = new(todo => todo.ProjectId);
+
+LiveStream<Todo, Guid> inProject = todos.Where(ByProject, projectId);   // or a ReactiveVar<Guid>
+```
+
+The index is built on first use and dropped when its last query unsubscribes (spec §7.4).
 
 ---
 

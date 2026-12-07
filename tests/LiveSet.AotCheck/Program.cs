@@ -75,6 +75,15 @@ if (ordered is not [(1, "alpha", "One"), (2, "beta", "One")])
     throw new InvalidOperationException($"Join/filter produced [{string.Join(", ", ordered)}].");
 }
 
+var byProject = new LiveIndex<Item, int>(row => row.ProjectId);
+using var projectPick = new ReactiveVar<int>(1);
+using var indexed = todos.Where(byProject, projectPick).AsObservableCache();
+projectPick.Value = 2;
+if (indexed.Count != 1 || indexed.Items.Single().Id != 3)
+{
+    throw new InvalidOperationException("Index lookup failed under AOT.");
+}
+
 using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => { });
 var boundVar = binder.UseReactiveVar("a");
 var boundTop = binder.UseLiveQuery(

@@ -1,0 +1,189 @@
+using DynamicData;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace LiveSet.Tests;
+
+public sealed class IndexTests
+{
+    private static readonly LiveIndex<Todo, int> ByProject = new(t => t.ProjectId);
+
+    [Fact]
+    public void Lookup_FollowsInsertsUpdatesMovesAndDeletes()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2), new Todo(3, "c", ProjectId: 1)]);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 1));
+        Assert.Equal([1, 3], recorder.Items.Keys.Order());
+
+        host.Todos.Default.Upsert(new Todo(4, "d", ProjectId: 1));
+        host.Todos.Default.Upsert(new Todo(1, "a2", ProjectId: 1));
+        Assert.Equal("a2", recorder.Items[1].Title);
+
+        host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 2)); // moves out
+        host.Todos.Default.Upsert(new Todo(2, "b", ProjectId: 1)); // moves in
+        host.Todos.Default.Delete(4);
+        Assert.Equal([1, 2], recorder.Items.Keys.Order());
+        Assert.Null(recorder.Error);
+    }
+
+    [Fact]
+    public async Task Lookup_IncludesOptimisticRowsAndDropsThemOnRollback()
+    {
+        var persist = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnInsert(_ => persist.Task));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 1));
+
+        var tx = scope.Todos.Insert(new Todo(2, "new", ProjectId: 1));
+        Assert.Equal([1, 2], recorder.Items.Keys.Order());
+
+        persist.SetException(new InvalidOperationException("nope"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
+        Assert.Equal([1], recorder.Items.Keys);
+    }
+
+    [Fact]
+    public void ReactiveValue_SwitchesGroupsIncludingEmptyOnes()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var project = new ReactiveVar<int>(1);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, project));
+        Assert.Equal([1], recorder.Items.Keys);
+
+        project.Value = 2;
+        Assert.Equal([2], recorder.Items.Keys);
+
+        project.Value = 9; // no rows yet
+        Assert.Empty(recorder.Items);
+
+        host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 9));
+        Assert.Equal([3], recorder.Items.Keys);
+        Assert.Null(recorder.Error);
+    }
+
+    [Fact]
+    public void GroupThatEmptiesAndRefills_IsFollowed()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 1));
+
+        host.Todos.Default.Delete(1);
+        Assert.Empty(recorder.Items);
+
+        host.Todos.Default.Upsert(new Todo(2, "b", ProjectId: 1));
+        host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 3), new Todo(4, "d", ProjectId: 1));
+        Assert.Equal([2, 4], recorder.Items.Keys.Order());
+    }
+
+    [Fact]
+    public void Index_IsBuiltOnFirstQuery_SharedAndDroppedWithTheLast()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        var table = scope.Todos;
+        var index = new LiveIndex<Todo, int>(t => t.ProjectId);
+        var host1 = LiveIndexHost<Todo, int, int>.For(table, index, table.Connect);
+        var query1 = table.Where(index, 1);
+        var query2 = table.Where(index, 2);
+        Assert.False(host1.IsBuilt);
+
+        var first = new Recorder<Todo, int>(query1);
+        var second = new Recorder<Todo, int>(query2);
+        Assert.True(host1.IsBuilt);
+        Assert.Same(host1, LiveIndexHost<Todo, int, int>.For(table, index, table.Connect));
+        Assert.NotSame(host1, LiveIndexHost<Todo, int, int>.For(table, ByProject, table.Connect));
+        Assert.Equal([1], first.Items.Keys);
+        Assert.Equal([2], second.Items.Keys);
+
+        first.Dispose();
+        Assert.True(host1.IsBuilt);
+        second.Dispose();
+        Assert.False(host1.IsBuilt);
+
+        using var again = new Recorder<Todo, int>(query1);
+        Assert.True(host1.IsBuilt);
+        Assert.Equal([1], again.Items.Keys);
+    }
+
+    [Fact]
+    public void LookupOfAbsentValue_EmitsLikeWhere()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
+        using var viaWhere = new Recorder<Todo, int>(scope.Todos.Where(t => t.ProjectId == 5));
+        using var viaIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 5));
+        Assert.Equal(viaWhere.ChangeSets.Count, viaIndex.ChangeSets.Count);
+        Assert.Empty(viaIndex.Items);
+    }
+
+    [Fact]
+    public void Stream_CarriesTheTableAsItsStatusSource()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        var stream = scope.Todos.Where(ByProject, 1);
+        Assert.Same(scope.Todos, Assert.Single(stream.Sources));
+    }
+
+    [Fact]
+    public void CollectionIndex_IsSharedAcrossScopes()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        using var first = new Recorder<Todo, int>(collection.Where(ByProject, 1));
+        using var second = new Recorder<Todo, int>(collection.Where(ByProject, 2));
+        Assert.Equal([1], first.Items.Keys);
+        Assert.Equal([2], second.Items.Keys);
+
+        host.Todos.Default.Upsert(new Todo(1, "a", ProjectId: 2));
+        Assert.Empty(first.Items);
+        Assert.Equal([1, 2], second.Items.Keys.Order());
+    }
+
+    [Fact]
+    public void RandomChanges_MatchWhere()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        var random = new Random(408);
+        using var project = new ReactiveVar<int>(0);
+        var byIndex = Enumerable.Range(0, 4).Select(p => new Recorder<Todo, int>(scope.Todos.Where(ByProject, p))).ToList();
+        var byWhere = Enumerable.Range(0, 4).Select(p => new Recorder<Todo, int>(scope.Todos.Where(t => t.ProjectId == p))).ToList();
+        using var switchingIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject, project));
+        using var switchingWhere = new Recorder<Todo, int>(scope.Todos.Where(project, (t, p) => t.ProjectId == p));
+        try
+        {
+            for (var step = 0; step < 2000; step++)
+            {
+                var id = random.Next(30);
+                switch (random.Next(10))
+                {
+                    case < 6: host.Todos.Default.Upsert(new Todo(id, "t" + step, ProjectId: random.Next(5))); break;
+                    case < 9: host.Todos.Default.Delete(id); break;
+                    default: project.Value = random.Next(5); break;
+                }
+
+                for (var p = 0; p < 4; p++)
+                {
+                    Assert.Equal(byWhere[p].Items, byIndex[p].Items);
+                }
+
+                Assert.Equal(switchingWhere.Items, switchingIndex.Items);
+            }
+        }
+        finally
+        {
+            byIndex.ForEach(r => r.Dispose());
+            byWhere.ForEach(r => r.Dispose());
+        }
+    }
+}
