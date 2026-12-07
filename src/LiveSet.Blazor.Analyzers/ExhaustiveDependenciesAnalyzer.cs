@@ -63,7 +63,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return;
         }
 
-        if (!known.IsHookHost(targetMethod.ContainingType))
+        if (!known.IsHookHost(targetMethod.ContainingType) ||
+            known.IsHookHost(context.ContainingSymbol?.ContainingType))
         {
             return;
         }
@@ -107,11 +108,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
 
             var paramName = argument.Parameter?.Name;
-            if (methodName == "UseLiveQuery" && paramName is "query" or "pipeline" or "order" or "comparer")
+            if (methodName == "UseLiveQuery" && paramName is "query" or "pipeline" or "waitFor" or "order" or "comparer")
             {
                 results.Add(argument);
             }
-            else if (methodName == "UseLiveValue" && paramName == "value")
+            else if (methodName == "UseLiveValue" && paramName is "value" or "initial")
             {
                 results.Add(argument);
             }
@@ -279,14 +280,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return;
         }
 
-        if (operation is IInvocationOperation hookCall &&
-            hookCall.TargetMethod.Name == "UseReactiveVar" &&
-            known.IsHookHost(hookCall.TargetMethod.ContainingType))
-        {
-            // UseReactiveVar(expr) tracks expr across renders by design.
-            return;
-        }
-
         if (operation is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IPropertyReferenceOperation)
         {
             if (operation is ILocalReferenceOperation localRef &&
@@ -310,7 +303,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 !IsPrefixOfLargerMemberChain(operation) &&
                 TryExtractMemberChain(operation, scopeMethod, out var chain, out var chainLocation))
             {
-                if (!known.IsExemptChain(chain) && !IsSatisfiedByDependencies(chain, dependencyPaths))
+                if (!known.IsExemptChain(chain) && !IsSatisfiedByDependencies(chain, dependencyPaths, known))
                 {
                     var capturePath = new CapturePath(chain);
                     if (reportedPaths.Add(capturePath))
@@ -824,16 +817,24 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return false;
     }
 
-    private static bool IsSatisfiedByDependencies(ImmutableArray<ISymbol> capturedChain, List<CapturePath> dependencies)
+    private static bool IsSatisfiedByDependencies(ImmutableArray<ISymbol> capturedChain, List<CapturePath> dependencies, KnownSymbols known)
     {
         foreach (var dep in dependencies)
         {
-            // A dependency prefix satisfies any deeper member access on it (e.g. dependencies: FilterModel
-            // satisfies FilterModel.CategoryId, and dependencies: FilterModel.CategoryId satisfies FilterModel.CategoryId).
-            if (dep.Symbols.Length <= capturedChain.Length && IsPrefixMatch(dep.Symbols, capturedChain))
+            if (dep.Symbols.Length > capturedChain.Length || !IsPrefixMatch(dep.Symbols, capturedChain))
             {
-                return true;
+                continue;
             }
+
+            // A dependency prefix ending on a stable reactive/table/status object (e.g. dependencies: search or
+            // dependencies: Todos) never changes reference equality when its snapshot properties (search.Value,
+            // Todos.IsSynced) change; require the snapshot member path itself.
+            if (dep.Symbols.Length < capturedChain.Length && known.EndsOnDirectOnlyExemptObject(dep.Symbols))
+            {
+                continue;
+            }
+
+            return true;
         }
 
         return false;
@@ -998,6 +999,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             "System.Threading.CancellationToken",
         ];
 
+        private static readonly string[] LiveStreamPropertyMetadataNames =
+        [
+            "System.IObservable`1",
+            "LiveSet.LiveStream`2",
+            "LiveSet.ReactiveVar`1",
+        ];
+
         private static readonly string[] LocalBuilderInspectMetadataNames =
         [
             "LiveSet.LiveStream`2",
@@ -1023,6 +1031,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         private readonly INamedTypeSymbol? _tupleStatic;
         private readonly INamedTypeSymbol? _valueTupleStatic;
         private readonly ImmutableHashSet<ISymbol> _directOnlyExemptTypes;
+        private readonly ImmutableHashSet<ISymbol> _liveStreamPropertyTypes;
         private readonly ImmutableHashSet<ISymbol> _localBuilderTypes;
         private readonly ImmutableHashSet<ISymbol> _ambientServiceTypes;
 
@@ -1034,6 +1043,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             INamedTypeSymbol? tupleStatic,
             INamedTypeSymbol? valueTupleStatic,
             ImmutableHashSet<ISymbol> directOnlyExemptTypes,
+            ImmutableHashSet<ISymbol> liveStreamPropertyTypes,
             ImmutableHashSet<ISymbol> localBuilderTypes,
             ImmutableHashSet<ISymbol> ambientServiceTypes)
         {
@@ -1044,6 +1054,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             _tupleStatic = tupleStatic;
             _valueTupleStatic = valueTupleStatic;
             _directOnlyExemptTypes = directOnlyExemptTypes;
+            _liveStreamPropertyTypes = liveStreamPropertyTypes;
             _localBuilderTypes = localBuilderTypes;
             _ambientServiceTypes = ambientServiceTypes;
         }
@@ -1065,6 +1076,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 compilation.GetTypeByMetadataName("System.Tuple"),
                 compilation.GetTypeByMetadataName("System.ValueTuple"),
                 ResolveTypeSet(compilation, DirectOnlyExemptMetadataNames),
+                ResolveTypeSet(compilation, LiveStreamPropertyMetadataNames),
                 ResolveTypeSet(compilation, LocalBuilderInspectMetadataNames),
                 ResolveTypeSet(compilation, AmbientServiceMetadataNames));
         }
@@ -1144,6 +1156,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return MatchesType(type, _localBuilderTypes);
         }
 
+        public bool EndsOnDirectOnlyExemptObject(ImmutableArray<ISymbol> symbols)
+        {
+            if (symbols.IsEmpty)
+            {
+                return false;
+            }
+
+            var lastType = GetSymbolType(symbols[symbols.Length - 1]);
+            return lastType is not null && lastType.TypeKind != TypeKind.Error && IsDirectOnlyExemptType(lastType);
+        }
+
         public bool IsExemptChain(ImmutableArray<ISymbol> chain)
         {
             if (chain.IsEmpty)
@@ -1158,16 +1181,23 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 return true;
             }
 
+            var rootIsIntrinsicOrAmbient = IsIntrinsicRootExempt(root) || MatchesType(rootType, _ambientServiceTypes);
+            var rootIsDirectOnly = IsDirectOnlyExemptType(rootType);
             if (chain.Length == 1)
             {
-                return IsIntrinsicRootExempt(root) ||
-                       IsDirectOnlyExemptType(rootType) ||
-                       MatchesType(rootType, _ambientServiceTypes);
+                return rootIsIntrinsicOrAmbient || rootIsDirectOnly;
             }
 
-            // Synchronous property/field reads on reactive/table/status/token/delegate objects (e.g. search.Value,
-            // _searchField.Value, Todos.IsSynced, Todos.PendingCount, Cancellation.CanBeCanceled) do NOT subscribe to
-            // updates and are never exempt, even when the receiver is readonly or [Inject].
+            // An untracked mutable root (e.g. [Parameter] FilterState Filter) is never hidden by a leaf type.
+            if (!rootIsIntrinsicOrAmbient && !rootIsDirectOnly)
+            {
+                return false;
+            }
+
+            // When stepping off a reactive/table/status/token/delegate receiver, observable/stream members
+            // (Todos.IsSyncedChanged, PendingCountChanged, ErrorChanged, PendingKeys, stream.Changes) subscribe to
+            // updates and stay exempt, while synchronous snapshot members (search.Value, Todos.IsSynced,
+            // Todos.PendingCount, Cancellation.CanBeCanceled) do NOT subscribe and must warn.
             for (var i = 0; i < chain.Length - 1; i++)
             {
                 var receiverType = GetSymbolType(chain[i]);
@@ -1178,14 +1208,20 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
                 if (IsDirectOnlyExemptType(receiverType))
                 {
-                    return false;
+                    var nextType = GetSymbolType(chain[i + 1]);
+                    if (nextType is null || nextType.TypeKind == TypeKind.Error)
+                    {
+                        return true;
+                    }
+
+                    if (!MatchesType(nextType, _liveStreamPropertyTypes))
+                    {
+                        return false;
+                    }
                 }
             }
 
-            // Only the root symbol can exempt a member chain (readonly field, [Inject] service, static/const, or
-            // ambient host service). An exempt leaf type (e.g. Filter.Eq where Eq is IEqualityComparer) must never
-            // hide an untracked mutable root.
-            return IsIntrinsicRootExempt(root) || MatchesType(rootType, _ambientServiceTypes);
+            return true;
         }
 
         private bool IsIntrinsicRootExempt(ISymbol symbol)
