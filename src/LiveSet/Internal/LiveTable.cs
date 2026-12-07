@@ -1223,19 +1223,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         var startIndex = 0;
         for (var i = list.Count - 1; i >= 0; i--)
         {
-            var entry = list[i];
-            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
-            {
-                continue;
-            }
-
-            if (entry.EchoObserved)
+            if (list[i].EchoObserved)
             {
                 // Synced has observed the post-image up through this entry: retire this entry and every earlier
-                // entry in the stack so neither an earlier insert nor an earlier update overwrites the server row,
-                // while remaining optimistic until the transactions complete (spec §6.4).
-                optimistic = true;
+                // entry in the stack (even if this entry is already fence-satisfied or retiring), while keeping
+                // IsOptimistic true as long as any covered entry is still pending.
                 startIndex = i + 1;
+                for (var k = 0; k <= i; k++)
+                {
+                    var covered = list[k];
+                    if (!_retiringTransactions.Contains(covered.Transaction) && !IsFenceSatisfiedUnderGate(covered.Transaction))
+                    {
+                        optimistic = true;
+                        break;
+                    }
+                }
+
                 break;
             }
         }
@@ -2105,14 +2108,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         for (var i = list.Count - 1; i >= 0; i--)
         {
             var entry = list[i];
-            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
-            {
-                continue;
-            }
-
             if (entry.EchoObserved)
             {
                 break;
+            }
+
+            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            {
+                continue;
             }
 
             if (entry.Kind != MutationKind.Update)
@@ -2253,6 +2256,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
+        var retireUpTo = -1;
         for (var i = 0; i < list.Count; i++)
         {
             var candidate = list[i];
@@ -2284,18 +2288,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             if (triggeredExpected || triggeredFinal)
             {
-                candidate.EchoObserved = true;
+                retireUpTo = i;
                 if (triggeredFinal)
                 {
                     for (var k = i + 1; k < list.Count; k++)
                     {
                         if (ReferenceEquals(list[k].Transaction, candidate.Transaction))
                         {
-                            list[k].EchoObserved = true;
+                            retireUpTo = k;
                         }
                     }
                 }
             }
+        }
+
+        for (var i = 0; i <= retireUpTo; i++)
+        {
+            list[i].EchoObserved = true;
         }
     }
 

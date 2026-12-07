@@ -639,6 +639,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 return;
             }
 
+            var retireUpTo = -1;
             for (var i = 0; i < list.Count; i++)
             {
                 var candidate = list[i];
@@ -657,8 +658,13 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
                 if (!candidate.MatchesInitialSynced && matches)
                 {
-                    candidate.EchoObserved = true;
+                    retireUpTo = i;
                 }
+            }
+
+            for (var i = 0; i <= retireUpTo; i++)
+            {
+                list[i].EchoObserved = true;
             }
         }
 

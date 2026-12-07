@@ -1333,10 +1333,119 @@ public sealed class BatchAndActionTests
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 301L, 302L));
             Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
 
-            gate1.TrySetResult();
+            // Finishing only the later handler while the first stays pending must keep {B, 11, true} (not {A1, 21, true}).
             gate2.TrySetResult();
-            await Task.WhenAll(tx1.IsPersisted, tx2.IsPersisted);
+            await tx2.IsPersisted;
             Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+
+            gate1.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+        }
+
+        // 4. Same stacked updates when the later handler is ALREADY inside WaitForTxAsync(402L) before the echo arrives.
+        {
+            var gate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiting2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var call = 0;
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([new Todo(1, "A", Value: 1)]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnUpdate(async ctx =>
+                        {
+                            var idx = Interlocked.Increment(ref call);
+                            if (idx == 1)
+                            {
+                                await gate1.Task;
+                                await ctx.WaitForTxAsync(401L);
+                            }
+                            else
+                            {
+                                var waitTask = ctx.WaitForTxAsync(402L);
+                                waiting2.TrySetResult();
+                                await waitTask;
+                            }
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Update(1, r => r with { Title = "A1", Value = r.Value + 10 });
+            var tx2 = table.Update(1, r => r with { Title = "B" });
+            await waiting2.Task;
+
+            var observedDuringDelivery = new List<(string Title, int Value, bool Done)>();
+            using var sub = table.Connect().Subscribe(cs =>
+            {
+                foreach (var c in cs)
+                {
+                    if (c.Reason is ChangeReason.Add or ChangeReason.Update)
+                    {
+                        observedDuringDelivery.Add((c.Current.Title, c.Current.Value, c.Current.Done));
+                    }
+                }
+            });
+            observedDuringDelivery.Clear();
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 402L));
+            await tx2.IsPersisted;
+            Assert.Equal([("B", 11, true)], observedDuringDelivery);
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+
+            source.Default.CompleteTx(401L);
+            gate1.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+        }
+
+        // 5. Insert {local, 1} then Update Value + 10: exact echo {local, 11}, then finishing Update first keeps {local, 11}.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            await ctx.WaitForTxAsync(501L);
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            await updateGate.Task;
+                            await ctx.WaitForTxAsync(502L);
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Insert(new Todo(1, "local", Value: 1));
+            var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "local", Value: 11)], 501L, 502L));
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            updateGate.TrySetResult();
+            await tx2.IsPersisted;
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            insertGate.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
         }
     }
 
