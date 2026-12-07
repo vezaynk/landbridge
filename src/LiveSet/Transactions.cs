@@ -211,32 +211,6 @@ public sealed class MutationContext<TRow, TKey>
     }
 }
 
-internal interface ITxFenceDeliveryProbe<in TTxToken>
-{
-    bool IsDeliveringOrSeen(TTxToken token);
-}
-
-internal static class LiveTransactionScope
-{
-    private static readonly AsyncLocal<LiveTransaction?> CurrentTransaction = new();
-
-    public static LiveTransaction? Current => CurrentTransaction.Value;
-
-    public static Task Invoke(LiveTransaction transaction, Func<Task?> invoke)
-    {
-        var previous = CurrentTransaction.Value;
-        CurrentTransaction.Value = transaction;
-        try
-        {
-            return invoke() ?? Task.CompletedTask;
-        }
-        finally
-        {
-            CurrentTransaction.Value = previous;
-        }
-    }
-}
-
 /// <summary>Thrown into pending transactions when the table switches to another identity's source (spec §4.4).</summary>
 public sealed class LiveIdentityChangedException : Exception
 {

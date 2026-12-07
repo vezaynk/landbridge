@@ -101,6 +101,12 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public DateTimeOffset Deadline { get; init; }
 
+        public Todo? ExpectedPostImage { get; set; }
+
+        public bool MatchesInitialSynced { get; set; }
+
+        public bool EchoObserved { get; set; }
+
         public LiveTransaction? Transaction { get; set; }
     }
 
@@ -272,6 +278,13 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             var rows = Enumerable.Range(0, _rng.Next(1, 4)).Select(_ => RandomRow()).DistinctBy(r => r.Id).ToList();
             Record($"upsert[{source}] {string.Join(", ", rows)}");
             _host.Todos[source].Upsert(rows);
+            if (source == _user)
+            {
+                foreach (var r in rows)
+                {
+                    _ = Effective(r.Id);
+                }
+            }
         }
 
         private void UpstreamDelete()
@@ -279,10 +292,15 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             var keys = Enumerable.Range(0, _rng.Next(1, 3)).Select(_ => _rng.Next(1, MaxKey + 1)).Distinct().ToList();
             Record($"delete[{_user}] {string.Join(", ", keys)}");
             _host.Todos[_user].Delete(keys);
+            foreach (var k in keys)
+            {
+                _ = Effective(k);
+            }
         }
 
         private void UpstreamReset()
         {
+            var beforeKeys = _host.Todos[_user].Rows.Keys.ToHashSet();
             var rows = new List<Todo>();
             foreach (var row in _host.Todos[_user].Rows.Values)
             {
@@ -301,6 +319,10 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             rows = [.. rows.DistinctBy(r => r.Id)];
             Record($"reset[{_user}] {string.Join(", ", rows)}");
             _host.Todos[_user].Reset(rows);
+            foreach (var k in beforeKeys.Concat(rows.Select(r => r.Id)).Distinct())
+            {
+                _ = Effective(k);
+            }
         }
 
         private void ProjectChange()
@@ -364,7 +386,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             };
             Record($"{kind} {key} {row}{change.Name} plan={plan} token={model.Token}");
 
-            var expectRejection = kind == Kind.Insert ? !IsVisible(row!) : Effective(key).Row is not { } current || !IsVisible(current);
+            var effectiveBefore = Effective(key).Row;
+            var expectRejection = kind == Kind.Insert ? !IsVisible(row!) : effectiveBefore is not { } current || !IsVisible(current);
             _nextPlan = model;
             if (expectRejection)
             {
@@ -378,6 +401,13 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 _nextPlan = null;
                 Count("rejected");
                 return;
+            }
+
+            if (kind == Kind.Update)
+            {
+                var expectedPost = change.Change(effectiveBefore!);
+                model.ExpectedPostImage = expectedPost;
+                model.MatchesInitialSynced = _host.Todos[_user].Rows.TryGetValue(key, out var initSynced) && initSynced == expectedPost;
             }
 
             var tx = kind switch
@@ -459,6 +489,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             else if (variant < 8)
             {
                 WriteMirror(sync, tx.Key, mirror, tx.Token);
+                _ = Effective(tx.Key);
             }
             else
             {
@@ -518,13 +549,51 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         private bool IsVisible(Todo row) => !row.Secret || _admin;
 
-        /// <summary>§6.3 from scratch: synced row, then the key's active transactions in creation order.</summary>
+        /// <summary>§6.3 + §6.4 from scratch: synced row, retiring echoed updates, then remaining active transactions in creation order.</summary>
         private (Todo? Row, bool Optimistic) Effective(int key)
         {
             var row = _host.Todos[_user].Rows.TryGetValue(key, out var synced) ? synced : null;
             var optimistic = false;
-            foreach (var tx in _active.Where(t => t.Key == key).OrderBy(t => t.Order))
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            if (row is null)
             {
+                foreach (var tx in list)
+                {
+                    tx.MatchesInitialSynced = false;
+                }
+            }
+            else
+            {
+                var matchedUpTo = -1;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    var candidate = list[i];
+                    var matchesPostImage = candidate.ExpectedPostImage is not null && row == candidate.ExpectedPostImage;
+                    if (candidate.MatchesInitialSynced && !matchesPostImage)
+                    {
+                        candidate.MatchesInitialSynced = false;
+                    }
+
+                    if (candidate.Kind == Kind.Update && !candidate.MatchesInitialSynced && matchesPostImage)
+                    {
+                        matchedUpTo = i;
+                    }
+                }
+
+                for (var i = 0; i <= matchedUpTo; i++)
+                {
+                    list[i].EchoObserved = true;
+                }
+            }
+
+            foreach (var tx in list)
+            {
+                if (tx.EchoObserved)
+                {
+                    optimistic = true;
+                    continue;
+                }
+
                 switch (tx.Kind)
                 {
                     case Kind.Insert:
