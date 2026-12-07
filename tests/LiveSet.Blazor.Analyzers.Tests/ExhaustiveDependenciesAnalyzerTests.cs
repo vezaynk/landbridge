@@ -799,6 +799,67 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Equal(["Direction", "Direction", "Bucket"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task ObservableStatusStreams_ReactivePrefixStop_NestedUseReactiveVar_AndWaitForInitialCaptures()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class RoundTwoCasesComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Inject] public ILiveTable<Project, int> Extra { get; set; } = default!;
+                [Parameter] public string Search { get; set; } = "";
+                [Parameter] public int ProjectId { get; set; }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    var search = UseReactiveVar(Search);
+                    var stream = Todos.Query();
+
+                    // 1. Observable status/change streams on tables & LiveStream are live subscriptions -> 0 diagnostics!
+                    _ = UseLiveValue(() => Todos.IsSyncedChanged, false);
+                    _ = UseLiveValue(() => Todos.PendingCountChanged, 0);
+                    _ = UseLiveValue(() => Todos.ErrorChanged, (Exception?)null);
+                    _ = UseLiveValue(() => Todos.PendingKeys, (IReadOnlySet<int>?)null);
+                    _ = UseLiveQuery(() => stream.Changes, waitFor: [Todos]);
+
+                    // 2. Prefix stop on stable reactive/table instances:
+                    // dependencies: search does NOT track search.Value, and dependencies: Todos does NOT track Todos.IsSynced!
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == search.Value), dependencies: search);
+                    _ = UseLiveQuery(() => Todos.Where(t => Todos.IsSynced), dependencies: Todos);
+
+                    // Passing the actual snapshot value path satisfies both:
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == search.Value), dependencies: search.Value);
+                    _ = UseLiveQuery(() => Todos.Where(t => Todos.IsSynced), dependencies: Todos.IsSynced);
+
+                    // 3. Calling UseReactiveVar INSIDE the factory runs only once -> flags Search!
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == UseReactiveVar(Search).Value));
+                    _ = UseLiveQuery(() => Todos.Where(UseReactiveVar(Search), (t, s) => t.Title == s));
+
+                    // 4. Untracked captures in waitFor and UseLiveValue initial -> flagged unless in dependencies!
+                    _ = UseLiveQuery(() => Todos.Connect(), waitFor: ProjectId == 0 ? [Todos] : [Todos, Extra]);
+                    _ = UseLiveValue(() => Observable.Never<int>(), ProjectId);
+
+                    _ = UseLiveQuery(() => Todos.Connect(), waitFor: ProjectId == 0 ? [Todos] : [Todos, Extra], dependencies: ProjectId);
+                    _ = UseLiveValue(() => Observable.Never<int>(), ProjectId, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(6, diagnostics.Length);
+        Assert.Equal(
+            [
+                "search.Value",
+                "Todos.IsSynced",
+                "Search",
+                "Search",
+                "ProjectId",
+                "ProjectId",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
