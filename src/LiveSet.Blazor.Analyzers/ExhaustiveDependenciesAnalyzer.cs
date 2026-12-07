@@ -649,6 +649,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     private sealed class SetParamsTracePath
     {
         public bool AppliedParameters;
+        public bool QueuedRenderViaStateHasChanged;
         public HashSet<SyntaxNode> ExecutedNodes = [];
         public Dictionary<ISymbol, HashSet<SyntaxNode>> MemberWriteNodes = new(SymbolEqualityComparer.Default);
 
@@ -657,6 +658,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             var copy = new SetParamsTracePath
             {
                 AppliedParameters = AppliedParameters,
+                QueuedRenderViaStateHasChanged = QueuedRenderViaStateHasChanged,
                 ExecutedNodes = new HashSet<SyntaxNode>(ExecutedNodes),
             };
             foreach (var kvp in MemberWriteNodes)
@@ -681,6 +683,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public bool HasSameSignature(SetParamsTracePath other)
         {
             if (AppliedParameters != other.AppliedParameters ||
+                QueuedRenderViaStateHasChanged != other.QueuedRenderViaStateHasChanged ||
                 MemberWriteNodes.Count != other.MemberWriteNodes.Count)
             {
                 return false;
@@ -712,6 +715,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public void WidenConservativelyFrom(SetParamsTracePath other)
         {
             AppliedParameters &= other.AppliedParameters;
+            QueuedRenderViaStateHasChanged |= other.QueuedRenderViaStateHasChanged;
             ExecutedNodes.UnionWith(other.ExecutedNodes);
             List<ISymbol>? toRemove = null;
             foreach (var kvp in MemberWriteNodes)
@@ -774,15 +778,21 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private sealed class SetParamsCallFrame
     {
-        public SetParamsCallFrame(IOperation bodyRootOp, List<SetParamsTracePath> openPaths)
+        public SetParamsCallFrame(
+            IOperation bodyRootOp,
+            List<SetParamsTracePath> openPaths,
+            ImmutableDictionary<IParameterSymbol, (ISymbol Member, SyntaxNode CallSyntax)>? refParameterBindings = null)
         {
             BodyRootOp = bodyRootOp;
             OpenPaths = openPaths;
+            RefParameterBindings = refParameterBindings;
         }
 
         public IOperation BodyRootOp { get; }
 
         public List<SetParamsTracePath> OpenPaths { get; set; }
+
+        public ImmutableDictionary<IParameterSymbol, (ISymbol Member, SyntaxNode CallSyntax)>? RefParameterBindings { get; }
 
         public List<SetParamsTracePath> ReturnedPaths { get; } = [];
 
@@ -795,6 +805,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private sealed class SetParamsTraceContext
     {
+        public SetParamsTraceContext(HashSet<SyntaxNode> staleEnteredCallNodes)
+        {
+            StaleEnteredCallNodes = staleEnteredCallNodes;
+        }
+
+        public HashSet<SyntaxNode> StaleEnteredCallNodes { get; }
+
         public SetParamsTargetAccumulator ReachedRoot { get; } = new();
 
         public SetParamsTargetAccumulator ReachedBase { get; } = new();
@@ -805,12 +822,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         private readonly Dictionary<SyntaxTree, SemanticModel> _models;
         private readonly HashSet<SyntaxNode> _setParamsLocalPreHookNodes;
         private readonly Dictionary<ISymbol, HashSet<SyntaxNode>> _setParamsGuaranteedMemberWrites;
+        private readonly HashSet<SyntaxNode> _staleEnteredCallSyntaxNodes;
 
         public LifecycleContext(
             HashSet<SyntaxNode> preHookSyntaxNodes,
             HashSet<SyntaxNode> setParamsLocalPreHookNodes,
             Dictionary<ISymbol, HashSet<SyntaxNode>> setParamsGuaranteedMemberWrites,
             HashSet<SyntaxNode> staleParameterSyntaxNodes,
+            HashSet<SyntaxNode> staleEnteredCallSyntaxNodes,
             HashSet<SyntaxNode> factorySyntaxNodes,
             Dictionary<SyntaxTree, SemanticModel> models)
         {
@@ -818,6 +837,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             _setParamsLocalPreHookNodes = setParamsLocalPreHookNodes;
             _setParamsGuaranteedMemberWrites = setParamsGuaranteedMemberWrites;
             StaleParameterSyntaxNodes = staleParameterSyntaxNodes;
+            _staleEnteredCallSyntaxNodes = staleEnteredCallSyntaxNodes;
             FactorySyntaxNodes = factorySyntaxNodes;
             _models = models;
         }
@@ -851,6 +871,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         public bool IsStaleParameterOperation(IOperation? operation) =>
             operation?.Syntax is { } syntax && StaleParameterSyntaxNodes.Contains(syntax);
+
+        public bool WasCallEnteredWithStaleParameters(IOperation? operation) =>
+            operation?.Syntax is { } syntax && _staleEnteredCallSyntaxNodes.Contains(syntax);
 
         public bool IsFactoryOperation(IOperation? operation) =>
             operation?.Syntax is { } syntax && FactorySyntaxNodes.Contains(syntax);
@@ -890,23 +913,26 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         var setParamsLocalPreHookNodes = new HashSet<SyntaxNode>();
         var setParamsGuaranteedMemberWrites = new Dictionary<ISymbol, HashSet<SyntaxNode>>(SymbolEqualityComparer.Default);
         var preSetParamsNodes = new HashSet<SyntaxNode>();
+        var staleEnteredCallNodes = new HashSet<SyntaxNode>();
         var factoryNodes = new HashSet<SyntaxNode>();
         var activeStack = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
         var helperCache = new Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)>(HelperTraceKeyComparer.Instance);
 
-        var entryMethods = new List<(IMethodSymbol Method, bool StopAtRoot, bool IsSetParams)>();
+        var entryMethods = new List<(IMethodSymbol Method, bool StopAtRoot)>();
         var seenEntryMethods = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
 
         var rootMethod = GetOwningMethodSymbol(context.ContainingSymbol);
-        if (rootMethod is not null && seenEntryMethods.Add(rootMethod.OriginalDefinition))
+        var rootIsSetParams = rootMethod?.OriginalDefinition.Name == "SetParametersAsync";
+        if (rootMethod is not null && !rootIsSetParams && seenEntryMethods.Add(rootMethod.OriginalDefinition))
         {
-            var isSetParams = rootMethod.OriginalDefinition.Name == "SetParametersAsync";
-            entryMethods.Add((rootMethod.OriginalDefinition, StopAtRoot: true, IsSetParams: isSetParams));
+            entryMethods.Add((rootMethod.OriginalDefinition, StopAtRoot: true));
         }
 
         var containingType = context.ContainingSymbol?.ContainingType;
         if (containingType is not null)
         {
+            var baseTypeDef = containingType.OriginalDefinition;
+            var strictSubtypes = known.GetStrictlyDerivedTypes(baseTypeDef);
             var hierarchyTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
             for (var t = containingType;
                  t is not null && t.SpecialType != SpecialType.System_Object && !known.IsHookHost(t);
@@ -915,7 +941,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 hierarchyTypes.Add(t.OriginalDefinition);
             }
 
-            foreach (var derived in known.GetStrictlyDerivedTypes(containingType.OriginalDefinition))
+            foreach (var derived in strictSubtypes)
             {
                 hierarchyTypes.Add(derived);
             }
@@ -934,22 +960,178 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     {
                         if (seenEntryMethods.Add(def))
                         {
-                            entryMethods.Add((def, StopAtRoot: true, IsSetParams: false));
+                            entryMethods.Add((def, StopAtRoot: true));
                         }
                     }
                     else if (def.Name is "OnParametersSet" or "OnParametersSetAsync")
                     {
                         if (seenEntryMethods.Add(def))
                         {
-                            entryMethods.Add((def, StopAtRoot: false, IsSetParams: false));
+                            entryMethods.Add((def, StopAtRoot: false));
                         }
                     }
-                    else if (def.Name == "SetParametersAsync")
+                }
+            }
+
+            if (rootIsSetParams && rootMethod is not null)
+            {
+                var acc = TraceSetParametersEntry(
+                    rootMethod.OriginalDefinition,
+                    stopAtRootInvocation: true,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    preSetParamsNodes,
+                    staleEnteredCallNodes,
+                    activeStack,
+                    helperCache);
+                if (acc.HasAnyPath)
+                {
+                    setParamsLocalPreHookNodes.UnionWith(acc.ExecutedNodes);
+                    foreach (var member in acc.GuaranteedMembers)
                     {
-                        if (seenEntryMethods.Add(def))
+                        if (acc.AllMemberWriteNodes.TryGetValue(member, out var writeNodes))
                         {
-                            entryMethods.Add((def, StopAtRoot: false, IsSetParams: true));
+                            setParamsGuaranteedMemberWrites[member] = new HashSet<SyntaxNode>(writeNodes);
                         }
+                    }
+                }
+            }
+            else
+            {
+                var candidateRuntimeTypes = new List<INamedTypeSymbol>();
+                if (!baseTypeDef.IsAbstract || strictSubtypes.Count == 0)
+                {
+                    candidateRuntimeTypes.Add(baseTypeDef);
+                }
+
+                foreach (var sub in strictSubtypes)
+                {
+                    if (!sub.IsAbstract || !HasStrictSubtypeInList(sub, strictSubtypes))
+                    {
+                        candidateRuntimeTypes.Add(sub);
+                    }
+                }
+
+                var tracedOverrides = new Dictionary<IMethodSymbol, SetParamsTargetAccumulator>(SymbolEqualityComparer.Default);
+                HashSet<ISymbol>? commonGuaranteedMembers = null;
+                var anyTypeWithoutGuaranteedSetParams = false;
+
+                foreach (var runtimeType in candidateRuntimeTypes)
+                {
+                    var mostDerived = FindMostDerivedSetParametersOverride(runtimeType, known);
+                    if (mostDerived is null)
+                    {
+                        anyTypeWithoutGuaranteedSetParams = true;
+                        continue;
+                    }
+
+                    if (!tracedOverrides.TryGetValue(mostDerived, out var acc))
+                    {
+                        acc = TraceSetParametersEntry(
+                            mostDerived,
+                            stopAtRootInvocation: false,
+                            rootInvocation,
+                            known,
+                            context,
+                            models,
+                            preSetParamsNodes,
+                            staleEnteredCallNodes,
+                            activeStack,
+                            helperCache);
+                        tracedOverrides[mostDerived] = acc;
+                    }
+
+                    if (!acc.HasAnyPath)
+                    {
+                        anyTypeWithoutGuaranteedSetParams = true;
+                    }
+                    else if (commonGuaranteedMembers is null)
+                    {
+                        commonGuaranteedMembers = new HashSet<ISymbol>(acc.GuaranteedMembers, SymbolEqualityComparer.Default);
+                    }
+                    else
+                    {
+                        commonGuaranteedMembers.IntersectWith(acc.GuaranteedMembers);
+                    }
+                }
+
+                // Also sweep any non-leaf base SetParametersAsync definitions for stale parameter reads without
+                // adding unreachable base writes to active runtime accumulators.
+                var staleCheckedMethods = new HashSet<IMethodSymbol>(tracedOverrides.Keys, SymbolEqualityComparer.Default);
+                foreach (var type in hierarchyTypes)
+                {
+                    foreach (var member in type.GetMembers("SetParametersAsync"))
+                    {
+                        if (member is IMethodSymbol { IsImplicitlyDeclared: false, IsStatic: false, Parameters.Length: 1 } spMethod &&
+                            staleCheckedMethods.Add(spMethod.OriginalDefinition))
+                        {
+                            _ = TraceSetParametersEntry(
+                                spMethod.OriginalDefinition,
+                                stopAtRootInvocation: false,
+                                rootInvocation,
+                                known,
+                                context,
+                                models,
+                                preSetParamsNodes,
+                                staleEnteredCallNodes,
+                                activeStack,
+                                helperCache);
+                        }
+                    }
+                }
+
+                foreach (var acc in tracedOverrides.Values)
+                {
+                    if (acc.HasAnyPath)
+                    {
+                        setParamsLocalPreHookNodes.UnionWith(acc.ExecutedNodes);
+                    }
+                }
+
+                if (!anyTypeWithoutGuaranteedSetParams && commonGuaranteedMembers is { Count: > 0 })
+                {
+                    foreach (var member in commonGuaranteedMembers)
+                    {
+                        foreach (var acc in tracedOverrides.Values)
+                        {
+                            if (acc.HasAnyPath && acc.AllMemberWriteNodes.TryGetValue(member, out var writeNodes))
+                            {
+                                if (!setParamsGuaranteedMemberWrites.TryGetValue(member, out var dest))
+                                {
+                                    dest = [];
+                                    setParamsGuaranteedMemberWrites[member] = dest;
+                                }
+
+                                dest.UnionWith(writeNodes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else if (rootIsSetParams && rootMethod is not null)
+        {
+            var acc = TraceSetParametersEntry(
+                rootMethod.OriginalDefinition,
+                stopAtRootInvocation: true,
+                rootInvocation,
+                known,
+                context,
+                models,
+                preSetParamsNodes,
+                staleEnteredCallNodes,
+                activeStack,
+                helperCache);
+            if (acc.HasAnyPath)
+            {
+                setParamsLocalPreHookNodes.UnionWith(acc.ExecutedNodes);
+                foreach (var member in acc.GuaranteedMembers)
+                {
+                    if (acc.AllMemberWriteNodes.TryGetValue(member, out var writeNodes))
+                    {
+                        setParamsGuaranteedMemberWrites[member] = new HashSet<SyntaxNode>(writeNodes);
                     }
                 }
             }
@@ -957,36 +1139,18 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         foreach (var entry in entryMethods)
         {
-            if (entry.IsSetParams)
-            {
-                TraceSetParametersEntry(
-                    entry.Method,
-                    stopAtRootInvocation: entry.StopAtRoot,
-                    rootInvocation,
-                    known,
-                    context,
-                    models,
-                    setParamsLocalPreHookNodes,
-                    setParamsGuaranteedMemberWrites,
-                    preSetParamsNodes,
-                    activeStack,
-                    helperCache);
-            }
-            else
-            {
-                TraceMethodBodies(
-                    entry.Method,
-                    stopAtRootInvocation: entry.StopAtRoot,
-                    stopAtAwait: true,
-                    stopAtBaseSetParameters: false,
-                    rootInvocation,
-                    known,
-                    context,
-                    models,
-                    freshPreHookNodes,
-                    activeStack,
-                    helperCache);
-            }
+            TraceMethodBodies(
+                entry.Method,
+                stopAtRootInvocation: entry.StopAtRoot,
+                stopAtAwait: true,
+                stopAtBaseSetParameters: false,
+                rootInvocation,
+                known,
+                context,
+                models,
+                freshPreHookNodes,
+                activeStack,
+                helperCache);
         }
 
         // If the hook sits inside an enclosing local function or RenderFragment lambda, also trace that immediate body up to the hook.
@@ -1021,33 +1185,69 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             setParamsLocalPreHookNodes,
             setParamsGuaranteedMemberWrites,
             staleParamNodes,
+            staleEnteredCallNodes,
             factoryNodes,
             models);
     }
 
-    private static void TraceSetParametersEntry(
+    private static bool HasStrictSubtypeInList(INamedTypeSymbol candidateBase, IReadOnlyCollection<INamedTypeSymbol> types)
+    {
+        foreach (var other in types)
+        {
+            for (var cur = other.BaseType; cur is not null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
+            {
+                if (SymbolEqualityComparer.Default.Equals(cur.OriginalDefinition, candidateBase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static IMethodSymbol? FindMostDerivedSetParametersOverride(INamedTypeSymbol runtimeType, KnownSymbols known)
+    {
+        for (var cur = runtimeType;
+             cur is not null && cur.SpecialType != SpecialType.System_Object && !known.IsHookHost(cur);
+             cur = cur.BaseType)
+        {
+            foreach (var member in cur.OriginalDefinition.GetMembers("SetParametersAsync"))
+            {
+                if (member is IMethodSymbol { IsImplicitlyDeclared: false, IsStatic: false, IsAbstract: false, Parameters.Length: 1 } m &&
+                    !m.DeclaringSyntaxReferences.IsEmpty)
+                {
+                    return m.OriginalDefinition;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static SetParamsTargetAccumulator TraceSetParametersEntry(
         IMethodSymbol methodDef,
         bool stopAtRootInvocation,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
         OperationAnalysisContext context,
         Dictionary<SyntaxTree, SemanticModel> models,
-        HashSet<SyntaxNode> setParamsLocalPreHookNodes,
-        Dictionary<ISymbol, HashSet<SyntaxNode>> setParamsGuaranteedMemberWrites,
         HashSet<SyntaxNode> staleParamNodes,
+        HashSet<SyntaxNode> staleEnteredCallNodes,
         HashSet<IMethodSymbol> activeStack,
         Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)> helperCache)
     {
+        var result = new SetParamsTargetAccumulator();
         if (methodDef.IsAbstract || methodDef.IsImplicitlyDeclared || !activeStack.Add(methodDef))
         {
-            return;
+            return result;
         }
 
         try
         {
             foreach (var bodyOp in GetCallableBodyOperations(methodDef, rootInvocation, context, models))
             {
-                var traceCtx = new SetParamsTraceContext();
+                var traceCtx = new SetParamsTraceContext(staleEnteredCallNodes);
                 var initialPaths = new List<SetParamsTracePath> { new() };
                 var frame = new SetParamsCallFrame(bodyOp, initialPaths);
                 TraceSetParametersOperation(
@@ -1064,24 +1264,50 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     activeStack,
                     helperCache);
 
+                foreach (var openPath in frame.OpenPaths)
+                {
+                    if (openPath.QueuedRenderViaStateHasChanged)
+                    {
+                        traceCtx.ReachedBase.Record(openPath);
+                    }
+                }
+
+                foreach (var retPath in frame.ReturnedPaths)
+                {
+                    if (retPath.QueuedRenderViaStateHasChanged)
+                    {
+                        traceCtx.ReachedBase.Record(retPath);
+                    }
+                }
+
                 var chosenTarget = stopAtRootInvocation && traceCtx.ReachedRoot.HasAnyPath
                     ? traceCtx.ReachedRoot
                     : traceCtx.ReachedBase;
                 if (chosenTarget.HasAnyPath)
                 {
-                    setParamsLocalPreHookNodes.UnionWith(chosenTarget.ExecutedNodes);
-                    foreach (var member in chosenTarget.GuaranteedMembers)
+                    result.ExecutedNodes.UnionWith(chosenTarget.ExecutedNodes);
+                    foreach (var kvp in chosenTarget.AllMemberWriteNodes)
                     {
-                        if (chosenTarget.AllMemberWriteNodes.TryGetValue(member, out var writeNodes))
+                        if (!result.AllMemberWriteNodes.TryGetValue(kvp.Key, out var set))
                         {
-                            if (!setParamsGuaranteedMemberWrites.TryGetValue(member, out var dest))
-                            {
-                                dest = [];
-                                setParamsGuaranteedMemberWrites[member] = dest;
-                            }
-
-                            dest.UnionWith(writeNodes);
+                            set = [];
+                            result.AllMemberWriteNodes[kvp.Key] = set;
                         }
+
+                        set.UnionWith(kvp.Value);
+                    }
+
+                    if (!result.HasAnyPath)
+                    {
+                        result.HasAnyPath = true;
+                        foreach (var m in chosenTarget.GuaranteedMembers)
+                        {
+                            result.GuaranteedMembers.Add(m);
+                        }
+                    }
+                    else
+                    {
+                        result.GuaranteedMembers.IntersectWith(chosenTarget.GuaranteedMembers);
                     }
                 }
             }
@@ -1090,6 +1316,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         {
             activeStack.Remove(methodDef);
         }
+
+        return result;
     }
 
     private static IEnumerable<IOperation> GetCallableBodyOperations(
@@ -1243,6 +1471,51 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         CompactOpenPaths(list);
     }
 
+    private static bool ContainsPendingBranchTarget(
+        IOperation? node,
+        Dictionary<ILabelSymbol, List<SetParamsTracePath>> pendingBranches)
+    {
+        if (node is null || pendingBranches.Count == 0 || node is IAnonymousFunctionOperation or ILocalFunctionOperation)
+        {
+            return false;
+        }
+
+        if (node is ILabeledOperation labeled && pendingBranches.ContainsKey(labeled.Label))
+        {
+            return true;
+        }
+
+        if (node is ICaseClauseOperation { Label: { } clauseLabel } && pendingBranches.ContainsKey(clauseLabel))
+        {
+            return true;
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            if (ContainsPendingBranchTarget(child, pendingBranches))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void RecordStaleEnteredCallIfAny(
+        SyntaxNode callSyntax,
+        List<SetParamsTracePath> openPaths,
+        SetParamsTraceContext traceCtx)
+    {
+        foreach (var path in openPaths)
+        {
+            if (!path.AppliedParameters)
+            {
+                traceCtx.StaleEnteredCallNodes.Add(callSyntax);
+                return;
+            }
+        }
+    }
+
     private static void TraceSetParametersOperation(
         IOperation? node,
         SetParamsCallFrame frame,
@@ -1258,8 +1531,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), (TraceOutcome Outcome, HashSet<SyntaxNode> Nodes)> helperCache)
     {
         if (node is null ||
-            (frame.OpenPaths.Count == 0 &&
-             !(frame.PendingBranches.Count > 0 && node is ILabeledOperation or IBlockOperation)))
+            (frame.OpenPaths.Count == 0 && !ContainsPendingBranchTarget(node, frame.PendingBranches)))
         {
             return;
         }
@@ -1371,15 +1643,46 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (node is IBlockOperation blockOp)
         {
             var hasYieldingAsyncUsingDecl = false;
-            foreach (var stmt in blockOp.Operations)
+            var blockExitPaths = new List<SetParamsTracePath>();
+            for (var pass = 0; pass < 4; pass++)
             {
-                if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                foreach (var stmt in blockOp.Operations)
                 {
-                    break;
-                }
+                    if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                    {
+                        break;
+                    }
 
-                if (stmt is ILabeledOperation)
-                {
+                    if (frame.OpenPaths.Count == 0 && !ContainsPendingBranchTarget(stmt, frame.PendingBranches))
+                    {
+                        continue;
+                    }
+
+                    if (stmt is IUsingDeclarationOperation { IsAsynchronous: true } asyncUsingDecl)
+                    {
+                        TraceSetParametersOperation(
+                            asyncUsingDecl.DeclarationGroup,
+                            frame,
+                            traceCtx,
+                            stopAtRootInvocation,
+                            stopAtAwait,
+                            rootInvocation,
+                            known,
+                            context,
+                            models,
+                            staleParamNodes,
+                            activeStack,
+                            helperCache);
+                        RecordSyntaxOnOpenPaths(asyncUsingDecl.Syntax, frame.OpenPaths, staleParamNodes);
+                        if (stopAtAwait &&
+                            !IsKnownSynchronouslyDisposedResources(asyncUsingDecl.DeclarationGroup, rootInvocation, known, context, models, activeStack, helperCache))
+                        {
+                            hasYieldingAsyncUsingDecl = true;
+                        }
+
+                        continue;
+                    }
+
                     TraceSetParametersOperation(
                         stmt,
                         frame,
@@ -1393,54 +1696,18 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         staleParamNodes,
                         activeStack,
                         helperCache);
-                    continue;
                 }
 
-                if (frame.OpenPaths.Count == 0)
+                blockExitPaths.AddRange(frame.OpenPaths);
+                frame.OpenPaths = [];
+                if (!ContainsPendingBranchTarget(blockOp, frame.PendingBranches))
                 {
-                    continue;
+                    break;
                 }
-
-                if (stmt is IUsingDeclarationOperation { IsAsynchronous: true } asyncUsingDecl)
-                {
-                    TraceSetParametersOperation(
-                        asyncUsingDecl.DeclarationGroup,
-                        frame,
-                        traceCtx,
-                        stopAtRootInvocation,
-                        stopAtAwait,
-                        rootInvocation,
-                        known,
-                        context,
-                        models,
-                        staleParamNodes,
-                        activeStack,
-                        helperCache);
-                    RecordSyntaxOnOpenPaths(asyncUsingDecl.Syntax, frame.OpenPaths, staleParamNodes);
-                    if (stopAtAwait &&
-                        !IsKnownSynchronouslyDisposedResources(asyncUsingDecl.DeclarationGroup, rootInvocation, known, context, models, activeStack, helperCache))
-                    {
-                        hasYieldingAsyncUsingDecl = true;
-                    }
-
-                    continue;
-                }
-
-                TraceSetParametersOperation(
-                    stmt,
-                    frame,
-                    traceCtx,
-                    stopAtRootInvocation,
-                    stopAtAwait,
-                    rootInvocation,
-                    known,
-                    context,
-                    models,
-                    staleParamNodes,
-                    activeStack,
-                    helperCache);
             }
 
+            CompactOpenPaths(blockExitPaths);
+            frame.OpenPaths = blockExitPaths;
             RecordSyntaxOnOpenPaths(blockOp.Syntax, frame.OpenPaths, staleParamNodes);
             if (stopAtAwait && hasYieldingAsyncUsingDecl && frame.OpenPaths.Count > 0)
             {
@@ -1515,6 +1782,53 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (node is IConditionalOperation conditional)
         {
+            if (frame.OpenPaths.Count == 0)
+            {
+                var mergedLabeledOpen = new List<SetParamsTracePath>();
+                if (ContainsPendingBranchTarget(conditional.WhenTrue, frame.PendingBranches))
+                {
+                    frame.OpenPaths = [];
+                    TraceSetParametersOperation(
+                        conditional.WhenTrue,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    mergedLabeledOpen.AddRange(frame.OpenPaths);
+                }
+
+                if (conditional.WhenFalse is not null && ContainsPendingBranchTarget(conditional.WhenFalse, frame.PendingBranches))
+                {
+                    frame.OpenPaths = [];
+                    TraceSetParametersOperation(
+                        conditional.WhenFalse,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    mergedLabeledOpen.AddRange(frame.OpenPaths);
+                }
+
+                CompactOpenPaths(mergedLabeledOpen);
+                frame.OpenPaths = mergedLabeledOpen;
+                RecordSyntaxOnOpenPaths(conditional.Syntax, frame.OpenPaths, staleParamNodes);
+                return;
+            }
+
             TraceSetParametersOperation(
                 conditional.Condition,
                 frame,
@@ -1745,100 +2059,179 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (node is ISwitchOperation switchOp)
         {
-            TraceSetParametersOperation(
-                switchOp.Value,
-                frame,
-                traceCtx,
-                stopAtRootInvocation,
-                stopAtAwait,
-                rootInvocation,
-                known,
-                context,
-                models,
-                staleParamNodes,
-                activeStack,
-                helperCache);
-            if (frame.OpenPaths.Count == 0)
-            {
-                return;
-            }
-
-            var preSwitchPaths = frame.OpenPaths;
             var postSwitchPaths = new List<SetParamsTracePath>();
-            var isExhaustive = IsExhaustiveSwitchStatement(switchOp);
+            List<SetParamsTracePath>? preSwitchPaths = null;
+            var isExhaustive = true;
 
-            foreach (var switchCase in switchOp.Cases)
+            if (frame.OpenPaths.Count > 0)
             {
-                var clauseOpenPaths = new List<SetParamsTracePath>();
-                var hasReachableClause = false;
-                foreach (var clause in switchCase.Clauses)
+                TraceSetParametersOperation(
+                    switchOp.Value,
+                    frame,
+                    traceCtx,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    staleParamNodes,
+                    activeStack,
+                    helperCache);
+                if (frame.OpenPaths.Count == 0 && !ContainsPendingBranchTarget(switchOp, frame.PendingBranches))
                 {
-                    if (clause is IPatternCaseClauseOperation { Guard.ConstantValue: { HasValue: true, Value: false } })
-                    {
-                        continue;
-                    }
-
-                    hasReachableClause = true;
-                    frame.OpenPaths = CloneSetParamsPaths(preSwitchPaths);
-                    TraceSetParametersOperation(
-                        clause,
-                        frame,
-                        traceCtx,
-                        stopAtRootInvocation,
-                        stopAtAwait,
-                        rootInvocation,
-                        known,
-                        context,
-                        models,
-                        staleParamNodes,
-                        activeStack,
-                        helperCache);
-                    clauseOpenPaths.AddRange(frame.OpenPaths);
+                    return;
                 }
 
-                if (!hasReachableClause)
-                {
-                    continue;
-                }
+                preSwitchPaths = frame.OpenPaths;
+                isExhaustive = IsExhaustiveSwitchStatement(switchOp);
 
-                CompactOpenPaths(clauseOpenPaths);
-                frame.OpenPaths = clauseOpenPaths;
-                foreach (var bodyStmt in switchCase.Body)
+                if (preSwitchPaths.Count > 0)
                 {
-                    if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                    foreach (var switchCase in switchOp.Cases)
                     {
-                        break;
+                        var clauseOpenPaths = new List<SetParamsTracePath>();
+                        var hasReachableClause = false;
+                        foreach (var clause in switchCase.Clauses)
+                        {
+                            if (clause is IPatternCaseClauseOperation { Guard.ConstantValue: { HasValue: true, Value: false } })
+                            {
+                                continue;
+                            }
+
+                            hasReachableClause = true;
+                            frame.OpenPaths = CloneSetParamsPaths(preSwitchPaths);
+                            TraceSetParametersOperation(
+                                clause,
+                                frame,
+                                traceCtx,
+                                stopAtRootInvocation,
+                                stopAtAwait,
+                                rootInvocation,
+                                known,
+                                context,
+                                models,
+                                staleParamNodes,
+                                activeStack,
+                                helperCache);
+                            clauseOpenPaths.AddRange(frame.OpenPaths);
+                        }
+
+                        if (!hasReachableClause)
+                        {
+                            continue;
+                        }
+
+                        CompactOpenPaths(clauseOpenPaths);
+                        frame.OpenPaths = clauseOpenPaths;
+                        foreach (var bodyStmt in switchCase.Body)
+                        {
+                            if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                            {
+                                break;
+                            }
+
+                            if (frame.OpenPaths.Count == 0 && !ContainsPendingBranchTarget(bodyStmt, frame.PendingBranches))
+                            {
+                                continue;
+                            }
+
+                            TraceSetParametersOperation(
+                                bodyStmt,
+                                frame,
+                                traceCtx,
+                                stopAtRootInvocation,
+                                stopAtAwait,
+                                rootInvocation,
+                                known,
+                                context,
+                                models,
+                                staleParamNodes,
+                                activeStack,
+                                helperCache);
+                        }
+
+                        postSwitchPaths.AddRange(frame.OpenPaths);
+                        if (frame.PendingBranches.TryGetValue(switchOp.ExitLabel, out var breakPaths))
+                        {
+                            frame.PendingBranches.Remove(switchOp.ExitLabel);
+                            postSwitchPaths.AddRange(breakPaths);
+                        }
                     }
-
-                    if (frame.OpenPaths.Count == 0 && bodyStmt is not ILabeledOperation)
-                    {
-                        continue;
-                    }
-
-                    TraceSetParametersOperation(
-                        bodyStmt,
-                        frame,
-                        traceCtx,
-                        stopAtRootInvocation,
-                        stopAtAwait,
-                        rootInvocation,
-                        known,
-                        context,
-                        models,
-                        staleParamNodes,
-                        activeStack,
-                        helperCache);
-                }
-
-                postSwitchPaths.AddRange(frame.OpenPaths);
-                if (frame.PendingBranches.TryGetValue(switchOp.ExitLabel, out var breakPaths))
-                {
-                    frame.PendingBranches.Remove(switchOp.ExitLabel);
-                    postSwitchPaths.AddRange(breakPaths);
                 }
             }
 
-            if (!isExhaustive)
+            for (var pass = 0; pass < 3 && ContainsPendingBranchTarget(switchOp, frame.PendingBranches); pass++)
+            {
+                foreach (var switchCase in switchOp.Cases)
+                {
+                    var caseEntryPaths = new List<SetParamsTracePath>();
+                    foreach (var clause in switchCase.Clauses)
+                    {
+                        if (clause.Label is { } clLabel && frame.PendingBranches.TryGetValue(clLabel, out var gotoCasePaths))
+                        {
+                            frame.PendingBranches.Remove(clLabel);
+                            caseEntryPaths.AddRange(gotoCasePaths);
+                        }
+                    }
+
+                    var bodyHasPending = false;
+                    if (caseEntryPaths.Count == 0)
+                    {
+                        foreach (var bodyStmt in switchCase.Body)
+                        {
+                            if (ContainsPendingBranchTarget(bodyStmt, frame.PendingBranches))
+                            {
+                                bodyHasPending = true;
+                                break;
+                            }
+                        }
+
+                        if (!bodyHasPending)
+                        {
+                            continue;
+                        }
+                    }
+
+                    CompactOpenPaths(caseEntryPaths);
+                    frame.OpenPaths = caseEntryPaths;
+                    foreach (var bodyStmt in switchCase.Body)
+                    {
+                        if (frame.OpenPaths.Count == 0 && frame.PendingBranches.Count == 0)
+                        {
+                            break;
+                        }
+
+                        if (frame.OpenPaths.Count == 0 && !ContainsPendingBranchTarget(bodyStmt, frame.PendingBranches))
+                        {
+                            continue;
+                        }
+
+                        TraceSetParametersOperation(
+                            bodyStmt,
+                            frame,
+                            traceCtx,
+                            stopAtRootInvocation,
+                            stopAtAwait,
+                            rootInvocation,
+                            known,
+                            context,
+                            models,
+                            staleParamNodes,
+                            activeStack,
+                            helperCache);
+                    }
+
+                    postSwitchPaths.AddRange(frame.OpenPaths);
+                    if (frame.PendingBranches.TryGetValue(switchOp.ExitLabel, out var passBreakPaths))
+                    {
+                        frame.PendingBranches.Remove(switchOp.ExitLabel);
+                        postSwitchPaths.AddRange(passBreakPaths);
+                    }
+                }
+            }
+
+            if (!isExhaustive && preSwitchPaths is { Count: > 0 })
             {
                 postSwitchPaths.AddRange(CloneSetParamsPaths(preSwitchPaths));
             }
@@ -2378,20 +2771,40 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 return;
             }
 
-            if (stopAtAwait &&
-                !IsKnownSynchronouslyCompletedAwait(
-                    awaitOp.Operation,
-                    rootInvocation,
-                    known,
-                    context,
-                    models,
-                    activeStack,
-                    helperCache,
-                    depth: 0))
+            var isSyncAwait = IsKnownSynchronouslyCompletedAwait(
+                awaitOp.Operation,
+                rootInvocation,
+                known,
+                context,
+                models,
+                activeStack,
+                helperCache,
+                depth: 0);
+
+            if (stopAtAwait && !isSyncAwait)
             {
                 frame.YieldedPaths.AddRange(frame.OpenPaths);
                 frame.OpenPaths.Clear();
                 return;
+            }
+
+            if (!isSyncAwait)
+            {
+                var flushedAnyQueuedRender = false;
+                foreach (var path in frame.OpenPaths)
+                {
+                    if (path.QueuedRenderViaStateHasChanged)
+                    {
+                        traceCtx.ReachedBase.Record(path);
+                        path.QueuedRenderViaStateHasChanged = false;
+                        flushedAnyQueuedRender = true;
+                    }
+                }
+
+                if (flushedAnyQueuedRender)
+                {
+                    CompactOpenPaths(frame.OpenPaths);
+                }
             }
 
             RecordSyntaxOnOpenPaths(awaitOp.Syntax, frame.OpenPaths, staleParamNodes);
@@ -2434,10 +2847,57 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 CompactOpenPaths(frame.OpenPaths);
             }
 
+            if (call.TargetMethod.Name == "StateHasChanged" &&
+                call.Arguments.IsEmpty &&
+                UnwrapParentheses(call.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+            {
+                foreach (var path in frame.OpenPaths)
+                {
+                    path.QueuedRenderViaStateHasChanged = true;
+                }
+
+                CompactOpenPaths(frame.OpenPaths);
+            }
+
+            var isDirectlyAwaited = IsDirectlyAwaitedInvocation(call);
             if (call.TargetMethod.Name == "SetParametersAsync" &&
                 UnwrapParentheses(call.Instance) is null or IInstanceReferenceOperation &&
                 (call.Instance?.Syntax is BaseExpressionSyntax || !call.IsVirtual))
             {
+                var baseDef = call.TargetMethod.OriginalDefinition;
+                if (!baseDef.IsAbstract &&
+                    !baseDef.IsImplicitlyDeclared &&
+                    !baseDef.DeclaringSyntaxReferences.IsEmpty &&
+                    !known.IsHookHost(baseDef.ContainingType))
+                {
+                    RecordStaleEnteredCallIfAny(call.Syntax, frame.OpenPaths, traceCtx);
+                    var baseStopAtAwait = stopAtAwait || !isDirectlyAwaited;
+                    TraceSetParametersInvokedCallable(
+                        baseDef,
+                        call,
+                        call.Instance,
+                        isVirtualCall: false,
+                        isDirectlyAwaited,
+                        callArguments: call.Arguments,
+                        frame,
+                        traceCtx,
+                        stopAtRootInvocation,
+                        baseStopAtAwait,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        staleParamNodes,
+                        activeStack,
+                        helperCache);
+                    if (frame.OpenPaths.Count > 0)
+                    {
+                        RecordSyntaxOnOpenPaths(call.Syntax, frame.OpenPaths, staleParamNodes);
+                    }
+
+                    return;
+                }
+
                 foreach (var path in frame.OpenPaths)
                 {
                     traceCtx.ReachedBase.Record(path);
@@ -2447,8 +2907,22 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 return;
             }
 
-            var isDirectlyAwaited = IsDirectlyAwaitedInvocation(call);
-            if (!call.TargetMethod.IsStatic && ShouldInspectHelperMethod(call.TargetMethod, call.Instance, scopeMethod: null))
+            var hasOutOrRefArg = false;
+            foreach (var arg in call.Arguments)
+            {
+                if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref })
+                {
+                    hasOutOrRefArg = true;
+                    break;
+                }
+            }
+
+            RecordStaleEnteredCallIfAny(call.Syntax, frame.OpenPaths, traceCtx);
+            var shouldStepIntoCall =
+                call.TargetMethod.MethodKind == MethodKind.LocalFunction ||
+                (!call.TargetMethod.IsStatic && ShouldInspectHelperMethod(call.TargetMethod, call.Instance, scopeMethod: null)) ||
+                (hasOutOrRefArg && !call.TargetMethod.OriginalDefinition.DeclaringSyntaxReferences.IsEmpty);
+            if (shouldStepIntoCall)
             {
                 var calleeStopAtAwait = stopAtAwait || !isDirectlyAwaited;
                 TraceSetParametersInvokedCallable(
@@ -2457,6 +2931,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     call.Instance,
                     isVirtualCall: call.IsVirtual,
                     isDirectlyAwaited,
+                    callArguments: call.Arguments,
                     frame,
                     traceCtx,
                     stopAtRootInvocation,
@@ -2472,24 +2947,24 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             if (frame.OpenPaths.Count > 0)
             {
-                var wroteAnyArgMember = false;
+                var wroteAnyOutMember = false;
                 foreach (var arg in call.Arguments)
                 {
-                    if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } outOrRefParam &&
-                        (outOrRefParam.RefKind == RefKind.Out || DoesCallDefinitelyWriteRefParameter(call, outOrRefParam, rootInvocation, known, context, models)) &&
-                        TryResolveDefiniteInstanceMemberWriteTarget(arg.Value, frame.BodyRootOp, rootInvocation, known, context, out var argMember) &&
+                    if (arg.Parameter is { RefKind: RefKind.Out } &&
+                        TryResolveDefiniteWriteTarget(arg.Value, frame, rootInvocation, known, context, out var argMember, out var outerWriteSyntax) &&
                         argMember is not null)
                     {
+                        var effectiveSyntax = outerWriteSyntax ?? call.Syntax;
                         foreach (var path in frame.OpenPaths)
                         {
-                            path.AddMemberWrite(argMember, call.Syntax);
+                            path.AddMemberWrite(argMember, effectiveSyntax);
                         }
 
-                        wroteAnyArgMember = true;
+                        wroteAnyOutMember = true;
                     }
                 }
 
-                if (wroteAnyArgMember)
+                if (wroteAnyOutMember)
                 {
                     CompactOpenPaths(frame.OpenPaths);
                 }
@@ -2536,6 +3011,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     propRef.Instance,
                     isVirtualCall: propRef.Instance?.Syntax is not BaseExpressionSyntax,
                     isDirectlyAwaited: false,
+                    callArguments: ImmutableArray<IArgumentOperation>.Empty,
                     frame,
                     traceCtx,
                     stopAtRootInvocation,
@@ -2596,6 +3072,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     setterPropRef.Instance,
                     isVirtualCall: setterPropRef.Instance?.Syntax is not BaseExpressionSyntax,
                     isDirectlyAwaited: false,
+                    callArguments: ImmutableArray<IArgumentOperation>.Empty,
                     frame,
                     traceCtx,
                     stopAtRootInvocation,
@@ -2611,12 +3088,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             if (frame.OpenPaths.Count > 0 &&
                 assignment is not ISimpleAssignmentOperation { IsRef: true } and not ICoalesceAssignmentOperation &&
-                TryResolveDefiniteInstanceMemberWriteTarget(assignment.Target, frame.BodyRootOp, rootInvocation, known, context, out var assignedMember) &&
+                TryResolveDefiniteWriteTarget(assignment.Target, frame, rootInvocation, known, context, out var assignedMember, out var assignedSyntaxOverride) &&
                 assignedMember is not null)
             {
+                var writeSyntax = assignedSyntaxOverride ?? assignment.Syntax;
                 foreach (var path in frame.OpenPaths)
                 {
-                    path.AddMemberWrite(assignedMember, assignment.Syntax);
+                    path.AddMemberWrite(assignedMember, writeSyntax);
                 }
 
                 CompactOpenPaths(frame.OpenPaths);
@@ -2648,6 +3126,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 }
             }
 
+            RecordStaleEnteredCallIfAny(deconOp.Syntax, frame.OpenPaths, traceCtx);
             if (deconOp.Syntax is AssignmentExpressionSyntax deconSyntax)
             {
                 if (!models.TryGetValue(deconSyntax.SyntaxTree, out var deconModel))
@@ -2693,6 +3172,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                             leafPropRef.Instance,
                             isVirtualCall: leafPropRef.Instance?.Syntax is not BaseExpressionSyntax,
                             isDirectlyAwaited: false,
+                            callArguments: ImmutableArray<IArgumentOperation>.Empty,
                             frame,
                             traceCtx,
                             stopAtRootInvocation,
@@ -2707,12 +3187,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     }
 
                     if (frame.OpenPaths.Count > 0 &&
-                        TryResolveDefiniteInstanceMemberWriteTarget(leaf, frame.BodyRootOp, rootInvocation, known, context, out var deconMember) &&
+                        TryResolveDefiniteWriteTarget(leaf, frame, rootInvocation, known, context, out var deconMember, out var deconSyntaxOverride) &&
                         deconMember is not null)
                     {
+                        var writeSyntax = deconSyntaxOverride ?? deconOp.Syntax;
                         foreach (var path in frame.OpenPaths)
                         {
-                            path.AddMemberWrite(deconMember, deconOp.Syntax);
+                            path.AddMemberWrite(deconMember, writeSyntax);
                         }
 
                         wroteAnyDeconMember = true;
@@ -2753,12 +3234,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             RecordSyntaxOnOpenPaths(eventAssign.Syntax, frame.OpenPaths, staleParamNodes);
             if (eventAssign.Adds &&
-                TryResolveDefiniteInstanceMemberWriteTarget(eventAssign.EventReference, frame.BodyRootOp, rootInvocation, known, context, out var evMember) &&
+                TryResolveDefiniteWriteTarget(eventAssign.EventReference, frame, rootInvocation, known, context, out var evMember, out var evSyntaxOverride) &&
                 evMember is not null)
             {
+                var writeSyntax = evSyntaxOverride ?? eventAssign.Syntax;
                 foreach (var path in frame.OpenPaths)
                 {
-                    path.AddMemberWrite(evMember, eventAssign.Syntax);
+                    path.AddMemberWrite(evMember, writeSyntax);
                 }
 
                 CompactOpenPaths(frame.OpenPaths);
@@ -2815,6 +3297,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 instance: null,
                 isVirtualCall: deconMethod.IsVirtual || deconMethod.IsOverride || deconMethod.IsAbstract,
                 isDirectlyAwaited: false,
+                callArguments: ImmutableArray<IArgumentOperation>.Empty,
                 frame,
                 traceCtx,
                 stopAtRootInvocation,
@@ -2850,12 +3333,44 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
+    private static ImmutableDictionary<IParameterSymbol, (ISymbol Member, SyntaxNode CallSyntax)>? BuildCalleeRefParameterBindings(
+        IMethodSymbol candidateMethod,
+        ImmutableArray<IArgumentOperation> callArguments,
+        SyntaxNode callSiteSyntax,
+        SetParamsCallFrame callerFrame,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context)
+    {
+        if (callArguments.IsEmpty)
+        {
+            return null;
+        }
+
+        ImmutableDictionary<IParameterSymbol, (ISymbol Member, SyntaxNode CallSyntax)>.Builder? builder = null;
+        foreach (var arg in callArguments)
+        {
+            if (arg.Parameter is { RefKind: RefKind.Ref or RefKind.Out } param &&
+                param.Ordinal < candidateMethod.Parameters.Length &&
+                TryResolveDefiniteWriteTarget(arg.Value, callerFrame, rootInvocation, known, context, out var member, out var outerCallSyntax) &&
+                member is not null)
+            {
+                builder ??= ImmutableDictionary.CreateBuilder<IParameterSymbol, (ISymbol Member, SyntaxNode CallSyntax)>(SymbolEqualityComparer.Default);
+                var mappedParam = candidateMethod.Parameters[param.Ordinal].OriginalDefinition;
+                builder[mappedParam] = (member, outerCallSyntax ?? callSiteSyntax);
+            }
+        }
+
+        return builder?.ToImmutable();
+    }
+
     private static void TraceSetParametersInvokedCallable(
         IMethodSymbol targetMethod,
         IOperation callSite,
         IOperation? instance,
         bool isVirtualCall,
         bool isDirectlyAwaited,
+        ImmutableArray<IArgumentOperation> callArguments,
         SetParamsCallFrame callerFrame,
         SetParamsTraceContext traceCtx,
         bool stopAtRootInvocation,
@@ -2882,9 +3397,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 return;
             }
 
+            var lfRefBindings = BuildCalleeRefParameterBindings(def, callArguments, callSite.Syntax, callerFrame, rootInvocation, known, context);
             try
             {
-                var calleeFrame = new SetParamsCallFrame(localFunc.Body, callerFrame.OpenPaths);
+                var calleeFrame = new SetParamsCallFrame(localFunc.Body, callerFrame.OpenPaths, lfRefBindings);
                 TraceSetParametersOperation(
                     localFunc.Body,
                     calleeFrame,
@@ -2954,6 +3470,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         for (var i = 0; i < candidates.Count; i++)
         {
             var candidate = candidates[i];
+            var candidateRefBindings = BuildCalleeRefParameterBindings(candidate, callArguments, callSite.Syntax, callerFrame, rootInvocation, known, context);
             var candidateInput = i == candidates.Count - 1 ? entryPaths : CloneSetParamsPaths(entryPaths);
             if (!activeStack.Add(candidate))
             {
@@ -2966,7 +3483,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 var currentCandidateOpen = candidateInput;
                 foreach (var bodyOp in GetCallableBodyOperations(candidate, rootInvocation, context, models))
                 {
-                    var calleeFrame = new SetParamsCallFrame(bodyOp, currentCandidateOpen);
+                    var calleeFrame = new SetParamsCallFrame(bodyOp, currentCandidateOpen, candidateRefBindings);
                     TraceSetParametersOperation(
                         bodyOp,
                         calleeFrame,
@@ -3028,19 +3545,21 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         leaves.Add(unwrapped);
     }
 
-    private static bool TryResolveDefiniteInstanceMemberWriteTarget(
+    private static bool TryResolveDefiniteWriteTarget(
         IOperation? rawTarget,
-        IOperation methodRootOp,
+        SetParamsCallFrame frame,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
         OperationAnalysisContext context,
-        out ISymbol? canonicalMember)
+        out ISymbol? canonicalMember,
+        out SyntaxNode? overrideWriteSyntax)
     {
         canonicalMember = null;
+        overrideWriteSyntax = null;
         var resolvedTargets = new List<IOperation>();
         ResolveEffectiveWriteTargets(
             rawTarget,
-            methodRootOp,
+            frame.BodyRootOp,
             rootInvocation,
             known,
             context,
@@ -3053,26 +3572,43 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         ISymbol? common = null;
+        SyntaxNode? commonOverride = null;
+        var first = true;
         foreach (var effTarget in resolvedTargets)
         {
-            var member = TryGetInstanceMemberSymbol(effTarget);
-            if (member is null)
+            ISymbol? currentCanonical = null;
+            SyntaxNode? currentOverride = null;
+            if (TryGetInstanceMemberSymbol(effTarget) is { } member)
+            {
+                currentCanonical = CanonicalizeMemberSymbol(member);
+            }
+            else if (effTarget is IParameterReferenceOperation paramRef &&
+                     frame.RefParameterBindings is not null &&
+                     frame.RefParameterBindings.TryGetValue(paramRef.Parameter.OriginalDefinition, out var bound))
+            {
+                currentCanonical = bound.Member;
+                currentOverride = bound.CallSyntax;
+            }
+
+            if (currentCanonical is null)
             {
                 return false;
             }
 
-            var currentCanonical = CanonicalizeMemberSymbol(member);
-            if (common is null)
+            if (first)
             {
                 common = currentCanonical;
+                commonOverride = currentOverride;
+                first = false;
             }
-            else if (!SymbolEqualityComparer.Default.Equals(common, currentCanonical))
+            else if (!SymbolEqualityComparer.Default.Equals(common, currentCanonical) || commonOverride != currentOverride)
             {
                 return false;
             }
         }
 
         canonicalMember = common;
+        overrideWriteSyntax = commonOverride;
         return common is not null;
     }
 
@@ -3102,207 +3638,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         return null;
-    }
-
-    private static bool DoesCallDefinitelyWriteRefParameter(
-        IInvocationOperation call,
-        IParameterSymbol refParameter,
-        IInvocationOperation rootInvocation,
-        KnownSymbols known,
-        OperationAnalysisContext context,
-        Dictionary<SyntaxTree, SemanticModel> models)
-    {
-        var def = call.TargetMethod.OriginalDefinition;
-        var targetOrdinal = refParameter.OriginalDefinition.Ordinal;
-        if (def.MethodKind == MethodKind.LocalFunction)
-        {
-            var localFunc = FindEnclosingLocalFunctionOperation(call, def);
-            if (localFunc?.Body is null || targetOrdinal >= def.Parameters.Length)
-            {
-                return false;
-            }
-
-            var (canRetUnw, canFallUnw) = TraceParameterDefiniteWrite(localFunc.Body, def.Parameters[targetOrdinal].OriginalDefinition, canFallThroughUnwritten: true);
-            return !canRetUnw && !canFallUnw;
-        }
-
-        if (def.IsImplicitlyDeclared || (def.IsAbstract && !call.IsVirtual))
-        {
-            return false;
-        }
-
-        var candidates = new List<IMethodSymbol>();
-        if (!def.IsAbstract)
-        {
-            if (def.DeclaringSyntaxReferences.IsEmpty)
-            {
-                return false;
-            }
-
-            candidates.Add(def);
-        }
-
-        if ((call.IsVirtual || def.IsAbstract) && (def.IsAbstract || def.IsVirtual || def.IsOverride))
-        {
-            var receiverType = call.Instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
-            if (receiverType is null)
-            {
-                return false;
-            }
-
-            foreach (var ov in known.GetOverridingMethods(def, receiverType))
-            {
-                var ovDef = ov.OriginalDefinition;
-                if (ovDef.IsAbstract)
-                {
-                    continue;
-                }
-
-                if (ovDef.IsImplicitlyDeclared || ovDef.DeclaringSyntaxReferences.IsEmpty)
-                {
-                    return false;
-                }
-
-                candidates.Add(ovDef);
-            }
-        }
-
-        if (candidates.Count == 0)
-        {
-            return false;
-        }
-
-        foreach (var candidate in candidates)
-        {
-            if (targetOrdinal >= candidate.Parameters.Length)
-            {
-                return false;
-            }
-
-            var mappedParam = candidate.Parameters[targetOrdinal].OriginalDefinition;
-            var matchedBody = false;
-            foreach (var bodyOp in GetCallableBodyOperations(candidate, rootInvocation, context, models))
-            {
-                matchedBody = true;
-                var (canRetUnw, canFallUnw) = TraceParameterDefiniteWrite(bodyOp, mappedParam, canFallThroughUnwritten: true);
-                if (canRetUnw || canFallUnw)
-                {
-                    return false;
-                }
-            }
-
-            if (!matchedBody)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static (bool CanReturnUnwritten, bool CanFallThroughUnwritten) TraceParameterDefiniteWrite(
-        IOperation? node,
-        IParameterSymbol targetParam,
-        bool canFallThroughUnwritten)
-    {
-        if (node is null)
-        {
-            return (false, canFallThroughUnwritten);
-        }
-
-        switch (node)
-        {
-            case IMethodBodyBaseOperation mb:
-                return TraceParameterDefiniteWrite(mb.BlockBody ?? mb.ExpressionBody, targetParam, canFallThroughUnwritten);
-
-            case IExpressionStatementOperation exprStmt:
-                return TraceParameterDefiniteWrite(exprStmt.Operation, targetParam, canFallThroughUnwritten);
-
-            case IBlockOperation block:
-            {
-                var anyRetUnw = false;
-                var fallUnw = canFallThroughUnwritten;
-                foreach (var stmt in block.Operations)
-                {
-                    var (stmtRetUnw, stmtFallUnw) = TraceParameterDefiniteWrite(stmt, targetParam, fallUnw);
-                    anyRetUnw |= stmtRetUnw;
-                    fallUnw = stmtFallUnw;
-                }
-
-                return (anyRetUnw, fallUnw);
-            }
-
-            case IAssignmentOperation assign and not IDeconstructionAssignmentOperation and not ISimpleAssignmentOperation { IsRef: true } and not ICoalesceAssignmentOperation:
-                if (UnwrapParentheses(assign.Target) is IParameterReferenceOperation paramRef &&
-                    SymbolEqualityComparer.Default.Equals(paramRef.Parameter.OriginalDefinition, targetParam))
-                {
-                    return (false, false);
-                }
-
-                return (false, canFallThroughUnwritten);
-
-            case IReturnOperation:
-                return (canFallThroughUnwritten, false);
-
-            case IThrowOperation:
-                return (false, false);
-
-            case IConditionalOperation cond:
-            {
-                if (cond.Condition.ConstantValue is { HasValue: true, Value: bool cb })
-                {
-                    return TraceParameterDefiniteWrite(cb ? cond.WhenTrue : cond.WhenFalse, targetParam, canFallThroughUnwritten);
-                }
-
-                var (tRet, tFall) = TraceParameterDefiniteWrite(cond.WhenTrue, targetParam, canFallThroughUnwritten);
-                var (fRet, fFall) = cond.WhenFalse is not null
-                    ? TraceParameterDefiniteWrite(cond.WhenFalse, targetParam, canFallThroughUnwritten)
-                    : (false, canFallThroughUnwritten);
-                return (tRet || fRet, tFall || fFall);
-            }
-
-            case ILocalFunctionOperation or IAnonymousFunctionOperation:
-                return (false, canFallThroughUnwritten);
-
-            default:
-                if (!canFallThroughUnwritten)
-                {
-                    return (false, false);
-                }
-
-                foreach (var child in node.ChildOperations)
-                {
-                    if (ContainsReturnOrBranch(child))
-                    {
-                        return (true, true);
-                    }
-                }
-
-                return (false, true);
-        }
-    }
-
-    private static bool ContainsReturnOrBranch(IOperation node)
-    {
-        if (node is IAnonymousFunctionOperation or ILocalFunctionOperation)
-        {
-            return false;
-        }
-
-        if (node is IReturnOperation or IBranchOperation)
-        {
-            return true;
-        }
-
-        foreach (var child in node.ChildOperations)
-        {
-            if (ContainsReturnOrBranch(child))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static bool IsExhaustiveSwitchStatement(ISwitchOperation switchOp)
@@ -5762,7 +6097,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                 lifecycle,
                                 known,
                                 context,
-                                results);
+                                results,
+                                callEnteredStale: lifecycle.WasCallEnteredWithStaleParameters(call));
                         }
                     }
                 }
@@ -6067,7 +6403,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                 lifecycle,
                                 known,
                                 context,
-                                results);
+                                results,
+                                callEnteredStale: lifecycle.WasCallEnteredWithStaleParameters(call));
                         }
                     }
                 }
@@ -7255,7 +7592,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         LifecycleContext lifecycle,
         KnownSymbols known,
         OperationAnalysisContext context,
-        List<AssignedValueEntry> results)
+        List<AssignedValueEntry> results,
+        bool callEnteredStale = false)
     {
         var definition = call.TargetMethod.OriginalDefinition;
         if (definition.DeclaringSyntaxReferences.IsEmpty)
@@ -7319,7 +7657,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         lifecycle,
                         known,
                         context,
-                        results);
+                        results,
+                        callEnteredStale);
                 }
             }
             else if (!candidateMethod.IsAbstract)
@@ -7345,7 +7684,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                             lifecycle,
                             known,
                             context,
-                            results);
+                            results,
+                            callEnteredStale);
                     }
                 }
             }
@@ -7367,7 +7707,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         LifecycleContext lifecycle,
         KnownSymbols known,
         OperationAnalysisContext context,
-        List<AssignedValueEntry> results)
+        List<AssignedValueEntry> results,
+        bool callEnteredStale = false)
     {
         if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation and not ISimpleAssignmentOperation { IsRef: true })
         {
@@ -7394,7 +7735,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         var isCoalesceOnMember = isMemberWrite && assignment is ICoalesceAssignmentOperation;
                         var writeRebuild = reEvaluatesOnRebuild && !isCoalesceOnMember;
                         var writeSetter = !isCoalesceOnMember ? setterProperty : null;
-                        results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation, parameterSubstitutions, writeRebuild, writeSetter, staleComponentParameters));
+                        var writeStale = staleComponentParameters || (callEnteredStale && lifecycle.IsStaleParameterOperation(assignment));
+                        results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation, parameterSubstitutions, writeRebuild, writeSetter, writeStale));
                     }
                 }
             }
@@ -7420,7 +7762,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     if (effTarget is IParameterReferenceOperation paramLeaf &&
                         SymbolEqualityComparer.Default.Equals(paramLeaf.Parameter.OriginalDefinition, targetParam))
                     {
-                        results.Add(new AssignedValueEntry(pair.ValueExpr, scopeMethod: null, derivedReportLocation, parameterSubstitutions, reEvaluatesOnRebuild, setterProperty, staleComponentParameters));
+                        var writeStale = staleComponentParameters || (callEnteredStale && lifecycle.IsStaleParameterOperation(deconstruction));
+                        results.Add(new AssignedValueEntry(pair.ValueExpr, scopeMethod: null, derivedReportLocation, parameterSubstitutions, reEvaluatesOnRebuild, setterProperty, writeStale));
                     }
                 }
             }
@@ -7446,20 +7789,23 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         if (effTarget is IParameterReferenceOperation forwardedParam &&
                             SymbolEqualityComparer.Default.Equals(forwardedParam.Parameter.OriginalDefinition, targetParam))
                         {
+                            var nestedStale = staleComponentParameters || (callEnteredStale && lifecycle.IsStaleParameterOperation(nestedCall));
+                            var nestedEnteredStale = callEnteredStale && lifecycle.WasCallEnteredWithStaleParameters(nestedCall);
                             CollectOutParameterAssignedValues(
                                 nestedCall,
                                 nestedOut,
                                 derivedReportLocation,
                                 reEvaluatesOnRebuild,
                                 setterProperty,
-                                staleComponentParameters,
+                                nestedStale,
                                 isMemberWrite,
                                 parameterSubstitutions,
                                 rootInvocation,
                                 lifecycle,
                                 known,
                                 context,
-                                results);
+                                results,
+                                nestedEnteredStale);
                         }
                     }
                 }
@@ -7483,7 +7829,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 lifecycle,
                 known,
                 context,
-                results);
+                results,
+                callEnteredStale);
         }
     }
 
