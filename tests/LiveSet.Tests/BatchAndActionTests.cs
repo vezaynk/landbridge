@@ -1204,6 +1204,142 @@ public sealed class BatchAndActionTests
         Assert.False(todoCache.Lookup(1).Value.Done);
     }
 
+    [Fact]
+    public async Task StackedPropertyDiffEcho_UsesSyncedBaseAndRetiresEarlierEntries()
+    {
+        // 1. One batch on {Title: "A", Value: 1}: Value + 10, then Title = "B".
+        //    Optimistic row is {B, 11}. Upstream {B, 1} must NOT retire the batch to {B, 1}.
+        {
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([new Todo(1, "A", Value: 1)]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet().AddTable<Todo, int>(r => r.Id, b => b.InMemory(source));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx = table.Batch(
+                b =>
+                {
+                    b.Update(1, r => r with { Value = r.Value + 10 });
+                    b.Update(1, r => r with { Title = "B" });
+                },
+                async ctx =>
+                {
+                    await gate.Task;
+                    await ctx.WaitForTxAsync(101L);
+                });
+
+            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Value: 1)]));
+            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 101L));
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+
+            gate.TrySetResult();
+            await tx.IsPersisted;
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+        }
+
+        // 2. Insert {local, 1} and Update of Value + 10 as separate transactions.
+        //    Optimistic row is {local, 11}. Upstream {server, 11} must NOT drop +10 to {local, 1}.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            await ctx.WaitForTxAsync(201L);
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            await updateGate.Task;
+                            await ctx.WaitForTxAsync(202L);
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Insert(new Todo(1, "local", Value: 1));
+            var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 201L, 202L));
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            insertGate.TrySetResult();
+            updateGate.TrySetResult();
+            await Task.WhenAll(tx1.IsPersisted, tx2.IsPersisted);
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
+
+        // 3. Update to {Title: "A1", Value + 10}, then Update of Title to "B".
+        //    Optimistic row is {B, 11}. Upstream {B, 1} must keep {B, 11} (not {A1, 11}), and normalized echo
+        //    {B, Done: true, Value: 11} retires both transactions cleanly without replaying Title = "A1" or +10.
+        {
+            var gate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var call = 0;
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([new Todo(1, "A", Value: 1)]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnUpdate(async ctx =>
+                        {
+                            var idx = Interlocked.Increment(ref call);
+                            if (idx == 1)
+                            {
+                                await gate1.Task;
+                                await ctx.WaitForTxAsync(301L);
+                            }
+                            else
+                            {
+                                await gate2.Task;
+                                await ctx.WaitForTxAsync(302L);
+                            }
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Update(1, r => r with { Title = "A1", Value = r.Value + 10 });
+            var tx2 = table.Update(1, r => r with { Title = "B" });
+            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Value: 1)]));
+            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 301L, 302L));
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+
+            gate1.TrySetResult();
+            gate2.TrySetResult();
+            await Task.WhenAll(tx1.IsPersisted, tx2.IsPersisted);
+            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+        }
+    }
+
     private sealed class AlwaysThrowingSaveStore<TRow>(IReadOnlyList<TRow> initial) : ILocalStore<TRow>
         where TRow : notnull
     {
