@@ -296,6 +296,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 TryAnalyzeLocalInitializerAndAssignments(
                     localRef.Local,
+                    localRef,
                     locationOverride ?? localRef.Syntax.GetLocation(),
                     rootInvocation,
                     known,
@@ -310,12 +311,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                      !fieldRef.Field.IsStatic &&
                      !fieldRef.Field.IsConst &&
                      !fieldRef.Field.IsReadOnly &&
-                     UnwrapParentheses(fieldRef.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
+                     UnwrapParentheses(fieldRef.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } fieldReceiver &&
                      !known.IsIntrinsicOrAmbientSymbol(fieldRef.Field) &&
                      known.ShouldInspectLocalInitializer(fieldRef.Field.Type))
             {
                 TryAnalyzeMemberInitializerAndAssignments(
                     fieldRef.Field.OriginalDefinition,
+                    fieldReceiver.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType,
                     locationOverride ?? fieldRef.Syntax.GetLocation(),
                     rootInvocation,
                     known,
@@ -330,7 +332,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                      !propRef.Property.IsStatic &&
                      !propRef.Property.IsIndexer &&
                      propRef.Arguments.IsEmpty &&
-                     UnwrapParentheses(propRef.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
+                     UnwrapParentheses(propRef.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } propReceiver &&
                      !known.IsIntrinsicOrAmbientSymbol(propRef.Property) &&
                      known.ShouldInspectLocalInitializer(propRef.Property.Type))
             {
@@ -339,6 +341,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 {
                     TryAnalyzeReferencedMethod(
                         getter,
+                        propRef,
                         propRef.Instance,
                         propReportLocation,
                         rootInvocation,
@@ -353,6 +356,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
                 TryAnalyzeMemberInitializerAndAssignments(
                     propRef.Property.OriginalDefinition,
+                    propReceiver.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType,
                     propReportLocation,
                     rootInvocation,
                     known,
@@ -385,6 +389,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 TryAnalyzeReferencedMethod(
                     innerCall.TargetMethod,
+                    innerCall,
                     innerCall.Instance,
                     locationOverride ?? innerCall.Syntax.GetLocation(),
                     rootInvocation,
@@ -403,6 +408,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 TryAnalyzeReferencedMethod(
                     innerMethodRef.Method,
+                    innerMethodRef,
                     innerMethodRef.Instance,
                     locationOverride ?? innerMethodRef.Syntax.GetLocation(),
                     rootInvocation,
@@ -450,6 +456,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static void TryAnalyzeLocalInitializerAndAssignments(
         ILocalSymbol local,
+        IOperation referenceSite,
         Location reportLocation,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
@@ -466,7 +473,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         IOperation? outermostRoot = null;
-        for (var current = rootInvocation.Parent; current is not null; current = current.Parent)
+        for (var current = referenceSite.Parent; current is not null; current = current.Parent)
         {
             outermostRoot = current;
         }
@@ -477,7 +484,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var assignedExpressions = new List<IOperation>();
-        CollectLocalAssignedValues(outermostRoot, local, rootInvocation, known, assignedExpressions);
+        CollectLocalAssignedValues(outermostRoot, local, rootInvocation, known, context, assignedExpressions);
         foreach (var expr in assignedExpressions)
         {
             WalkOperation(
@@ -500,31 +507,33 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         ILocalSymbol target,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
+        OperationAnalysisContext context,
         List<IOperation> results)
     {
         if (node is IVariableDeclaratorOperation declarator &&
             SymbolEqualityComparer.Default.Equals(declarator.Symbol, target) &&
             declarator.Initializer?.Value is { } initValue &&
-            !IsRenderSiteUseReactiveVarCall(initValue, rootInvocation, known))
+            !IsRenderSiteUseReactiveVarCall(initValue, rootInvocation, known, context))
         {
             results.Add(initValue);
         }
-        else if (node is ISimpleAssignmentOperation assignment &&
+        else if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation &&
                  UnwrapParentheses(assignment.Target) is ILocalReferenceOperation localTarget &&
                  SymbolEqualityComparer.Default.Equals(localTarget.Local, target) &&
-                 !IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known))
+                 !IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known, context))
         {
             results.Add(assignment.Value);
         }
 
         foreach (var child in node.ChildOperations)
         {
-            CollectLocalAssignedValues(child, target, rootInvocation, known, results);
+            CollectLocalAssignedValues(child, target, rootInvocation, known, context, results);
         }
     }
 
     private static void TryAnalyzeMemberInitializerAndAssignments(
         ISymbol member,
+        INamedTypeSymbol? receiverType,
         Location reportLocation,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
@@ -535,13 +544,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         HashSet<ISymbol> visitedMembers,
         OperationAnalysisContext context)
     {
-        if (!visitedMembers.Add(member) || member.ContainingType is not { } containingType)
+        if (!visitedMembers.Add(member) || member.ContainingType is not { } declaringType)
         {
             return;
         }
 
         var rootModel = rootInvocation.SemanticModel;
-        var assignedExpressions = new List<(IOperation Expr, IMethodSymbol? ScopeMethod)>();
+        var assignedExpressions = new List<IOperation>();
 
         foreach (var syntaxRef in member.DeclaringSyntaxReferences)
         {
@@ -551,38 +560,51 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 ? rootModel
                 : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
 #pragma warning restore RS1030
-            CollectMemberInitializerValuesFromSyntax(syntax, targetModel, rootInvocation, known, assignedExpressions, context.CancellationToken);
+            CollectMemberInitializerValuesFromSyntax(syntax, targetModel, rootInvocation, known, context, assignedExpressions);
         }
 
-        foreach (var typeMember in containingType.GetMembers())
+        var scannedTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        for (var currentType = receiverType ?? declaringType;
+             currentType is not null && currentType.SpecialType != SpecialType.System_Object && !known.IsHookHost(currentType);
+             currentType = currentType.BaseType)
         {
-            if (typeMember is not IMethodSymbol method || method.IsImplicitlyDeclared)
-            {
-                continue;
-            }
+            scannedTypes.Add(currentType.OriginalDefinition);
+        }
 
-            var methodDef = method.OriginalDefinition;
-            var insideFactoryHelper = visitedMethods.Contains(methodDef);
-            foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+        scannedTypes.Add(declaringType.OriginalDefinition);
+
+        foreach (var candidateType in scannedTypes)
+        {
+            foreach (var typeMember in candidateType.GetMembers())
             {
-                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-#pragma warning disable RS1030
-                var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
-                    ? rootModel
-                    : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
-#pragma warning restore RS1030
-                foreach (var rootOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+                if (typeMember is not IMethodSymbol method || method.IsImplicitlyDeclared)
                 {
-                    CollectMemberAssignedValuesInOperation(rootOp, member, methodDef, insideFactoryHelper, rootInvocation, known, assignedExpressions);
+                    continue;
+                }
+
+                var methodDef = method.OriginalDefinition;
+                var insideFactoryHelper = visitedMethods.Contains(methodDef);
+                foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+                {
+                    var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+#pragma warning disable RS1030
+                    var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
+                        ? rootModel
+                        : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
+#pragma warning restore RS1030
+                    foreach (var rootOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+                    {
+                        CollectMemberAssignedValuesInOperation(rootOp, member, insideFactoryHelper, rootInvocation, known, context, assignedExpressions);
+                    }
                 }
             }
         }
 
-        foreach (var (expr, exprScope) in assignedExpressions)
+        foreach (var expr in assignedExpressions)
         {
             WalkOperation(
                 expr,
-                exprScope,
+                scopeMethod: null,
                 reportLocation,
                 rootInvocation,
                 known,
@@ -600,15 +622,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         SemanticModel model,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
-        List<(IOperation Expr, IMethodSymbol? ScopeMethod)> results,
-        CancellationToken cancellationToken)
+        OperationAnalysisContext context,
+        List<IOperation> results)
     {
-        var op = model.GetOperation(syntax, cancellationToken);
+        var op = model.GetOperation(syntax, context.CancellationToken);
         if (op is ISymbolInitializerOperation initializer)
         {
-            if (!IsRenderSiteUseReactiveVarCall(initializer.Value, rootInvocation, known))
+            if (!IsRenderSiteUseReactiveVarCall(initializer.Value, rootInvocation, known, context))
             {
-                results.Add((initializer.Value, null));
+                results.Add(initializer.Value);
             }
 
             return;
@@ -616,9 +638,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (op is IVariableDeclaratorOperation { Initializer.Value: { } varInit })
         {
-            if (!IsRenderSiteUseReactiveVarCall(varInit, rootInvocation, known))
+            if (!IsRenderSiteUseReactiveVarCall(varInit, rootInvocation, known, context))
             {
-                results.Add((varInit, null));
+                results.Add(varInit);
             }
 
             return;
@@ -626,20 +648,20 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         foreach (var child in syntax.ChildNodes())
         {
-            CollectMemberInitializerValuesFromSyntax(child, model, rootInvocation, known, results, cancellationToken);
+            CollectMemberInitializerValuesFromSyntax(child, model, rootInvocation, known, context, results);
         }
     }
 
     private static void CollectMemberAssignedValuesInOperation(
         IOperation node,
         ISymbol targetMember,
-        IMethodSymbol enclosingMethod,
         bool insideFactoryHelper,
         IInvocationOperation rootInvocation,
         KnownSymbols known,
-        List<(IOperation Expr, IMethodSymbol? ScopeMethod)> results)
+        OperationAnalysisContext context,
+        List<IOperation> results)
     {
-        if (node is ISimpleAssignmentOperation assignment)
+        if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation)
         {
             var target = UnwrapParentheses(assignment.Target);
             var matched =
@@ -650,28 +672,25 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                  UnwrapParentheses(propTarget.Instance) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
                  AreEquivalentMemberSymbols(propTarget.Property, targetMember));
 
-            if (matched && (insideFactoryHelper || !IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known)))
+            if (matched && (insideFactoryHelper || !IsRenderSiteUseReactiveVarCall(assignment.Value, rootInvocation, known, context)))
             {
-                results.Add((assignment.Value, enclosingMethod));
+                results.Add(assignment.Value);
             }
         }
 
         foreach (var child in node.ChildOperations)
         {
-            CollectMemberAssignedValuesInOperation(child, targetMember, enclosingMethod, insideFactoryHelper, rootInvocation, known, results);
+            CollectMemberAssignedValuesInOperation(child, targetMember, insideFactoryHelper, rootInvocation, known, context, results);
         }
     }
 
-    private static bool IsRenderSiteUseReactiveVarCall(IOperation expr, IInvocationOperation rootInvocation, KnownSymbols known)
+    private static bool IsRenderSiteUseReactiveVarCall(
+        IOperation expr,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context)
     {
-        if (UnwrapValueConversions(expr) is not IInvocationOperation inv ||
-            inv.TargetMethod.Name != "UseReactiveVar" ||
-            !known.IsHookHost(inv.TargetMethod.ContainingType))
-        {
-            return false;
-        }
-
-        for (IOperation? current = inv; current is not null; current = current.Parent)
+        for (IOperation? current = expr; current is not null; current = current.Parent)
         {
             if (current == rootInvocation)
             {
@@ -679,7 +698,106 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
         }
 
+        return IsUseReactiveVarOrWrapperInvocation(expr, rootInvocation, known, context, depth: 0);
+    }
+
+    private static bool IsUseReactiveVarOrWrapperInvocation(
+        IOperation? expr,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        int depth)
+    {
+        if (depth > 4 || UnwrapValueConversions(expr) is not IInvocationOperation inv)
+        {
+            return false;
+        }
+
+        if (inv.TargetMethod.Name == "UseReactiveVar" && known.IsHookHost(inv.TargetMethod.ContainingType))
+        {
+            return true;
+        }
+
+        if (inv.TargetMethod.IsStatic ||
+            !ShouldInspectHelperMethod(inv.TargetMethod, inv.Instance, scopeMethod: null) ||
+            !known.IsReactiveVarType(inv.TargetMethod.ReturnType))
+        {
+            return false;
+        }
+
+        var definition = inv.TargetMethod.OriginalDefinition;
+        var returnValues = new List<IOperation>();
+        if (definition.MethodKind == MethodKind.LocalFunction)
+        {
+            var localFunc = FindEnclosingLocalFunctionOperation(inv, definition);
+            if (localFunc?.Body is not null)
+            {
+                CollectBodyReturnValues(localFunc.Body, returnValues);
+            }
+        }
+        else
+        {
+            var rootModel = rootInvocation.SemanticModel;
+            foreach (var syntaxRef in definition.DeclaringSyntaxReferences)
+            {
+                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+#pragma warning disable RS1030
+                var targetModel = rootModel is not null && syntaxRef.SyntaxTree == rootModel.SyntaxTree
+                    ? rootModel
+                    : context.Compilation.GetSemanticModel(syntaxRef.SyntaxTree);
+#pragma warning restore RS1030
+                foreach (var bodyOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
+                {
+                    CollectBodyReturnValues(bodyOp, returnValues);
+                }
+            }
+        }
+
+        if (returnValues.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var ret in returnValues)
+        {
+            if (!IsUseReactiveVarOrWrapperInvocation(ret, rootInvocation, known, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
         return true;
+    }
+
+    private static void CollectBodyReturnValues(IOperation bodyOp, List<IOperation> results)
+    {
+        if (bodyOp is IMethodBodyBaseOperation or IBlockOperation)
+        {
+            CollectReturnedExpressions(bodyOp, results);
+        }
+        else
+        {
+            results.Add(bodyOp);
+        }
+    }
+
+    private static void CollectReturnedExpressions(IOperation node, List<IOperation> results)
+    {
+        if (node is IAnonymousFunctionOperation or ILocalFunctionOperation)
+        {
+            return;
+        }
+
+        if (node is IReturnOperation { ReturnedValue: { } returnedValue })
+        {
+            results.Add(returnedValue);
+            return;
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            CollectReturnedExpressions(child, results);
+        }
     }
 
     private static IEnumerable<IOperation> GetOperationsForSyntax(SyntaxNode syntax, SemanticModel model, CancellationToken cancellationToken)
@@ -701,6 +819,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static void TryAnalyzeReferencedMethod(
         IMethodSymbol method,
+        IOperation callSiteOperation,
         IOperation? instance,
         Location reportLocation,
         IInvocationOperation rootInvocation,
@@ -725,7 +844,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (definition.MethodKind == MethodKind.LocalFunction)
         {
-            var localFuncOp = FindEnclosingLocalFunctionOperation(rootInvocation, definition);
+            var localFuncOp = FindEnclosingLocalFunctionOperation(callSiteOperation, definition);
             if (localFuncOp?.Body is not null)
             {
                 WalkOperation(
@@ -1298,6 +1417,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         private readonly INamedTypeSymbol? _liveComponentBase;
         private readonly INamedTypeSymbol? _liveBinder;
         private readonly INamedTypeSymbol? _injectAttribute;
+        private readonly INamedTypeSymbol? _reactiveVar;
         private readonly INamedTypeSymbol? _cancellationToken;
         private readonly INamedTypeSymbol? _eventCallback;
         private readonly INamedTypeSymbol? _eventCallbackGeneric;
@@ -1312,6 +1432,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             INamedTypeSymbol? liveComponentBase,
             INamedTypeSymbol? liveBinder,
             INamedTypeSymbol? injectAttribute,
+            INamedTypeSymbol? reactiveVar,
             INamedTypeSymbol? cancellationToken,
             INamedTypeSymbol? eventCallback,
             INamedTypeSymbol? eventCallbackGeneric,
@@ -1325,6 +1446,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             _liveComponentBase = liveComponentBase;
             _liveBinder = liveBinder;
             _injectAttribute = injectAttribute;
+            _reactiveVar = reactiveVar;
             _cancellationToken = cancellationToken;
             _eventCallback = eventCallback;
             _eventCallbackGeneric = eventCallbackGeneric;
@@ -1349,6 +1471,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 liveComponentBase,
                 liveBinder,
                 compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.InjectAttribute"),
+                compilation.GetTypeByMetadataName("LiveSet.ReactiveVar`1")?.OriginalDefinition,
                 compilation.GetTypeByMetadataName("System.Threading.CancellationToken"),
                 compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback"),
                 compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback`1")?.OriginalDefinition,
@@ -1385,6 +1508,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             var original = containingType.OriginalDefinition;
             return (_liveComponentBase is not null && SymbolEqualityComparer.Default.Equals(original, _liveComponentBase)) ||
                    (_liveBinder is not null && SymbolEqualityComparer.Default.Equals(original, _liveBinder));
+        }
+
+        public bool IsReactiveVarType(ITypeSymbol? type)
+        {
+            if (type is null || type.TypeKind == TypeKind.Error || _reactiveVar is null)
+            {
+                return false;
+            }
+
+            var unwrapped = UnwrapNullable(type);
+            return SymbolEqualityComparer.Default.Equals(unwrapped.OriginalDefinition, _reactiveVar);
         }
 
         public static bool IsTupleConstruction(ITypeSymbol? type)
