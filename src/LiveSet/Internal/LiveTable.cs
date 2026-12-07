@@ -570,6 +570,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 if (staged.Kind == MutationKind.Update && finalByKey.TryGetValue(staged.Key, out var finalPost))
                 {
                     staged.TransactionFinalPostImage = finalPost;
+                    staged.MatchesInitialSynced = attachment.Rows.TryGetValue(staged.Key, out var initSynced) &&
+                        ((staged.ExpectedPostImage.HasValue && _options.Comparer.Equals(initSynced, staged.ExpectedPostImage.Value)) ||
+                         (staged.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(initSynced, staged.TransactionFinalPostImage.Value)));
                 }
             }
         }
@@ -607,11 +610,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Task task;
         try
         {
-            task = LiveTransactionScope.Invoke(
-                transaction,
-                () => persist is not null
-                    ? persist(context)
-                    : RunDefaultBatchPersistenceAsync(context, context.CancellationToken));
+            task = (persist is not null
+                ? persist(context)
+                : RunDefaultBatchPersistenceAsync(context, context.CancellationToken)) ?? Task.CompletedTask;
         }
         catch (Exception ex)
         {
@@ -793,6 +794,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 ExpectedPostImage = expectedPostImage,
                 TransactionFinalPostImage = expectedPostImage,
+                MatchesInitialSynced = kind == MutationKind.Update &&
+                    expectedPostImage.HasValue &&
+                    attachment.Rows.TryGetValue(key, out var initSynced) &&
+                    _options.Comparer.Equals(initSynced, expectedPostImage.Value),
             };
             AddTransaction(entry);
             Recompute([key]);
@@ -833,7 +838,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Task task;
         try
         {
-            task = LiveTransactionScope.Invoke(entry.Transaction, () => handler(context));
+            task = handler(context) ?? Task.CompletedTask;
         }
         catch (Exception ex)
         {
@@ -1166,10 +1171,52 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return row;
         }
 
+        if (!row.HasValue)
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                list[i].MatchesInitialSynced = false;
+            }
+        }
+        else
+        {
+            var matchedUpTo = -1;
+            for (var i = 0; i < list.Count; i++)
+            {
+                var candidate = list[i];
+                var matchesPostImage =
+                    (candidate.ExpectedPostImage.HasValue && _options.Comparer.Equals(row.Value, candidate.ExpectedPostImage.Value)) ||
+                    (candidate.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(row.Value, candidate.TransactionFinalPostImage.Value));
+                if (candidate.MatchesInitialSynced && !matchesPostImage)
+                {
+                    candidate.MatchesInitialSynced = false;
+                }
+
+                if (candidate.Kind == MutationKind.Update && !candidate.MatchesInitialSynced && matchesPostImage)
+                {
+                    matchedUpTo = i;
+                }
+            }
+
+            for (var i = 0; i <= matchedUpTo; i++)
+            {
+                list[i].EchoObserved = true;
+            }
+        }
+
         foreach (var entry in list)
         {
             if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
             {
+                continue;
+            }
+
+            if (entry.EchoObserved)
+            {
+                // Synced has observed this entry's post-image on any thread: keep the synced row (and any subsequent
+                // upstream column updates) without re-applying relative update lambdas, while remaining optimistic until
+                // the transaction completes (spec §6.4).
+                optimistic = true;
                 continue;
             }
 
@@ -1182,16 +1229,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 case MutationKind.Update:
                     if (row.HasValue)
                     {
-                        if (ReferenceEquals(LiveTransactionScope.Current, entry.Transaction) &&
-                            ((entry.ExpectedPostImage.HasValue && _options.Comparer.Equals(row.Value, entry.ExpectedPostImage.Value)) ||
-                             (entry.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(row.Value, entry.TransactionFinalPostImage.Value))))
-                        {
-                            // Synced already carries this update's post-image from an in-handler push while the handler is
-                            // still running: preserve it without re-applying non-idempotent relative lambdas (spec §6.4).
-                            optimistic = true;
-                            break;
-                        }
-
                         TRow changed;
                         try
                         {
@@ -2004,6 +2041,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public Optional<TRow> ExpectedPostImage { get; init; }
 
         public Optional<TRow> TransactionFinalPostImage { get; set; }
+
+        public bool MatchesInitialSynced { get; set; }
+
+        public bool EchoObserved { get; set; }
     }
 
     /// <summary>An update lambda threw while replaying; carries the transaction to roll back.</summary>

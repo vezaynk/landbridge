@@ -543,11 +543,9 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         Task persistTask;
         try
         {
-            persistTask = LiveTransactionScope.Invoke(
-                transaction,
-                () => persist is not null
-                    ? persist(context)
-                    : PersistAllParticipantsDefaultAsync(stagedParticipants, transaction, abortCts.Token));
+            persistTask = (persist is not null
+                ? persist(context)
+                : PersistAllParticipantsDefaultAsync(stagedParticipants, transaction, abortCts.Token)) ?? Task.CompletedTask;
         }
 #pragma warning disable CA1031 // Handler exceptions roll back all participants and fault IsPersisted.
         catch (Exception ex)

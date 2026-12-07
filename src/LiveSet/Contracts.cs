@@ -38,3 +38,15 @@ public interface ITxFence<in TTxToken>
     /// </summary>
     Task WaitForTxAsync(TTxToken token, TimeSpan timeout, CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Optional companion to <see cref="ITxFence{TTxToken}"/> reporting whether a transaction token is in the batch
+/// currently being delivered or has already been delivered, allowing optimistic updates whose server-normalized
+/// post-image differs from the client's optimistic row to retire cleanly during batch delivery.
+/// </summary>
+/// <typeparam name="TTxToken">The token type (Electric: Postgres txid as <see cref="ulong"/>).</typeparam>
+public interface ITxFenceDeliveryProbe<in TTxToken>
+{
+    /// <summary>Returns <see langword="true"/> while the batch carrying <paramref name="token"/> is being delivered or after it has committed.</summary>
+    bool IsDeliveringOrSeen(TTxToken token);
+}

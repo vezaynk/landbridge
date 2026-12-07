@@ -205,7 +205,28 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             if (_store is not null)
             {
-                await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception saveEx) when (cancellationToken.IsCancellationRequested || saveEx is OperationCanceledException)
+                {
+                    try
+                    {
+                        await _store.SaveAsync(previousRows.Values, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        _sync.Fail(revertEx);
+                        throw new AggregateException(
+                            "Reverting an aborted local store write failed.",
+                            saveEx,
+                            revertEx);
+                    }
+
+                    throw;
+                }
+
                 if (cancellationToken.IsCancellationRequested)
                 {
                     try
@@ -230,7 +251,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
         finally
         {
-            _writes.Release();
+            ReleaseWriteLock();
         }
     }
 
@@ -239,6 +260,17 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     {
         _sync.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _writes.Dispose();
+    }
+
+    private void ReleaseWriteLock()
+    {
+        try
+        {
+            _writes.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     /// <summary>The load, started on first use. Never faults; a failure is in the table's <c>Error</c>.</summary>
@@ -300,8 +332,8 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 return;
             }
 
-            await owner._store.SaveAsync(nextRows.Values, cancellationToken).ConfigureAwait(false);
             _savedToStore = true;
+            await owner._store.SaveAsync(nextRows.Values, cancellationToken).ConfigureAwait(false);
         }
 
         public void PublishAndRelease()
@@ -354,7 +386,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             if (!_released)
             {
                 _released = true;
-                owner._writes.Release();
+                owner.ReleaseWriteLock();
             }
         }
     }
