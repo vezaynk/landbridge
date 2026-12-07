@@ -1049,6 +1049,175 @@ public sealed class BatchAndActionTests
         Assert.Equal("Alpha", Assert.Single(singleStore.LastSaved).Name);
     }
 
+    [Fact]
+    public async Task BatchStaging_NeverMarksPreExistingRowAsEcho_AndNetZeroBatchRetiresIntermediateEcho()
+    {
+        var gate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+        source.Default.Reset([new Todo(1, "item", Value: 1)]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(
+                r => r.Id,
+                b => b
+                    .InMemory(source)
+                    .OnUpdate(_ => gate1.Task)
+                    .OnBatch(_ => gate2.Task));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+
+        // 1a. In-flight Update (Value + 10 from 1 -> 11); Batch sets Value = 1 and then updates a missing key (throws).
+        var tx1 = table.Update(1, r => r with { Value = r.Value + 10 });
+        Assert.Equal(11, cache.Lookup(1).Value.Value);
+
+        Assert.Throws<KeyNotFoundException>(() => table.Batch(b =>
+        {
+            b.Update(1, r => r with { Value = 1 });
+            b.Update(999, r => r with { Value = 2 });
+        }));
+
+        // Upstream upserts Value = 2: tx1 is still pending and must replay +10 -> 12 (not 2).
+        source.Default.Upsert([new Todo(1, "item", Value: 2)]);
+        Assert.Equal(12, cache.Lookup(1).Value.Value);
+        gate1.TrySetResult();
+        await tx1.IsPersisted;
+
+        // 1b. Batch Value = 1 while synced value is already 1, handler still in flight; upstream upserts Value = 5 -> stays 1.
+        source.Default.Upsert([new Todo(1, "item", Value: 1)]);
+        var txConst = table.Batch(b => b.Update(1, r => r with { Value = 1 }));
+        source.Default.Upsert([new Todo(1, "item", Value: 5)]);
+        Assert.Equal(1, cache.Lookup(1).Value.Value);
+        gate2.TrySetResult();
+        await txConst.IsPersisted;
+        Assert.Equal(5, cache.Lookup(1).Value.Value);
+
+        // 2. Net-zero batch (+10 then -10 from 10): intermediate echo 20 retires step 1 so step 2 replays -> 10 (not 20).
+        gate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.Default.Upsert([new Todo(1, "item", Value: 10)]);
+        var txNetZero = table.Batch(b =>
+        {
+            b.Update(1, r => r with { Value = r.Value + 10 });
+            b.Update(1, r => r with { Value = r.Value - 10 });
+        });
+        Assert.Equal(10, cache.Lookup(1).Value.Value);
+
+        source.Default.Upsert([new Todo(1, "item", Value: 20)]);
+        Assert.Equal(10, cache.Lookup(1).Value.Value);
+        gate2.TrySetResult();
+        await txNetZero.IsPersisted;
+    }
+
+    [Fact]
+    public async Task NormalizedEcho_BeforeWaitForTxAsync_DoesNotDoubleApply_AndNonCancelledThrowLeavesCollectionUp()
+    {
+        // 3. Handler parked before WaitForTxAsync(77L); sync upserts server-normalized { Title = "server", Value = 11 }
+        //    with token 77L -> Connect shows ("counter", 1), ("counter", 11), ("server", 11), never ("server", 21).
+        var apiGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+        source.Default.Reset([new Todo(1, "counter", Value: 1)]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(
+                r => r.Id,
+                b => b
+                    .InMemory(source)
+                    .OnUpdate(async ctx =>
+                    {
+                        parked.TrySetResult();
+                        await apiGate.Task;
+                        await ctx.WaitForTxAsync(77L);
+                    }));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var counters = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var observed = new List<(string Title, int Value)>();
+        using var sub = counters.Connect().Subscribe(cs =>
+        {
+            foreach (var c in cs)
+            {
+                if (c.Reason is ChangeReason.Add or ChangeReason.Update)
+                {
+                    observed.Add((c.Current.Title, c.Current.Value));
+                }
+            }
+        });
+
+        Assert.Equal([("counter", 1)], observed);
+        var tx = counters.Update(1, r => r with { Value = r.Value + 10 });
+        await parked.Task;
+        Assert.Equal([("counter", 1), ("counter", 11)], observed);
+
+        // Unrelated upstream edit to Title before our write lands still replays +10: ("other", 1) -> ("other", 11).
+        await Task.Run(() => source.Default.Upsert([new Todo(1, "other", Value: 1)]));
+        Assert.Equal([("counter", 1), ("counter", 11), ("other", 11)], observed);
+
+        // Server-normalized echo of our write arrives BEFORE WaitForTxAsync(77L) runs -> retires +10 cleanly!
+        await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 77L));
+        Assert.Equal([("counter", 1), ("counter", 11), ("other", 11), ("server", 11)], observed);
+
+        apiGate.TrySetResult();
+        await tx.IsPersisted;
+        Assert.Equal([("counter", 1), ("counter", 11), ("other", 11), ("server", 11)], observed);
+
+        // 4. Two .Local(store) tables whose SaveAsync throws IOException immediately: faults IsPersisted with IOException,
+        //    calls SaveAsync only once on todoStore, and keeps todos.Error == null and todos.IsSynced == true.
+        var todoStore = new AlwaysThrowingSaveStore<Todo>([new Todo(1, "t1")]);
+        var projectStore = new AlwaysThrowingSaveStore<Project>([new Project(1, "p1")]);
+
+        var localServices = new ServiceCollection();
+        localServices.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Local(_ => todoStore))
+            .AddTable<Project, int>(p => p.Id, p => p.Local(_ => projectStore));
+
+        await using var localRoot = localServices.BuildServiceProvider();
+        using var localScope = localRoot.CreateScope();
+        var todos = localScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = localScope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var txRunner = localScope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        using var todoCache = todos.Connect().AsObservableCache();
+        using var projectCache = projects.Connect().AsObservableCache();
+        while (!todos.IsSynced || !projects.IsSynced)
+        {
+            await Task.Delay(5);
+        }
+
+        var failedTx = txRunner.Execute(b =>
+        {
+            b.Update(todos, 1, t => t with { Done = true });
+            b.Update(projects, 1, p => p with { Name = "Beta" });
+        });
+
+        await Assert.ThrowsAsync<IOException>(() => failedTx.IsPersisted);
+        Assert.Equal(1, todoStore.SaveAttempts);
+        Assert.Equal(0, projectStore.SaveAttempts);
+        Assert.Null(todos.Error);
+        Assert.True(todos.IsSynced);
+        Assert.False(todoCache.Lookup(1).Value.Done);
+    }
+
+    private sealed class AlwaysThrowingSaveStore<TRow>(IReadOnlyList<TRow> initial) : ILocalStore<TRow>
+        where TRow : notnull
+    {
+        public int SaveAttempts { get; private set; }
+
+        public ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken) => new(initial);
+
+        public ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken)
+        {
+            SaveAttempts++;
+            throw new IOException("rejected before writing");
+        }
+    }
+
     private sealed class PlainFenceSource<TRow, TKey>(PlainFenceSync<TRow, TKey> sync) : ILiveSourceFactory<TRow, TKey>
         where TRow : notnull
         where TKey : notnull

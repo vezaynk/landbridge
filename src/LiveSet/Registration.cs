@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
@@ -33,13 +35,21 @@ public sealed class LiveSetBuilder
     /// (user-dependent source) with the source's lifetime, plus the <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
-    public LiveSetBuilder AddTable<TRow, TKey>(Func<TRow, TKey> keySelector, Action<LiveTableBuilder<TRow, TKey>> configure)
+    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
+        Func<TRow, TKey> keySelector,
+        Action<LiveTableBuilder<TRow, TKey>> configure)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(keySelector);
         ArgumentNullException.ThrowIfNull(configure);
         var builder = new LiveTableBuilder<TRow, TKey>(keySelector);
+        builder.Options.ReadableProperties =
+        [
+            .. typeof(TRow)
+                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
+        ];
         configure(builder);
         if (builder.Options.SourceFactory is null)
         {
@@ -192,6 +202,8 @@ public sealed class LiveTableOptions<TRow, TKey>
     public Func<BatchMutationContext<TRow, TKey>, Task>? OnBatch { get; internal set; }
 
     internal bool IsBuiltInLocalPersistence { get; set; }
+
+    internal PropertyInfo[] ReadableProperties { get; set; } = [];
 
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;

@@ -332,8 +332,16 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 return;
             }
 
-            _savedToStore = true;
-            await owner._store.SaveAsync(nextRows.Values, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await owner._store.SaveAsync(nextRows.Values, cancellationToken).ConfigureAwait(false);
+                _savedToStore = true;
+            }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested || ex is OperationCanceledException)
+            {
+                _savedToStore = true;
+                throw;
+            }
         }
 
         public void PublishAndRelease()
