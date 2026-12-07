@@ -1151,6 +1151,173 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.DoesNotContain("'value'", diagnostics[7].GetMessage(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task OutCalleeLocalsAndParams_NonRebuildingLifecycleAssignments_RefLocals_DeconstructMethod_SetterLocal_AndRenderReactiveVarHelpers_AreVerified()
+    {
+        const string source = CommonPreamble + """
+
+            public abstract class BaseSearchHookComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                protected ReactiveVar<string>? InheritedSearch;
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => Todos.Where(InheritedSearch!, (t, s) => t.Title == s));
+                }
+            }
+
+            public sealed class DerivedSearchHookComponent : BaseSearchHookComponent
+            {
+                [Parameter] public string Search { get; set; } = "";
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    InheritedSearch = UseReactiveVar(Search);
+                    base.BuildRenderTree(builder);
+                }
+            }
+
+            public sealed class RoundSixCasesComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public int OtherId { get; set; }
+                [Parameter] public string Search { get; set; } = "";
+
+                private LiveStream<Todo, int>? _sInit;
+                private LiveStream<Todo, int>? _sClick;
+                private LiveStream<Todo, int>? _sParamSet;
+                private LiveStream<Todo, int>? _sRender;
+                private LiveStream<Todo, int>? _sRef;
+                private LiveStream<Todo, int>? _sDeconMethod;
+                private int _nDeconMethod;
+                private LiveStream<Todo, int>? _fromSetterLocal;
+                private ReactiveVar<string>? _ensuredSearch;
+
+                [Parameter]
+                public int SetterWithLocal
+                {
+                    get => 0;
+                    set
+                    {
+                        var id = value;
+                        _fromSetterLocal = Todos.Where(t => t.ProjectId == id);
+                    }
+                }
+
+                public void Deconstruct(out LiveStream<Todo, int> stream, out int n)
+                {
+                    stream = Todos.Where(t => t.ProjectId == ProjectId);
+                    n = 1;
+                }
+
+                protected override void OnInitialized() =>
+                    _sInit = Todos.Where(t => t.ProjectId == ProjectId);
+
+                protected override void OnParametersSet() =>
+                    _sParamSet = Todos.Where(t => t.ProjectId == ProjectId);
+
+                private void OnClick()
+                {
+                    var id = ProjectId;
+                    _sClick = Todos.Where(t => t.ProjectId == id);
+                }
+
+                private void EnsureSearch() => _ensuredSearch = UseReactiveVar(Search);
+
+                private void LoadLocal(out LiveStream<Todo, int> local)
+                {
+                    var id = ProjectId;
+                    local = Todos.Where(t => t.ProjectId == id);
+                }
+
+                private void LoadLocalFunc(out LiveStream<Todo, int> local)
+                {
+                    LiveStream<Todo, int> Build() => Todos.Where(t => t.ProjectId == ProjectId);
+                    local = Build();
+                }
+
+                private void LoadDelegate(out LiveStream<Todo, int> local)
+                {
+                    Func<LiveStream<Todo, int>> build = () => Todos.Where(t => t.ProjectId == ProjectId);
+                    local = build();
+                }
+
+                private void LoadWithParams(int unusedId, int projectId, out LiveStream<Todo, int> local)
+                {
+                    var id = projectId;
+                    local = Todos.Where(t => t.ProjectId == id);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    // 1. out/ref callees see locals, local functions, delegates, and substitute only referenced parameters.
+                    LoadLocal(out var s1);
+                    _ = UseLiveQuery(() => s1);
+
+                    LoadLocalFunc(out var s2);
+                    _ = UseLiveQuery(() => s2);
+
+                    LoadDelegate(out var s3);
+                    _ = UseLiveQuery(() => s3);
+
+                    LoadWithParams(OtherId, ProjectId, out var s4);
+                    _ = UseLiveQuery(() => s4);
+                    _ = UseLiveQuery(() => s4, dependencies: ProjectId);
+
+                    // 2. Non-rebuilding assignments (OnInitialized, OnClick) still warn even with dependencies: ProjectId,
+                    //    while OnParametersSet and render-method assignments stay quiet with dependencies: ProjectId.
+                    _ = UseLiveQuery(() => _sInit!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sClick!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sParamSet!, dependencies: ProjectId);
+
+                    _sRender = Todos.Where(t => t.ProjectId == ProjectId);
+                    _ = UseLiveQuery(() => _sRender!, dependencies: ProjectId);
+
+                    // 3. ref local write and custom Deconstruct method write -> warn!
+                    ref var slot = ref _sRef;
+                    slot = Todos.Where(t => t.ProjectId == ProjectId);
+                    _ = UseLiveQuery(() => _sRef!);
+
+                    (_sDeconMethod, _nDeconMethod) = this;
+                    _ = UseLiveQuery(() => _sDeconMethod!);
+
+                    // 4. Setter copying value into local reports 'SetterWithLocal' on bare hook and clears with dependencies: SetterWithLocal.
+                    _ = UseLiveQuery(() => _fromSetterLocal!);
+                    _ = UseLiveQuery(() => _fromSetterLocal!, dependencies: SetterWithLocal);
+
+                    // 5. Render helper assigning _ensuredSearch = UseReactiveVar(Search) runs every render -> quiet.
+                    EnsureSearch();
+                    _ = UseLiveQuery(() => Todos.Where(_ensuredSearch!, (t, s) => t.Title == s));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(9, diagnostics.Length);
+        Assert.Equal(
+            [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "_sInit",
+                "_sClick",
+                "_sRef",
+                "_sDeconMethod",
+                "_fromSetterLocal",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Contains("'ProjectId'", diagnostics[3].GetMessage(), StringComparison.Ordinal);
+        Assert.DoesNotContain("'OtherId'", diagnostics[3].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'ProjectId'", diagnostics[5].GetMessage(), StringComparison.Ordinal);
+        Assert.DoesNotContain("'id'", diagnostics[5].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'SetterWithLocal'", diagnostics[8].GetMessage(), StringComparison.Ordinal);
+        Assert.DoesNotContain("'id'", diagnostics[8].GetMessage(), StringComparison.Ordinal);
+        Assert.DoesNotContain("'value'", diagnostics[8].GetMessage(), StringComparison.Ordinal);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
