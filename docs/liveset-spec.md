@@ -36,7 +36,7 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 
 | Package | Depends on | Contents |
 | --- | --- | --- |
-| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 6.1.0, DynamicData 9.5's own floor) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
+| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
 | `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
@@ -650,8 +650,8 @@ LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
 
 - **Name.** `LiveSet`, `LiveSet.Blazor` and `LiveSet.ElectricSql` have no packages on nuget.org (checked 2026-12-05);
   nothing in search uses the name. Reserving the `LiveSet` ID prefix on nuget.org at first publish is recommended.
-- **System.Reactive floor.** 6.1.0, which is DynamicData 9.5.0's own minimum, so a lower floor isn't possible anyway.
-  Verified on 6.1.0 and 7.0.0 (§3).
+- **System.Reactive floor.** 7.0.0 (unbundles legacy Windows desktop framework references for clean Native AOT and self-contained builds; compatible with DynamicData 9.5.0's >= 6.1.0 floor).
+  Verified on 7.0.0 (§3).
 - **Comparers.** Per table for the table (§7.1) and per query for projected views (§8.1).
 - **Visibility model (v4).** Shape-keyed collection pool instead of an in-memory partition router; `VisibleWhen` as the
   fallback; one shape per table per scope.
