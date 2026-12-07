@@ -78,7 +78,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var dependencyPaths = ExtractDependencies(invocation, known, context);
-        var lifecycle = BuildLifecycleContext(invocation, known, context);
+        var lifecycle = BuildLifecycleContext(invocation, inspectedArgs, known, context);
         var reportedPaths = new HashSet<CapturePath>();
         var visitedMethods = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
         var visitedLocals = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
@@ -565,36 +565,69 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private sealed class LifecycleContext
     {
-        public LifecycleContext(HashSet<IMethodSymbol> renderExecutionMethods, HashSet<IMethodSymbol> preRenderRebuildMethods)
+        private readonly Dictionary<SyntaxTree, SemanticModel> _models;
+
+        public LifecycleContext(
+            HashSet<SyntaxNode> preHookSyntaxNodes,
+            HashSet<SyntaxNode> factorySyntaxNodes,
+            Dictionary<SyntaxTree, SemanticModel> models)
         {
-            RenderExecutionMethods = renderExecutionMethods;
-            PreRenderRebuildMethods = preRenderRebuildMethods;
+            PreHookSyntaxNodes = preHookSyntaxNodes;
+            FactorySyntaxNodes = factorySyntaxNodes;
+            _models = models;
         }
 
-        public HashSet<IMethodSymbol> RenderExecutionMethods { get; }
+        public HashSet<SyntaxNode> PreHookSyntaxNodes { get; }
 
-        public HashSet<IMethodSymbol> PreRenderRebuildMethods { get; }
+        public HashSet<SyntaxNode> FactorySyntaxNodes { get; }
 
-        public bool IsRenderExecutionMethod(IMethodSymbol? method) =>
-            method is not null && RenderExecutionMethods.Contains(method.OriginalDefinition);
+        public bool IsPreHookOperation(IOperation? operation) =>
+            operation?.Syntax is { } syntax && PreHookSyntaxNodes.Contains(syntax);
 
-        public bool IsPreRenderRebuildMethod(IMethodSymbol? method) =>
-            method is not null && PreRenderRebuildMethods.Contains(method.OriginalDefinition);
+        public bool IsFactoryOperation(IOperation? operation) =>
+            operation?.Syntax is { } syntax && FactorySyntaxNodes.Contains(syntax);
+
+        public bool ReEvaluatesOnRebuild(IOperation? operation) =>
+            IsPreHookOperation(operation) || IsFactoryOperation(operation);
+
+        public SemanticModel GetSemanticModel(Compilation compilation, SyntaxTree tree)
+        {
+            if (_models.TryGetValue(tree, out var cached))
+            {
+                return cached;
+            }
+
+            var created = GetSemanticModelForTree(compilation, hintModel: null, tree);
+            _models[tree] = created;
+            return created;
+        }
     }
 
     private static LifecycleContext BuildLifecycleContext(
         IInvocationOperation rootInvocation,
+        List<IArgumentOperation> inspectedArgs,
         KnownSymbols known,
         OperationAnalysisContext context)
     {
-        var renderSet = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
-        var preRenderSet = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var models = new Dictionary<SyntaxTree, SemanticModel>();
+        if (rootInvocation.SemanticModel is { } rootModel)
+        {
+            models[rootModel.SyntaxTree] = rootModel;
+        }
+
+        var preHookNodes = new HashSet<SyntaxNode>();
+        var factoryNodes = new HashSet<SyntaxNode>();
+        var activeStack = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var helperHalts = new Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool>(HelperTraceKeyComparer.Instance);
+
+        var entryMethods = new List<(IMethodSymbol Method, bool StopAtRoot, bool StopAtBaseSetParams)>();
+        var seenEntryMethods = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
 
         var rootMethod = GetOwningMethodSymbol(context.ContainingSymbol);
-        if (rootMethod is not null)
+        if (rootMethod is not null && seenEntryMethods.Add(rootMethod.OriginalDefinition))
         {
-            renderSet.Add(rootMethod.OriginalDefinition);
-            preRenderSet.Add(rootMethod.OriginalDefinition);
+            var isSetParams = rootMethod.OriginalDefinition.Name == "SetParametersAsync";
+            entryMethods.Add((rootMethod.OriginalDefinition, StopAtRoot: true, StopAtBaseSetParams: isSetParams));
         }
 
         var containingType = context.ContainingSymbol?.ContainingType;
@@ -625,111 +658,888 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     var def = m.OriginalDefinition;
                     if (def.Name == "BuildRenderTree" && def.Parameters.Length == 1)
                     {
-                        renderSet.Add(def);
-                        preRenderSet.Add(def);
-                    }
-                    else if (def.Name is "OnParametersSet" or "OnParametersSetAsync" or "SetParametersAsync")
-                    {
-                        preRenderSet.Add(def);
-                    }
-                }
-            }
-        }
-
-        ExpandCalledHelpersTransitively(renderSet, rootInvocation, known, context);
-        foreach (var rm in renderSet)
-        {
-            preRenderSet.Add(rm);
-        }
-
-        ExpandCalledHelpersTransitively(preRenderSet, rootInvocation, known, context);
-        return new LifecycleContext(renderSet, preRenderSet);
-    }
-
-    private static void ExpandCalledHelpersTransitively(
-        HashSet<IMethodSymbol> methodSet,
-        IInvocationOperation rootInvocation,
-        KnownSymbols known,
-        OperationAnalysisContext context)
-    {
-        var queue = new Queue<IMethodSymbol>(methodSet);
-        var rootModel = rootInvocation.SemanticModel;
-
-        while (queue.Count > 0)
-        {
-            var current = queue.Dequeue();
-            if (current.IsAbstract || current.IsImplicitlyDeclared)
-            {
-                continue;
-            }
-
-            foreach (var syntaxRef in current.DeclaringSyntaxReferences)
-            {
-                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-                var model = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
-                foreach (var op in GetOperationsForSyntax(syntax, model, context.CancellationToken))
-                {
-                    CollectDirectCalledHelpers(op, rootInvocation, known, context, methodSet, queue);
-                }
-            }
-        }
-    }
-
-    private static void CollectDirectCalledHelpers(
-        IOperation node,
-        IInvocationOperation rootInvocation,
-        KnownSymbols known,
-        OperationAnalysisContext context,
-        HashSet<IMethodSymbol> methodSet,
-        Queue<IMethodSymbol> queue)
-    {
-        if (node == rootInvocation || node is IAnonymousFunctionOperation)
-        {
-            return;
-        }
-
-        if (node is IInvocationOperation call &&
-            !call.TargetMethod.IsStatic &&
-            ShouldInspectHelperMethod(call.TargetMethod, call.Instance, scopeMethod: null) &&
-            (!SameOutermostOperationRoot(call, rootInvocation) || call.Syntax.SpanStart < rootInvocation.Syntax.SpanStart))
-        {
-            var def = call.TargetMethod.OriginalDefinition;
-            if (def.MethodKind == MethodKind.LocalFunction)
-            {
-                var localFunc = FindEnclosingLocalFunctionOperation(call, def);
-                if (localFunc?.Body is not null && methodSet.Add(def))
-                {
-                    CollectDirectCalledHelpers(localFunc.Body, rootInvocation, known, context, methodSet, queue);
-                }
-            }
-            else
-            {
-                if (methodSet.Add(def))
-                {
-                    queue.Enqueue(def);
-                }
-
-                if (def.IsAbstract || def.IsVirtual || def.IsOverride)
-                {
-                    var receiverType = call.Instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
-                    if (receiverType is not null)
-                    {
-                        foreach (var ov in known.GetOverridingMethods(def, receiverType))
+                        if (seenEntryMethods.Add(def))
                         {
-                            if (methodSet.Add(ov))
-                            {
-                                queue.Enqueue(ov);
-                            }
+                            entryMethods.Add((def, StopAtRoot: true, StopAtBaseSetParams: false));
+                        }
+                    }
+                    else if (def.Name is "OnParametersSet" or "OnParametersSetAsync")
+                    {
+                        if (seenEntryMethods.Add(def))
+                        {
+                            entryMethods.Add((def, StopAtRoot: false, StopAtBaseSetParams: false));
+                        }
+                    }
+                    else if (def.Name == "SetParametersAsync")
+                    {
+                        if (seenEntryMethods.Add(def))
+                        {
+                            entryMethods.Add((def, StopAtRoot: false, StopAtBaseSetParams: true));
                         }
                     }
                 }
             }
         }
 
+        foreach (var entry in entryMethods)
+        {
+            TraceMethodBodies(
+                entry.Method,
+                stopAtRootInvocation: entry.StopAtRoot,
+                stopAtAwait: true,
+                stopAtBaseSetParameters: entry.StopAtBaseSetParams,
+                rootInvocation,
+                known,
+                context,
+                models,
+                preHookNodes,
+                activeStack,
+                helperHalts);
+        }
+
+        // If the hook sits inside an enclosing local function or RenderFragment lambda, also trace that immediate body up to the hook.
+        if (FindImmediateEnclosingNestedBody(rootInvocation) is { } nestedHookBody)
+        {
+            TraceSynchronousExecution(
+                nestedHookBody,
+                stopAtRootInvocation: true,
+                stopAtAwait: true,
+                stopAtBaseSetParameters: false,
+                rootInvocation,
+                known,
+                context,
+                models,
+                preHookNodes,
+                activeStack,
+                helperHalts);
+        }
+
+        var factoryHalts = new Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool>(HelperTraceKeyComparer.Instance);
+        foreach (var arg in inspectedArgs)
+        {
+            TraceFactoryArgument(arg.Value, rootInvocation, known, context, models, factoryNodes, activeStack, factoryHalts);
+        }
+
+        return new LifecycleContext(preHookNodes, factoryNodes, models);
+    }
+
+    private sealed class HelperTraceKeyComparer : IEqualityComparer<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams)>
+    {
+        public static readonly HelperTraceKeyComparer Instance = new();
+
+        public bool Equals(
+            (IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams) x,
+            (IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams) y) =>
+            x.StopAtRoot == y.StopAtRoot &&
+            x.StopAtAwait == y.StopAtAwait &&
+            x.StopAtBaseSetParams == y.StopAtBaseSetParams &&
+            SymbolEqualityComparer.Default.Equals(x.Method, y.Method);
+
+        public int GetHashCode((IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams) obj)
+        {
+            unchecked
+            {
+                var hash = SymbolEqualityComparer.Default.GetHashCode(obj.Method);
+                hash = (hash * 397) ^ (obj.StopAtRoot ? 1 : 0);
+                hash = (hash * 397) ^ (obj.StopAtAwait ? 2 : 0);
+                hash = (hash * 397) ^ (obj.StopAtBaseSetParams ? 4 : 0);
+                return hash;
+            }
+        }
+    }
+
+    private static IOperation? FindImmediateEnclosingNestedBody(IInvocationOperation rootInvocation)
+    {
+        for (var current = rootInvocation.Parent; current is not null; current = current.Parent)
+        {
+            if (current is IAnonymousFunctionOperation anon)
+            {
+                return anon.Body;
+            }
+
+            if (current is ILocalFunctionOperation localFunc)
+            {
+                return localFunc.Body;
+            }
+        }
+
+        return null;
+    }
+
+    private static void TraceFactoryArgument(
+        IOperation? argValue,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> targetNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool> helperHalts)
+    {
+        var unwrapped = UnwrapValueConversions(argValue);
+        if (unwrapped is null)
+        {
+            return;
+        }
+
+        if (unwrapped is IAnonymousFunctionOperation anon)
+        {
+            TraceSynchronousExecution(
+                anon.Body,
+                stopAtRootInvocation: false,
+                stopAtAwait: true,
+                stopAtBaseSetParameters: false,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+            return;
+        }
+
+        if (unwrapped is IMethodReferenceOperation methodRef &&
+            !methodRef.Method.IsStatic &&
+            ShouldInspectHelperMethod(methodRef.Method, methodRef.Instance, scopeMethod: null))
+        {
+            TraceInvokedHelperTargets(
+                methodRef.Method,
+                methodRef,
+                methodRef.Instance,
+                isVirtualCall: methodRef.IsVirtual,
+                stopAtRootInvocation: false,
+                stopAtAwait: true,
+                stopAtBaseSetParameters: false,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+            return;
+        }
+
+        TraceSynchronousExecution(
+            unwrapped,
+            stopAtRootInvocation: false,
+            stopAtAwait: true,
+            stopAtBaseSetParameters: false,
+            rootInvocation,
+            known,
+            context,
+            models,
+            targetNodes,
+            activeStack,
+            helperHalts);
+    }
+
+    private static bool TraceMethodBodies(
+        IMethodSymbol methodDef,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        bool stopAtBaseSetParameters,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> targetNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool> helperHalts)
+    {
+        if (methodDef.IsAbstract || methodDef.IsImplicitlyDeclared)
+        {
+            return false;
+        }
+
+        var key = (methodDef, stopAtRootInvocation, stopAtAwait, stopAtBaseSetParameters);
+        if (helperHalts.TryGetValue(key, out var cachedHalted))
+        {
+            return cachedHalted;
+        }
+
+        if (!activeStack.Add(methodDef))
+        {
+            return false;
+        }
+
+        var anyHalted = false;
+        try
+        {
+            foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+            {
+                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+                if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
+                {
+                    model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
+                    models[syntaxRef.SyntaxTree] = model;
+                }
+
+                foreach (var bodyOp in GetOperationsForSyntax(syntax, model, context.CancellationToken))
+                {
+                    if (TraceSynchronousExecution(
+                            bodyOp,
+                            stopAtRootInvocation,
+                            stopAtAwait,
+                            stopAtBaseSetParameters,
+                            rootInvocation,
+                            known,
+                            context,
+                            models,
+                            targetNodes,
+                            activeStack,
+                            helperHalts))
+                    {
+                        anyHalted = true;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            activeStack.Remove(methodDef);
+        }
+
+        helperHalts[key] = anyHalted;
+        return anyHalted;
+    }
+
+    private static bool TraceInvokedHelperTargets(
+        IMethodSymbol targetMethod,
+        IOperation callSite,
+        IOperation? instance,
+        bool isVirtualCall,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        bool stopAtBaseSetParameters,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> targetNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool> helperHalts)
+    {
+        var def = targetMethod.OriginalDefinition;
+        if (def.MethodKind == MethodKind.LocalFunction)
+        {
+            var localFunc = FindEnclosingLocalFunctionOperation(callSite, def);
+            if (localFunc?.Body is null || !activeStack.Add(def))
+            {
+                return false;
+            }
+
+            try
+            {
+                return TraceSynchronousExecution(
+                    localFunc.Body,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters: false,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+            }
+            finally
+            {
+                activeStack.Remove(def);
+            }
+        }
+
+        var baseHalted = TraceMethodBodies(
+            def,
+            stopAtRootInvocation,
+            stopAtAwait,
+            stopAtBaseSetParameters: false,
+            rootInvocation,
+            known,
+            context,
+            models,
+            targetNodes,
+            activeStack,
+            helperHalts);
+
+        if ((isVirtualCall || def.IsAbstract) && (def.IsAbstract || def.IsVirtual || def.IsOverride))
+        {
+            var receiverType = instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
+            if (receiverType is not null)
+            {
+                foreach (var ov in known.GetOverridingMethods(def, receiverType))
+                {
+                    TraceMethodBodies(
+                        ov.OriginalDefinition,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        stopAtBaseSetParameters: false,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        targetNodes,
+                        activeStack,
+                        helperHalts);
+                }
+            }
+        }
+
+        return baseHalted;
+    }
+
+    private static bool TraceSynchronousExecution(
+        IOperation? node,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        bool stopAtBaseSetParameters,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> targetNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool> helperHalts)
+    {
+        if (node is null)
+        {
+            return false;
+        }
+
+        context.CancellationToken.ThrowIfCancellationRequested();
+
+        if (stopAtRootInvocation && node == rootInvocation)
+        {
+            foreach (var child in node.ChildOperations)
+            {
+                TraceSynchronousExecution(
+                    child,
+                    stopAtRootInvocation: false,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+            }
+
+            return true;
+        }
+
+        if (node is IAnonymousFunctionOperation anonFunc)
+        {
+            if (stopAtRootInvocation && IsDescendantOf(rootInvocation, anonFunc))
+            {
+                return TraceSynchronousExecution(
+                    anonFunc.Body,
+                    stopAtRootInvocation: true,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+            }
+
+            return false;
+        }
+
+        if (node is ILocalFunctionOperation)
+        {
+            return false;
+        }
+
+        if (node is IConditionalOperation conditional)
+        {
+            if (TraceSynchronousExecution(
+                    conditional.Condition,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts))
+            {
+                return true;
+            }
+
+            targetNodes.Add(conditional.Syntax);
+            var trueHalted = TraceSynchronousExecution(
+                conditional.WhenTrue,
+                stopAtRootInvocation,
+                stopAtAwait,
+                stopAtBaseSetParameters,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+            var falseHalted = conditional.WhenFalse is not null && TraceSynchronousExecution(
+                conditional.WhenFalse,
+                stopAtRootInvocation,
+                stopAtAwait,
+                stopAtBaseSetParameters,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+            return trueHalted || falseHalted;
+        }
+
+        if (node is ISwitchOperation switchOp)
+        {
+            if (TraceSynchronousExecution(
+                    switchOp.Value,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts))
+            {
+                return true;
+            }
+
+            targetNodes.Add(switchOp.Syntax);
+            var anyCaseHalted = false;
+            foreach (var switchCase in switchOp.Cases)
+            {
+                if (TraceSynchronousExecution(
+                        switchCase,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        stopAtBaseSetParameters,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        targetNodes,
+                        activeStack,
+                        helperHalts))
+                {
+                    anyCaseHalted = true;
+                }
+            }
+
+            return anyCaseHalted;
+        }
+
+        if (node is ISwitchExpressionOperation switchExpr)
+        {
+            if (TraceSynchronousExecution(
+                    switchExpr.Value,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts))
+            {
+                return true;
+            }
+
+            targetNodes.Add(switchExpr.Syntax);
+            var anyArmHalted = false;
+            foreach (var arm in switchExpr.Arms)
+            {
+                if (TraceSynchronousExecution(
+                        arm,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        stopAtBaseSetParameters,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        targetNodes,
+                        activeStack,
+                        helperHalts))
+                {
+                    anyArmHalted = true;
+                }
+            }
+
+            return anyArmHalted;
+        }
+
+        if (node is ITryOperation tryOp)
+        {
+            targetNodes.Add(tryOp.Syntax);
+            var bodyHalted = TraceSynchronousExecution(
+                tryOp.Body,
+                stopAtRootInvocation,
+                stopAtAwait,
+                stopAtBaseSetParameters,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+            var catchHalted = false;
+            foreach (var catchClause in tryOp.Catches)
+            {
+                if (TraceSynchronousExecution(
+                        catchClause,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        stopAtBaseSetParameters,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        targetNodes,
+                        activeStack,
+                        helperHalts))
+                {
+                    catchHalted = true;
+                }
+            }
+
+            var finallyHalted = false;
+            if (!bodyHalted && !catchHalted && tryOp.Finally is not null)
+            {
+                finallyHalted = TraceSynchronousExecution(
+                    tryOp.Finally,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+            }
+
+            return bodyHalted || catchHalted || finallyHalted;
+        }
+
+        if (node is IAwaitOperation awaitOp)
+        {
+            var operandHalted = TraceSynchronousExecution(
+                awaitOp.Operation,
+                stopAtRootInvocation,
+                stopAtAwait,
+                stopAtBaseSetParameters,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+            if (operandHalted)
+            {
+                return true;
+            }
+
+            if (stopAtAwait && !IsKnownSynchronouslyCompletedAwait(awaitOp.Operation))
+            {
+                return true;
+            }
+
+            targetNodes.Add(awaitOp.Syntax);
+            return false;
+        }
+
+        if (node is IInvocationOperation call)
+        {
+            foreach (var child in call.ChildOperations)
+            {
+                if (TraceSynchronousExecution(
+                        child,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        stopAtBaseSetParameters,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        targetNodes,
+                        activeStack,
+                        helperHalts))
+                {
+                    return true;
+                }
+            }
+
+            if (stopAtBaseSetParameters &&
+                call.TargetMethod.Name == "SetParametersAsync" &&
+                (call.Instance?.Syntax is BaseExpressionSyntax || !call.IsVirtual))
+            {
+                return true;
+            }
+
+            if (!call.TargetMethod.IsStatic && ShouldInspectHelperMethod(call.TargetMethod, call.Instance, scopeMethod: null))
+            {
+                var calleeHalted = TraceInvokedHelperTargets(
+                    call.TargetMethod,
+                    call,
+                    call.Instance,
+                    isVirtualCall: call.IsVirtual,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters: false,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+                if (calleeHalted)
+                {
+                    return true;
+                }
+            }
+
+            targetNodes.Add(call.Syntax);
+            return false;
+        }
+
+        if (node is IPropertyReferenceOperation propRef &&
+            !propRef.Property.IsStatic &&
+            !propRef.Property.IsIndexer &&
+            propRef.Arguments.IsEmpty &&
+            propRef.Property.GetMethod is { IsImplicitlyDeclared: false } getter &&
+            UnwrapParentheses(propRef.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            if (propRef.Instance is not null &&
+                TraceSynchronousExecution(
+                    propRef.Instance,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts))
+            {
+                return true;
+            }
+
+            if (TraceInvokedHelperTargets(
+                    getter,
+                    propRef,
+                    propRef.Instance,
+                    isVirtualCall: propRef.Instance?.Syntax is not BaseExpressionSyntax,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters: false,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts))
+            {
+                return true;
+            }
+
+            targetNodes.Add(propRef.Syntax);
+            return false;
+        }
+
+        if (node is IDeconstructionAssignmentOperation deconOp)
+        {
+            foreach (var child in deconOp.ChildOperations)
+            {
+                if (TraceSynchronousExecution(
+                        child,
+                        stopAtRootInvocation,
+                        stopAtAwait,
+                        stopAtBaseSetParameters,
+                        rootInvocation,
+                        known,
+                        context,
+                        models,
+                        targetNodes,
+                        activeStack,
+                        helperHalts))
+                {
+                    return true;
+                }
+            }
+
+            if (deconOp.Syntax is AssignmentExpressionSyntax deconSyntax)
+            {
+                if (!models.TryGetValue(deconSyntax.SyntaxTree, out var deconModel))
+                {
+                    deconModel = deconOp.SemanticModel ?? GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, deconSyntax.SyntaxTree);
+                    models[deconSyntax.SyntaxTree] = deconModel;
+                }
+
+                TraceDeconstructionMethods(
+                    deconModel.GetDeconstructionInfo(deconSyntax),
+                    deconOp,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+            }
+
+            targetNodes.Add(deconOp.Syntax);
+            return false;
+        }
+
         foreach (var child in node.ChildOperations)
         {
-            CollectDirectCalledHelpers(child, rootInvocation, known, context, methodSet, queue);
+            if (TraceSynchronousExecution(
+                    child,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    stopAtBaseSetParameters,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts))
+            {
+                return true;
+            }
         }
+
+        targetNodes.Add(node.Syntax);
+        return false;
+    }
+
+    private static void TraceDeconstructionMethods(
+        DeconstructionInfo info,
+        IOperation callSite,
+        bool stopAtRootInvocation,
+        bool stopAtAwait,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        Dictionary<SyntaxTree, SemanticModel> models,
+        HashSet<SyntaxNode> targetNodes,
+        HashSet<IMethodSymbol> activeStack,
+        Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool> helperHalts)
+    {
+        if (info.Method is { } deconMethod && !deconMethod.IsStatic)
+        {
+            TraceInvokedHelperTargets(
+                deconMethod,
+                callSite,
+                instance: null,
+                isVirtualCall: deconMethod.IsVirtual || deconMethod.IsOverride || deconMethod.IsAbstract,
+                stopAtRootInvocation,
+                stopAtAwait,
+                stopAtBaseSetParameters: false,
+                rootInvocation,
+                known,
+                context,
+                models,
+                targetNodes,
+                activeStack,
+                helperHalts);
+        }
+
+        if (!info.Nested.IsDefault)
+        {
+            foreach (var nested in info.Nested)
+            {
+                TraceDeconstructionMethods(
+                    nested,
+                    callSite,
+                    stopAtRootInvocation,
+                    stopAtAwait,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    targetNodes,
+                    activeStack,
+                    helperHalts);
+            }
+        }
+    }
+
+    private static bool IsKnownSynchronouslyCompletedAwait(IOperation? awaitedOperation)
+    {
+        var unwrapped = UnwrapValueConversions(awaitedOperation);
+        if (unwrapped is IPropertyReferenceOperation { Property: { IsStatic: true, Name: "CompletedTask" } prop } &&
+            prop.ContainingType?.Name is "Task" or "ValueTask" &&
+            prop.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading.Tasks")
+        {
+            return true;
+        }
+
+        if (unwrapped is IInvocationOperation { TargetMethod: { IsStatic: true, Name: "FromResult" } fromResult } &&
+            fromResult.ContainingType?.Name is "Task" or "ValueTask" &&
+            fromResult.ContainingType.ContainingNamespace?.ToDisplayString() == "System.Threading.Tasks")
+        {
+            return true;
+        }
+
+        if (unwrapped is IInvocationOperation { IsVirtual: false, TargetMethod: { Name: "OnParametersSetAsync" } baseOnParamMethod } &&
+            baseOnParamMethod.ContainingType?.Name == "ComponentBase")
+        {
+            return true;
+        }
+
+        if (unwrapped is IInvocationOperation { IsVirtual: false, TargetMethod: { IsAsync: true, IsAbstract: false } asyncMethod } asyncCall &&
+            !asyncMethod.IsStatic &&
+            !asyncMethod.DeclaringSyntaxReferences.IsEmpty &&
+            ShouldInspectHelperMethod(asyncMethod, asyncCall.Instance, scopeMethod: null))
+        {
+            // Already traced synchronously above; if it contained any incomplete await, operandHalted returned true before reaching here.
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsExecutedSynchronouslyInRoot(IOperation writeOp, IOperation methodRootOp)
+    {
+        for (var current = writeOp.Parent; current is not null && current != methodRootOp; current = current.Parent)
+        {
+            if (current is IAnonymousFunctionOperation or ILocalFunctionOperation)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static IMethodSymbol? GetOwningMethodSymbol(ISymbol? symbol)
@@ -875,13 +1685,78 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         OperationAnalysisContext context,
         List<AssignedValueEntry> results)
     {
+        var sameRootAsHook = SameOutermostOperationRoot(methodRootOp, rootInvocation);
+        HashSet<SyntaxNode>? localSyncNodes = null;
+        bool LocalWriteRebuilds(IOperation writeOp)
+        {
+            if (sameRootAsHook)
+            {
+                return lifecycle.ReEvaluatesOnRebuild(writeOp);
+            }
+
+            if (lifecycle.ReEvaluatesOnRebuild(writeOp))
+            {
+                return true;
+            }
+
+            if (localSyncNodes is null)
+            {
+                localSyncNodes = [];
+                var models = new Dictionary<SyntaxTree, SemanticModel>();
+                if (rootInvocation.SemanticModel is { } rm)
+                {
+                    models[rm.SyntaxTree] = rm;
+                }
+
+                TraceSynchronousExecution(
+                    methodRootOp,
+                    stopAtRootInvocation: false,
+                    stopAtAwait: true,
+                    stopAtBaseSetParameters: false,
+                    rootInvocation,
+                    known,
+                    context,
+                    models,
+                    localSyncNodes,
+                    new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default),
+                    new Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool>(HelperTraceKeyComparer.Instance));
+            }
+
+            return localSyncNodes.Contains(writeOp.Syntax);
+        }
+
+        CollectLocalAssignedValuesCore(
+            node,
+            methodRootOp,
+            target,
+            LocalWriteRebuilds,
+            outerSubstitutions,
+            rootInvocation,
+            lifecycle,
+            known,
+            context,
+            results);
+    }
+
+    private static void CollectLocalAssignedValuesCore(
+        IOperation node,
+        IOperation methodRootOp,
+        ILocalSymbol target,
+        Func<IOperation, bool> localWriteRebuilds,
+        ImmutableDictionary<IParameterSymbol, IOperation>? outerSubstitutions,
+        IInvocationOperation rootInvocation,
+        LifecycleContext lifecycle,
+        KnownSymbols known,
+        OperationAnalysisContext context,
+        List<AssignedValueEntry> results)
+    {
         if (node is IVariableDeclaratorOperation declarator &&
             !declarator.Symbol.IsRef &&
             SymbolEqualityComparer.Default.Equals(declarator.Symbol, target) &&
             declarator.Initializer?.Value is { } initValue &&
-            !IsRenderSiteUseReactiveVarCall(initValue, enclosingMethod, rootInvocation, lifecycle, known, context))
+            !IsPreHookUseReactiveVarWrite(declarator, initValue, rootInvocation, lifecycle, known, context))
         {
-            results.Add(new AssignedValueEntry(initValue, scopeMethod: null, derivedReportLocation: null, outerSubstitutions, reEvaluatesOnRebuild: true));
+            results.Add(new AssignedValueEntry(initValue, scopeMethod: null, derivedReportLocation: null, outerSubstitutions, reEvaluatesOnRebuild: localWriteRebuilds(declarator)));
         }
         else if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation and not ISimpleAssignmentOperation { IsRef: true })
         {
@@ -890,6 +1765,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 assignment.Target,
                 methodRootOp,
                 rootInvocation,
+                known,
                 context,
                 resolvedTargets,
                 new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
@@ -898,9 +1774,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 if (effTarget is ILocalReferenceOperation localTarget &&
                     SymbolEqualityComparer.Default.Equals(localTarget.Local, target) &&
-                    !(assignment is ISimpleAssignmentOperation && IsRenderSiteUseReactiveVarCall(assignment.Value, enclosingMethod, rootInvocation, lifecycle, known, context)))
+                    !(assignment is ISimpleAssignmentOperation && IsPreHookUseReactiveVarWrite(assignment, assignment.Value, rootInvocation, lifecycle, known, context)))
                 {
-                    results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation: null, outerSubstitutions, reEvaluatesOnRebuild: true));
+                    results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation: null, outerSubstitutions, reEvaluatesOnRebuild: localWriteRebuilds(assignment)));
                 }
             }
         }
@@ -909,11 +1785,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             CollectDeconstructionWrites(
                 deconstruction,
                 methodRootOp,
-                enclosingMethod,
-                reEvaluatesOnRebuild: true,
+                reEvaluatesOnRebuild: localWriteRebuilds(deconstruction),
                 setterProperty: null,
-                insideFactoryHelper: false,
-                isStrictlyDerived: false,
+                allowPreHookReactiveVarExemption: lifecycle.IsPreHookOperation(deconstruction) && !IsDescendantOf(deconstruction, rootInvocation),
+                isMemberWrite: false,
                 outerSubstitutions,
                 targetMatcher: effTarget => effTarget is ILocalReferenceOperation localLeaf && SymbolEqualityComparer.Default.Equals(localLeaf.Local, target),
                 derivedLocationSelector: null,
@@ -930,7 +1805,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } outParam)
                 {
                     var resolvedTargets = new List<IOperation>();
-                    ResolveEffectiveWriteTargets(arg.Value, methodRootOp, resolvedTargets, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+                    ResolveEffectiveWriteTargets(
+                        arg.Value,
+                        methodRootOp,
+                        rootInvocation,
+                        known,
+                        context,
+                        resolvedTargets,
+                        new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                        new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
                     foreach (var effTarget in resolvedTargets)
                     {
                         if (effTarget is ILocalReferenceOperation outLocal &&
@@ -940,10 +1823,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                 call,
                                 outParam,
                                 derivedReportLocation: null,
-                                reEvaluatesOnRebuild: true,
+                                reEvaluatesOnRebuild: localWriteRebuilds(call),
                                 setterProperty: null,
+                                isMemberWrite: false,
                                 outerSubstitutions,
                                 rootInvocation,
+                                lifecycle,
                                 known,
                                 context,
                                 results);
@@ -955,7 +1840,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         foreach (var child in node.ChildOperations)
         {
-            CollectLocalAssignedValues(child, methodRootOp, target, enclosingMethod, outerSubstitutions, rootInvocation, lifecycle, known, context, results);
+            CollectLocalAssignedValuesCore(child, methodRootOp, target, localWriteRebuilds, outerSubstitutions, rootInvocation, lifecycle, known, context, results);
         }
     }
 
@@ -1040,27 +1925,46 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 }
 
                 var methodDef = method.OriginalDefinition;
-                var insideFactoryHelper = visitedMethods.Contains(methodDef);
-                var methodReEvaluates = insideFactoryHelper || lifecycle.IsPreRenderRebuildMethod(methodDef);
                 var setterProp = methodDef is { MethodKind: MethodKind.PropertySet, AssociatedSymbol: IPropertySymbol sp } && !sp.IsStatic && !sp.IsIndexer
                     ? sp
                     : null;
+                HashSet<SyntaxNode>? setterSyncNodes = null;
+                if (setterProp is not null)
+                {
+                    setterSyncNodes = [];
+                    var setterModels = new Dictionary<SyntaxTree, SemanticModel>();
+                    if (rootModel is not null)
+                    {
+                        setterModels[rootModel.SyntaxTree] = rootModel;
+                    }
+
+                    TraceMethodBodies(
+                        methodDef,
+                        stopAtRootInvocation: false,
+                        stopAtAwait: true,
+                        stopAtBaseSetParameters: false,
+                        rootInvocation,
+                        known,
+                        context,
+                        setterModels,
+                        setterSyncNodes,
+                        new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default),
+                        new Dictionary<(IMethodSymbol Method, bool StopAtRoot, bool StopAtAwait, bool StopAtBaseSetParams), bool>(HelperTraceKeyComparer.Instance));
+                }
 
                 foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
                 {
                     var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-                    var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
+                    var targetModel = lifecycle.GetSemanticModel(context.Compilation, syntaxRef.SyntaxTree);
                     foreach (var rootOp in GetOperationsForSyntax(syntax, targetModel, context.CancellationToken))
                     {
                         CollectMemberAssignedValuesInOperation(
                             rootOp,
                             rootOp,
-                            methodDef,
                             member,
-                            insideFactoryHelper,
                             isStrictlyDerived,
-                            methodReEvaluates,
                             setterProp,
+                            setterSyncNodes,
                             rootInvocation,
                             lifecycle,
                             known,
@@ -1124,12 +2028,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     private static void CollectMemberAssignedValuesInOperation(
         IOperation node,
         IOperation methodRootOp,
-        IMethodSymbol enclosingMethod,
         ISymbol targetMember,
-        bool insideFactoryHelper,
         bool isStrictlyDerived,
-        bool methodReEvaluates,
         IPropertySymbol? setterProp,
+        HashSet<SyntaxNode>? setterSyncNodes,
         IInvocationOperation rootInvocation,
         LifecycleContext lifecycle,
         KnownSymbols known,
@@ -1143,6 +2045,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 assignment.Target,
                 methodRootOp,
                 rootInvocation,
+                known,
                 context,
                 resolvedTargets,
                 new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
@@ -1151,18 +2054,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 if (IsMatchingInstanceMemberTarget(effTarget, targetMember))
                 {
-                    var occursBeforeHook = !SameOutermostOperationRoot(assignment, rootInvocation) ||
-                                           IsDescendantOf(assignment, rootInvocation) ||
-                                           assignment.Syntax.SpanStart < rootInvocation.Syntax.SpanStart;
-                    var isExemptRenderHook = !insideFactoryHelper &&
-                                             occursBeforeHook &&
-                                             assignment is ISimpleAssignmentOperation &&
-                                             IsRenderSiteUseReactiveVarCall(assignment.Value, enclosingMethod, rootInvocation, lifecycle, known, context);
-                    if (!isExemptRenderHook)
+                    var isExemptPreHook = assignment is ISimpleAssignmentOperation &&
+                                          IsPreHookUseReactiveVarWrite(assignment, assignment.Value, rootInvocation, lifecycle, known, context);
+                    if (!isExemptPreHook)
                     {
                         var derivedLoc = isStrictlyDerived ? assignment.Target.Syntax.GetLocation() : null;
-                        var canRebuild = (insideFactoryHelper || (methodReEvaluates && occursBeforeHook)) && assignment is not ICoalesceAssignmentOperation;
-                        var activeSetter = assignment is not ICoalesceAssignmentOperation ? setterProp : null;
+                        var canRebuild = lifecycle.ReEvaluatesOnRebuild(assignment) && assignment is not ICoalesceAssignmentOperation;
+                        var activeSetter = assignment is not ICoalesceAssignmentOperation && setterSyncNodes?.Contains(assignment.Syntax) == true
+                            ? setterProp
+                            : null;
                         results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedLoc, parameterSubstitutions: null, canRebuild, activeSetter));
                     }
                 }
@@ -1170,14 +2070,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
         else if (node is IDeconstructionAssignmentOperation deconstruction)
         {
+            var activeSetter = setterSyncNodes?.Contains(deconstruction.Syntax) == true ? setterProp : null;
             CollectDeconstructionWrites(
                 deconstruction,
                 methodRootOp,
-                enclosingMethod,
-                reEvaluatesOnRebuild: insideFactoryHelper || methodReEvaluates,
-                setterProperty: setterProp,
-                insideFactoryHelper,
-                isStrictlyDerived,
+                reEvaluatesOnRebuild: lifecycle.ReEvaluatesOnRebuild(deconstruction),
+                setterProperty: activeSetter,
+                allowPreHookReactiveVarExemption: lifecycle.IsPreHookOperation(deconstruction) && !IsDescendantOf(deconstruction, rootInvocation),
+                isMemberWrite: true,
                 outerSubstitutions: null,
                 targetMatcher: effTarget => IsMatchingInstanceMemberTarget(effTarget, targetMember),
                 derivedLocationSelector: rawLeaf => isStrictlyDerived ? rawLeaf.Syntax.GetLocation() : null,
@@ -1193,7 +2093,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             if (IsMatchingInstanceMemberTarget(evTarget, targetMember))
             {
                 var derivedLoc = isStrictlyDerived ? evTarget!.Syntax.GetLocation() : null;
-                results.Add(new AssignedValueEntry(eventAssignment.HandlerValue, scopeMethod: null, derivedLoc, parameterSubstitutions: null, reEvaluatesOnRebuild: insideFactoryHelper));
+                var canRebuild = lifecycle.ReEvaluatesOnRebuild(eventAssignment);
+                var activeSetter = setterSyncNodes?.Contains(eventAssignment.Syntax) == true ? setterProp : null;
+                results.Add(new AssignedValueEntry(eventAssignment.HandlerValue, scopeMethod: null, derivedLoc, parameterSubstitutions: null, reEvaluatesOnRebuild: canRebuild, activeSetter));
             }
         }
         else if (node is IInvocationOperation call)
@@ -1203,20 +2105,31 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } outParam)
                 {
                     var resolvedTargets = new List<IOperation>();
-                    ResolveEffectiveWriteTargets(arg.Value, methodRootOp, resolvedTargets, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+                    ResolveEffectiveWriteTargets(
+                        arg.Value,
+                        methodRootOp,
+                        rootInvocation,
+                        known,
+                        context,
+                        resolvedTargets,
+                        new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                        new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
                     foreach (var effTarget in resolvedTargets)
                     {
                         if (IsMatchingInstanceMemberTarget(effTarget, targetMember))
                         {
                             var derivedLoc = isStrictlyDerived ? arg.Value.Syntax.GetLocation() : null;
+                            var activeSetter = setterSyncNodes?.Contains(call.Syntax) == true ? setterProp : null;
                             CollectOutParameterAssignedValues(
                                 call,
                                 outParam,
                                 derivedLoc,
-                                reEvaluatesOnRebuild: insideFactoryHelper || methodReEvaluates,
-                                setterProperty: setterProp,
+                                reEvaluatesOnRebuild: lifecycle.ReEvaluatesOnRebuild(call),
+                                setterProperty: activeSetter,
+                                isMemberWrite: true,
                                 outerSubstitutions: null,
                                 rootInvocation,
+                                lifecycle,
                                 known,
                                 context,
                                 results);
@@ -1231,12 +2144,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             CollectMemberAssignedValuesInOperation(
                 child,
                 methodRootOp,
-                enclosingMethod,
                 targetMember,
-                insideFactoryHelper,
                 isStrictlyDerived,
-                methodReEvaluates,
                 setterProp,
+                setterSyncNodes,
                 rootInvocation,
                 lifecycle,
                 known,
@@ -1262,6 +2173,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         IOperation? rawTarget,
         IOperation methodRootOp,
         IInvocationOperation rootInvocation,
+        KnownSymbols known,
         OperationAnalysisContext context,
         List<IOperation> resolvedTargets,
         HashSet<ILocalSymbol> visitedRefLocals,
@@ -1275,8 +2187,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (unwrapped is IConditionalOperation conditional)
         {
-            ResolveEffectiveWriteTargets(conditional.WhenTrue, methodRootOp, rootInvocation, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
-            ResolveEffectiveWriteTargets(conditional.WhenFalse, methodRootOp, rootInvocation, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
+            ResolveEffectiveWriteTargets(conditional.WhenTrue, methodRootOp, rootInvocation, known, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
+            ResolveEffectiveWriteTargets(conditional.WhenFalse, methodRootOp, rootInvocation, known, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
             return;
         }
 
@@ -1291,48 +2203,49 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             CollectRefLocalBindings(methodRootOp, refLocal, refBindings);
             foreach (var binding in refBindings)
             {
-                ResolveEffectiveWriteTargets(binding, methodRootOp, rootInvocation, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
+                ResolveEffectiveWriteTargets(binding, methodRootOp, rootInvocation, known, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
             }
 
             return;
         }
 
         if (unwrapped is IInvocationOperation { TargetMethod.ReturnsByRef: true } refCall &&
+            !refCall.TargetMethod.IsStatic &&
             ShouldInspectHelperMethod(refCall.TargetMethod, refCall.Instance, scopeMethod: null))
         {
-            var refDef = refCall.TargetMethod.OriginalDefinition;
-            if (visitedRefMethods.Add(refDef))
+            ResolveRefReturningMethodTargets(
+                refCall.TargetMethod,
+                refCall,
+                refCall.Instance,
+                isVirtualCall: refCall.IsVirtual,
+                rootInvocation,
+                known,
+                context,
+                resolvedTargets,
+                visitedRefLocals,
+                visitedRefMethods);
+            return;
+        }
+
+        if (unwrapped is IPropertyReferenceOperation { Property: { ReturnsByRef: true, IsStatic: false, IsIndexer: false, GetMethod: { } refGetter } } refProp &&
+            refProp.Arguments.IsEmpty &&
+            UnwrapParentheses(refProp.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            var beforeCount = resolvedTargets.Count;
+            ResolveRefReturningMethodTargets(
+                refGetter,
+                refProp,
+                refProp.Instance,
+                isVirtualCall: refProp.Instance?.Syntax is not BaseExpressionSyntax,
+                rootInvocation,
+                known,
+                context,
+                resolvedTargets,
+                visitedRefLocals,
+                visitedRefMethods);
+            if (resolvedTargets.Count == beforeCount)
             {
-                if (refDef.MethodKind == MethodKind.LocalFunction)
-                {
-                    var lf = FindEnclosingLocalFunctionOperation(refCall, refDef);
-                    if (lf?.Body is not null)
-                    {
-                        var returns = new List<IOperation>();
-                        CollectBodyReturnValues(lf.Body, returns);
-                        foreach (var ret in returns)
-                        {
-                            ResolveEffectiveWriteTargets(ret, lf.Body, rootInvocation, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
-                        }
-                    }
-                }
-                else
-                {
-                    foreach (var syntaxRef in refDef.DeclaringSyntaxReferences)
-                    {
-                        var syntax = syntaxRef.GetSyntax(context.CancellationToken);
-                        var model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
-                        foreach (var bodyOp in GetOperationsForSyntax(syntax, model, context.CancellationToken))
-                        {
-                            var returns = new List<IOperation>();
-                            CollectBodyReturnValues(bodyOp, returns);
-                            foreach (var ret in returns)
-                            {
-                                ResolveEffectiveWriteTargets(ret, bodyOp, rootInvocation, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
-                            }
-                        }
-                    }
-                }
+                resolvedTargets.Add(unwrapped);
             }
 
             return;
@@ -1341,43 +2254,73 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         resolvedTargets.Add(unwrapped);
     }
 
-    private static void ResolveEffectiveWriteTargets(
-        IOperation? rawTarget,
-        IOperation methodRootOp,
+    private static void ResolveRefReturningMethodTargets(
+        IMethodSymbol refMethod,
+        IOperation callSite,
+        IOperation? instance,
+        bool isVirtualCall,
+        IInvocationOperation rootInvocation,
+        KnownSymbols known,
+        OperationAnalysisContext context,
         List<IOperation> resolvedTargets,
-        HashSet<ILocalSymbol> visitedRefLocals)
+        HashSet<ILocalSymbol> visitedRefLocals,
+        HashSet<IMethodSymbol> visitedRefMethods)
     {
-        var unwrapped = UnwrapDeconstructionTarget(rawTarget);
-        if (unwrapped is null)
+        var refDef = refMethod.OriginalDefinition;
+        if (refDef.MethodKind == MethodKind.LocalFunction)
         {
-            return;
-        }
-
-        if (unwrapped is IConditionalOperation conditional)
-        {
-            ResolveEffectiveWriteTargets(conditional.WhenTrue, methodRootOp, resolvedTargets, visitedRefLocals);
-            ResolveEffectiveWriteTargets(conditional.WhenFalse, methodRootOp, resolvedTargets, visitedRefLocals);
-            return;
-        }
-
-        if (unwrapped is ILocalReferenceOperation { Local: { IsRef: true } refLocal })
-        {
-            if (!visitedRefLocals.Add(refLocal))
+            if (visitedRefMethods.Add(refDef))
             {
-                return;
-            }
-
-            var refBindings = new List<IOperation>();
-            CollectRefLocalBindings(methodRootOp, refLocal, refBindings);
-            foreach (var binding in refBindings)
-            {
-                ResolveEffectiveWriteTargets(binding, methodRootOp, resolvedTargets, visitedRefLocals);
+                var lf = FindEnclosingLocalFunctionOperation(callSite, refDef);
+                if (lf?.Body is not null)
+                {
+                    var returns = new List<IOperation>();
+                    CollectBodyReturnValues(lf.Body, returns);
+                    foreach (var ret in returns)
+                    {
+                        ResolveEffectiveWriteTargets(ret, lf.Body, rootInvocation, known, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
+                    }
+                }
             }
 
             return;
         }
 
-        resolvedTargets.Add(unwrapped);
+        var candidates = new List<IMethodSymbol> { refDef };
+        if ((isVirtualCall || refDef.IsAbstract) && (refDef.IsAbstract || refDef.IsVirtual || refDef.IsOverride))
+        {
+            var receiverType = instance?.Type as INamedTypeSymbol ?? context.ContainingSymbol?.ContainingType;
+            if (receiverType is not null)
+            {
+                foreach (var ov in known.GetOverridingMethods(refDef, receiverType))
+                {
+                    candidates.Add(ov.OriginalDefinition);
+                }
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (candidate.IsAbstract || candidate.IsImplicitlyDeclared || !visitedRefMethods.Add(candidate))
+            {
+                continue;
+            }
+
+            foreach (var syntaxRef in candidate.DeclaringSyntaxReferences)
+            {
+                var syntax = syntaxRef.GetSyntax(context.CancellationToken);
+                var model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
+                foreach (var bodyOp in GetOperationsForSyntax(syntax, model, context.CancellationToken))
+                {
+                    var returns = new List<IOperation>();
+                    CollectBodyReturnValues(bodyOp, returns);
+                    foreach (var ret in returns)
+                    {
+                        ResolveEffectiveWriteTargets(ret, bodyOp, rootInvocation, known, context, resolvedTargets, visitedRefLocals, visitedRefMethods);
+                    }
+                }
+            }
+        }
     }
 
     private static void CollectRefLocalBindings(IOperation node, ILocalSymbol refLocal, List<IOperation> bindings)
@@ -1404,11 +2347,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     private static void CollectDeconstructionWrites(
         IDeconstructionAssignmentOperation deconstruction,
         IOperation methodRootOp,
-        IMethodSymbol? enclosingMethod,
         bool reEvaluatesOnRebuild,
         IPropertySymbol? setterProperty,
-        bool insideFactoryHelper,
-        bool isStrictlyDerived,
+        bool allowPreHookReactiveVarExemption,
+        bool isMemberWrite,
         ImmutableDictionary<IParameterSymbol, IOperation>? outerSubstitutions,
         Func<IOperation, bool> targetMatcher,
         Func<IOperation, Location?>? derivedLocationSelector,
@@ -1421,7 +2363,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         DeconstructionInfo deconInfo = default;
         if (deconstruction.Syntax is AssignmentExpressionSyntax assignSyntax)
         {
-            var model = deconstruction.SemanticModel ?? GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, assignSyntax.SyntaxTree);
+            var model = deconstruction.SemanticModel ?? lifecycle.GetSemanticModel(context.Compilation, assignSyntax.SyntaxTree);
             deconInfo = model.GetDeconstructionInfo(assignSyntax);
         }
 
@@ -1430,11 +2372,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             deconstruction.Value,
             deconInfo,
             methodRootOp,
-            enclosingMethod,
             reEvaluatesOnRebuild,
             setterProperty,
-            insideFactoryHelper,
-            isStrictlyDerived,
+            allowPreHookReactiveVarExemption,
+            isMemberWrite,
             outerSubstitutions,
             targetMatcher,
             derivedLocationSelector,
@@ -1450,11 +2391,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         IOperation? value,
         DeconstructionInfo deconInfo,
         IOperation methodRootOp,
-        IMethodSymbol? enclosingMethod,
         bool reEvaluatesOnRebuild,
         IPropertySymbol? setterProperty,
-        bool insideFactoryHelper,
-        bool isStrictlyDerived,
+        bool allowPreHookReactiveVarExemption,
+        bool isMemberWrite,
         ImmutableDictionary<IParameterSymbol, IOperation>? outerSubstitutions,
         Func<IOperation, bool> targetMatcher,
         Func<IOperation, Location?>? derivedLocationSelector,
@@ -1483,11 +2423,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         valueTuple.Elements[i],
                         nestedInfo,
                         methodRootOp,
-                        enclosingMethod,
                         reEvaluatesOnRebuild,
                         setterProperty,
-                        insideFactoryHelper,
-                        isStrictlyDerived,
+                        allowPreHookReactiveVarExemption,
+                        isMemberWrite,
                         outerSubstitutions,
                         targetMatcher,
                         derivedLocationSelector,
@@ -1515,7 +2454,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
                     var outParam = deconstructMethod.Parameters[paramIdx];
                     var resolvedTargets = new List<IOperation>();
-                    ResolveEffectiveWriteTargets(elem, methodRootOp, resolvedTargets, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+                    ResolveEffectiveWriteTargets(
+                        elem,
+                        methodRootOp,
+                        rootInvocation,
+                        known,
+                        context,
+                        resolvedTargets,
+                        new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                        new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
                     foreach (var effTarget in resolvedTargets)
                     {
                         if (targetMatcher(effTarget))
@@ -1528,8 +2475,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                 derivedLoc,
                                 reEvaluatesOnRebuild,
                                 setterProperty,
+                                isMemberWrite,
                                 outerSubstitutions,
                                 rootInvocation,
+                                lifecycle,
                                 known,
                                 context,
                                 results);
@@ -1547,11 +2496,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     unwrappedValue,
                     default,
                     methodRootOp,
-                    enclosingMethod,
                     reEvaluatesOnRebuild,
                     setterProperty,
-                    insideFactoryHelper,
-                    isStrictlyDerived,
+                    allowPreHookReactiveVarExemption,
+                    isMemberWrite,
                     outerSubstitutions,
                     targetMatcher,
                     derivedLocationSelector,
@@ -1566,14 +2514,22 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var leafResolved = new List<IOperation>();
-        ResolveEffectiveWriteTargets(unwrappedTarget, methodRootOp, leafResolved, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+        ResolveEffectiveWriteTargets(
+            unwrappedTarget,
+            methodRootOp,
+            rootInvocation,
+            known,
+            context,
+            leafResolved,
+            new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+            new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
         foreach (var effTarget in leafResolved)
         {
             if (targetMatcher(effTarget))
             {
-                var isExemptRenderHook = !insideFactoryHelper &&
-                                         IsRenderSiteUseReactiveVarCall(unwrappedValue, enclosingMethod, rootInvocation, lifecycle, known, context);
-                if (!isExemptRenderHook)
+                var isExemptPreHook = allowPreHookReactiveVarExemption &&
+                                      IsUseReactiveVarOrWrapperInvocation(unwrappedValue, bodyRoot: GetOutermostOperationRoot(unwrappedValue), rootInvocation, known, context, depth: 0);
+                if (!isExemptPreHook)
                 {
                     var derivedLoc = derivedLocationSelector?.Invoke(unwrappedTarget);
                     results.Add(new AssignedValueEntry(unwrappedValue, scopeMethod: null, derivedLoc, outerSubstitutions, reEvaluatesOnRebuild, setterProperty));
@@ -1589,8 +2545,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         Location? derivedReportLocation,
         bool reEvaluatesOnRebuild,
         IPropertySymbol? setterProperty,
+        bool isMemberWrite,
         ImmutableDictionary<IParameterSymbol, IOperation>? outerSubstitutions,
         IInvocationOperation rootInvocation,
+        LifecycleContext lifecycle,
         KnownSymbols known,
         OperationAnalysisContext context,
         List<AssignedValueEntry> results)
@@ -1650,8 +2608,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         derivedReportLocation,
                         reEvaluatesOnRebuild,
                         setterProperty,
+                        isMemberWrite,
                         subst,
                         rootInvocation,
+                        lifecycle,
                         known,
                         context,
                         results);
@@ -1748,8 +2708,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         Location? derivedReportLocation,
         bool reEvaluatesOnRebuild,
         IPropertySymbol? setterProperty,
+        bool isMemberWrite,
         ImmutableDictionary<IParameterSymbol, IOperation>? outerSubstitutions,
         IInvocationOperation rootInvocation,
+        LifecycleContext lifecycle,
         KnownSymbols known,
         OperationAnalysisContext context,
         List<AssignedValueEntry> results)
@@ -1809,8 +2771,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         derivedReportLocation,
                         reEvaluatesOnRebuild,
                         setterProperty,
+                        isMemberWrite,
                         subst,
                         rootInvocation,
+                        lifecycle,
                         known,
                         context,
                         results);
@@ -1832,8 +2796,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                             derivedReportLocation,
                             reEvaluatesOnRebuild,
                             setterProperty,
+                            isMemberWrite,
                             subst,
                             rootInvocation,
+                            lifecycle,
                             known,
                             context,
                             results);
@@ -1851,8 +2817,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         Location? derivedReportLocation,
         bool reEvaluatesOnRebuild,
         IPropertySymbol? setterProperty,
+        bool isMemberWrite,
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
         IInvocationOperation rootInvocation,
+        LifecycleContext lifecycle,
         KnownSymbols known,
         OperationAnalysisContext context,
         List<AssignedValueEntry> results)
@@ -1860,13 +2828,30 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (node is IAssignmentOperation assignment and not IDeconstructionAssignmentOperation and not ISimpleAssignmentOperation { IsRef: true })
         {
             var resolvedTargets = new List<IOperation>();
-            ResolveEffectiveWriteTargets(assignment.Target, bodyRootOp, resolvedTargets, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+            ResolveEffectiveWriteTargets(
+                assignment.Target,
+                bodyRootOp,
+                rootInvocation,
+                known,
+                context,
+                resolvedTargets,
+                new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
             foreach (var effTarget in resolvedTargets)
             {
                 if (effTarget is IParameterReferenceOperation paramTarget &&
                     SymbolEqualityComparer.Default.Equals(paramTarget.Parameter.OriginalDefinition, targetParam))
                 {
-                    results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation, parameterSubstitutions, reEvaluatesOnRebuild, setterProperty));
+                    var isExemptPreHook = reEvaluatesOnRebuild &&
+                                          assignment is ISimpleAssignmentOperation &&
+                                          IsPreHookUseReactiveVarWrite(assignment, assignment.Value, rootInvocation, lifecycle, known, context);
+                    if (!isExemptPreHook)
+                    {
+                        var isCoalesceOnMember = isMemberWrite && assignment is ICoalesceAssignmentOperation;
+                        var writeRebuild = reEvaluatesOnRebuild && !isCoalesceOnMember;
+                        var writeSetter = !isCoalesceOnMember ? setterProperty : null;
+                        results.Add(new AssignedValueEntry(assignment.Value, scopeMethod: null, derivedReportLocation, parameterSubstitutions, writeRebuild, writeSetter));
+                    }
                 }
             }
         }
@@ -1877,7 +2862,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             foreach (var pair in pairs)
             {
                 var resolvedTargets = new List<IOperation>();
-                ResolveEffectiveWriteTargets(pair.TargetLeaf, bodyRootOp, resolvedTargets, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+                ResolveEffectiveWriteTargets(
+                    pair.TargetLeaf,
+                    bodyRootOp,
+                    rootInvocation,
+                    known,
+                    context,
+                    resolvedTargets,
+                    new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                    new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
                 foreach (var effTarget in resolvedTargets)
                 {
                     if (effTarget is IParameterReferenceOperation paramLeaf &&
@@ -1895,7 +2888,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 if (arg.Parameter is { RefKind: RefKind.Out or RefKind.Ref } nestedOut)
                 {
                     var resolvedTargets = new List<IOperation>();
-                    ResolveEffectiveWriteTargets(arg.Value, bodyRootOp, resolvedTargets, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default));
+                    ResolveEffectiveWriteTargets(
+                        arg.Value,
+                        bodyRootOp,
+                        rootInvocation,
+                        known,
+                        context,
+                        resolvedTargets,
+                        new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default),
+                        new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default));
                     foreach (var effTarget in resolvedTargets)
                     {
                         if (effTarget is IParameterReferenceOperation forwardedParam &&
@@ -1907,8 +2908,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                 derivedReportLocation,
                                 reEvaluatesOnRebuild,
                                 setterProperty,
+                                isMemberWrite,
                                 parameterSubstitutions,
                                 rootInvocation,
+                                lifecycle,
                                 known,
                                 context,
                                 results);
@@ -1928,31 +2931,25 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 derivedReportLocation,
                 reEvaluatesOnRebuild,
                 setterProperty,
+                isMemberWrite,
                 parameterSubstitutions,
                 rootInvocation,
+                lifecycle,
                 known,
                 context,
                 results);
         }
     }
 
-    private static bool IsRenderSiteUseReactiveVarCall(
+    private static bool IsPreHookUseReactiveVarWrite(
+        IOperation writeOperation,
         IOperation expr,
-        IMethodSymbol? enclosingMethod,
         IInvocationOperation rootInvocation,
         LifecycleContext lifecycle,
         KnownSymbols known,
         OperationAnalysisContext context)
     {
-        for (IOperation? current = expr; current is not null; current = current.Parent)
-        {
-            if (current == rootInvocation)
-            {
-                return false;
-            }
-        }
-
-        if (!SameOutermostOperationRoot(expr, rootInvocation) && !lifecycle.IsRenderExecutionMethod(enclosingMethod))
+        if (IsDescendantOf(writeOperation, rootInvocation) || !lifecycle.IsPreHookOperation(writeOperation))
         {
             return false;
         }
@@ -2076,6 +3073,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static bool TryCollectSimpleLocalWrites(IOperation node, ILocalSymbol target, List<IOperation> writes)
     {
+        if (node is IAnonymousFunctionOperation or ILocalFunctionOperation)
+        {
+            return true;
+        }
+
         if (node is IVariableDeclaratorOperation declarator &&
             SymbolEqualityComparer.Default.Equals(declarator.Symbol, target))
         {
@@ -2143,6 +3145,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (bodyOp is IMethodBodyBaseOperation or IBlockOperation)
         {
             CollectReturnedExpressions(bodyOp, results);
+        }
+        else if (bodyOp is IReturnOperation { ReturnedValue: { } retVal })
+        {
+            results.Add(retVal);
         }
         else
         {
