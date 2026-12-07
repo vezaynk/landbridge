@@ -10,6 +10,7 @@ namespace LiveSet.BrowserStorage.Tests;
 public sealed record Note(int Id, string Text);
 
 [JsonSerializable(typeof(Note))]
+[JsonSerializable(typeof(string[]))]
 internal sealed partial class TestJson : JsonSerializerContext;
 
 public sealed class BrowserStorageTests

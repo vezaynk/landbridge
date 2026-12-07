@@ -621,8 +621,23 @@ LiveSet's.
   name they are stored under, are kept verbatim and not loaded; only the first occurrence of a repeated name counts; a
   value that is unreadable or repeats a name is copied to `"{key}.unreadable"`. Browser storage can't be read while prerendering, so pages using it render without
   prerendering or show a loading state. On Blazor Server the value crosses SignalR, so tables over 32 KB need a larger
-  `MaximumReceiveMessageSize`. Each save overwrites the key; changes from other tabs are not observed and are
-  overwritten (cross-tab sync through the `storage` event is a later opt-in).
+  `MaximumReceiveMessageSize`. Each save rewrites the key. For `localStorage`, other tabs' writes arrive through the
+  `storage` event: the key is read again and the difference applied as synced rows, so the next save includes them.
+  Two tabs saving at nearly the same moment still race (the later save wins, and both tabs then show it).
+- **`.IndexedDB(database, typeInfo)`** (`LiveSet.BrowserStorage`, TanStack DB's `indexedDBCollectionOptions`): one
+  IndexedDB database per table, one record per row (a plain object, keyed by the row key's name). It implements
+  `IIncrementalLocalStore`, so each mutation writes only its rows, in one IndexedDB transaction, and an aborted write is
+  undone the same way. After a write it posts the changed names on a `BroadcastChannel`; other tabs read only those
+  records. Unreadable records are skipped and left in place. The JS ships as a static web asset
+  (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`); without it (prerendering, tests) the table works
+  without cross-tab sync.
+- **Store extension points.** `IIncrementalLocalStore<TRow, TKey>.ApplyAsync(upserts, deletes)` replaces
+  `SaveAsync` (and the full-save revert) for stores that can write rows individually.
+  `IWatchableLocalStore<TRow, TKey>.Watch(changed)` reports changes made elsewhere. It starts before the load. The
+  local source runs the returned `LocalStoreChangeReader` under its write lock, so a remote change never interleaves
+  with a local save. It diffs the rows read against the committed rows (by `Equals`) and publishes the difference as
+  synced data. Pending optimistic changes stay on top, and their handlers later apply to the new rows. A complete
+  read (`IsComplete`) also deletes rows it doesn't contain.
 
 ### 9.7 Fetch / HTTP pull sources (`LiveSet`)
 
@@ -644,7 +659,7 @@ TanStack DB's `queryCollectionOptions` is covered in core `LiveSet` by `.Fetch(.
 
 - Deferred manual staging (`tx.commit()` decoupled from `Execute` / `Batch`).
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
-- Local persistence beyond browser storage (IndexedDB, SQLite WASM); cross-tab sync of browser-storage tables.
+- SQLite WASM local persistence, and pending mutations that survive a reload (a durable outbox).
 - Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
   `IRuntimeVisibility` hook remain available).
 - Merging several sources into one table (§4.1).

@@ -1,11 +1,11 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk.Razor">
   <Import Project="..\Package.props" />
   <PropertyGroup>
     <RootNamespace>LiveSet.BrowserStorage</RootNamespace>
     <PackageId>LiveSet.BrowserStorage</PackageId>
-    <Description>Browser-storage connector for LiveSet: local tables persisted to localStorage or sessionStorage through JS interop. Blazor WebAssembly and Server.</Description>
+    <Description>Browser-storage connector for LiveSet: local tables persisted to localStorage, sessionStorage or IndexedDB, with cross-tab sync. Blazor WebAssembly and Server.</Description>
     <IsAotCompatible>true</IsAotCompatible>
-    <PackageTags>blazor;localstorage;sessionstorage;local-first;liveset</PackageTags>
+    <PackageTags>blazor;localstorage;sessionstorage;indexeddb;local-first;liveset</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <SupportedPlatform Include="browser" />
@@ -16,5 +16,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiveSet.BrowserStorage.Tests" />
   </ItemGroup>
 </Project>
