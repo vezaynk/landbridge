@@ -1318,6 +1318,197 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.DoesNotContain("'value'", diagnostics[8].GetMessage(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task AsyncSplit_NestedFunctions_PostHookOutAndDeconstruct_RefCoalesce_RefReturningCallsAndProperties_AndPreHookReactiveVarAndEvents_AreVerified()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class SetParametersPostAwaitComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private LiveStream<Todo, int>? _sAfterBase;
+
+                public override async Task SetParametersAsync(ParameterView parameters)
+                {
+                    await base.SetParametersAsync(parameters);
+                    _sAfterBase = Todos.Where(t => t.ProjectId == ProjectId);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _sAfterBase!, dependencies: ProjectId);
+                }
+            }
+
+            public sealed class RoundSevenCasesComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public string Search { get; set; } = "";
+
+                private LiveStream<Todo, int>? _sBeforeAwait;
+                private LiveStream<Todo, int>? _sAfterAwait;
+                private LiveStream<Todo, int>? _sHelperAfterAwait;
+                private LiveStream<Todo, int>? _sAfterRender;
+
+                private LiveStream<Todo, int>? _sUncalledLocal;
+                private LiveStream<Todo, int>? _sStoredLambda;
+                private LiveStream<Todo, int>? _sDeclaredAboveCalledBelow;
+                private LiveStream<Todo, int>? _sCalledAboveDeclaredBelow;
+                private LiveStream<Todo, int>? _sSyncLocalInParamSet;
+                private Action? _click;
+
+                private LiveStream<Todo, int>? _sOutBeforeHook;
+                private LiveStream<Todo, int>? _sOutAfterHook;
+                private LiveStream<Todo, int>? _sDeconThisAfterHook;
+                private LiveStream<Todo, int>? _sDeconTupleAfterHook;
+                private int _n1;
+                private int _n2;
+                private LiveStream<Todo, int>? _sRefCoalesce;
+                private LiveStream<Todo, int>? _sFieldCoalesce;
+
+                private LiveStream<Todo, int>? _sSlotMethod;
+                private LiveStream<Todo, int>? _sSlotProp;
+
+                private ReactiveVar<string>? _searchParamSet;
+                private ReactiveVar<string>? _searchAfterAwait;
+                private event Func<LiveStream<Todo, int>>? _evtParamSet;
+                private event Func<LiveStream<Todo, int>>? _evtAfterAwait;
+
+                private ref LiveStream<Todo, int>? SlotMethod() => ref _sSlotMethod;
+                private ref LiveStream<Todo, int>? SlotProp => ref _sSlotProp;
+
+                public void Deconstruct(out LiveStream<Todo, int> stream, out int n)
+                {
+                    stream = Todos.Where(t => t.ProjectId == ProjectId);
+                    n = 1;
+                }
+
+                private void AssignHelperAfterAwait() =>
+                    _sHelperAfterAwait = Todos.Where(t => t.ProjectId == ProjectId);
+
+                private void Load(out LiveStream<Todo, int> local) =>
+                    local = Todos.Where(t => t.ProjectId == ProjectId);
+
+                private void LoadCoalesce(ref LiveStream<Todo, int>? local) =>
+                    local ??= Todos.Where(t => t.ProjectId == ProjectId);
+
+                protected override void OnParametersSet()
+                {
+                    void SyncInit() => _sSyncLocalInParamSet = Todos.Where(t => t.ProjectId == ProjectId);
+                    SyncInit();
+
+                    _click = () => _sStoredLambda = Todos.Where(t => t.ProjectId == ProjectId);
+                    LoadCoalesce(ref _sRefCoalesce);
+
+                    _searchParamSet = UseReactiveVar(Search);
+                    _evtParamSet += () => Todos.Where(t => t.ProjectId == ProjectId);
+                }
+
+                protected override async Task OnParametersSetAsync()
+                {
+                    _sBeforeAwait = Todos.Where(t => t.ProjectId == ProjectId);
+                    await Task.Yield();
+                    _sAfterAwait = Todos.Where(t => t.ProjectId == ProjectId);
+                    AssignHelperAfterAwait();
+                    _searchAfterAwait = UseReactiveVar(Search);
+                    _evtAfterAwait += () => Todos.Where(t => t.ProjectId == ProjectId);
+                }
+
+                protected override void OnAfterRender(bool firstRender) =>
+                    _sAfterRender = Todos.Where(t => t.ProjectId == ProjectId);
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    void Uncalled() => _sUncalledLocal = Todos.Where(t => t.ProjectId == ProjectId);
+                    void DeclaredAboveCalledBelow() => _sDeclaredAboveCalledBelow = Todos.Where(t => t.ProjectId == ProjectId);
+
+                    CalledAboveDeclaredBelow();
+                    Load(out _sOutBeforeHook);
+                    _sFieldCoalesce ??= Todos.Where(t => t.ProjectId == ProjectId);
+                    Load(out SlotMethod());
+                    SlotProp = Todos.Where(t => t.ProjectId == ProjectId);
+
+                    // 1. Pre-await OnParametersSetAsync stays quiet with dependencies; post-await and OnAfterRender warn!
+                    _ = UseLiveQuery(() => _sBeforeAwait!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sAfterAwait!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sHelperAfterAwait!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sAfterRender!, dependencies: ProjectId);
+
+                    // 2. Nested functions: uncalled local, stored lambda, and declared-above-called-below warn;
+                    //    called-above-declared-below and sync local in OnParametersSet stay quiet with dependencies (and warn without).
+                    _ = UseLiveQuery(() => _sUncalledLocal!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sStoredLambda!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sDeclaredAboveCalledBelow!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sCalledAboveDeclaredBelow!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sCalledAboveDeclaredBelow!);
+                    _ = UseLiveQuery(() => _sSyncLocalInParamSet!, dependencies: ProjectId);
+
+                    // 3. Before-hook out stays quiet with dependencies; after-hook out/deconstructions and ??= warn!
+                    _ = UseLiveQuery(() => _sOutBeforeHook!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sOutAfterHook!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sDeconThisAfterHook!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sDeconTupleAfterHook!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sRefCoalesce!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sFieldCoalesce!, dependencies: ProjectId);
+
+                    // 4. ref-returning call passed as out and ref-returning property assignment report for both field and ref accessor!
+                    _ = UseLiveQuery(() => _sSlotMethod!);
+                    _ = UseLiveQuery(() => SlotMethod()!);
+                    _ = UseLiveQuery(() => _sSlotMethod!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => SlotMethod()!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => SlotProp!);
+                    _ = UseLiveQuery(() => _sSlotProp!);
+                    _ = UseLiveQuery(() => _sSlotProp!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => SlotProp!, dependencies: ProjectId);
+
+                    // 5. UseReactiveVar and _evt += in OnParametersSet stay quiet; post-await warns!
+                    _ = UseLiveQuery(() => Todos.Where(_searchParamSet!, (t, s) => t.Title == s));
+                    _ = UseLiveQuery(() => Todos.Where(_searchAfterAwait!, (t, s) => t.Title == s));
+                    _ = UseLiveQuery(() => _evtParamSet!.Invoke(), dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _evtParamSet!.Invoke());
+                    _ = UseLiveQuery(() => _evtAfterAwait!.Invoke(), dependencies: ProjectId);
+
+                    DeclaredAboveCalledBelow();
+                    Load(out _sOutAfterHook);
+                    (_sDeconThisAfterHook, _n1) = this;
+                    (_sDeconTupleAfterHook, _n2) = (Todos.Where(t => t.ProjectId == ProjectId), 1);
+
+                    void CalledAboveDeclaredBelow() => _sCalledAboveDeclaredBelow = Todos.Where(t => t.ProjectId == ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(20, diagnostics.Length);
+        Assert.Equal(
+            [
+                "_sAfterBase",
+                "_sAfterAwait",
+                "_sHelperAfterAwait",
+                "_sAfterRender",
+                "_sUncalledLocal",
+                "_sStoredLambda",
+                "_sDeclaredAboveCalledBelow",
+                "_sCalledAboveDeclaredBelow",
+                "_sOutAfterHook",
+                "_sDeconThisAfterHook",
+                "_sDeconTupleAfterHook",
+                "_sRefCoalesce",
+                "_sFieldCoalesce",
+                "_sSlotMethod",
+                "SlotMethod()",
+                "SlotProp",
+                "_sSlotProp",
+                "_searchAfterAwait",
+                "_evtParamSet",
+                "_evtAfterAwait",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
