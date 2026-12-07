@@ -56,6 +56,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly Dictionary<LiveTransaction, List<TxEntry>> _byTransaction = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LiveTransaction, BatchMutationContext<TRow, TKey>> _stagedBatchContexts = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<LiveTransaction> _retiringTransactions = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<LiveTransaction> _fenceAwaitedTransactions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LiveTransaction, List<Func<bool>>> _fenceProbes = new(ReferenceEqualityComparer.Instance);
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _identitySubscription = new();
@@ -438,6 +439,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
         }
 
+        MarkFenceWait(transaction);
         if (fence is ITxFenceDeliveryProbe<TTxToken> probe)
         {
             AddFenceProbe(transaction, () => probe.IsDeliveringOrSeen(token));
@@ -475,6 +477,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         var touchedKeys = new HashSet<TKey>(_keyComparer);
         var poisonedKeys = new HashSet<TKey>(_keyComparer);
         var syncedBaseByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+        var batchInitialBeforeByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+        var batchReplacedKeys = new HashSet<TKey>(_keyComparer);
         try
         {
             foreach (var op in operations)
@@ -483,6 +487,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 var visibleBefore = rawBefore.HasValue && IsVisible(rawBefore.Value)
                     ? Optional.Some(rawBefore.Value)
                     : Optional<TRow>.None;
+                if (!batchInitialBeforeByKey.ContainsKey(op.Key))
+                {
+                    batchInitialBeforeByKey[op.Key] = visibleBefore;
+                }
+
                 if (!syncedBaseByKey.ContainsKey(op.Key))
                 {
                     syncedBaseByKey[op.Key] = HasSyncedUpdateBaseUnderGate(attachment, op.Key, out var initBase)
@@ -493,6 +502,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 MutationKind internalKind;
                 Optional<TRow> expectedPostImage = Optional<TRow>.None;
                 (PropertyInfo Property, object? ExpectedValue)[]? expectedDiffs = null;
+                (PropertyInfo Property, object? ExpectedValue)[]? ownDiffs = null;
                 switch (op.Kind)
                 {
                     case LiveMutationKind.Insert:
@@ -502,6 +512,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         }
 
                         syncedBaseByKey[op.Key] = Optional<TRow>.None;
+                        batchReplacedKeys.Add(op.Key);
                         internalKind = MutationKind.Insert;
                         break;
 
@@ -523,6 +534,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             expectedDiffs = ComputePropertyDiffs(syncedBaseByKey[op.Key].Value, visibleBefore.Value, probe);
                         }
 
+                        if (!batchReplacedKeys.Contains(op.Key))
+                        {
+                            ownDiffs = ComputeOwnPropertyDiffs(visibleBefore.Value, probe);
+                        }
+
                         internalKind = MutationKind.Update;
                         break;
 
@@ -533,19 +549,25 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         }
 
                         syncedBaseByKey[op.Key] = Optional<TRow>.None;
+                        batchReplacedKeys.Add(op.Key);
                         internalKind = MutationKind.Delete;
                         break;
                 }
 
+                TRow? initOpSynced = default;
+                var hasInitOpSynced = internalKind == MutationKind.Update && attachment.Rows.TryGetValue(op.Key, out initOpSynced);
                 var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
                 {
                     OptimisticBefore = visibleBefore,
                     ExpectedPostImage = expectedPostImage,
                     ExpectedDiffs = expectedDiffs,
+                    OwnDiffs = ownDiffs,
+                    InitialSyncedRow = hasInitOpSynced ? Optional.Some(initOpSynced!) : Optional<TRow>.None,
                 };
-                if (internalKind == MutationKind.Update && attachment.Rows.TryGetValue(op.Key, out var initOpSynced))
+                if (hasInitOpSynced)
                 {
-                    entry.ExpectedMatchesInitialSynced = MatchesExpected(entry, initOpSynced);
+                    entry.ExpectedMatchesInitialSynced = MatchesExpected(entry, initOpSynced!);
+                    entry.OwnMatchesInitialSynced = MatchesPropertyDiffs(initOpSynced!, ownDiffs);
                 }
 
                 AddTransaction(entry);
@@ -602,13 +624,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     staged.TransactionFinalPostImage = finalPost;
                     if (finalPost.HasValue && syncedBaseByKey.TryGetValue(staged.Key, out var syncedBase) && syncedBase.HasValue && staged.OptimisticBefore.HasValue)
                     {
-                        staged.FinalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value);
+                        staged.FinalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value, useOwnDiffs: false);
+                    }
+
+                    if (finalPost.HasValue &&
+                        !batchReplacedKeys.Contains(staged.Key) &&
+                        batchInitialBeforeByKey.TryGetValue(staged.Key, out var batchBefore) &&
+                        batchBefore.HasValue)
+                    {
+                        staged.OwnDiffs = ComputeFinalPropertyDiffs(batchBefore.Value, stagedEntries, staged.Key, finalPost.Value, useOwnDiffs: true);
                     }
 
                     if (attachment.Rows.TryGetValue(staged.Key, out var initSynced))
                     {
                         staged.ExpectedMatchesInitialSynced = MatchesExpected(staged, initSynced);
                         staged.FinalMatchesInitialSynced = MatchesFinal(staged, initSynced);
+                        staged.OwnMatchesInitialSynced = MatchesPropertyDiffs(initSynced, staged.OwnDiffs);
                     }
                 }
             }
@@ -634,6 +665,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             BeforeLocalPublish = () => BeginLocalHandoff(transaction),
             RegisterFenceProbe = p => AddFenceProbe(transaction, p),
+            NotifyFenceWait = () => MarkFenceWait(transaction),
         };
     }
 
@@ -756,6 +788,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 Change = mutation.Change,
                 BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
                 RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
+                NotifyFenceWait = () => MarkFenceWait(batch.Transaction),
             };
             var task = handler(itemCtx);
             if (task is not null)
@@ -833,6 +866,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                                 HasSyncedUpdateBaseUnderGate(attachment, key, out var syncedBase)
                 ? ComputePropertyDiffs(syncedBase, original.Value.Value, expectedPostImage.Value)
                 : null;
+            var ownDiffs = kind == MutationKind.Update && original.HasValue && expectedPostImage.HasValue
+                ? ComputeOwnPropertyDiffs(original.Value.Value, expectedPostImage.Value)
+                : null;
+            TRow? initSynced = default;
+            var hasInitSynced = kind == MutationKind.Update && attachment.Rows.TryGetValue(key, out initSynced);
             entry = new TxEntry(transaction, key, kind, row, change)
             {
                 OptimisticBefore = original.HasValue ? Optional.Some(original.Value.Value) : Optional<TRow>.None,
@@ -840,13 +878,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 TransactionFinalPostImage = expectedPostImage,
                 ExpectedDiffs = expectedDiffs,
                 FinalDiffs = expectedDiffs,
+                OwnDiffs = ownDiffs,
+                InitialSyncedRow = hasInitSynced ? Optional.Some(initSynced!) : Optional<TRow>.None,
                 IsLastOpForTransactionOnKey = true,
             };
-            if (kind == MutationKind.Update && attachment.Rows.TryGetValue(key, out var initSynced))
+            if (hasInitSynced)
             {
-                var matchesInit = MatchesExpected(entry, initSynced);
+                var matchesInit = MatchesExpected(entry, initSynced!);
                 entry.ExpectedMatchesInitialSynced = matchesInit;
                 entry.FinalMatchesInitialSynced = matchesInit;
+                entry.OwnMatchesInitialSynced = MatchesPropertyDiffs(initSynced!, ownDiffs);
             }
             AddTransaction(entry);
             Recompute([key]);
@@ -862,6 +903,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 Change = change,
                 BeforeLocalPublish = () => BeginLocalHandoff(transaction),
                 RegisterFenceProbe = p => AddFenceProbe(transaction, p),
+                NotifyFenceWait = () => MarkFenceWait(transaction),
             };
         }
 
@@ -928,7 +970,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         lock (_gate)
         {
             _stagedBatchContexts.Remove(transaction);
-            if (RemoveAllForTransaction(transaction, out var keys))
+            if (CompleteEntriesForTransaction(transaction, out var keys))
             {
                 Recompute(keys);
                 PublishPending();
@@ -991,6 +1033,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             if (_transactions.TryGetValue(key, out var list))
             {
                 var pending = list
+                    .Where(e => !e.IsCompletedOverlay)
                     .Select(e => e.Transaction)
                     .Where(t => t.State == LiveTransactionState.Pending)
                     .Distinct()
@@ -1032,6 +1075,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
+    private void MarkFenceWait(LiveTransaction transaction)
+    {
+        lock (_gate)
+        {
+            if (_byTransaction.ContainsKey(transaction))
+            {
+                _fenceAwaitedTransactions.Add(transaction);
+            }
+        }
+    }
+
     private void AddFenceProbe(LiveTransaction transaction, Func<bool> probe)
     {
         lock (_gate)
@@ -1069,9 +1123,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return true;
     }
 
-    private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
+    private bool CompleteEntriesForTransaction(LiveTransaction transaction, out List<TKey> keys)
     {
-        _retiringTransactions.Remove(transaction);
+        var wasFenceSatisfied = IsFenceSatisfiedUnderGate(transaction);
+        var wasFenceAwaited = _fenceAwaitedTransactions.Remove(transaction);
+        var wasRetiring = _retiringTransactions.Remove(transaction);
         _fenceProbes.Remove(transaction);
         if (!_byTransaction.Remove(transaction, out var entries))
         {
@@ -1079,17 +1135,116 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return false;
         }
 
+        var settledWithSynced = wasFenceSatisfied || wasFenceAwaited || wasRetiring;
+        var attachment = IsCurrent(_attachment) ? _attachment : null;
+        var touched = new HashSet<TKey>(_keyComparer);
         keys = new List<TKey>(entries.Count);
         foreach (var entry in entries)
         {
             keys.Add(entry.Key);
-            if (_transactions.TryGetValue(entry.Key, out var list) && list.Remove(entry) && list.Count == 0)
+            touched.Add(entry.Key);
+            if (settledWithSynced &&
+                entry.Kind == MutationKind.Update &&
+                entry.OwnEchoObserved &&
+                attachment is not null &&
+                attachment.Rows.TryGetValue(entry.Key, out var synced) &&
+                MatchesPropertyDiffs(synced, entry.OwnDiffs))
             {
-                _transactions.Remove(entry.Key);
+                entry.IsCompletedOverlay = true;
+            }
+            else if (_transactions.TryGetValue(entry.Key, out var list))
+            {
+                list.Remove(entry);
             }
         }
 
+        foreach (var key in touched)
+        {
+            PruneCompletedOverlays(key);
+        }
+
         return true;
+    }
+
+    private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
+    {
+        _retiringTransactions.Remove(transaction);
+        _fenceAwaitedTransactions.Remove(transaction);
+        _fenceProbes.Remove(transaction);
+        if (!_byTransaction.Remove(transaction, out var entries))
+        {
+            keys = [];
+            return false;
+        }
+
+        var touched = new HashSet<TKey>(_keyComparer);
+        keys = new List<TKey>(entries.Count);
+        foreach (var entry in entries)
+        {
+            keys.Add(entry.Key);
+            if (_transactions.TryGetValue(entry.Key, out var list) && list.Remove(entry))
+            {
+                touched.Add(entry.Key);
+            }
+        }
+
+        foreach (var key in touched)
+        {
+            PruneCompletedOverlays(key);
+        }
+
+        return true;
+    }
+
+    private void PruneCompletedOverlays(TKey key)
+    {
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        var startIndex = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].EchoObserved)
+            {
+                startIndex = i + 1;
+                break;
+            }
+        }
+
+        var hasPrecedingActiveReplace = false;
+        var write = 0;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var entry = list[i];
+            if (entry.IsCompletedOverlay)
+            {
+                if (i >= startIndex && hasPrecedingActiveReplace)
+                {
+                    list[write++] = entry;
+                }
+            }
+            else
+            {
+                if (i >= startIndex && entry.Kind != MutationKind.Update)
+                {
+                    hasPrecedingActiveReplace = true;
+                }
+
+                list[write++] = entry;
+            }
+        }
+
+        if (write < list.Count)
+        {
+            list.RemoveRange(write, list.Count - write);
+        }
+
+        if (list.Count == 0)
+        {
+            _transactions.Remove(key);
+        }
     }
 
     private bool IsQueuedFailure(LiveTransaction transaction) =>
@@ -1152,6 +1307,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _byTransaction.Clear();
         _stagedBatchContexts.Clear();
         _retiringTransactions.Clear();
+        _fenceAwaitedTransactions.Clear();
         _fenceProbes.Clear();
         PublishPending();
         foreach (var tx in allTxs)
@@ -1232,7 +1388,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 for (var k = 0; k <= i; k++)
                 {
                     var covered = list[k];
-                    if (!_retiringTransactions.Contains(covered.Transaction) && !IsFenceSatisfiedUnderGate(covered.Transaction))
+                    if (!covered.IsCompletedOverlay &&
+                        !_retiringTransactions.Contains(covered.Transaction) &&
+                        !IsFenceSatisfiedUnderGate(covered.Transaction))
                     {
                         optimistic = true;
                         break;
@@ -1243,10 +1401,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
         }
 
+        var replacedSyncedRow = false;
         for (var i = startIndex; i < list.Count; i++)
         {
             var entry = list[i];
-            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            var settled = entry.IsCompletedOverlay ||
+                          _retiringTransactions.Contains(entry.Transaction) ||
+                          IsFenceSatisfiedUnderGate(entry.Transaction);
+            if (settled && !replacedSyncedRow)
             {
                 continue;
             }
@@ -1255,7 +1417,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 case MutationKind.Insert:
                     row = Optional.Some(entry.Row!);
-                    optimistic = true;
+                    replacedSyncedRow = true;
+                    if (!settled)
+                    {
+                        optimistic = true;
+                    }
+
                     break;
                 case MutationKind.Update:
                     if (row.HasValue)
@@ -1276,13 +1443,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         }
 
                         row = Optional.Some(changed);
-                        optimistic = true;
+                        if (!settled)
+                        {
+                            optimistic = true;
+                        }
                     }
 
                     break;
                 default:
                     row = Optional<TRow>.None;
-                    optimistic = true;
+                    replacedSyncedRow = true;
+                    if (!settled)
+                    {
+                        optimistic = true;
+                    }
+
                     break;
             }
         }
@@ -1301,6 +1476,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             catch (PoisonedTransactionException poisoned)
             {
+                if (poisoned.Entry.IsCompletedOverlay)
+                {
+                    if (_transactions.TryGetValue(poisoned.Entry.Key, out var list))
+                    {
+                        list.Remove(poisoned.Entry);
+                        PruneCompletedOverlays(poisoned.Entry.Key);
+                    }
+
+                    continue;
+                }
+
                 _stagedBatchContexts.Remove(poisoned.Entry.Transaction);
                 if (RollBackTransaction(poisoned.Entry.Transaction, poisoned.InnerException!, queueFailure: true, out var keys))
                 {
@@ -2022,6 +2208,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _byTransaction.Clear();
             _stagedBatchContexts.Clear();
             _retiringTransactions.Clear();
+            _fenceAwaitedTransactions.Clear();
             FlushFailures();
         }
 
@@ -2076,6 +2263,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public Optional<TRow> OptimisticBefore { get; init; }
 
+        public Optional<TRow> InitialSyncedRow { get; init; }
+
         public Optional<TRow> ExpectedPostImage { get; init; }
 
         public Optional<TRow> TransactionFinalPostImage { get; set; }
@@ -2084,13 +2273,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public (PropertyInfo Property, object? ExpectedValue)[]? FinalDiffs { get; set; }
 
+        public (PropertyInfo Property, object? ExpectedValue)[]? OwnDiffs { get; set; }
+
         public bool IsLastOpForTransactionOnKey { get; set; }
 
         public bool ExpectedMatchesInitialSynced { get; set; }
 
         public bool FinalMatchesInitialSynced { get; set; }
 
+        public bool OwnMatchesInitialSynced { get; set; }
+
+        public bool OwnEchoObserved { get; set; }
+
         public bool EchoObserved { get; set; }
+
+        public bool IsCompletedOverlay { get; set; }
     }
 
     private bool HasSyncedUpdateBaseUnderGate(Attachment attachment, TKey key, out TRow syncedBase)
@@ -2113,7 +2310,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 break;
             }
 
-            if (_retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
             {
                 continue;
             }
@@ -2157,11 +2354,41 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return diffs?.ToArray();
     }
 
+    private (PropertyInfo Property, object? ExpectedValue)[]? ComputeOwnPropertyDiffs(TRow before, TRow after)
+    {
+        var props = _options.ReadableProperties;
+        if (props.Length == 0)
+        {
+            return null;
+        }
+
+        List<(PropertyInfo Property, object? ExpectedValue)>? diffs = null;
+        foreach (var prop in props)
+        {
+            try
+            {
+                var beforeVal = prop.GetValue(before);
+                var afterVal = prop.GetValue(after);
+                if (!Equals(beforeVal, afterVal))
+                {
+                    (diffs ??= []).Add((prop, afterVal));
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return diffs?.ToArray();
+    }
+
     private (PropertyInfo Property, object? ExpectedValue)[]? ComputeFinalPropertyDiffs(
-        TRow syncedBase,
+        TRow baseRow,
         List<TxEntry> stagedEntries,
         TKey key,
-        TRow finalAfter)
+        TRow finalAfter,
+        bool useOwnDiffs)
     {
         var props = _options.ReadableProperties;
         if (props.Length == 0)
@@ -2175,14 +2402,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             try
             {
                 var finalVal = prop.GetValue(finalAfter);
-                var changed = !Equals(prop.GetValue(syncedBase), finalVal);
+                var changed = !Equals(prop.GetValue(baseRow), finalVal);
                 if (!changed)
                 {
                     foreach (var op in stagedEntries)
                     {
+                        var opDiffs = useOwnDiffs ? op.OwnDiffs : op.ExpectedDiffs;
                         if (op.Kind == MutationKind.Update &&
                             _keyComparer.Equals(op.Key, key) &&
-                            op.ExpectedDiffs is { Length: > 0 } opDiffs &&
+                            opDiffs is { Length: > 0 } &&
                             Array.Exists(opDiffs, d => ReferenceEquals(d.Property, prop) || d.Property == prop))
                         {
                             changed = true;
@@ -2251,6 +2479,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 list[i].ExpectedMatchesInitialSynced = false;
                 list[i].FinalMatchesInitialSynced = false;
+                list[i].OwnMatchesInitialSynced = false;
+                list[i].OwnEchoObserved = false;
             }
 
             return;
@@ -2272,6 +2502,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var exactFinal = candidate.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(synced, candidate.TransactionFinalPostImage.Value);
             var diffFinal = MatchesPropertyDiffs(synced, candidate.FinalDiffs);
             var matchesFinal = exactFinal || diffFinal;
+
+            var matchesOwn = MatchesPropertyDiffs(synced, candidate.OwnDiffs);
+            if (candidate.OwnMatchesInitialSynced &&
+                (!matchesOwn || !candidate.InitialSyncedRow.HasValue || !_options.Comparer.Equals(synced, candidate.InitialSyncedRow.Value)))
+            {
+                candidate.OwnMatchesInitialSynced = false;
+            }
+
+            if (!candidate.OwnMatchesInitialSynced && matchesOwn)
+            {
+                candidate.OwnEchoObserved = true;
+            }
+            else if (!matchesOwn)
+            {
+                candidate.OwnEchoObserved = false;
+            }
 
             if (candidate.ExpectedMatchesInitialSynced && !matchesExpected)
             {
@@ -2305,6 +2551,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         for (var i = 0; i <= retireUpTo; i++)
         {
             list[i].EchoObserved = true;
+        }
+
+        if (retireUpTo >= 0)
+        {
+            PruneCompletedOverlays(key);
         }
     }
 

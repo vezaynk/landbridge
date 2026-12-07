@@ -101,13 +101,23 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public DateTimeOffset Deadline { get; init; }
 
+        public Todo? InitialSyncedRow { get; set; }
+
         public Todo? ExpectedPostImage { get; set; }
 
         public (string Prop, object? Value)[]? ExpectedDiffs { get; set; }
 
+        public (string Prop, object? Value)[]? OwnDiffs { get; set; }
+
         public bool MatchesInitialSynced { get; set; }
 
+        public bool OwnMatchesInitialSynced { get; set; }
+
+        public bool OwnEchoObserved { get; set; }
+
         public bool EchoObserved { get; set; }
+
+        public bool IsCompletedOverlay { get; set; }
 
         public LiveTransaction? Transaction { get; set; }
     }
@@ -355,7 +365,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         {
             var next = SourceKeys.Where(k => k != _user).ElementAt(_rng.Next(SourceKeys.Length - 1));
             Record($"switch {_user} -> {next}");
-            var failed = _active.ToList();
+            var failed = _active.Where(t => !t.IsCompletedOverlay).ToList();
             _active.Clear();
             _user = next;
             _scope.Identity.Set(TestIdentity.Principal(_user, _admin));
@@ -418,10 +428,15 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var expectedPost = change.Change(effectiveBefore!);
                 var hasBase = HasSyncedUpdateBase(key, out var syncedBase);
                 var diffs = hasBase ? ComputeTodoDiffs(syncedBase!, effectiveBefore!, expectedPost) : null;
+                var ownDiffs = ComputeTodoDiffs(effectiveBefore!, effectiveBefore!, expectedPost);
                 model.ExpectedPostImage = expectedPost;
                 model.ExpectedDiffs = diffs;
+                model.OwnDiffs = ownDiffs;
                 model.MatchesInitialSynced = _host.Todos[_user].Rows.TryGetValue(key, out var initSynced) &&
                     (initSynced == expectedPost || MatchesTodoDiffs(initSynced, diffs));
+                model.InitialSyncedRow = _host.Todos[_user].Rows.TryGetValue(key, out var initRow) ? initRow : null;
+                model.OwnMatchesInitialSynced = model.InitialSyncedRow is not null &&
+                    MatchesTodoDiffs(model.InitialSyncedRow, ownDiffs);
             }
 
             var tx = kind switch
@@ -442,7 +457,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                     break;
                 default:
                     Assert.Equal(LiveTransactionState.Persisting, tx.State);
-                    if (_active.Any(t => t.Key == key))
+                    if (_active.Any(t => !t.IsCompletedOverlay && t.Key == key))
                     {
                         Count("stacked");
                     }
@@ -454,7 +469,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         private async Task ResolveGate()
         {
-            var gates = _active.Where(t => t.Plan == Plan.Gate).ToList();
+            var gates = _active.Where(t => !t.IsCompletedOverlay && t.Plan == Plan.Gate).ToList();
             if (gates.Count == 0)
             {
                 Record("resolve gate: none");
@@ -480,7 +495,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         private async Task CommitFence()
         {
-            var fences = _active.Where(t => t.Plan == Plan.Fence).ToList();
+            var fences = _active.Where(t => !t.IsCompletedOverlay && t.Plan == Plan.Fence).ToList();
             if (fences.Count == 0)
             {
                 Record("commit fence: none");
@@ -533,7 +548,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             var by = TimeSpan.FromSeconds(_rng.Next(1, 7));
             _host.Time.Advance(by);
             var now = _host.Time.GetUtcNow();
-            var expired = _active.Where(t => t.Plan == Plan.Fence && t.Deadline <= now).ToList();
+            var expired = _active.Where(t => !t.IsCompletedOverlay && t.Plan == Plan.Fence && t.Deadline <= now).ToList();
             Record($"advance {by.TotalSeconds}s -> timeouts {string.Join(", ", expired.Select(t => $"#{t.Order}"))}");
             foreach (var tx in expired)
             {
@@ -543,7 +558,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 Settle(tx);
             }
 
-            foreach (var tx in _active.Where(t => t.Plan == Plan.Fence))
+            foreach (var tx in _active.Where(t => !t.IsCompletedOverlay && t.Plan == Plan.Fence))
             {
                 Assert.Equal(LiveTransactionState.Persisting, tx.Transaction!.State);
             }
@@ -553,10 +568,56 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         private void Settle(ModelTx tx)
         {
             Count(tx.Transaction!.State == LiveTransactionState.Failed ? (tx.Transaction.IsPersisted.Exception?.InnerException is TimeoutException ? "timeout" : "failed") : "completed");
-            _active.Remove(tx);
+            if (tx.Transaction!.State == LiveTransactionState.Completed &&
+                tx.Plan == Plan.Fence &&
+                tx.Kind == Kind.Update &&
+                tx.OwnEchoObserved &&
+                _host.Todos[_user].Rows.TryGetValue(tx.Key, out var synced) &&
+                MatchesTodoDiffs(synced, tx.OwnDiffs))
+            {
+                tx.IsCompletedOverlay = true;
+            }
+            else
+            {
+                _active.Remove(tx);
+            }
+
             if (tx.Transaction!.State == LiveTransactionState.Failed)
             {
-                _active.RemoveAll(o => o.Key == tx.Key && o.Transaction!.State == LiveTransactionState.Pending);
+                _active.RemoveAll(o => o.Key == tx.Key && !o.IsCompletedOverlay && o.Transaction!.State == LiveTransactionState.Pending);
+            }
+
+            PruneCompletedOverlays(tx.Key);
+        }
+
+        private void PruneCompletedOverlays(int key)
+        {
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            var startIndex = 0;
+            for (var i = list.Count - 1; i >= 0; i--)
+            {
+                if (list[i].EchoObserved)
+                {
+                    startIndex = i + 1;
+                    break;
+                }
+            }
+
+            var hasPrecedingReplace = false;
+            for (var i = 0; i < list.Count; i++)
+            {
+                var entry = list[i];
+                if (entry.IsCompletedOverlay)
+                {
+                    if (i < startIndex || !hasPrecedingReplace)
+                    {
+                        _active.Remove(entry);
+                    }
+                }
+                else if (i >= startIndex && entry.Kind != Kind.Update)
+                {
+                    hasPrecedingReplace = true;
+                }
             }
         }
 
@@ -577,6 +638,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 if (list[i].EchoObserved)
                 {
                     break;
+                }
+
+                if (list[i].IsCompletedOverlay)
+                {
+                    continue;
                 }
 
                 if (list[i].Kind != Kind.Update)
@@ -634,6 +700,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 foreach (var tx in list)
                 {
                     tx.MatchesInitialSynced = false;
+                    tx.OwnMatchesInitialSynced = false;
+                    tx.OwnEchoObserved = false;
                 }
 
                 return;
@@ -646,6 +714,22 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 if (candidate.Kind != Kind.Update)
                 {
                     continue;
+                }
+
+                var matchesOwn = MatchesTodoDiffs(synced, candidate.OwnDiffs);
+                if (candidate.OwnMatchesInitialSynced &&
+                    (!matchesOwn || candidate.InitialSyncedRow is null || synced != candidate.InitialSyncedRow))
+                {
+                    candidate.OwnMatchesInitialSynced = false;
+                }
+
+                if (!candidate.OwnMatchesInitialSynced && matchesOwn)
+                {
+                    candidate.OwnEchoObserved = true;
+                }
+                else if (!matchesOwn)
+                {
+                    candidate.OwnEchoObserved = false;
                 }
 
                 var exact = candidate.ExpectedPostImage is not null && synced == candidate.ExpectedPostImage;
@@ -666,6 +750,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 list[i].EchoObserved = true;
             }
+
+            if (retireUpTo >= 0)
+            {
+                PruneCompletedOverlays(key);
+            }
         }
 
         /// <summary>§6.3 + §6.4 from scratch: synced row, retiring echoed updates and earlier entries, then remaining active transactions in creation order.</summary>
@@ -679,28 +768,48 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 if (list[i].EchoObserved)
                 {
-                    optimistic = true;
+                    optimistic = list.Take(i + 1).Any(t => !t.IsCompletedOverlay);
                     startIndex = i + 1;
                     break;
                 }
             }
 
+            var replacedSyncedRow = false;
             for (var i = startIndex; i < list.Count; i++)
             {
                 var tx = list[i];
+                if (tx.IsCompletedOverlay && !replacedSyncedRow)
+                {
+                    continue;
+                }
+
                 switch (tx.Kind)
                 {
                     case Kind.Insert:
                         row = tx.Row;
-                        optimistic = true;
+                        replacedSyncedRow = true;
+                        if (!tx.IsCompletedOverlay)
+                        {
+                            optimistic = true;
+                        }
+
                         break;
                     case Kind.Update when row is not null:
                         row = tx.Change!(row);
-                        optimistic = true;
+                        if (!tx.IsCompletedOverlay)
+                        {
+                            optimistic = true;
+                        }
+
                         break;
                     case Kind.Delete:
                         row = null;
-                        optimistic = true;
+                        replacedSyncedRow = true;
+                        if (!tx.IsCompletedOverlay)
+                        {
+                            optimistic = true;
+                        }
+
                         break;
                 }
             }
@@ -736,7 +845,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             Assert.True(expectedMeta.SequenceEqual(actualMeta), $"metadata differs after '{what}'\nexpected: {string.Join("; ", expectedMeta)}\nactual:   {string.Join("; ", actualMeta)}");
             Assert.True(expectedMeta.Select(e => (e.Key, e.Row)).SequenceEqual(actualRows), $"rows differ after '{what}'");
             Assert.True(expectedView.SequenceEqual(_view), $"view differs after '{what}'\nexpected: {string.Join("; ", expectedView)}\nactual:   {string.Join("; ", _view)}");
-            Assert.Equal(_active.Count, _scope.Todos.PendingCount);
+            Assert.Equal(_active.Count(t => !t.IsCompletedOverlay), _scope.Todos.PendingCount);
             Assert.True(_scope.Todos.IsSynced);
 
             var probe = _rng.Next(1, MaxKey + 1);

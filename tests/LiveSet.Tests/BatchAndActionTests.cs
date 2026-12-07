@@ -1447,6 +1447,69 @@ public sealed class BatchAndActionTests
             await tx1.IsPersisted;
             Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
         }
+
+        // 6. Insert {local, 1} then Update Value + 10 where Update is ALREADY inside WaitForTxAsync(602L) when
+        //    normalized {server, 11} arrives with token 602L: keeps {local, 11} during delivery and after Update
+        //    completes while Insert stays pending, then settles to {server, 11} once Insert finishes.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            await ctx.WaitForTxAsync(601L);
+                        })
+                        .OnUpdate(async ctx =>
+                        {
+                            var waitTask = ctx.WaitForTxAsync(602L);
+                            updateWaiting.TrySetResult();
+                            await waitTask;
+                        }));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var tx1 = table.Insert(new Todo(1, "local", Value: 1));
+            var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
+            await updateWaiting.Task;
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            var observedAfterStaging = new List<(string Title, int Value)>();
+            using var sub = table.Connect().Subscribe(cs =>
+            {
+                foreach (var c in cs)
+                {
+                    if (c.Reason is ChangeReason.Add or ChangeReason.Update)
+                    {
+                        observedAfterStaging.Add((c.Current.Title, c.Current.Value));
+                    }
+                }
+            });
+            observedAfterStaging.Clear();
+
+            await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 602L));
+            await tx2.IsPersisted;
+            Assert.Equal(1, table.PendingCount);
+            Assert.Empty(observedAfterStaging);
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            source.Default.CompleteTx(601L);
+            insertGate.TrySetResult();
+            await tx1.IsPersisted;
+            Assert.Equal(0, table.PendingCount);
+            Assert.Equal([("server", 11)], observedAfterStaging);
+            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+        }
     }
 
     private sealed class AlwaysThrowingSaveStore<TRow>(IReadOnlyList<TRow> initial) : ILocalStore<TRow>

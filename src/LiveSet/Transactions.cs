@@ -181,6 +181,8 @@ public sealed class MutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
+    internal Action? NotifyFenceWait { get; init; }
+
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
 
@@ -202,6 +204,7 @@ public sealed class MutationContext<TRow, TKey>
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
         }
 
+        NotifyFenceWait?.Invoke();
         if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
         {
             RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
