@@ -24,8 +24,7 @@
     <ProjectReference Include="..\LiveSet.Blazor.Analyzers\LiveSet.Blazor.Analyzers.csproj"
                       PrivateAssets="all"
                       ReferenceOutputAssembly="false"
-                      OutputItemType="Analyzer"
-                      SetTargetFramework="TargetFramework=netstandard2.0" />
+                      OutputItemType="Analyzer" />
   </ItemGroup>
 
   <Target Name="_AttachLiveSetAnalyzerMetadata"
@@ -48,7 +47,7 @@
     </PropertyGroup>
     <MSBuild Projects="..\LiveSet.Blazor.Analyzers\LiveSet.Blazor.Analyzers.csproj"
              Targets="$(_LiveSetPackAnalyzerTarget)"
-             Properties="Configuration=$(Configuration);TargetFramework=netstandard2.0">
+             Properties="Configuration=$(Configuration)">
       <Output TaskParameter="TargetOutputs" ItemName="_LiveSetPackedAnalyzer" />
     </MSBuild>
     <ItemGroup>
