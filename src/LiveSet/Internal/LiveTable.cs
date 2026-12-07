@@ -1247,7 +1247,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 for (var pass = 0; pass < 8; pass++)
                 {
-                    LiveSourceRef? wanted = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                    LiveSourceRef? wanted = _life == TableLife.Live && WantsAttachment() ? _resolved : null;
                     var current = _attachment;
                     if (Equals(wanted, current?.Source))
                     {
@@ -1357,6 +1357,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
         }
     }
+
+    /// <summary>
+    /// Whether the table should be attached: while observed or while a transaction is pending, and for a local source
+    /// for the rest of the scope once first attached. A local table's rows belong to the scope anyway, and detaching an
+    /// unobserved one after each mutation would copy every row back in on the next (O(rows) per write).
+    /// </summary>
+    private bool WantsAttachment() =>
+        _holders > 0 || _transactionCount > 0 || (_everAttached && _registration.Factory is LocalLiveSource<TRow, TKey>);
 
     // Releasing a source must not leave the switch half done.
     private static void DisposeQuietly(Attachment? attachment)
