@@ -52,9 +52,11 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
   `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when subscribed directly, while
   synchronous snapshot reads on them (`Value`, `IsSynced`, `PendingCount`, `Error`) still warn.
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
-  `MutationError`.
-- `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every
-  listed table has been synced, and stays cleared; `WaitForLoadAsync()` awaits it (useful while prerendering).
+  `MutationError`; `ObserveStatus(tables)` re-renders when `IsSynced`, `Error` or `PendingCount` changes on any given
+  table.
+- `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` clears automatically once every
+  source table touched by the query (or listed in `waitFor` for raw `IChangeSet` pipelines) has synced, and stays
+  cleared across re-renders; `WaitForLoadAsync()` awaits it (useful while prerendering).
 - Components that can't inherit use `LiveBinder` (`new LiveBinder(InvokeAsync, StateHasChanged)`, disposed with the
   component).
 

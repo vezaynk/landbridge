@@ -1,19 +1,116 @@
 # LiveSet
 
-Reactive client tables for .NET in the spirit of TanStack DB. See `docs/liveset-spec.md`.
+Reactive, normalized client tables for `.NET 10` in the spirit of [TanStack DB](https://tanstack.com/db), built on `DynamicData` and `System.Reactive`.
 
-Sources are connectors:
+- **Pluggable sync sources:** ElectricSQL shapes (`LiveSet.ElectricSql`), HTTP/REST pull & polling (`.Fetch`), in-memory/custom stores (`.Local`), and `localStorage`/`sessionStorage` (`LiveSet.BrowserStorage`).
+- **Shared truth, scoped intent:** Synced rows live in ref-counted, value-keyed collections; optimistic mutations, `VisibleWhen` rules, and user identity live in scoped `ILiveTable<TRow, TKey>` views.
+- **Incremental relational queries:** `Where` (static or bound to `ReactiveVar<T>`), `Select`, O(1) hash-indexed `LeftJoin` / `LeftJoinOptional` / `InnerJoin`, `Watch(key)`, and AOT-safe `LiveOrder`.
+- **Exact optimistic replay:** Pending updates store pure `Func<TRow, TRow>` transforms rather than full-row snapshots, so mid-stack rollbacks and concurrent upstream edits to untouched columns resolve accurately.
+- **Trimming & Native AOT clean:** Targets `net10.0` with `IsAotCompatible=true` and zero runtime expression compilation.
 
-- **Electric** (`LiveSet.ElectricSql`): `.Shape(...)` syncs a Postgres shape; mutations go to your API and hand off with `WaitForTxAsync(txid)`.
-- **Fetch / REST** (this package): `.Fetch(...)` pulls snapshots from any async delegate (e.g. `HttpClient`), diffs with `EditDiff`, optionally polls with `.PollEvery(...)`, and hands off mutations via `ctx.RefetchAsync()` or `table.RefreshAsync()`.
-- **Local** (this package): `.Local(initialData)` keeps rows in memory for the scope; `.Local(services => store)` backs
-  them with an `ILocalStore<TRow>`.
-- **Browser storage** (`LiveSet.BrowserStorage`): `.LocalStorage(key, typeInfo)` / `.SessionStorage(key, typeInfo)`.
+---
 
-Queries and transactions:
+## Connectors & Registration
 
-- **Incremental queries**: `Where` (static or with `ReactiveVar<T>`), `Select`, O(1) `LeftJoin` / `InnerJoin`, `Watch(key)`, and AOT-safe `LiveOrder.By(...)` / `.ThenBy(...)`.
-- **Optimistic mutations & actions**: single-row `Insert` / `Update` / `Delete`, multi-row `table.Batch(...)`, cross-table `ILiveTransactions.Execute(...)`, and reusable `LiveAction<TInput>` (`AddAction` / `CreateAction`).
+```csharp
+using LiveSet;
 
-`LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, fences and identity switches; apps should
-use `.Local()`.
+builder.Services.AddLiveSet()
+    // 1. HTTP / async pull source (pooled singleton by default; creates a DI scope per fetch)
+    .AddTable<Project, Guid>(p => p.Id, t => t
+        .Fetch(
+            async (sp, ct) => await sp.GetRequiredService<IProjectApi>().ListAsync(ct),
+            o => o.PollEvery(TimeSpan.FromSeconds(30)))
+        .OnUpdate(async ctx =>
+        {
+            var api = ctx.Services.GetRequiredService<IProjectApi>();
+            await api.RenameAsync(ctx.Key, ctx.Modified!.Name, ctx.CancellationToken);
+            await ctx.RefetchAsync(); // pulls fresh snapshot before dropping optimistic state
+        }))
+
+    // 2. Scoped in-memory or custom ILocalStore<TRow> source
+    .AddTable<DraftFilter, string>(d => d.Id, t => t
+        .Local([new DraftFilter("default", ShowCompleted: false)]));
+```
+
+| Connector | Package | Lifetime | Optimistic Handoff |
+| --- | --- | --- | --- |
+| `.Shape(...)` | `LiveSet.ElectricSql` | `Singleton` (pooled by shape) | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
+| `.Fetch(...)` | `LiveSet` | `Singleton` (default) or `Scoped` | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
+| `.Local(...)` | `LiveSet` | `Scoped` | Automatic (commits to memory / `ILocalStore<TRow>`) |
+| `.LocalStorage(...)` / `.SessionStorage(...)` | `LiveSet.BrowserStorage` | `Scoped` | Automatic (serializes via `JsonTypeInfo<TRow>`) |
+
+### Resolving Tables in DI
+
+- **Components & per-request/per-circuit code** inject **`ILiveTable<TRow, TKey>`** (scoped) and **`ILiveTransactions`** (scoped).
+- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (for fixed singleton sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned singleton sources). Never inject `ILiveTable` into a singleton.
+
+---
+
+## Incremental Queries
+
+`ILiveTable<TRow, TKey>` and `ILiveCollection<TRow, TKey>` compose directly with LINQ-style `LiveStream<T, TKey>` operators (and expose raw `IObservable<IChangeSet<TRow, TKey>>` via `Connect()` when you want any DynamicData operator, then `.ToLiveStream(table)`):
+
+```csharp
+var search = new ReactiveVar<string>("");
+
+LiveStream<TodoRowView, Guid> stream = todos
+    .Where(search, (todo, term) => todo.Title.Contains(term, StringComparison.OrdinalIgnoreCase))
+    .LeftJoin(projects, todo => todo.ProjectId, (todo, project) => new TodoRowView(todo, project?.Name))
+    .Select(view => view with { ProjectName = view.ProjectName ?? "Inbox" });
+
+IComparer<TodoRowView> order = LiveOrder
+    .By((TodoRowView v) => v.Todo.Done)
+    .ThenByDescending(v => v.Todo.CreatedAt);
+
+// Single-row observation (replays current Optional<TRow> immediately):
+IObservable<Optional<Todo>> one = todos.Watch(todoId);
+```
+
+---
+
+## Optimistic Mutations, Batches & Actions
+
+Update lambdas must be **pure** (they replay whenever the key's synced row or pending transaction stack changes), and persistence handlers should write **only the fields mutated by that intent**:
+
+```csharp
+// Single-row optimistic mutations (start persisting immediately):
+LiveTransaction tx1 = todos.Insert(new Todo(Guid.NewGuid(), "Ship docs", Done: false, ProjectId: null));
+LiveTransaction tx2 = todos.Update(id, t => t with { Done = !t.Done });
+LiveTransaction tx3 = todos.Delete(id);
+
+// Multi-row atomic batch on one table (uses inline persist callback or the table's .OnBatch(...) handler):
+LiveTransaction batchTx = todos.Batch(
+    batch =>
+    {
+        foreach (var doneId in completedIds)
+            batch.Delete(doneId);
+    },
+    persist: async ctx =>
+    {
+        var api = ctx.Services.GetRequiredService<ITodoApi>();
+        var txid = await api.DeleteManyAsync(ctx.Mutations.Select(m => m.Key).ToArray(), ctx.CancellationToken);
+        await ctx.WaitForTxAsync(txid);
+    });
+
+// Cross-table transaction or reusable domain action (inject ILiveTransactions or register via builder.AddAction<TInput>):
+LiveTransaction moveTx = transactions.Execute(
+    mutate: tx =>
+    {
+        tx.Update(todos, todoId, t => t with { ProjectId = targetProjectId });
+        tx.Update(projects, targetProjectId, p => p with { OpenCount = p.OpenCount + 1 });
+    },
+    persist: async ctx =>
+    {
+        var api = ctx.Services.GetRequiredService<ITodoApi>();
+        var txid = await api.MoveTodoAsync(todoId, targetProjectId, ctx.CancellationToken);
+        await ctx.WaitForTxAsync(todos, txid);
+        await ctx.WaitForTxAsync(projects, txid);
+    });
+```
+
+---
+
+## Testing
+
+`LiveSet.Testing` ships `InMemoryLiveSync<TRow, TKey>` (`ILiveSync` + `ITxFence<long>`) and `InMemoryLiveSource<TRow, TKey>` (`.InMemory(source)`) for deterministic unit testing of queries, fence ordering, rollbacks, and identity switches without a database or network. For normal in-memory app state, use `.Local(...)`.
