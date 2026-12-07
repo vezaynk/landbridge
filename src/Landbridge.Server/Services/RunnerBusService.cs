@@ -177,9 +177,10 @@ public sealed class RunnerBusService(
             .ExecuteUpdateAsync(s => s.SetProperty(r => r.Connected, false), CancellationToken.None);
     }
 
-    public async Task ProcessOutboxBatchAsync(Guid runnerId, RunnerOutboxBatch batch, CancellationToken ct)
+    public async Task<string?> ProcessOutboxBatchAsync(Guid runnerId, RunnerOutboxBatch batch, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
+        string? authoritativeLabel = null;
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
             if (batch.AckUpToSeq > 0)
@@ -194,6 +195,11 @@ public sealed class RunnerBusService(
             {
                 runner.LastSeenAt = now;
                 runner.Connected = true;
+                if (!string.IsNullOrWhiteSpace(batch.Label))
+                {
+                    runner.Label = OnboardingService.SanitizeDisplayLabel(batch.Label, runner.Label);
+                }
+
                 if (!string.IsNullOrEmpty(batch.Os))
                 {
                     runner.Os = batch.Os;
@@ -212,6 +218,7 @@ public sealed class RunnerBusService(
                 }
 
                 await db.SaveChangesAsync(ct);
+                authoritativeLabel = runner.Label;
             }
         }
 
@@ -219,6 +226,8 @@ public sealed class RunnerBusService(
         {
             await ProcessOutboundEventAsync(runnerId, ev, ct);
         }
+
+        return authoritativeLabel;
     }
 
     public async Task ProcessOutboundEventAsync(Guid runnerId, RunnerOutboundEvent ev, CancellationToken ct)

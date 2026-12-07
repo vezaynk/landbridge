@@ -73,6 +73,39 @@ public static class OperatorEndpoints
             return Results.Ok();
         });
 
+        group.MapPost("/runners/{id:guid}/label", async (
+            Guid id,
+            UpdateRunnerLabelRequest req,
+            HttpContext http,
+            CredentialService credentials,
+            IDbContextFactory<LandbridgeDbContext> dbFactory,
+            CancellationToken ct) =>
+        {
+            if (await credentials.ValidateBearerAsync(http, "operator", ct) is null)
+            {
+                return Results.Unauthorized();
+            }
+
+            var sanitized = OnboardingService.SanitizeDisplayLabel(req.Label, "");
+            if (string.IsNullOrEmpty(sanitized))
+            {
+                return Results.BadRequest("Label cannot be empty.");
+            }
+
+            await using var db = await dbFactory.CreateDbContextAsync(ct);
+            var runner = await db.Runners.FirstOrDefaultAsync(r => r.Id == id, ct);
+            if (runner is null)
+            {
+                return Results.NotFound();
+            }
+
+            runner.Label = sanitized;
+            await db.SaveChangesAsync(ct);
+            return Results.Json(
+                new RunnerOutboxResponse(runner.Label, runner.Id),
+                LandbridgeJsonContext.Default.RunnerOutboxResponse);
+        });
+
         group.MapPost("/scopes/{id:guid}/revoke", async (
             Guid id,
             HttpContext http,
