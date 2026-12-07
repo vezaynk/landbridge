@@ -214,6 +214,13 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   `Modified` (the result at that moment) and the table's fence, performs the write and, when the source supports it,
   awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. Returning without awaiting drops the optimistic row
   as soon as the handler completes (documented, same as TanStack).
+- **Missing handlers throw.** As in TanStack DB (`MissingInsertHandlerError` / `MissingUpdateHandlerError` /
+  `MissingDeleteHandlerError`), a direct `Insert`, `Update` or `Delete` on a table without the matching handler throws
+  `LiveMissingHandlerException` synchronously, before any optimistic change and before the key is checked; otherwise the
+  change would show and then silently revert. The check is per operation (a table with only `OnUpdate` accepts updates).
+  `Batch` and `ILiveTransactions.Execute` without a `persist` callback (TanStack's transactions require a `mutationFn`)
+  throw the same way when a staged mutation's table has no `OnBatch`, isn't a local table, and has no handler for that
+  mutation's kind. Local tables (§9.6) always provide their handlers.
 - **Persist the intent, not the row.** Because updates stack (§6.3), `Modified` can include another pending
   transaction's change that later fails. Handlers write only the fields their own mutation changes (for example
   `api.SetDone(ctx.Key, ctx.Modified.Done)`), never `Modified` as a whole row. Documented prominently; a

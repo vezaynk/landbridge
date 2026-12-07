@@ -147,19 +147,64 @@ public sealed class TransactionTests
     }
 
     [Fact]
-    public async Task NoHandler_CompletesImmediately()
+    public void NoHandler_ThrowsBeforeAnyOptimisticChange()
     {
+        // As TanStack DB's MissingInsertHandlerError / MissingUpdateHandlerError / MissingDeleteHandlerError: without a
+        // handler the change would show and then silently revert, so the direct call throws instead.
         using var host = Host.Create();
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "A")]);
         using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        rows.Clear();
 
-        var tx = scope.Todos.Update(1, t => t with { Done = true });
+        var update = Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Update(1, t => t with { Done = true }));
+        Assert.Equal(LiveMutationKind.Update, update.Kind);
+        Assert.Equal(LiveMutationKind.Insert, Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Insert(new Todo(2, "B"))).Kind);
+        Assert.Equal(LiveMutationKind.Delete, Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Delete(1)).Kind);
 
-        Assert.Equal(LiveTransactionState.Completed, tx.State);
-        await tx.IsPersisted;
+        // Checked before the key, like TanStack DB: a missing key still reports the missing handler.
+        Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Update(42, t => t));
+
+        Assert.Equal(0, rows.Changes);
         Assert.Equal(new Todo(1, "A"), rows.Items[1]);
         Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Fact]
+    public async Task MissingHandler_IsCheckedPerOperation()
+    {
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+
+        await scope.Todos.Update(1, t => t with { Done = true }).IsPersisted;
+        Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Insert(new Todo(2, "B")));
+        Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Delete(1));
+    }
+
+    [Fact]
+    public async Task MissingHandler_BatchAndExecute_RequirePersistOrAHandler()
+    {
+        // As TanStack DB, where a transaction needs a mutationFn: a batch without persist needs OnBatch or a handler for
+        // every staged kind. With persist, no handler is needed.
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var runner = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        var batch = Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Batch(b => b.Update(1, t => t with { Done = true })));
+        Assert.Equal(LiveMutationKind.Update, batch.Kind);
+        var execute = Assert.Throws<LiveMissingHandlerException>(() => runner.Execute(b => b.Delete(scope.Todos, 1)));
+        Assert.Equal(LiveMutationKind.Delete, execute.Kind);
+        Assert.Equal(0, scope.Todos.PendingCount);
+
+        var persisted = false;
+        await scope.Todos.Batch(b => b.Update(1, t => t with { Done = true }), _ =>
+        {
+            persisted = true;
+            return Task.CompletedTask;
+        }).IsPersisted;
+        Assert.True(persisted);
     }
 
     [Fact]
@@ -233,7 +278,7 @@ public sealed class TransactionTests
     [Fact]
     public void UpdateMissingKey_Throws()
     {
-        using var host = Host.Create();
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask).OnDelete(_ => Task.CompletedTask));
         using var scope = host.CreateScope();
         Assert.Throws<KeyNotFoundException>(() => scope.Todos.Update(42, t => t));
         Assert.Throws<KeyNotFoundException>(() => scope.Todos.Delete(42));

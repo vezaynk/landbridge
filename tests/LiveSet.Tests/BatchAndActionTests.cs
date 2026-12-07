@@ -110,7 +110,7 @@ public sealed class BatchAndActionTests
     [Fact]
     public void Batch_ValidationFailureMidBatch_LeavesTableUnchanged()
     {
-        using var host = Host.Create();
+        using var host = Host.Create(t => t.OnBatch(_ => Task.CompletedTask));
         host.Todos.Default.Reset([new Todo(1, "one")]);
 
         using var scope = host.CreateScope();
@@ -734,65 +734,59 @@ public sealed class BatchAndActionTests
     [Fact]
     public async Task AbortedTwoPhaseSave_RevertsStoreWhenSaveCompletesAfterCancellation()
     {
-        var userTodos = new InMemoryLiveSource<Todo, int>(t => t.Id, static u => u.Identity?.Name ?? "anon");
-        userTodos["alice"].Reset([new Todo(1, "alice-todo")]);
-        userTodos["bob"].Reset([new Todo(2, "bob-todo")]);
-
+        // A cross-table default persist across two local tables, aborted (scope disposal) while the second table's
+        // SaveAsync is parked; SaveAsync then ignores cancellation and finishes writing "Beta", so the store is reverted.
         var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revertCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var projectStore = new GatedUncancelableStore<Project>([new Project(1, "Alpha")], saveStarted, releaseSave, revertCompleted);
 
-        var identity = new TestIdentity();
-        identity.Set(TestIdentity.Principal("alice"));
         var services = new ServiceCollection();
-        services.AddSingleton<ILiveIdentity>(identity);
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, b => b.InMemory(userTodos))
+            .AddTable<Todo, int>(t => t.Id, b => b.Local([new Todo(1, "todo")]))
             .AddTable<Project, int>(p => p.Id, b => b.Local(_ => projectStore));
 
         await using var provider = services.BuildServiceProvider();
-        using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
-        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
-
-        using var todoCache = todos.Connect().AsObservableCache();
+        LiveTransaction tx;
         var projectNames = new List<string>();
-        using var projectSub = projects.Connect().Subscribe(cs =>
+        using (var scope = provider.CreateScope())
         {
-            foreach (var change in cs)
-            {
-                if (change.Reason is ChangeReason.Add or ChangeReason.Update)
-                {
-                    projectNames.Add(change.Current.Name);
-                }
-            }
-        });
+            var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+            var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
-        while (!todos.IsSynced || !projects.IsSynced)
-        {
-            await Task.Delay(5);
+            using var todoCache = todos.Connect().AsObservableCache();
+            using var projectSub = projects.Connect().Subscribe(cs =>
+            {
+                foreach (var change in cs)
+                {
+                    if (change.Reason is ChangeReason.Add or ChangeReason.Update)
+                    {
+                        projectNames.Add(change.Current.Name);
+                    }
+                }
+            });
+
+            while (!todos.IsSynced || !projects.IsSynced)
+            {
+                await Task.Delay(5);
+            }
+
+            Assert.Equal(["Alpha"], projectNames);
+
+            tx = txRunner.Execute(b =>
+            {
+                b.Update(todos, 1, t => t with { Title = "updated" });
+                b.Update(projects, 1, p => p with { Name = "Beta" });
+            });
+
+            await saveStarted.Task;
+            Assert.Equal(["Alpha", "Beta"], projectNames);
         }
 
-        Assert.Equal(["Alpha"], projectNames);
-
-        var tx = txRunner.Execute(b =>
-        {
-            b.Update(todos, 1, t => t with { Title = "alice-updated" });
-            b.Update(projects, 1, p => p with { Name = "Beta" });
-        });
-
-        await saveStarted.Task;
-        Assert.Equal(["Alpha", "Beta"], projectNames);
-
-        // Switch identity while SaveAsync is parked; SaveAsync then ignores cancellation and finishes writing "Beta".
-        identity.Set(TestIdentity.Principal("bob"));
         releaseSave.TrySetResult();
-
-        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tx.IsPersisted);
         await revertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(["Alpha", "Beta", "Alpha"], projectNames);
         Assert.Equal(2, projectStore.SaveCalls);
         Assert.Equal("Alpha", Assert.Single(projectStore.LastSaved).Name);
     }
@@ -973,45 +967,40 @@ public sealed class BatchAndActionTests
             releaseSave,
             revertCompleted);
 
-        var userTodos = new InMemoryLiveSource<Todo, int>(t => t.Id, static u => u.Identity?.Name ?? "anon");
-        userTodos["alice"].Reset([new Todo(1, "alice-todo")]);
-        userTodos["bob"].Reset([new Todo(2, "bob-todo")]);
-
-        var identity = new TestIdentity();
-        identity.Set(TestIdentity.Principal("alice"));
-
+        // A cross-table default persist across two local tables, aborted (scope disposal) while the second table's
+        // SaveAsync is parked; SaveAsync then writes and throws OperationCanceledException, so the store is reverted.
         var services = new ServiceCollection();
-        services.AddSingleton<ILiveIdentity>(identity);
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(userTodos))
+            .AddTable<Todo, int>(t => t.Id, t => t.Local([new Todo(1, "todo")]))
             .AddTable<Project, int>(p => p.Id, p => p.Local(_ => projectStore));
 
         await using var provider = services.BuildServiceProvider();
-        using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
-        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
-
-        using var todoSub = todos.Connect().Subscribe(_ => { });
-        using var projectCache = projects.Connect().AsObservableCache();
-        while (!todos.IsSynced || !projects.IsSynced)
+        LiveTransaction tx;
+        using (var scope = provider.CreateScope())
         {
-            await Task.Delay(5);
+            var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+            var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+            using var todoSub = todos.Connect().Subscribe(_ => { });
+            using var projectCache = projects.Connect().AsObservableCache();
+            while (!todos.IsSynced || !projects.IsSynced)
+            {
+                await Task.Delay(5);
+            }
+
+            tx = txRunner.Execute(b =>
+            {
+                b.Update(todos, 1, t => t with { Title = "updated" });
+                b.Update(projects, 1, p => p with { Name = "Beta" });
+            });
+
+            await saveStarted.Task;
         }
 
-        var tx = txRunner.Execute(b =>
-        {
-            b.Update(todos, 1, t => t with { Title = "alice-updated" });
-            b.Update(projects, 1, p => p with { Name = "Beta" });
-        });
-
-        await saveStarted.Task;
-        identity.Set(TestIdentity.Principal("bob"));
         releaseSave.TrySetResult();
-
-        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tx.IsPersisted);
         await revertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal("Alpha", projectCache.Lookup(1).Value.Name);
         Assert.Equal(2, projectStore.SaveCalls);
         Assert.Equal("Alpha", Assert.Single(projectStore.LastSaved).Name);
 

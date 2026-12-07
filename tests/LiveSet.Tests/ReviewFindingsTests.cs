@@ -224,14 +224,17 @@ public sealed class ReviewFindingsTests
     {
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        using var rig = Rig.Create(user => user.Identity!.Name!, onCreate: key =>
-        {
-            if (key == "bob")
+        using var rig = Rig.Create(
+            user => user.Identity!.Name!,
+            onCreate: key =>
             {
-                entered.Set();
-                release.Wait(TimeSpan.FromSeconds(10));
-            }
-        });
+                if (key == "bob")
+                {
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                }
+            },
+            configure: t => t.OnUpdate(_ => Task.CompletedTask));
         rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
         using var scope = rig.CreateScope();
         scope.Identity.Set(TestIdentity.Principal("alice"));
