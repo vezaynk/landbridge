@@ -1,8 +1,6 @@
 # LiveSet: Architecture & Implementation Specification
 
-Status: draft v4. v4 replaces v3's in-memory partition router with a pool of collections keyed by shape: the unit of
-sharing is the upstream shape, and the same shape definition drives Blazor Server and WebAssembly. Settled items are
-listed in §13.
+Status: v1. Settled items are listed in §13.
 
 ## 1. Vision
 
@@ -420,18 +418,16 @@ row, previous row), `IsReset`, `IsUpToDate` and `Version`. The connector subscri
   collection applies it with `EditDiff`. O(N) work happens only there;
 - maps `IsUpToDate` to `IsSynced` and the shape's error to `OnError`.
 
-Confirmed in `docs/liveset-design-note.md` §1.
-
 ### 9.2 Fence
 
 `ITxFence<ulong>` delegates to `shape.WaitForTxIdAsync(txid, ct)` with the timeout applied. The fence-ordering rule in
 §5 holds because the shape notifies observers before it resolves txid waits, and waiter continuations run
-asynchronously (design note §2.1). The connector must therefore apply each batch to its collection synchronously
+asynchronously. The connector must therefore apply each batch to its collection synchronously
 inside `OnNext`, with no `ObserveOn`, scheduler or queue in between; a test pins this down (§12.5).
 
 Txid waits must also resolve from snapshot visibility, not only from change messages: snapshot rows carry no txids, so
 a write committed before a shape's snapshot (cold shape, 409 rotation, re-created shape) would otherwise time out and
-report a false failure. Requires the `ElectricSql` change in §9.5 (design note §2.2).
+report a false failure. Requires the `ElectricSql` change in §9.5.
 
 Limitation (documented): a txid resolves only if the write touched a row in the shape. Writes that move a row out of
 the shape's `where`, or touch only other tables, never resolve and roll back on timeout; handlers for such writes
@@ -458,8 +454,7 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
     teams stays on one stream (verified: a team change arrives as one `update`). Each user's shape is unique, so
     teammates don't share it. Use `= ANY($n)` with an array-literal parameter for variable-length lists, so the
     `where` text is identical for every user; `ElectricSql` provides `PgArray.Literal(IEnumerable<string?>)` to
-    quote elements correctly. Electric 1.8.1 also accepts `IN ($1, $2)`, `IN ('a','b')` and `ANY($1::text[])`
-    (design note §3).
+    quote elements correctly. Electric 1.8.1 also accepts `IN ($1, $2)`, `IN ('a','b')` and `ANY($1::text[])`.
   - *Shared team view:* register the table at team or workspace scope (`team_id = $1`) when sharing one shape across
     teammates matters more than a unified cross-team list. A user in several teams then uses one table registration
     per scope (for example the selected workspace), never one table merging several shapes.
@@ -588,8 +583,8 @@ LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
 
 ## 12. Verification
 
-1. **Design note** (`docs/liveset-design-note.md`, done 2026-12-05): delta extraction, fence ordering, `where` forms
-   and transport, verified against the current `ElectricSql` and a live Electric 1.8.1. Its findings are folded into
+1. **Electric protocol verification** (verified against `ElectricSql` and live Electric 1.8.1): delta extraction, fence ordering, `where` forms
+   and transport, folded into
    §5, §9.1–§9.3 and §9.5.
 2. **Unit tests (`LiveSet.Tests`).**
    - `InMemoryLiveSync` → table → `Filter(ReactiveVar)` + `RightJoinMany`/`TransformMany` (parent late, rename, delete, several children) + sort.
