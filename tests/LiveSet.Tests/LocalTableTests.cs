@@ -213,6 +213,72 @@ public sealed class LocalTableTests
         Assert.IsType<IOException>(write.InnerException);
     }
 
+    [Fact]
+    public async Task Store_EachSave_SeesTheRowsAfterThatWrite()
+    {
+        // Writes are staged over the committed rows rather than copied; the store still gets the whole table each time.
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        store.CompleteLoad([new Todo(1, "one"), new Todo(2, "two")]);
+
+        await table.Insert(new Todo(3, "three")).IsPersisted;
+        await table.Update(1, t => t with { Done = true }).IsPersisted;
+        await table.Delete(2).IsPersisted;
+
+        Assert.Equal(3, store.Saves.Count);
+        Assert.Equal([1, 2, 3], store.Saves[0].Select(t => t.Id).Order());
+        Assert.Equal([1, 2, 3], store.Saves[1].Select(t => t.Id).Order());
+        Assert.True(store.Saves[1].Single(t => t.Id == 1).Done);
+        Assert.Equal([1, 3], store.Saves[2].Select(t => t.Id).Order());
+        Assert.Equal([1, 3], cache.Items.Select(t => t.Id).Order());
+    }
+
+    [Fact]
+    public async Task Store_FailedSave_CommitsNothing_SoTheNextSaveOmitsIt()
+    {
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+        store.CompleteLoad([new Todo(1, "one")]);
+        await WaitUntil(() => cache.Count == 1);
+
+        store.FailNextSave = true;
+        await Assert.ThrowsAsync<IOException>(() => table.Update(1, t => t with { Title = "lost" }).IsPersisted);
+        Assert.Equal("one", Assert.Single(cache.Items).Title);
+
+        await table.Insert(new Todo(2, "two")).IsPersisted;
+        var saved = Assert.Single(store.Saves);
+        Assert.Equal("one", saved.Single(t => t.Id == 1).Title);
+        Assert.Equal([1, 2], saved.Select(t => t.Id).Order());
+    }
+
+    [Fact]
+    public async Task UnobservedTable_StaysAttachedForTheScope_SoWritesDontReplayEveryRow()
+    {
+        var store = new FakeStore();
+        using var root = Build(t => t.Local(_ => store));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var source = (LocalLiveSource<Todo, int>)scope.ServiceProvider
+            .GetRequiredService<LiveTableRegistration<Todo, int>>().Factory;
+        store.CompleteLoad([new Todo(1, "one")]);
+
+        // Nobody subscribes. The first write attaches and loads; the source then stays for the scope, so the next write
+        // does not create another one (which would replay every row) or load the store again.
+        await table.Update(1, t => t with { Done = true }).IsPersisted;
+        await table.Update(1, t => t with { Title = "uno" }).IsPersisted;
+
+        Assert.Equal(1, source.CreateCount);
+        Assert.Equal(1, store.Loads);
+        Assert.True(((ILiveStatus)table).IsSynced);
+        Assert.Equal("uno", table.Lookup(1).Value.Title);
+    }
+
     private static async Task WaitUntil(Func<bool> condition)
     {
         for (var i = 0; i < 200 && !condition(); i++)
@@ -229,13 +295,19 @@ public sealed class LocalTableTests
 
         public List<IReadOnlyList<Todo>> Saves { get; } = [];
 
+        public int Loads { get; private set; }
+
         public bool FailNextSave { get; set; }
 
         public void CompleteLoad(IReadOnlyList<Todo> rows) => _load.SetResult(rows);
 
         public void FailLoad(Exception error) => _load.SetException(error);
 
-        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken) => new(_load.Task);
+        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken)
+        {
+            Loads++;
+            return new(_load.Task);
+        }
 
         public async ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken)
         {
