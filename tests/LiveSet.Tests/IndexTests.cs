@@ -13,7 +13,7 @@ public sealed class IndexTests
         using var host = Host.Create();
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2), new Todo(3, "c", ProjectId: 1)]);
-        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 1));
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)));
         Assert.Equal([1, 3], recorder.Items.Keys.Order());
 
         host.Todos.Default.Upsert(new Todo(4, "d", ProjectId: 1));
@@ -34,7 +34,7 @@ public sealed class IndexTests
         using var host = Host.Create(t => t.OnInsert(_ => persist.Task));
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
-        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 1));
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)));
 
         var tx = scope.Todos.Insert(new Todo(2, "new", ProjectId: 1));
         Assert.Equal([1, 2], recorder.Items.Keys.Order());
@@ -51,7 +51,7 @@ public sealed class IndexTests
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
         using var project = new ReactiveVar<int>(1);
-        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, project));
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(project)));
         Assert.Equal([1], recorder.Items.Keys);
 
         project.Value = 2;
@@ -71,7 +71,7 @@ public sealed class IndexTests
         using var host = Host.Create();
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
-        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 1));
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)));
 
         host.Todos.Default.Delete(1);
         Assert.Empty(recorder.Items);
@@ -90,8 +90,8 @@ public sealed class IndexTests
         var table = scope.Todos;
         var index = new LiveIndex<Todo, int>(t => t.ProjectId);
         var host1 = LiveIndexHost<Todo, int, int>.For(table, index, table.Connect);
-        var query1 = table.Where(index, 1);
-        var query2 = table.Where(index, 2);
+        var query1 = table.Where(index.Is(1));
+        var query2 = table.Where(index.Is(2));
         Assert.False(host1.IsBuilt);
 
         var first = new Recorder<Todo, int>(query1);
@@ -119,7 +119,7 @@ public sealed class IndexTests
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
         using var viaWhere = new Recorder<Todo, int>(scope.Todos.Where(t => t.ProjectId == 5));
-        using var viaIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject, 5));
+        using var viaIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(5)));
         Assert.Equal(viaWhere.ChangeSets.Count, viaIndex.ChangeSets.Count);
         Assert.Empty(viaIndex.Items);
     }
@@ -129,7 +129,7 @@ public sealed class IndexTests
     {
         using var host = Host.Create();
         using var scope = host.CreateScope();
-        var stream = scope.Todos.Where(ByProject, 1);
+        var stream = scope.Todos.Where(ByProject.Is(1));
         Assert.Same(scope.Todos, Assert.Single(stream.Sources));
     }
 
@@ -139,8 +139,8 @@ public sealed class IndexTests
         using var host = Host.Create();
         host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
         var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var first = new Recorder<Todo, int>(collection.Where(ByProject, 1));
-        using var second = new Recorder<Todo, int>(collection.Where(ByProject, 2));
+        using var first = new Recorder<Todo, int>(collection.Where(ByProject.Is(1)));
+        using var second = new Recorder<Todo, int>(collection.Where(ByProject.Is(2)));
         Assert.Equal([1], first.Items.Keys);
         Assert.Equal([2], second.Items.Keys);
 
@@ -156,9 +156,9 @@ public sealed class IndexTests
         using var scope = host.CreateScope();
         var random = new Random(408);
         using var project = new ReactiveVar<int>(0);
-        var byIndex = Enumerable.Range(0, 4).Select(p => new Recorder<Todo, int>(scope.Todos.Where(ByProject, p))).ToList();
+        var byIndex = Enumerable.Range(0, 4).Select(p => new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(p)))).ToList();
         var byWhere = Enumerable.Range(0, 4).Select(p => new Recorder<Todo, int>(scope.Todos.Where(t => t.ProjectId == p))).ToList();
-        using var switchingIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject, project));
+        using var switchingIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(project)));
         using var switchingWhere = new Recorder<Todo, int>(scope.Todos.Where(project, (t, p) => t.ProjectId == p));
         try
         {

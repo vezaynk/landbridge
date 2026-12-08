@@ -7,7 +7,7 @@ namespace LiveSet;
 
 /// <summary>
 /// An equality index over one value of a row, like TanStack DB's <c>createIndex</c> (spec §7.4). Declare it once (a
-/// <see langword="static readonly"/> field) and query with <c>table.Where(index, value)</c>: instead of running a
+/// <see langword="static readonly"/> field) and query with <c>table.Where(index.Is(value))</c>: instead of running a
 /// predicate over every row for every query, the table groups its rows by the value once, and each query reads one group.
 /// </summary>
 /// <remarks>
@@ -31,63 +31,76 @@ public sealed class LiveIndex<TRow, TValue>
 
     /// <summary>The indexed value of a row.</summary>
     public Func<TRow, TValue> Selector { get; }
+
+    /// <summary>The condition "the indexed value equals <paramref name="value"/>", for <c>Where</c>.</summary>
+    public LiveIndexMatch<TRow, TValue> Is(TValue value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new LiveIndexMatch<TRow, TValue>(this, Observable.Return(value));
+    }
+
+    /// <summary>
+    /// The condition "the indexed value equals the latest <paramref name="value"/>", for <c>Where</c>. A new value switches
+    /// the query to its group in one step: the old group's rows are removed and the new group's added.
+    /// </summary>
+    public LiveIndexMatch<TRow, TValue> Is(IObservable<TValue> value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new LiveIndexMatch<TRow, TValue>(this, value);
+    }
+}
+
+/// <summary>
+/// An equality condition on a <see cref="LiveIndex{TRow, TValue}"/>, created by <see cref="LiveIndex{TRow, TValue}.Is(TValue)"/>
+/// and passed to <c>Where</c>.
+/// </summary>
+/// <typeparam name="TRow">The row type.</typeparam>
+/// <typeparam name="TValue">The indexed value type.</typeparam>
+public sealed class LiveIndexMatch<TRow, TValue>
+    where TRow : notnull
+    where TValue : notnull
+{
+    internal LiveIndexMatch(LiveIndex<TRow, TValue> index, IObservable<TValue> value)
+    {
+        Index = index;
+        Value = value;
+    }
+
+    /// <summary>The index the condition reads.</summary>
+    public LiveIndex<TRow, TValue> Index { get; }
+
+    /// <summary>The value to match; the latest one applies.</summary>
+    public IObservable<TValue> Value { get; }
 }
 
 /// <summary>Index-backed queries over tables and collections (spec §7.4).</summary>
 public static class LiveIndexExtensions
 {
-    /// <summary>The rows of <paramref name="table"/> whose indexed value equals <paramref name="value"/>.</summary>
+    /// <summary>The rows of <paramref name="table"/> matching <paramref name="match"/>, read from the index.</summary>
     public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
-        this ILiveTable<TRow, TKey> table, LiveIndex<TRow, TValue> index, TValue value)
-        where TRow : notnull
-        where TKey : notnull
-        where TValue : notnull
-    {
-        ArgumentNullException.ThrowIfNull(value);
-        return table.Where(index, Observable.Return(value));
-    }
-
-    /// <summary>
-    /// The rows of <paramref name="table"/> whose indexed value equals the latest <paramref name="value"/>. A new value
-    /// switches to its group in one step: the old group's rows are removed and the new group's added.
-    /// </summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
-        this ILiveTable<TRow, TKey> table, LiveIndex<TRow, TValue> index, IObservable<TValue> value)
+        this ILiveTable<TRow, TKey> table, LiveIndexMatch<TRow, TValue> match)
         where TRow : notnull
         where TKey : notnull
         where TValue : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
-        ArgumentNullException.ThrowIfNull(index);
-        ArgumentNullException.ThrowIfNull(value);
-        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(table, index, table.Connect).Lookup(value), [table]);
-    }
-
-    /// <summary>The synced rows of <paramref name="collection"/> whose indexed value equals <paramref name="value"/>.</summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
-        this ILiveCollection<TRow, TKey> collection, LiveIndex<TRow, TValue> index, TValue value)
-        where TRow : notnull
-        where TKey : notnull
-        where TValue : notnull
-    {
-        ArgumentNullException.ThrowIfNull(value);
-        return collection.Where(index, Observable.Return(value));
+        ArgumentNullException.ThrowIfNull(match);
+        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value), [table]);
     }
 
     /// <summary>
-    /// The synced rows of <paramref name="collection"/> whose indexed value equals the latest <paramref name="value"/>.
-    /// The index is shared by every query on the same collection instance.
+    /// The synced rows of <paramref name="collection"/> matching <paramref name="match"/>, read from the index. The index is
+    /// shared by every query on the same collection instance.
     /// </summary>
     public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
-        this ILiveCollection<TRow, TKey> collection, LiveIndex<TRow, TValue> index, IObservable<TValue> value)
+        this ILiveCollection<TRow, TKey> collection, LiveIndexMatch<TRow, TValue> match)
         where TRow : notnull
         where TKey : notnull
         where TValue : notnull
     {
         ArgumentNullException.ThrowIfNull(collection);
-        ArgumentNullException.ThrowIfNull(index);
-        ArgumentNullException.ThrowIfNull(value);
-        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(collection, index, collection.Connect).Lookup(value), [collection]);
+        ArgumentNullException.ThrowIfNull(match);
+        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(collection, match.Index, collection.Connect).Lookup(match.Value), [collection]);
     }
 }
 

@@ -364,14 +364,14 @@ Joins between tables are unaffected by the one-shape-per-table invariant (§4.1)
 ### 7.4 Equality indexes
 
 `LiveIndex<TRow, TValue>` declares an equality index on one value of a row, like TanStack DB's `createIndex`. Declare
-it once and query with `Where(index, value)` on a table or collection, with a fixed value or an `IObservable<TValue>`
-/ `ReactiveVar<T>`:
+it once and query with `Where(index.Is(value))` on a table or collection, with a fixed value or an
+`IObservable<TValue>` / `ReactiveVar<T>`:
 
 ```csharp
 static readonly LiveIndex<Todo, Guid> ByProject = new(t => t.ProjectId);
 
-todos.Where(ByProject, projectId);   // LiveStream<Todo, Guid>
-todos.Where(ByProject, selected);    // follows a ReactiveVar<Guid>
+todos.Where(ByProject.Is(projectId));   // LiveStream<Todo, Guid>
+todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 ```
 
 - **What it buys.** A predicate `Where` runs every row change through every live query's filter, and re-filters every
@@ -393,7 +393,9 @@ todos.Where(ByProject, selected);    // follows a ReactiveVar<Guid>
 - **What it indexes.** On a table, the effective rows (§6): visible rows with this scope's optimistic changes, so the
   index lives per scope like the table's own rows. On an `ILiveCollection`, the synced rows of the pooled collection,
   shared by every caller of that collection instance.
-- **Not yet.** `Where(t => t.ProjectId == p)` does not pick an index automatically; TanStack does this by inspecting
+- **Toward #409.** `ByProject.Is(x)` is an equality condition on a known value with a parameter, the shape the
+  query-driven sync design needs to send a condition to the source. `Where(t => t.ProjectId == p)` does not pick an
+  index automatically yet; TanStack does this by inspecting
   its query expressions, which needs the expression-based `Where` in issue #409. Range and ordered indexes are not
   provided.
 
