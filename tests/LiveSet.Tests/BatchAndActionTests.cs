@@ -1205,6 +1205,56 @@ public sealed class BatchAndActionTests
     }
 
     [Fact]
+    public async Task Tombstone_UpsertAfterTheRemovalWhileTheInsertIsPending_DoesNotReArmIt()
+    {
+        var insert = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = Host.Create(t => t.OnInsert(_ => insert.Task));
+        using var scope = host.CreateScope();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var inserted = scope.Todos.Insert(new Todo(1, "local"));
+        var deleted = scope.Todos.Delete(1); // no OnDelete: completes at once, a tombstone over the pending insert
+        Assert.Equal(LiveTransactionState.Completed, deleted.State);
+
+        host.Todos.Default.Upsert(new Todo(1, "server", Value: 1));
+        Assert.False(cache.Lookup(1).HasValue);
+        host.Todos.Default.Delete([1]); // the removal the tombstone waits for
+        host.Todos.Default.Upsert(new Todo(1, "recreated", Value: 7)); // before the insert's handler returns
+        Assert.False(cache.Lookup(1).HasValue); // still hidden: the insert is pending
+
+        insert.SetResult();
+        await inserted.IsPersisted;
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal("recreated", cache.Lookup(1).Value.Title);
+        host.Todos.Default.Upsert(new Todo(1, "edited", Value: 8));
+        Assert.Equal("edited", cache.Lookup(1).Value.Title);
+    }
+
+    [Fact]
+    public async Task Tombstone_RemovalLandsOnTheActiveDelete_NotOneALaterInsertSuperseded()
+    {
+        var inserts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = Host.Create(t => t.OnInsert(_ => inserts.Task));
+        using var scope = host.CreateScope();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        var first = scope.Todos.Insert(new Todo(1, "one"));
+        scope.Todos.Delete(1);
+        var second = scope.Todos.Insert(new Todo(1, "two"));
+        scope.Todos.Delete(1);
+        Assert.Equal(2, scope.Todos.PendingCount);
+
+        host.Todos.Default.Upsert(new Todo(1, "server", Value: 1));
+        host.Todos.Default.Delete([1]);
+
+        inserts.SetResult();
+        await Task.WhenAll(first.IsPersisted, second.IsPersisted);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        host.Todos.Default.Upsert(new Todo(1, "recreated", Value: 3));
+        Assert.Equal("recreated", cache.Lookup(1).Value.Title);
+    }
+
+    [Fact]
     public async Task StackedPropertyDiffEcho_UsesSyncedBaseAndRetiresEarlierEntries()
     {
         // 1. One batch on {Title: "A", Value: 1}: Value + 10, then Title = "B".

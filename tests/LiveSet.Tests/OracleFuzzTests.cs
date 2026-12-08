@@ -144,6 +144,9 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
     {
         private readonly Random _rng = new(seed);
         private readonly List<ModelTx> _active = [];
+
+        // Independent of the overlay model: keys deleted locally whose removal hasn't been seen upstream since.
+        private readonly HashSet<int> _awaitingUpstreamRemoval = [];
         private ModelTx? _nextPlan;
         private long _order;
         private long _nextToken = 1;
@@ -313,7 +316,6 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 {
                     if (!prevById!.TryGetValue(r.Id, out var prev) || prev != r)
                     {
-                        ResetTombstoneRemoveObservationOnUpsert(r.Id);
                         ObserveUpstream(r.Id);
                     }
                 }
@@ -329,7 +331,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             _host.Todos[_user].Delete(keys);
             foreach (var k in existed)
             {
-                RecordUpstreamRemove(k);
+                ObserveRemoval(k);
                 ObserveUpstream(k);
             }
         }
@@ -362,11 +364,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 var hasAfter = afterById.TryGetValue(k, out var aRow);
                 if (hadBefore && !hasAfter)
                 {
-                    RecordUpstreamRemove(k);
-                }
-                else if (hasAfter && (!hadBefore || bRow != aRow))
-                {
-                    ResetTombstoneRemoveObservationOnUpsert(k);
+                    ObserveRemoval(k);
                 }
 
                 if (hadBefore != hasAfter || (hadBefore && bRow != aRow))
@@ -398,6 +396,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             Record($"switch {_user} -> {next}");
             var failed = _active.Where(t => !t.IsCompletedOverlay).ToList();
             _active.Clear();
+            _awaitingUpstreamRemoval.Clear();
             _user = next;
             _scope.Identity.Set(TestIdentity.Principal(_user, _admin));
             foreach (var tx in failed)
@@ -491,6 +490,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             };
             Assert.Null(_nextPlan);
             Assert.Same(tx, model.Transaction);
+            if (kind == Kind.Delete && plan != Plan.Throw)
+            {
+                _awaitingUpstreamRemoval.Add(key);
+            }
+
             switch (plan)
             {
                 case Plan.Succeed:
@@ -562,12 +566,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 WriteMirror(sync, tx.Key, mirror);
                 if (hadKeyBeforeMirror && mirror is null)
                 {
-                    RecordUpstreamRemove(tx.Key);
+                    ObserveRemoval(tx.Key);
                     ObserveUpstream(tx.Key);
                 }
                 else if (mirror is not null && (!hadKeyBeforeMirror || rowBeforeMirror != mirror))
                 {
-                    ResetTombstoneRemoveObservationOnUpsert(tx.Key);
                     ObserveUpstream(tx.Key);
                 }
 
@@ -580,12 +583,11 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 WriteMirror(sync, tx.Key, mirror, tx.Token);
                 if (hadKeyBeforeMirror && mirror is null)
                 {
-                    RecordUpstreamRemove(tx.Key);
+                    ObserveRemoval(tx.Key);
                     ObserveUpstream(tx.Key);
                 }
                 else if (mirror is not null && (!hadKeyBeforeMirror || rowBeforeMirror != mirror))
                 {
-                    ResetTombstoneRemoveObservationOnUpsert(tx.Key);
                     ObserveUpstream(tx.Key);
                 }
             }
@@ -717,44 +719,19 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             return false;
         }
 
+        private void ObserveRemoval(int key)
+        {
+            _awaitingUpstreamRemoval.Remove(key);
+            RecordUpstreamRemove(key);
+        }
+
         private void RecordUpstreamRemove(int key)
         {
             var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
-            foreach (var entry in list)
+            var last = list.LastOrDefault(t => t.Kind != Kind.Update);
+            if (last is { Kind: Kind.Delete })
             {
-                if (entry.Kind == Kind.Delete && !entry.UpstreamRemoveObserved)
-                {
-                    entry.UpstreamRemoveObserved = true;
-                    break;
-                }
-            }
-        }
-
-        private void ResetTombstoneRemoveObservationOnUpsert(int key)
-        {
-            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
-            for (var i = 0; i < list.Count; i++)
-            {
-                var entry = list[i];
-                if (entry.Kind != Kind.Delete || !entry.SupersedesPendingInsert || !entry.UpstreamRemoveObserved)
-                {
-                    continue;
-                }
-
-                var hasSubsequentReplace = false;
-                for (var k = i + 1; k < list.Count; k++)
-                {
-                    if (list[k].Kind != Kind.Update)
-                    {
-                        hasSubsequentReplace = true;
-                        break;
-                    }
-                }
-
-                if (!hasSubsequentReplace)
-                {
-                    entry.UpstreamRemoveObserved = false;
-                }
+                last.UpstreamRemoveObserved = true;
             }
         }
 
@@ -1202,6 +1179,20 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             Assert.True(expectedView.SequenceEqual(_view), $"view differs after '{what}'\nexpected: {string.Join("; ", expectedView)}\nactual:   {string.Join("; ", _view)}");
             Assert.Equal(_active.Count(t => !t.IsCompletedOverlay), _scope.Todos.PendingCount);
             Assert.True(_scope.Todos.IsSynced);
+
+            // Model-independent check: once nothing is pending on a key, and any local delete of it has been followed by
+            // an upstream removal, the key shows exactly when the synced row does (no tombstone may outlive that).
+            var synced = _host.Todos[_user].Rows;
+            foreach (var k in Enumerable.Range(1, MaxKey))
+            {
+                if (_active.Any(t => t.Key == k && !t.IsCompletedOverlay) || _awaitingUpstreamRemoval.Contains(k))
+                {
+                    continue;
+                }
+
+                var shouldShow = synced.TryGetValue(k, out var syncedRow) && IsVisible(syncedRow);
+                Assert.True(shouldShow == _rows.Lookup(k).HasValue, $"key {k} {(shouldShow ? "hidden" : "shown")} with nothing pending after '{what}'");
+            }
 
             var probe = _rng.Next(1, MaxKey + 1);
             var expected = expectedMeta.Where(e => e.Key == probe).Select(e => e.Row).FirstOrDefault();

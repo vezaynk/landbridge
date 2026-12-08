@@ -1306,6 +1306,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return false;
     }
 
+    // An upstream removal satisfies only the active tombstone: the last insert or delete on the key, if it is a delete.
+    // An earlier delete that a later insert superseded no longer hides the key, so stamping it would lose the removal.
+    // The removal stays recorded across later upserts (a row synced after it, the pending insert's own landing
+    // included, is the server's current row); the tombstone keeps hiding the key only while an earlier entry is pending.
     private void RecordUpstreamRemoveUnderGate(TKey key)
     {
         if (!_transactions.TryGetValue(key, out var list))
@@ -1313,46 +1317,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        for (var i = 0; i < list.Count; i++)
+        for (var i = list.Count - 1; i >= 0; i--)
         {
             var entry = list[i];
-            if (entry.Kind == MutationKind.Delete && !entry.UpstreamRemoveObserved)
-            {
-                entry.UpstreamRemoveObserved = true;
-                break;
-            }
-        }
-    }
-
-    private void ResetTombstoneRemoveObservationOnUpsertUnderGate(TKey key)
-    {
-        if (!_transactions.TryGetValue(key, out var list))
-        {
-            return;
-        }
-
-        for (var i = 0; i < list.Count; i++)
-        {
-            var entry = list[i];
-            if (entry.Kind != MutationKind.Delete || !entry.SupersedesPendingInsert || !entry.UpstreamRemoveObserved)
+            if (entry.Kind == MutationKind.Update)
             {
                 continue;
             }
 
-            var hasSubsequentReplace = false;
-            for (var k = i + 1; k < list.Count; k++)
+            if (entry.Kind == MutationKind.Delete)
             {
-                if (list[k].Kind != MutationKind.Update)
-                {
-                    hasSubsequentReplace = true;
-                    break;
-                }
+                entry.UpstreamRemoveObserved = true;
             }
 
-            if (!hasSubsequentReplace)
-            {
-                entry.UpstreamRemoveObserved = false;
-            }
+            return;
         }
     }
 
@@ -2273,10 +2251,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     if (change.Reason == ChangeReason.Remove)
                     {
                         RecordUpstreamRemoveUnderGate(change.Key);
-                    }
-                    else
-                    {
-                        ResetTombstoneRemoveObservationOnUpsertUnderGate(change.Key);
                     }
 
                     ObserveUpstreamEcho(attachment, change.Key);
