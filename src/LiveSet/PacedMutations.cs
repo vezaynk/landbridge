@@ -63,6 +63,10 @@ public sealed class LivePacingStrategy
     /// <summary>The most calls waiting in the queue (queue only); further calls are dropped.</summary>
     public int? MaxSize { get; }
 
+    internal bool SameAs(LivePacingStrategy other) =>
+        Kind == other.Kind && Wait == other.Wait && Leading == other.Leading && Trailing == other.Trailing
+        && Order == other.Order && MaxSize == other.MaxSize;
+
     /// <summary>
     /// Merges calls into one pending transaction and persists it once no call has arrived for <paramref name="wait"/>
     /// (the trailing edge). With <paramref name="leading"/>, the first call of a burst persists at once. A call that is
@@ -193,14 +197,21 @@ public sealed class LivePacedContext
 public sealed class LivePacedMutations<TInput> : IDisposable
 {
     private readonly ILiveTransactions _transactions;
-    private readonly Action<TInput, ILiveTransactionBuilder> _onMutate;
-    private readonly Func<LivePacedContext, Task> _persist;
     private readonly LivePacingStrategy _strategy;
     private readonly TimeProvider _time;
     private readonly Lock _gate = new();
+
+    // Held (reentrantly: onMutate may call Mutate) from admission until the call has staged, so calls stage, sequence
+    // and merge in the order they were admitted even when they overlap.
+    private readonly Lock _admission = new();
+
+    // Groups handed to the runner whose persist hasn't started. They stay joinable (and recallable) until it starts.
     private readonly LinkedList<Group> _ready = new();
 
+    private Action<TInput, ILiveTransactionBuilder> _onMutate;
+    private Func<LivePacedContext, Task> _persist;
     private Group? _pending;
+    private Group? _waiting;
     private ITimer? _timer;
     private long _timerGeneration;
     private bool _windowOpen;
@@ -226,17 +237,26 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     /// Applies <paramref name="input"/>'s optimistic changes at once and returns its transaction, which completes or
     /// fails when the strategy persists it (together with any calls merged into it). A call the strategy drops returns
     /// a failed transaction (<see cref="LivePacedCallDroppedException"/>) without applying anything. Validation errors
-    /// (a missing key, for example) throw, as with <see cref="ILiveTransactions.Execute"/>.
+    /// (a missing key, for example) throw, as with <see cref="ILiveTransactions.Execute"/>. Calls apply one at a time
+    /// in the order they're made: a call from another thread waits while an earlier call's <c>onMutate</c> runs
+    /// (<c>onMutate</c> itself may call <see cref="Mutate"/>).
     /// </summary>
     public LiveTransaction Mutate(TInput input)
     {
+        using var admission = _admission.EnterScope();
         Group? group;
-        var flushNow = false;
+        Action<TInput, ILiveTransactionBuilder> onMutate;
+        var start = false;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            group = Admit(out flushNow);
+            group = Admit(out var enqueue);
             group?.Reserve();
+            onMutate = _onMutate;
+            if (group is not null && enqueue)
+            {
+                start = Enqueue(group, trailing: false);
+            }
         }
 
         if (group is null)
@@ -246,11 +266,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             return dropped;
         }
 
-        LiveTransaction transaction;
         var joined = false;
         try
         {
-            transaction = _transactions.Execute(builder => _onMutate(input, builder), context =>
+            return _transactions.Execute(builder => onMutate(input, builder), context =>
             {
                 joined = true;
                 return group.Join(context);
@@ -264,14 +283,12 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             {
                 group.Unreserve();
             }
-        }
 
-        if (flushNow)
-        {
-            Flush(group);
+            if (start)
+            {
+                _ = RunAsync();
+            }
         }
-
-        return transaction;
     }
 
     /// <summary>No burst or window is open (tests).</summary>
@@ -286,10 +303,13 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         }
     }
 
-    /// <summary>Stops pacing: persists the pending transaction now and rejects further calls. Queued items still run.</summary>
+    /// <summary>
+    /// Stops pacing: persists the pending transaction now and rejects further calls. Queued items still run, without
+    /// waiting out the strategy's gap.
+    /// </summary>
     public void Dispose()
     {
-        Group? pending;
+        bool start;
         lock (_gate)
         {
             if (_disposed)
@@ -300,34 +320,60 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             _disposed = true;
             _timer?.Dispose();
             _timer = null;
-            pending = _pending;
+            var pending = _pending;
             _pending = null;
+            start = pending is not null && !pending.IsEmpty && Enqueue(pending, trailing: true);
         }
 
-        if (pending is not null)
+        if (start)
         {
-            Flush(pending);
+            _ = RunAsync();
         }
     }
 
-    // Under _gate. Returns the group the call joins (null: dropped) and whether that group persists right after.
-    private Group? Admit(out bool flushNow)
+    /// <summary>Runs handed to the runner whose persist hasn't started (tests).</summary>
+    internal int QueuedCount
     {
-        flushNow = false;
+        get
+        {
+            lock (_gate)
+            {
+                return _ready.Count;
+            }
+        }
+    }
+
+    /// <summary>Uses the latest callbacks for later calls and persists (the hook passes each render's lambdas).</summary>
+    internal void UpdateCallbacks(Action<TInput, ILiveTransactionBuilder> onMutate, Func<LivePacedContext, Task> persist)
+    {
+        lock (_gate)
+        {
+            _onMutate = onMutate;
+            _persist = persist;
+        }
+    }
+
+    internal bool Uses(LivePacingStrategy strategy) => _strategy.SameAs(strategy);
+
+    // Under _gate. Returns the group the call joins (null: dropped) and whether it goes to the runner now.
+    private Group? Admit(out bool enqueue)
+    {
+        enqueue = false;
         switch (_strategy.Kind)
         {
             case LivePacingStrategy.PacingKind.Queue:
+                // Every admitted call whose persist hasn't started is waiting, including one in the gap.
                 if (_strategy.MaxSize is { } max && _ready.Count >= max)
                 {
                     return null;
                 }
 
-                flushNow = true;
+                enqueue = true;
                 return new Group();
 
             case LivePacingStrategy.PacingKind.Debounce:
             {
-                var leadingCall = _strategy.Leading && _timer is null;
+                var leadingCall = _strategy.Leading && _timer is null && _waiting is null;
                 if (!leadingCall && !_strategy.Trailing)
                 {
                     RestartTimer(OnDebounceElapsed);
@@ -337,8 +383,17 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 RestartTimer(OnDebounceElapsed);
                 if (leadingCall)
                 {
-                    flushNow = true;
+                    enqueue = true;
                     return new Group();
+                }
+
+                if (_pending is null && _waiting is { } waiting)
+                {
+                    // The trailing run hasn't started (an earlier persist is still running): the burst goes on, so
+                    // take the run back and persist it once this call has been quiet for the wait too.
+                    _ready.Remove(waiting);
+                    _waiting = null;
+                    _pending = waiting;
                 }
 
                 return _pending ??= new Group();
@@ -351,14 +406,20 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     RestartTimer(OnThrottleElapsed);
                     if (_strategy.Leading)
                     {
-                        flushNow = true;
+                        enqueue = true;
                         return new Group();
                     }
 
                     return _pending ??= new Group();
                 }
 
-                return _strategy.Trailing ? _pending ??= new Group() : null;
+                if (!_strategy.Trailing)
+                {
+                    return null;
+                }
+
+                // Calls keep joining the queued trailing run until its persist starts.
+                return _pending ?? _waiting ?? (_pending = new Group());
         }
     }
 
@@ -381,7 +442,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
     private void OnDebounceElapsed(long generation)
     {
-        Group? pending;
+        bool start;
         lock (_gate)
         {
             if (generation != _timerGeneration)
@@ -391,19 +452,20 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
             _timer?.Dispose();
             _timer = null;
-            pending = _strategy.Trailing ? _pending : null;
+            var pending = _strategy.Trailing ? _pending : null;
             _pending = null;
+            start = pending is not null && !pending.IsEmpty && Enqueue(pending, trailing: true);
         }
 
-        if (pending is not null)
+        if (start)
         {
-            Flush(pending);
+            _ = RunAsync();
         }
     }
 
     private void OnThrottleElapsed(long generation)
     {
-        Group? pending;
+        bool start;
         lock (_gate)
         {
             if (generation != _timerGeneration)
@@ -411,12 +473,15 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 return;
             }
 
-            pending = _pending;
+            // A group whose only calls failed to stage is not a trailing run: it doesn't open another window.
+            var pending = _pending is { IsEmpty: false } p ? p : null;
             _pending = null;
+            start = false;
             if (pending is not null && !_disposed)
             {
                 // The trailing run starts the next window.
                 RestartTimer(OnThrottleElapsed);
+                start = Enqueue(pending, trailing: true);
             }
             else
             {
@@ -426,28 +491,41 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             }
         }
 
-        if (pending is not null)
+        if (start)
         {
-            Flush(pending);
+            _ = RunAsync();
         }
     }
 
-    // Hands a group to the serial runner: persists never overlap, and start at least Wait apart.
-    private void Flush(Group group)
+    // Under _gate. Hands a group to the serial runner; returns whether the caller must start the runner.
+    private bool Enqueue(Group group, bool trailing)
     {
-        group.Close();
-        lock (_gate)
+        _ready.AddLast(group);
+        if (trailing)
         {
-            _ready.AddLast(group);
-            if (_running)
-            {
-                return;
-            }
-
-            _running = true;
+            _waiting = group;
         }
 
-        _ = RunAsync();
+        if (_running)
+        {
+            return false;
+        }
+
+        _running = true;
+        return true;
+    }
+
+    // Under _gate. How long the next persist has to wait: throttle and queue start at least Wait apart (start to
+    // start); debounce starts as soon as the previous persist settled (TanStack's debounce pacer waits 0). Disposal
+    // persists what's left without waiting.
+    private TimeSpan Gap()
+    {
+        if (_disposed || _strategy.Kind == LivePacingStrategy.PacingKind.Debounce || _lastStart is not { } last || _strategy.Wait <= TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        return _strategy.Wait - _time.GetElapsedTime(last);
     }
 
     private async Task RunAsync()
@@ -455,7 +533,8 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         while (true)
         {
             Group group;
-            long? lastStart;
+            Func<LivePacedContext, Task> persist;
+            TimeSpan due;
             lock (_gate)
             {
                 if (_ready.Count == 0)
@@ -464,27 +543,37 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     return;
                 }
 
-                var node = _strategy.Order == LiveQueueOrder.Lifo ? _ready.Last! : _ready.First!;
-                _ready.Remove(node);
-                group = node.Value;
-                lastStart = _lastStart;
-            }
-
-            if (lastStart is { } last && _strategy.Wait > TimeSpan.Zero)
-            {
-                var due = _strategy.Wait - _time.GetElapsedTime(last);
+                due = Gap();
                 if (due > TimeSpan.Zero)
                 {
-                    await Task.Delay(due, _time).ConfigureAwait(false);
+                    group = null!;
+                    persist = null!;
+                }
+                else
+                {
+                    // The persist starts now: from here on, no call joins or recalls the group.
+                    var node = _strategy.Order == LiveQueueOrder.Lifo ? _ready.Last! : _ready.First!;
+                    _ready.Remove(node);
+                    group = node.Value;
+                    if (ReferenceEquals(_waiting, group))
+                    {
+                        _waiting = null;
+                    }
+
+                    _lastStart = _time.GetTimestamp();
+                    persist = _persist;
+                    group.Close();
                 }
             }
 
-            lock (_gate)
+            if (due > TimeSpan.Zero)
             {
-                _lastStart = _time.GetTimestamp();
+                // The waiting groups stay in _ready meanwhile: still joinable, and counted by the queue's maxSize.
+                await Task.Delay(due, _time).ConfigureAwait(false);
+                continue;
             }
 
-            await group.PersistAsync(_persist).ConfigureAwait(false);
+            await group.PersistAsync(persist).ConfigureAwait(false);
         }
     }
 
@@ -497,6 +586,18 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reserved;
         private bool _closed;
+
+        /// <summary>No call has joined or is still staging (every admitted call failed to stage).</summary>
+        public bool IsEmpty
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _reserved == 0 && _joined.Count == 0;
+                }
+            }
+        }
 
         public void Reserve()
         {
@@ -519,6 +620,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             lock (_gate)
             {
+                _reserved--;
                 _joined.Add(context);
                 CheckReady();
             }
@@ -567,7 +669,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         private void CheckReady()
         {
-            if (_closed && _joined.Count >= _reserved)
+            if (_closed && _reserved == 0)
             {
                 _ready.TrySetResult();
             }

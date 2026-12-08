@@ -257,8 +257,9 @@ public sealed class LiveBinder : IDisposable
     /// <summary>
     /// Creates, once per call site, paced optimistic mutations (TanStack DB's <c>usePacedMutations</c>) that are
     /// disposed with the component, which persists anything still pending. Each <see cref="LivePacedMutations{TInput}.Mutate"/>
-    /// applies its changes at once; <paramref name="strategy"/> paces the persist. The callbacks and strategy of the
-    /// first call are kept: pass what changes per call in the input.
+    /// applies its changes at once; <paramref name="strategy"/> paces the persist. Later calls and persists use the
+    /// latest render's <paramref name="onMutate"/> and <paramref name="persist"/>; a different strategy disposes the
+    /// instance (persisting what's pending) and starts a new one.
     /// </summary>
     public LivePacedMutations<TInput> UsePacedMutations<TInput>(
         ILiveTransactions transactions,
@@ -272,8 +273,11 @@ public sealed class LiveBinder : IDisposable
         ArgumentNullException.ThrowIfNull(transactions);
         ObjectDisposedException.ThrowIf(_disposed, this);
         var slot = SlotKey(key, callerFile, callerLine);
-        if (_vars.TryGetValue(slot, out var existing) && existing is LivePacedMutations<TInput> typed)
+        if (_vars.TryGetValue(slot, out var existing) && existing is LivePacedMutations<TInput> typed && typed.Uses(strategy))
         {
+            // One instance per call site, following the latest render's callbacks (like React's usePacedMutations),
+            // so a lambda that closes over a parameter persists the current value. A different strategy starts over.
+            typed.UpdateCallbacks(onMutate, persist);
             return typed;
         }
 

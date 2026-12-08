@@ -280,6 +280,155 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal([["1"]], _persisted);
     }
 
+    // A persist that records its calls and holds the first run open until released.
+    private (Func<LivePacedContext, Task> Persist, TaskCompletionSource Release) HoldFirst()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runs = 0;
+        return (async ctx =>
+        {
+            _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Modified!.Title)]);
+            if (Interlocked.Increment(ref runs) == 1)
+            {
+                await release.Task;
+            }
+        }, release);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Debounce_CallWhileTheTrailingRunWaitsForTheRunner_JoinsIt_AndRestartsTheQuietPeriod(bool leading)
+    {
+        var (persist, release) = HoldFirst();
+        using var paced = Create(LivePacingStrategy.Debounce(Wait, leading), persist);
+
+        var a = paced.Mutate("a");
+        if (!leading)
+        {
+            _host.Time.Advance(Wait);
+        }
+
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1)); // "a" is persisting, held open
+        var ab = paced.Mutate("ab");
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.QueuedCount == 1)); // "ab" is queued behind "a"
+        var abc = paced.Mutate("abc"); // not a new leading edge: the burst goes on
+
+        release.SetResult();
+        await AsyncAssert.Within(a.IsPersisted);
+        Assert.Single(_persisted);
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(Task.WhenAll(ab.IsPersisted, abc.IsPersisted));
+        Assert.Equal([["a"], ["ab", "abc"]], _persisted);
+    }
+
+    [Fact]
+    public async Task Throttle_CallWhileTheTrailingRunWaitsForTheRunner_JoinsIt()
+    {
+        var (persist, release) = HoldFirst();
+        using var paced = Create(LivePacingStrategy.Throttle(Wait), persist);
+
+        var a = paced.Mutate("a");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+        var ab = paced.Mutate("ab");
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.QueuedCount == 1));
+        var abc = paced.Mutate("abc");
+
+        release.SetResult();
+        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, ab.IsPersisted, abc.IsPersisted));
+        Assert.Equal([["a"], ["ab", "abc"]], _persisted);
+    }
+
+    [Fact]
+    public async Task Debounce_Leading_DoesNotWaitAfterThePreviousPersist_NorDoesDispose()
+    {
+        var paced = Create(LivePacingStrategy.Debounce(Wait, leading: true));
+
+        await AsyncAssert.Within(paced.Mutate("a").IsPersisted);
+        var ab = paced.Mutate("ab");
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(ab.IsPersisted);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle));
+
+        await AsyncAssert.Within(paced.Mutate("c").IsPersisted); // the next leading edge, at once
+        var cd = paced.Mutate("cd");
+        paced.Dispose(); // persists what's pending, at once
+        await AsyncAssert.Within(cd.IsPersisted);
+        Assert.Equal([["a"], ["ab"], ["c"], ["cd"]], _persisted);
+    }
+
+    [Fact]
+    public async Task Queue_MaxSize_CountsACallWaitingOutTheGap()
+    {
+        using var paced = Create(LivePacingStrategy.Queue(Wait, maxSize: 1));
+
+        await AsyncAssert.Within(paced.Mutate("1").IsPersisted);
+        var waiting = paced.Mutate("2"); // waits out the gap after "1"
+        var dropped = paced.Mutate("3");
+
+        Assert.Equal(LiveTransactionState.Failed, dropped.State);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.IsPersisted);
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(waiting.IsPersisted);
+        Assert.Equal([["1"], ["2"]], _persisted);
+    }
+
+    [Fact]
+    public async Task Throttle_TrailingCallThatFailsToStage_DoesNotOpenAnotherWindow()
+    {
+        using var paced = Transactions.CreatePacedMutations<int>(
+            (id, b) => b.Update(Todos, id, t => t with { Title = "x" }),
+            ctx =>
+            {
+                _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Key.ToString(System.Globalization.CultureInfo.InvariantCulture))]);
+                return Task.CompletedTask;
+            },
+            LivePacingStrategy.Throttle(Wait));
+
+        await AsyncAssert.Within(paced.Mutate(1).IsPersisted);
+        Assert.Throws<KeyNotFoundException>(() => paced.Mutate(42));
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle));
+
+        await AsyncAssert.Within(paced.Mutate(2).IsPersisted); // a new leading edge
+        Assert.Equal([["1"], ["2"]], _persisted);
+    }
+
+    [Fact]
+    public async Task OverlappingCalls_StageAndMergeInTheOrderTheyWereMade()
+    {
+        var firstEntered = new ManualResetEventSlim();
+        using var paced = Transactions.CreatePacedMutations<string>(
+            (title, b) =>
+            {
+                if (title == "first")
+                {
+                    firstEntered.Set();
+                    Thread.Sleep(100); // "second" is called meanwhile, from another thread
+                }
+
+                b.Update(Todos, 1, t => t with { Title = title });
+            },
+            ctx =>
+            {
+                _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Modified!.Title)]);
+                return Task.CompletedTask;
+            },
+            LivePacingStrategy.Debounce(Wait));
+
+        var first = Task.Run(() => paced.Mutate("first"));
+        firstEntered.Wait(TimeSpan.FromSeconds(5));
+        var second = await Task.Run(() => paced.Mutate("second"));
+        var firstTx = await first;
+
+        Assert.Equal("second", Title); // the later call wins the overlay
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(Task.WhenAll(firstTx.IsPersisted, second.IsPersisted));
+        Assert.Equal([["first", "second"]], _persisted);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         while (!condition())
