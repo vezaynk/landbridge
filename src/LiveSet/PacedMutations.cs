@@ -199,11 +199,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private readonly ILiveTransactions _transactions;
     private readonly LivePacingStrategy _strategy;
     private readonly TimeProvider _time;
-    private readonly Lock _gate = new();
 
-    // Held (reentrantly: onMutate may call Mutate) from admission until the call has staged, so calls stage, sequence
-    // and merge in the order they were admitted even when they overlap.
-    private readonly Lock _admission = new();
+    // The scope's gate. Held (reentrantly: onMutate may call Mutate) from admission until the call has staged, so calls
+    // stage, sequence and merge in the order they were admitted even when they overlap.
+    private readonly LiveScope _scope;
 
     // Groups handed to the runner whose persist hasn't started. They stay joinable (and recallable) until it starts.
     private readonly LinkedList<Group> _ready = new();
@@ -224,9 +223,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         Action<TInput, ILiveTransactionBuilder> onMutate,
         Func<LivePacedContext, Task> persist,
         LivePacingStrategy strategy,
-        TimeProvider time)
+        TimeProvider time,
+        LiveScope scope)
     {
         _transactions = transactions;
+        _scope = scope;
         _onMutate = onMutate;
         _persist = persist;
         _strategy = strategy;
@@ -243,60 +244,63 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     /// </summary>
     public LiveTransaction Mutate(TInput input)
     {
-        using var admission = _admission.EnterScope();
-        Group? group;
-        Action<TInput, ILiveTransactionBuilder> onMutate;
+        LiveTransaction transaction;
         var start = false;
-        lock (_gate)
+        using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            group = Admit(out var enqueue);
-            group?.Reserve();
-            onMutate = _onMutate;
-            if (group is not null && enqueue)
+            var group = Admit(out var enqueue);
+            if (group is null)
+            {
+                var dropped = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
+                dropped.TryFail(new LivePacedCallDroppedException());
+                return dropped;
+            }
+
+            group.Reserve();
+            if (enqueue)
             {
                 start = Enqueue(group, trailing: false);
             }
-        }
 
-        if (group is null)
-        {
-            var dropped = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
-            dropped.TryFail(new LivePacedCallDroppedException());
-            return dropped;
-        }
-
-        var joined = false;
-        try
-        {
-            return _transactions.Execute(builder => onMutate(input, builder), context =>
+            var joined = false;
+            try
             {
-                joined = true;
-                return group.Join(context);
-            });
-        }
-        finally
-        {
-            // Execute throws on validation errors and returns without persisting if staging was aborted; either way
-            // the call never joined, so it mustn't hold the group back.
-            if (!joined)
-            {
-                group.Unreserve();
+                transaction = _transactions.Execute(builder => _onMutate(input, builder), context =>
+                {
+                    joined = true;
+                    return group.Join(context);
+                });
             }
-
-            if (start)
+            finally
             {
-                _ = RunAsync();
+                // Execute throws on validation errors and returns without persisting if staging was aborted; either
+                // way the call never joined, so it mustn't hold the group back.
+                if (!joined)
+                {
+                    group.Unreserve();
+                }
+
+                if (start)
+                {
+                    StartRunnerAfterThisSection();
+                }
             }
         }
+
+        return transaction;
     }
+
+    // Mutate runs inside the gate (and possibly inside an outer call's onMutate): start the runner after the outermost
+    // section, so a persist never starts in the middle of a caller's onMutate.
+    private void StartRunnerAfterThisSection() => _scope.Defer(() => _ = RunAsync());
 
     /// <summary>No burst or window is open (tests).</summary>
     internal bool IsIdle
     {
         get
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 return _timer is null;
             }
@@ -310,7 +314,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     public void Dispose()
     {
         bool start;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_disposed)
             {
@@ -336,7 +340,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     {
         get
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 return _ready.Count;
             }
@@ -346,7 +350,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     /// <summary>Uses the latest callbacks for later calls and persists (the hook passes each render's lambdas).</summary>
     internal void UpdateCallbacks(Action<TInput, ILiveTransactionBuilder> onMutate, Func<LivePacedContext, Task> persist)
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             _onMutate = onMutate;
             _persist = persist;
@@ -355,7 +359,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
     internal bool Uses(LivePacingStrategy strategy) => _strategy.SameAs(strategy);
 
-    // Under _gate. Returns the group the call joins (null: dropped) and whether it goes to the runner now.
+    // Inside the scope's gate. Returns the group the call joins (null: dropped) and whether it goes to the runner now.
     private Group? Admit(out bool enqueue)
     {
         enqueue = false;
@@ -369,7 +373,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 }
 
                 enqueue = true;
-                return new Group();
+                return new Group(_scope);
 
             case LivePacingStrategy.PacingKind.Debounce:
             {
@@ -384,7 +388,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 if (leadingCall)
                 {
                     enqueue = true;
-                    return new Group();
+                    return new Group(_scope);
                 }
 
                 if (_pending is null && _waiting is { } waiting)
@@ -396,7 +400,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     _pending = waiting;
                 }
 
-                return _pending ??= new Group();
+                return _pending ??= new Group(_scope);
             }
 
             default: // Throttle
@@ -407,10 +411,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     if (_strategy.Leading)
                     {
                         enqueue = true;
-                        return new Group();
+                        return new Group(_scope);
                     }
 
-                    return _pending ??= new Group();
+                    return _pending ??= new Group(_scope);
                 }
 
                 if (!_strategy.Trailing)
@@ -419,21 +423,21 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 }
 
                 // Calls keep joining the queued trailing run until its persist starts.
-                return _pending ?? _waiting ?? (_pending = new Group());
+                return _pending ?? _waiting ?? (_pending = new Group(_scope));
         }
     }
 
-    // Under _gate. The callback always runs on the thread pool (never inline in CreateTimer, which a zero wait or a
-    // fake clock could do while this call still holds _gate), and is ignored if the timer was replaced meanwhile.
+    // Inside the scope's gate. The callback is deferred through the gate (never inline in CreateTimer, which a zero wait or
+    // a fake clock could do while this call is still inside it), and is ignored if the timer was replaced meanwhile.
     private void RestartTimer(Action<long> elapsed)
     {
         _timer?.Dispose();
         var generation = ++_timerGeneration;
         _timer = _time.CreateTimer(
-            static state =>
+            state =>
             {
                 var (callback, generation) = ((Action<long>, long))state!;
-                ThreadPool.QueueUserWorkItem(static s => s.callback(s.generation), (callback, generation), preferLocal: false);
+                _scope.Defer(() => callback(generation));
             },
             (elapsed, generation),
             _strategy.Wait,
@@ -443,7 +447,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void OnDebounceElapsed(long generation)
     {
         bool start;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (generation != _timerGeneration)
             {
@@ -466,7 +470,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void OnThrottleElapsed(long generation)
     {
         bool start;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (generation != _timerGeneration)
             {
@@ -497,7 +501,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         }
     }
 
-    // Under _gate. Hands a group to the serial runner; returns whether the caller must start the runner.
+    // Inside the scope's gate. Hands a group to the serial runner; returns whether the caller must start the runner.
     private bool Enqueue(Group group, bool trailing)
     {
         _ready.AddLast(group);
@@ -515,7 +519,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         return true;
     }
 
-    // Under _gate. How long the next persist has to wait: throttle and queue start at least Wait apart (start to
+    // Inside the scope's gate. How long the next persist has to wait: throttle and queue start at least Wait apart (start to
     // start); debounce starts as soon as the previous persist settled (TanStack's debounce pacer waits 0). Disposal
     // persists what's left without waiting.
     private TimeSpan Gap()
@@ -535,7 +539,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             Group group;
             Func<LivePacedContext, Task> persist;
             TimeSpan due;
-            lock (_gate)
+            using (_scope.Enter())
             {
                 if (_ready.Count == 0)
                 {
@@ -578,9 +582,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     }
 
     /// <summary>The calls persisted together. Each call's transaction awaits the group's outcome as its persist.</summary>
-    private sealed class Group
+    private sealed class Group(LiveScope scope)
     {
-        private readonly Lock _gate = new();
+        private readonly LiveScope _scope = scope;
         private readonly List<LiveTransactionContext> _joined = [];
         private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -592,7 +596,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             get
             {
-                lock (_gate)
+                using (_scope.Enter())
                 {
                     return _reserved == 0 && _joined.Count == 0;
                 }
@@ -601,7 +605,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public void Reserve()
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _reserved++;
             }
@@ -609,7 +613,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public void Unreserve()
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _reserved--;
                 CheckReady();
@@ -618,7 +622,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public Task Join(LiveTransactionContext context)
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _reserved--;
                 _joined.Add(context);
@@ -630,7 +634,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public void Close()
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _closed = true;
                 CheckReady();
@@ -642,7 +646,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             // Every call admitted to the group has joined (or failed to stage) before it persists.
             await _ready.Task.ConfigureAwait(false);
             LiveTransactionContext[] members;
-            lock (_gate)
+            using (_scope.Enter())
             {
                 members = [.. _joined.Where(c => c.Transaction.State != LiveTransactionState.Failed)];
             }

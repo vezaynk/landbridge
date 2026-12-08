@@ -428,11 +428,15 @@ internal interface ILiveTableBatchTarget<TRow, TKey> : ILiveTransactionParticipa
         out ClaimsPrincipal? principal);
 }
 
-internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIdentity identity, TimeProvider time) : ILiveTransactions, IDisposable
+internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIdentity identity, TimeProvider time, LiveScope? scope = null) : ILiveTransactions, IDisposable
 {
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
     private readonly CancellationTokenSource _scopeCts = new();
+    private readonly LiveScope _scope = scope ?? new LiveScope();
     private bool _disposed;
+
+    /// <summary>The scope's gate (tests).</summary>
+    internal LiveScope Scope => _scope;
 
     public IServiceProvider Services => services;
 
@@ -454,7 +458,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
         ArgumentNullException.ThrowIfNull(persist);
         ArgumentNullException.ThrowIfNull(strategy);
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return new LivePacedMutations<TInput>(this, onMutate, persist, strategy, time);
+        return new LivePacedMutations<TInput>(this, onMutate, persist, strategy, time, _scope);
     }
 
     public LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null)

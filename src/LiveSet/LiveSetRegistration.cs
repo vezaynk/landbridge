@@ -9,8 +9,9 @@ internal static class LiveSetRegistration
     {
         services.TryAddSingleton<LiveCollectionPool>();
         services.TryAddSingleton(TimeProvider.System);
+        services.TryAddScoped(_ => new LiveScope());
         services.TryAddScoped<ILiveIdentity>(_ => new FixedLiveIdentity());
-        services.TryAddScoped<ILiveTransactions>(sp => new LiveTransactionRunner(sp, sp.GetRequiredService<ILiveIdentity>(), sp.GetRequiredService<TimeProvider>()));
+        services.TryAddScoped<ILiveTransactions>(sp => new LiveTransactionRunner(sp, sp.GetRequiredService<ILiveIdentity>(), sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<LiveScope>()));
     }
 
     public static void AddTable<TRow, TKey>(IServiceCollection services, LiveTableOptions<TRow, TKey> options)
@@ -38,7 +39,8 @@ internal static class LiveSetRegistration
             sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>(),
             sp.GetRequiredService<ILiveIdentity>(),
             sp,
-            sp.GetRequiredService<TimeProvider>()));
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<LiveScope>()));
         services.AddScoped<ILiveTable<TRow, TKey>>(sp => sp.GetRequiredService<LiveTable<TRow, TKey>>());
         services.AddScoped<ILiveTableSeeding<TRow>>(sp => sp.GetRequiredService<LiveTable<TRow, TKey>>());
 
