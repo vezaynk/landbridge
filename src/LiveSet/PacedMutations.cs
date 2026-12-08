@@ -197,7 +197,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private readonly Func<LivePacedContext, Task> _persist;
     private readonly LivePacingStrategy _strategy;
     private readonly TimeProvider _time;
-    private readonly Lock _gate = new();
+    private readonly LiveScope _scope;
     private readonly LinkedList<Group> _ready = new();
 
     private Group? _pending;
@@ -213,9 +213,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         Action<TInput, ILiveTransactionBuilder> onMutate,
         Func<LivePacedContext, Task> persist,
         LivePacingStrategy strategy,
-        TimeProvider time)
+        TimeProvider time,
+        LiveScope scope)
     {
         _transactions = transactions;
+        _scope = scope;
         _onMutate = onMutate;
         _persist = persist;
         _strategy = strategy;
@@ -232,7 +234,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     {
         Group? group;
         var flushNow = false;
-        lock (_gate)
+        using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             group = Admit(out flushNow);
@@ -279,7 +281,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     {
         get
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 return _timer is null;
             }
@@ -290,7 +292,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     public void Dispose()
     {
         Group? pending;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_disposed)
             {
@@ -323,7 +325,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 }
 
                 flushNow = true;
-                return new Group();
+                return new Group(_scope);
 
             case LivePacingStrategy.PacingKind.Debounce:
             {
@@ -338,10 +340,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 if (leadingCall)
                 {
                     flushNow = true;
-                    return new Group();
+                    return new Group(_scope);
                 }
 
-                return _pending ??= new Group();
+                return _pending ??= new Group(_scope);
             }
 
             default: // Throttle
@@ -352,27 +354,27 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     if (_strategy.Leading)
                     {
                         flushNow = true;
-                        return new Group();
+                        return new Group(_scope);
                     }
 
-                    return _pending ??= new Group();
+                    return _pending ??= new Group(_scope);
                 }
 
-                return _strategy.Trailing ? _pending ??= new Group() : null;
+                return _strategy.Trailing ? _pending ??= new Group(_scope) : null;
         }
     }
 
-    // Under _gate. The callback always runs on the thread pool (never inline in CreateTimer, which a zero wait or a
-    // fake clock could do while this call still holds _gate), and is ignored if the timer was replaced meanwhile.
+    // Inside the scope's gate. The callback is deferred through the gate (never inline in CreateTimer, which a zero wait or
+    // a fake clock could do while this call is still inside it), and is ignored if the timer was replaced meanwhile.
     private void RestartTimer(Action<long> elapsed)
     {
         _timer?.Dispose();
         var generation = ++_timerGeneration;
         _timer = _time.CreateTimer(
-            static state =>
+            state =>
             {
                 var (callback, generation) = ((Action<long>, long))state!;
-                ThreadPool.QueueUserWorkItem(static s => s.callback(s.generation), (callback, generation), preferLocal: false);
+                _scope.Defer(() => callback(generation));
             },
             (elapsed, generation),
             _strategy.Wait,
@@ -382,7 +384,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void OnDebounceElapsed(long generation)
     {
         Group? pending;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (generation != _timerGeneration)
             {
@@ -404,7 +406,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void OnThrottleElapsed(long generation)
     {
         Group? pending;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (generation != _timerGeneration)
             {
@@ -436,7 +438,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void Flush(Group group)
     {
         group.Close();
-        lock (_gate)
+        using (_scope.Enter())
         {
             _ready.AddLast(group);
             if (_running)
@@ -456,7 +458,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             Group group;
             long? lastStart;
-            lock (_gate)
+            using (_scope.Enter())
             {
                 if (_ready.Count == 0)
                 {
@@ -479,7 +481,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 }
             }
 
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _lastStart = _time.GetTimestamp();
             }
@@ -489,9 +491,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     }
 
     /// <summary>The calls persisted together. Each call's transaction awaits the group's outcome as its persist.</summary>
-    private sealed class Group
+    private sealed class Group(LiveScope scope)
     {
-        private readonly Lock _gate = new();
+        private readonly LiveScope _scope = scope;
         private readonly List<LiveTransactionContext> _joined = [];
         private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -500,7 +502,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public void Reserve()
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _reserved++;
             }
@@ -508,7 +510,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public void Unreserve()
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _reserved--;
                 CheckReady();
@@ -517,7 +519,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public Task Join(LiveTransactionContext context)
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _joined.Add(context);
                 CheckReady();
@@ -528,7 +530,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public void Close()
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _closed = true;
                 CheckReady();
@@ -540,7 +542,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             // Every call admitted to the group has joined (or failed to stage) before it persists.
             await _ready.Task.ConfigureAwait(false);
             LiveTransactionContext[] members;
-            lock (_gate)
+            using (_scope.Enter())
             {
                 members = [.. _joined.Where(c => c.Transaction.State != LiveTransactionState.Failed)];
             }

@@ -461,6 +461,12 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 
 ### 8.2 Threading and rendering
 
+- **One thread per scope.** A scope's tables, transactions and paced mutations share one serial gate, so a scope
+  runs one thing at a time and its tables need no locks of their own or ordering between them. The scope's own calls
+  (lookups, mutations, subscriptions, handler completions) wait for the gate and re-enter it freely. Background work
+  never waits: a collection's sync batch (possibly shared with other scopes, `.Shared()`) and timers run at once if the
+  gate is free, and otherwise queue for the thread holding it, which runs them in arrival order before leaving. A
+  circuit busy with its own work therefore never holds up a shared collection's delivery to other circuits.
 - **Snapshot swap.** The pipeline maintains its list off the render thread; `Items` is an immutable snapshot replaced on
   the renderer's dispatcher, so `@foreach (var item in query.Items)` never observes a mutation. The snapshot is built on
   the first read after a change (O(rows)), not on every change, so several changes before a render cost one build (as in
