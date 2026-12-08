@@ -8,7 +8,7 @@ namespace LiveSet.Testing;
 /// A deterministic in-memory source for tests and samples (spec §5). Holds its own rows; every new subscription first
 /// receives a reset with the current rows. Pushing a batch delivers it synchronously to all subscribers, then completes
 /// fence waits for the batch's tokens, so fence ordering holds. Also an <see cref="ITxFence{TTxToken}"/> for
-/// <see cref="long"/> tokens. Disposing completes current subscribers but the instance stays usable, so a pool can
+/// <see cref="long"/> tokens. Disposing completes current subscribers but the instance stays usable, so a table can
 /// release and later re-create a source over the same data.
 /// </summary>
 public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<long>

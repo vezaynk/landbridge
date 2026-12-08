@@ -174,8 +174,8 @@ public sealed class LocalTableTests
     [Fact]
     public async Task Local_DisposingOneCollectionsSource_DoesNotEndTheNext()
     {
-        // Cursor on #399: the pool can build the next collection before the previous one's source is disposed; that
-        // dispose must not complete the new collection's subscription to the scope's shared rows.
+        // Cursor on #399: the next source can be created before the previous one is disposed; that
+        // dispose must not complete the new source's subscription to the scope's shared rows.
         var source = new LocalLiveSource<Todo, int>(t => t.Id, store: null, [new Todo(1, "one")]);
         var key = source.Resolve(new System.Security.Claims.ClaimsPrincipal());
         var old = source.Create(key, seed: null);
@@ -254,35 +254,7 @@ public sealed class LocalTableTests
 public sealed class SourceLifetimeTests
 {
     [Fact]
-    public void Transient_IsRejected()
-    {
-        var services = new ServiceCollection();
-        Assert.Throws<ArgumentOutOfRangeException>(() => services.AddLiveSet().AddTable<Todo, int>(
-            t => t.Id, t => t.Source(_ => new InMemoryLiveSource<Todo, int>(x => x.Id), ServiceLifetime.Transient)));
-    }
-
-    [Fact]
-    public void Scoped_FactoryPerScope_CollectionSharedWithinScope()
-    {
-        var created = 0;
-        var services = new ServiceCollection();
-        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ =>
-        {
-            created++;
-            return new InMemoryLiveSource<Todo, int>(x => x.Id);
-        }, ServiceLifetime.Scoped));
-        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-
-        using var a = root.CreateScope();
-        using var b = root.CreateScope();
-        var collectionA = a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>();
-        Assert.Same(collectionA, a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
-        Assert.NotSame(collectionA, b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
-        Assert.Equal(2, created);
-    }
-
-    [Fact]
-    public void Singleton_IsTheDefault_AndShared()
+    public void FactoryPerScope()
     {
         var created = 0;
         var services = new ServiceCollection();
@@ -291,11 +263,14 @@ public sealed class SourceLifetimeTests
             created++;
             return new InMemoryLiveSource<Todo, int>(x => x.Id);
         }));
-        using var root = services.BuildServiceProvider();
+        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+
         using var a = root.CreateScope();
         using var b = root.CreateScope();
-        Assert.Same(a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>(), b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
-        Assert.Equal(1, created);
+        var registrationA = a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
+        Assert.Same(registrationA, a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>());
+        Assert.NotSame(registrationA.Factory, b.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Factory);
+        Assert.Equal(2, created);
     }
 
     [Fact]
@@ -305,18 +280,15 @@ public sealed class SourceLifetimeTests
         services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Local([new Todo(1, "x")]));
         using var root = services.BuildServiceProvider();
         var scope = root.CreateScope();
-        var registration = scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
-        var collection = scope.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>();
-        var sub = collection.Connect().Subscribe(_ => { });
-        Assert.Equal(1, registration.Pool.Count);
-        Assert.True(collection.IsSynced);
+        var table = (LiveTable<Todo, int>)scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var sub = table.Connect().Subscribe(_ => { });
+        Assert.NotNull(table.CurrentAttachment);
+        Assert.True(table.IsSynced);
 
+        sub.Dispose();
         scope.Dispose();
 
-        // The local source ended, so its collection terminated: no longer synced, and gone from the scope's pool once
-        // the last holder lets go (a held collection stays readable until then).
-        Assert.False(collection.IsSynced);
-        sub.Dispose();
-        Assert.Equal(0, registration.Pool.Count);
+        // The local source ended with the scope.
+        Assert.Null(table.CurrentAttachment);
     }
 }

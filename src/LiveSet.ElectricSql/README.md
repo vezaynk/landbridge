@@ -17,8 +17,9 @@ builder.Services.AddLiveSet()
         }));
 ```
 
-- Each distinct shape is one pooled collection. Pool keys (`ElectricSourceKey`) contain the shape's table, `where`,
-  parameters, columns and other options, never header values. Put the user's identity in `where`/params.
+- Each distinct shape is one cached stream on the singleton `IElectricClient`. Source keys (`ElectricSourceKey`) contain
+  the shape's table, `where`, parameters, columns and other options, never header values. Put the user's identity in
+  `where`/params. Each scope's table holds its own rows and subscribes to that stream.
 - User-dependent shapes reject dynamic `RequestValue`s.
 - The fence (`ITxFence<ulong>`) resolves from change txids and from snapshot visibility. It only resolves for writes that
   touch a row in the shape.

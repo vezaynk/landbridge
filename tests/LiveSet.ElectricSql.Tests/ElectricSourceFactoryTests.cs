@@ -4,7 +4,7 @@ using ElectricSql.Tests;
 
 namespace LiveSet.ElectricSql.Tests;
 
-/// <summary>Pool keys, user-dependent resolution and seeds (spec §4.1, §8.3, §9.3).</summary>
+/// <summary>Source keys, user-dependent resolution and seeds (spec §4.1, §8.3, §9.3).</summary>
 public sealed class ElectricSourceFactoryTests
 {
     private static ShapeDefinition<FakeRunnerRow> OwnedBy(string user) =>

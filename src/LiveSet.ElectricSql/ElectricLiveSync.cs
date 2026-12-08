@@ -239,7 +239,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
             }
             else if (before is not null)
             {
-                // Only a row that existed before this version can have been in the collection. One inserted and deleted
+                // Only a row that existed before this version can have been in the table. One inserted and deleted
                 // within the version never was, so it deletes nothing.
                 deletes.Add(keySelector(before));
             }
@@ -254,7 +254,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         if (deletes.Count > 0)
         {
             // With a non-unique key selector, a row this version didn't touch can still hold the key. Keep it (upsert
-            // it, since the collection may have been holding the row that just left) instead of deleting the key.
+            // it, since the table may have been holding the row that just left) instead of deleting the key.
             foreach (var row in state.Value.Values)
             {
                 var key = keySelector(row);

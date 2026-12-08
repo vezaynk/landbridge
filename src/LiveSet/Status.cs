@@ -1,7 +1,7 @@
 namespace LiveSet;
 
 /// <summary>
-/// Sync status of a collection or table (spec §6.1). Observables replay the current value on subscribe and emit only on
+/// Sync status of a table (spec §6.1). Observables replay the current value on subscribe and emit only on
 /// change; they notify even when no rows change.
 /// </summary>
 public interface ILiveStatus
@@ -18,7 +18,7 @@ public interface ILiveStatus
     /// <summary>Current and future <see cref="Error"/> values.</summary>
     IObservable<Exception?> ErrorChanged { get; }
 
-    /// <summary>Pending optimistic transactions (always 0 for a collection).</summary>
+    /// <summary>Pending optimistic transactions.</summary>
     int PendingCount { get; }
 
     /// <summary>Current and future <see cref="PendingCount"/> values.</summary>
