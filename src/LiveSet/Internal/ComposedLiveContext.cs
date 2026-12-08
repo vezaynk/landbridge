@@ -256,25 +256,23 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
                 return;
             }
 
-            // Snapshot under the lock, but claim and deliver outside it so a newer input can reach subscribers while
-            // an older delivery is still inside a source factory.
-            epoch = _epoch;
+            // Claim the newest epoch before leaving the lock. A change that arrives during delivery takes a newer
+            // epoch and publishes that one; this delivery then stops instead of handing out the snapshot it passed.
+            epoch = _claimed = _epoch;
             snapshot = _latest = Build();
             observers = [.. _observers];
         }
 
-        lock (_gate)
-        {
-            if (_disposed != 0 || _faulted || epoch != _epoch || epoch <= _claimed)
-            {
-                return;
-            }
-
-            _claimed = epoch;
-        }
-
         foreach (var observer in observers)
         {
+            lock (_gate)
+            {
+                if (_disposed != 0 || _faulted || epoch != _epoch)
+                {
+                    return;
+                }
+            }
+
             observer.OnNext(snapshot);
         }
     }
