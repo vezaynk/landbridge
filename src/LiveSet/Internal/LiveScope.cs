@@ -16,7 +16,8 @@ namespace LiveSet;
 /// Background work never waits (<see cref="Post"/>, <see cref="Defer"/>): sync batches from a collection, which may be
 /// shared with other scopes and is delivering under its own lock, and timers. If the gate is free the work runs at once
 /// on the calling thread; if another thread holds it, the work is queued and that thread runs it, in arrival order,
-/// before it leaves the gate. A busy scope therefore never holds up a shared collection's delivery to other scopes.
+/// before it leaves the gate; anyone entering next runs what is still queued before its own code. A busy scope
+/// therefore never holds up a shared collection's delivery to other scopes, and posted work is never overtaken.
 /// </para>
 /// </remarks>
 internal sealed class LiveScope
@@ -28,11 +29,29 @@ internal sealed class LiveScope
     /// <summary>Whether the current thread is inside the gate.</summary>
     public bool IsEntered => _lock.IsHeldByCurrentThread;
 
-    /// <summary>Enters the gate, waiting for it if another thread holds it. Dispose to leave.</summary>
+    /// <summary>
+    /// Enters the gate, waiting for it if another thread holds it. Dispose to leave. Entering the outermost section
+    /// first runs any work posted before it, so whatever was posted before this call happened (a batch carrying a
+    /// transaction's token, say, before the fence that awaited it resolved) is applied before the caller's code.
+    /// </summary>
     public Entered Enter()
     {
         _lock.Enter();
         _depth++;
+        if (_depth == 1)
+        {
+            try
+            {
+                RunQueued();
+            }
+            catch
+            {
+                _depth--;
+                _lock.Exit();
+                throw;
+            }
+        }
+
         return new Entered(this);
     }
 
@@ -67,6 +86,12 @@ internal sealed class LiveScope
             DrainIfFree();
         }
     }
+
+    /// <summary>
+    /// Queues work without draining, as when it is posted just as the holder leaves (between its last drain and its exit)
+    /// (tests).
+    /// </summary>
+    internal void EnqueueOnly(Action work) => _queue.Enqueue(work);
 
     private void Exit()
     {

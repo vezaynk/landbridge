@@ -76,6 +76,22 @@ public sealed class ScopeGateTests
     }
 
     [Fact]
+    public void Enter_RunsWorkPostedBeforeIt_BeforeTheCallersCode()
+    {
+        // Work can be queued with the gate free: posted after the holder's last drain but before it left. Whoever enters
+        // next must not overtake it (a handler completing after its fence must see the batch that resolved the fence).
+        var scope = new LiveScope();
+        var log = new List<string>();
+        scope.EnqueueOnly(() => log.Add("batch"));
+        using (scope.Enter())
+        {
+            log.Add("handler");
+        }
+
+        Assert.Equal(["batch", "handler"], log);
+    }
+
+    [Fact]
     public async Task Contention_RunsEveryPostedItem_OneAtATime()
     {
         var scope = new LiveScope();
