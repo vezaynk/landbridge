@@ -65,7 +65,7 @@ public sealed class ElectricLiveSyncDockerTests
 
             var factory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(
                 client, r => r.Id, ShapeDefinition.ForTable("runners", typeInfo: TestElectricJsonContext.Default.FakeRunnerRow));
-            var source = factory.Resolve(new System.Security.Claims.ClaimsPrincipal());
+            var source = factory.Resolve(new LiveSourceRequest(new LiveContext(new System.Security.Claims.ClaimsPrincipal())));
             await using var live = factory.Create(source, null);
             var fence = Assert.IsAssignableFrom<ITxFence<ulong>>(live.Fence);
             var rec = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };

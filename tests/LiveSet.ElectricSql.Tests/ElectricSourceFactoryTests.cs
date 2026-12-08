@@ -13,6 +13,8 @@ public sealed class ElectricSourceFactoryTests
     private static ClaimsPrincipal User(string? sub) =>
         sub is null ? new ClaimsPrincipal(new ClaimsIdentity()) : new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", sub)], "test"));
 
+    private static LiveSourceRequest Request(string? sub) => new(new LiveContext(User(sub)));
+
     [Fact]
     public void Key_IsEqualForValueEqualOptions_AndDiffersForAnyShapeDifference()
     {
@@ -109,12 +111,12 @@ public sealed class ElectricSourceFactoryTests
         var client = new ElectricClient(http, new ElectricClientOptions { BaseUri = new Uri("http://localhost") });
 
         var perUser = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, _ => dynamicHeader);
-        Assert.Throws<ArgumentException>(() => perUser.Resolve(User("u1")));
+        Assert.Throws<ArgumentException>(() => perUser.Resolve(Request("u1")));
         Assert.Throws<ArgumentException>(() => ElectricSourceKey.For<FakeRunnerRow, Guid>(dynamicParam));
 
         // A fixed shape is created once, so its delegate is a single instance; it is accepted (by name only).
         var fixedFactory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, dynamicParam);
-        Assert.Contains("token:*", fixedFactory.Resolve(User(null)).Key, StringComparison.Ordinal);
+        Assert.Contains("token:*", fixedFactory.Resolve(Request(null)).Key, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -122,21 +124,21 @@ public sealed class ElectricSourceFactoryTests
     {
         using var http = new HttpClient();
         var client = new ElectricClient(http, new ElectricClientOptions { BaseUri = new Uri("http://localhost") });
-        var perUser = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, u => OwnedBy(u.FindFirstValue("sub") ?? "anonymous"));
+        var perUser = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, context => OwnedBy(context.User.FindFirstValue("sub") ?? "anonymous"));
 
-        Assert.True(perUser.IsUserDependent);
-        var u1 = perUser.Resolve(User("u1"));
-        var u1Again = perUser.Resolve(User("u1")); // a token refresh: a new principal with the same claims
-        var u2 = perUser.Resolve(User("u2"));
+        Assert.True(perUser.IsRequestDependent);
+        var u1 = perUser.Resolve(Request("u1"));
+        var u1Again = perUser.Resolve(Request("u1")); // a token refresh: a new principal with the same claims
+        var u2 = perUser.Resolve(Request("u2"));
         Assert.Equal(u1, u1Again);
         Assert.Equal(u1.GetHashCode(), u1Again.GetHashCode());
         Assert.NotEqual(u1, u2);
         Assert.Equal(OwnedBy("u1"), Assert.IsType<ShapeDefinition<FakeRunnerRow>>(u1.State));
 
         var fixedFactory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, OwnedBy("shared"));
-        Assert.False(fixedFactory.IsUserDependent);
-        Assert.Same(fixedFactory.Resolve(User("u1")), fixedFactory.Resolve(User(null)));
-        Assert.Equal(ElectricSourceKey.For<FakeRunnerRow, Guid>(OwnedBy("shared")), fixedFactory.Resolve(User("u1")));
+        Assert.False(fixedFactory.IsRequestDependent);
+        Assert.Same(fixedFactory.Resolve(Request("u1")), fixedFactory.Resolve(Request(null)));
+        Assert.Equal(ElectricSourceKey.For<FakeRunnerRow, Guid>(OwnedBy("shared")), fixedFactory.Resolve(Request("u1")));
     }
 
     [Fact]
@@ -182,8 +184,8 @@ public sealed class ElectricSourceFactoryTests
         await using (var prerender = await ScriptedElectric.StartAsync())
         {
             await using var client = prerender.CreateClient();
-            var factory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, u => OwnedBy(u.FindFirstValue("sub")!));
-            var source = factory.Resolve(User("u1"));
+            var factory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, context => OwnedBy(context.User.FindFirstValue("sub")!));
+            var source = factory.Resolve(Request("u1"));
             key = source.Key;
             await using var live = factory.Create(source, null);
             Assert.Null(live.CreateSeed()); // not observed yet
@@ -205,8 +207,8 @@ public sealed class ElectricSourceFactoryTests
         // "Interactive side": a fresh client resumes from the token, keeping the seeded row and catching up.
         await using var electric = await ScriptedElectric.StartAsync();
         await using var interactive = electric.CreateClient();
-        var interactiveFactory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(interactive, r => r.Id, u => OwnedBy(u.FindFirstValue("sub")!));
-        var resolved = interactiveFactory.Resolve(User("u1"));
+        var interactiveFactory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(interactive, r => r.Id, context => OwnedBy(context.User.FindFirstValue("sub")!));
+        var resolved = interactiveFactory.Resolve(Request("u1"));
         Assert.Equal(key, resolved.Key);
         await using var resumed = interactiveFactory.Create(resolved, seed);
         var rec2 = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };
@@ -234,7 +236,7 @@ public sealed class ElectricSourceFactoryTests
         {
             await using var client = prerender.CreateClient();
             var factory = factoryFor(client);
-            await using var live = factory.Create(factory.Resolve(User(null)), null);
+            await using var live = factory.Create(factory.Resolve(Request(null)), null);
             var rec = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };
             var first = rec.NextAsync();
             using var sub = live.Sync.Batches.Subscribe(rec);
@@ -246,7 +248,7 @@ public sealed class ElectricSourceFactoryTests
         await using var electric = await ScriptedElectric.StartAsync();
         await using var interactive = electric.CreateClient();
         var resumedFactory = factoryFor(interactive);
-        await using var resumed = resumedFactory.Create(resumedFactory.Resolve(User(null)), seed);
+        await using var resumed = resumedFactory.Create(resumedFactory.Resolve(Request(null)), seed);
         var rec2 = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };
         var reset = rec2.NextAsync();
         using var sub2 = resumed.Sync.Batches.Subscribe(rec2);
@@ -265,7 +267,7 @@ public sealed class ElectricSourceFactoryTests
         await using var electric = await ScriptedElectric.StartAsync();
         await using var client = electric.CreateClient();
         var factory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, OwnedBy("u1"));
-        var source = factory.Resolve(User(null));
+        var source = factory.Resolve(Request(null));
         var stale = new LiveSeed<FakeRunnerRow>(source.Key, token, [new LiveSeedRow<FakeRunnerRow>("r9", new FakeRunnerRow(Guid.NewGuid(), "stale", "idle", 0))]);
         await using var live = factory.Create(source, stale);
         var rec = new BatchRecorder<FakeRunnerRow, Guid> { SelectKey = r => r.Id };
@@ -284,7 +286,7 @@ public sealed class ElectricSourceFactoryTests
         await using var electric = await ScriptedElectric.StartAsync();
         await using var client = electric.CreateClient();
         var factory = new ElectricLiveSourceFactory<FakeRunnerRow, Guid>(client, r => r.Id, OwnedBy("u1"));
-        var source = factory.Resolve(User(null));
+        var source = factory.Resolve(Request(null));
         var token = ElectricResumeToken.Encode("gone", new Offset("5_0"));
         var stale = new LiveSeed<FakeRunnerRow>(source.Key, token, [new LiveSeedRow<FakeRunnerRow>("r9", new FakeRunnerRow(Guid.NewGuid(), "stale", "idle", 0))]);
         await using var live = factory.Create(source, stale);

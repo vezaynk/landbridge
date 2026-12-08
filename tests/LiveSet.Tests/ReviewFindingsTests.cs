@@ -1,3 +1,4 @@
+using System.Reactive.Linq;
 using System.Security.Claims;
 using DynamicData;
 using LiveSet.Testing;
@@ -16,8 +17,8 @@ public sealed class ReviewFindingsTests
     [Fact]
     public void ShapeFactoryThrowingOnNewPrincipal_MustNotKeepPreviousUsersRows()
     {
-        using var rig = Rig.Create(user => user.Identity?.IsAuthenticated == true
-            ? user.Identity.Name!
+        using var rig = Rig.Create(request => request.Context.User.Identity?.IsAuthenticated == true
+            ? request.Context.User.Identity.Name!
             : throw new InvalidOperationException("no user id claim"));
         rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
         using var scope = rig.CreateScope();
@@ -37,7 +38,7 @@ public sealed class ReviewFindingsTests
     [Fact]
     public void AttachFailureOnIdentitySwitch_MustNotKeepPreviousUsersRows()
     {
-        using var rig = Rig.Create(user => user.Identity!.Name!, onCreate: key =>
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
         {
             if (key == "bob")
             {
@@ -107,7 +108,7 @@ public sealed class ReviewFindingsTests
     {
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        using var rig = Rig.Create(keyForUser: null, onCreate: _ =>
+        using var rig = Rig.Create(keyForRequest: null, onCreate: _ =>
         {
             entered.Set();
             release.Wait(TimeSpan.FromSeconds(10));
@@ -142,7 +143,7 @@ public sealed class ReviewFindingsTests
     public void StatusChangeWhileOldCollectionIsReleased_MustNotBeLost()
     {
         InMemoryLiveSync<Todo, int>? bob = null;
-        using var rig = Rig.Create(user => user.Identity!.Name!, onDispose: key =>
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onDispose: key =>
         {
             if (key == "alice")
             {
@@ -191,7 +192,7 @@ public sealed class ReviewFindingsTests
     public void FailedHold_MustNotPinTheCollection()
     {
         var fail = true;
-        using var rig = Rig.Create(keyForUser: null, onCreate: _ =>
+        using var rig = Rig.Create(keyForRequest: null, onCreate: _ =>
         {
             if (fail)
             {
@@ -218,7 +219,7 @@ public sealed class ReviewFindingsTests
     {
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        using var rig = Rig.Create(user => user.Identity!.Name!, onCreate: key =>
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
         {
             if (key == "bob")
             {
@@ -338,7 +339,7 @@ public sealed class ReviewFindingsTests
     {
         // A plain subject delivers re-entrantly, standing in for a switch on another thread while bob attaches.
         var identity = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
-        using var rig = Rig.Create(user => user.Identity!.Name!, onCreate: key =>
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
         {
             if (key == "bob")
             {
@@ -351,7 +352,7 @@ public sealed class ReviewFindingsTests
         using var scope = rig.Root.CreateScope();
         using var table = new LiveTable<Todo, int>(
             scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
-            new SubjectIdentity(identity),
+            new SubjectContext(identity),
             scope.ServiceProvider,
             TimeProvider.System);
         identity.OnNext(TestIdentity.Principal("alice"));
@@ -366,9 +367,9 @@ public sealed class ReviewFindingsTests
         Assert.Equal(1, rig.RefCount("carol"));
     }
 
-    private sealed class SubjectIdentity(IObservable<ClaimsPrincipal> user) : ILiveIdentity
+    private sealed class SubjectContext(IObservable<ClaimsPrincipal> user) : ILiveContext
     {
-        public IObservable<ClaimsPrincipal> User => user;
+        public IObservable<LiveContext> Context { get; } = user.Select(principal => new LiveContext(principal));
     }
 
     [Fact]
@@ -376,8 +377,8 @@ public sealed class ReviewFindingsTests
     {
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        var identity = new DirectIdentity();
-        using var rig = Rig.Create(u => u.Identity!.Name!, onCreate: key =>
+        var identity = new DirectContext();
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
         {
             if (key == "bob")
             {
@@ -419,9 +420,9 @@ public sealed class ReviewFindingsTests
         using var bobEntered = new ManualResetEventSlim();
         using var bobRelease = new ManualResetEventSlim();
         var disposed = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        var identity = new DirectIdentity();
+        var identity = new DirectContext();
         using var rig = Rig.Create(
-            u => u.Identity!.Name!,
+            request => request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -458,15 +459,71 @@ public sealed class ReviewFindingsTests
         Assert.Null(table.Error);
     }
 
-    /// <summary>Invokes subscribers directly on the caller thread without serializing OnError behind an in-flight OnNext.</summary>
-    private sealed class DirectIdentity : ILiveIdentity, IObservable<ClaimsPrincipal>
+    [Fact]
+    public async Task UserThenWorkspace_WhileTheFirstCreateIsBlocked_EndsOnTheLatestContext()
     {
-        private IObserver<ClaimsPrincipal>? _observer;
-        private ClaimsPrincipal? _last;
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        var workspace = new LiveContextKey<string>("workspace");
+        var disposed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var context = new DirectContext();
+        using var rig = Rig.Create(
+            request => $"{request.Context.User.Identity!.Name}:{request.Context.Get(workspace)}",
+            onCreate: key =>
+            {
+                if (key == "bob:alpha")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            },
+            onDispose: disposed.Enqueue);
+        rig.Source["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        rig.Source["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
+        rig.Source["bob:beta"].Reset([new Todo(3, "bob-beta")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            context,
+            scope.ServiceProvider,
+            TimeProvider.System);
+        context.Emit(ContextFor(workspace, "alice", "alpha"));
+        var seen = new HashSet<int>();
+        using var rows = new Recorder<Todo, int>(table.Connect(), items => seen.UnionWith(items.Keys));
+        Assert.Equal([1], rows.Items.Keys);
 
-        public IObservable<ClaimsPrincipal> User => this;
+        var switchUser = Task.Run(() => context.Emit(ContextFor(workspace, "bob", "alpha")));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
 
-        public IDisposable Subscribe(IObserver<ClaimsPrincipal> observer)
+        // The workspace change creates on this thread and wins while the user-change create is still blocked.
+        context.Emit(ContextFor(workspace, "bob", "beta"));
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.DoesNotContain(2, seen);
+        Assert.Equal(["alice:alpha"], disposed);
+
+        bobRelease.Set();
+        await switchUser;
+
+        Assert.Equal(["alice:alpha", "bob:alpha"], disposed);
+        Assert.Equal(0, rig.RefCount("bob:alpha"));
+        Assert.Equal(1, rig.RefCount("bob:beta"));
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("bob-beta", rows.Items[3].Title);
+        Assert.Null(table.Error);
+    }
+
+    private static LiveContext ContextFor(LiveContextKey<string> workspace, string user, string value) =>
+        new(TestIdentity.Principal(user), new Dictionary<string, object> { [workspace.Name] = value });
+
+    /// <summary>Invokes subscribers directly on the caller thread without serializing OnError behind an in-flight OnNext.</summary>
+    private sealed class DirectContext : ILiveContext, IObservable<LiveContext>
+    {
+        private IObserver<LiveContext>? _observer;
+        private LiveContext? _last;
+
+        public IObservable<LiveContext> Context => this;
+
+        public IDisposable Subscribe(IObserver<LiveContext> observer)
         {
             _observer = observer;
             if (_last is { } last)
@@ -477,10 +534,12 @@ public sealed class ReviewFindingsTests
             return System.Reactive.Disposables.Disposable.Create(() => _observer = null);
         }
 
-        public void Emit(ClaimsPrincipal user)
+        public void Emit(ClaimsPrincipal user) => Emit(new LiveContext(user));
+
+        public void Emit(LiveContext context)
         {
-            _last = user;
-            _observer?.OnNext(user);
+            _last = context;
+            _observer?.OnNext(context);
         }
 
         public void Fail(Exception error) => _observer?.OnError(error);
@@ -642,7 +701,7 @@ public sealed class ReviewFindingsTests
 
         scope.Identity.Set(TestIdentity.Principal("bob"));
 
-        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("Shared", shownWhenFinished);
         rows.Dispose();
     }
@@ -654,7 +713,7 @@ public sealed class ReviewFindingsTests
     {
         var gate = new TaskCompletionSource();
         using var host = Host.Create(
-            t => t.OnUpdate(_ => gate.Task).VisibleWhen((user, row) => row.Title.StartsWith(user.Identity!.Name!, StringComparison.Ordinal)),
+            t => t.OnUpdate(_ => gate.Task).VisibleWhen((context, row) => row.Title.StartsWith(context.User.Identity!.Name!, StringComparison.Ordinal)),
             userDependent: true,
             manualIdentity: true);
         using var scope = host.CreateScope();
@@ -681,7 +740,7 @@ public sealed class ReviewFindingsTests
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         using var rig = Rig.Create(
-            u => u.Identity!.Name!,
+            request => request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -690,7 +749,7 @@ public sealed class ReviewFindingsTests
                     release.Wait(TimeSpan.FromSeconds(10));
                 }
             },
-            configure: t => t.VisibleWhen((user, row) => row.Title.StartsWith(user.Identity!.Name!, StringComparison.Ordinal)));
+            configure: t => t.VisibleWhen((context, row) => row.Title.StartsWith(context.User.Identity!.Name!, StringComparison.Ordinal)));
         rig.Source["alice"].Reset([new Todo(1, "alice"), new Todo(2, "alice two")]);
         rig.Source["bob"].Reset([new Todo(1, "bob")]);
         using var scope = rig.CreateScope();
@@ -727,7 +786,7 @@ public sealed class ReviewFindingsTests
         using var disposingAlice = new ManualResetEventSlim();
         using var releaseDispose = new ManualResetEventSlim();
         using var rig = Rig.Create(
-            u => u.Identity!.Name!,
+            request => request.Context.User.Identity!.Name!,
             onDispose: key =>
             {
                 if (key == "alice")
@@ -765,9 +824,9 @@ public sealed class ReviewFindingsTests
         using var bobRelease = new ManualResetEventSlim();
         using var carolEntered = new ManualResetEventSlim();
         using var carolRelease = new ManualResetEventSlim();
-        var identity = new DirectIdentity();
+        var identity = new DirectContext();
         using var rig = Rig.Create(
-            u => u.Identity!.Name!,
+            request => request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -828,9 +887,9 @@ public sealed class ReviewFindingsTests
         using var bobEntered = new ManualResetEventSlim();
         using var bobRelease = new ManualResetEventSlim();
         var fault = new InvalidOperationException("identity failed");
-        var identity = new DirectIdentity();
+        var identity = new DirectContext();
         using var rig = Rig.Create(
-            u => u.Identity?.Name == "bad" ? throw fault : u.Identity!.Name!,
+            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -912,9 +971,9 @@ public sealed class ReviewFindingsTests
         using var carolEntered = new ManualResetEventSlim();
         using var carolRelease = new ManualResetEventSlim();
         var fault = new InvalidOperationException("identity failed");
-        var identity = new DirectIdentity();
+        var identity = new DirectContext();
         using var rig = Rig.Create(
-            u => u.Identity?.Name == "bad" ? throw fault : u.Identity!.Name!,
+            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -928,8 +987,8 @@ public sealed class ReviewFindingsTests
                     carolRelease.Wait(TimeSpan.FromSeconds(10));
                 }
             },
-            configure: t => t.VisibleWhen((user, todo) =>
-                user.Identity?.Name is { } name && todo.Title.StartsWith(name, StringComparison.Ordinal)));
+            configure: t => t.VisibleWhen((context, todo) =>
+                context.User.Identity?.Name is { } name && todo.Title.StartsWith(name, StringComparison.Ordinal)));
 
         rig.Source["alice"].Reset([new Todo(1, "alice"), new Todo(2, "carol planted")]);
         rig.Source["carol"].Reset([new Todo(3, "carol real")]);
@@ -977,9 +1036,9 @@ public sealed class ReviewFindingsTests
         using var bobEntered = new ManualResetEventSlim();
         using var bobRelease = new ManualResetEventSlim();
         var fault = new InvalidOperationException("identity failed");
-        var identity = new DirectIdentity();
+        var identity = new DirectContext();
         using var rig = Rig.Create(
-            u => u.Identity?.Name == "bad" ? throw fault : u.Identity!.Name!,
+            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -1034,9 +1093,9 @@ public sealed class ReviewFindingsTests
     {
         using var bobEntered = new ManualResetEventSlim();
         using var bobRelease = new ManualResetEventSlim();
-        var identity = new DirectIdentity();
+        var identity = new DirectContext();
         using var rig = Rig.Create(
-            u => u.Identity!.Name!,
+            request => request.Context.User.Identity!.Name!,
             onCreate: key =>
             {
                 if (key == "bob")
@@ -1045,7 +1104,7 @@ public sealed class ReviewFindingsTests
                     bobRelease.Wait(TimeSpan.FromSeconds(10));
                 }
             },
-            configure: t => t.VisibleWhen((user, _) => user.HasClaim("admin", "1")));
+            configure: t => t.VisibleWhen((context, _) => context.User.HasClaim("admin", "1")));
 
         rig.Source["alice"].Reset([new Todo(1, "admin secret")]);
         using var scope = rig.Root.CreateScope();
@@ -1098,12 +1157,12 @@ public sealed class ReviewFindingsTests
     public void IdentityStreamFault_FailsClosed_AndSurfacesTheError()
     {
         var identity = new System.Reactive.Subjects.ReplaySubject<ClaimsPrincipal>(1);
-        using var rig = Rig.Create(user => user.Identity!.Name!);
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!);
         rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
         using var scope = rig.Root.CreateScope();
         using var table = new LiveTable<Todo, int>(
             scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
-            new SubjectIdentity(identity),
+            new SubjectContext(identity),
             scope.ServiceProvider,
             TimeProvider.System);
         identity.OnNext(TestIdentity.Principal("alice"));
@@ -1123,12 +1182,12 @@ public sealed class ReviewFindingsTests
     public void IdentityStreamFault_OnAFixedSource_KeepsTheRows()
     {
         var identity = new System.Reactive.Subjects.ReplaySubject<ClaimsPrincipal>(1);
-        using var rig = Rig.Create(keyForUser: null);
+        using var rig = Rig.Create(keyForRequest: null);
         rig.Source.Default.Reset([new Todo(1, "shared")]);
         using var scope = rig.Root.CreateScope();
         using var table = new LiveTable<Todo, int>(
             scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
-            new SubjectIdentity(identity),
+            new SubjectContext(identity),
             scope.ServiceProvider,
             TimeProvider.System);
         identity.OnError(new InvalidOperationException("no authentication state provider"));
@@ -1175,12 +1234,12 @@ public sealed class ReviewFindingsTests
         public InMemoryLiveSource<Todo, int> Source { get; }
 
         public static Rig Create(
-            Func<ClaimsPrincipal, string>? keyForUser,
+            Func<LiveSourceRequest, string>? keyForRequest,
             Action<string>? onCreate = null,
             Action<string>? onDispose = null,
             Action<LiveTableBuilder<Todo, int>>? configure = null)
         {
-            var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, keyForUser);
+            var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, keyForRequest);
             var factory = new HookedFactory(inner, onCreate, onDispose);
             var services = new ServiceCollection();
             services.AddScoped<TestIdentity>();
@@ -1217,7 +1276,7 @@ public sealed class ReviewFindingsTests
             var registration = scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
             _table = new LiveTable<Todo, int>(
                 registration,
-                manualIdentity ? Identity : new FixedLiveIdentity(),
+                manualIdentity ? Identity : new FixedLiveContext(),
                 scope.ServiceProvider,
                 TimeProvider.System);
         }
@@ -1236,9 +1295,9 @@ public sealed class ReviewFindingsTests
     private sealed class HookedFactory(InMemoryLiveSource<Todo, int> inner, Action<string>? onCreate, Action<string>? onDispose)
         : ILiveSourceFactory<Todo, int>
     {
-        public bool IsUserDependent => inner.IsUserDependent;
+        public bool IsRequestDependent => inner.IsRequestDependent;
 
-        public LiveSourceRef Resolve(ClaimsPrincipal user) => inner.Resolve(user);
+        public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
 
         public LiveSource<Todo, int> Create(LiveSourceRef source, LiveSeed<Todo>? seed)
         {
