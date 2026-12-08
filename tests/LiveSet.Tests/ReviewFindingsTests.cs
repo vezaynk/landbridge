@@ -371,6 +371,93 @@ public sealed class ReviewFindingsTests
         public IObservable<ClaimsPrincipal> User => user;
     }
 
+    [Fact]
+    public async Task BlockingCreate_DoesNotHoldTheScopesGate()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(u => u.Identity!.Name!, onCreate: key =>
+        {
+            if (key == "bob")
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            }
+        });
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["bob"].Reset([]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(), identity, scope.ServiceProvider, TimeProvider.System);
+        identity.Emit(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        // While bob's factory blocks, the scope's own code still gets the gate, and sees the attached rows.
+        var gateFree = Task.Run(() =>
+        {
+            using (table.Scope.Enter())
+            {
+            }
+        });
+        await gateFree.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("alice", rows.Items[1].Title);
+        Assert.False(((ILiveStatus)table).IsSynced);
+
+        release.Set();
+        await switchToBob;
+        Assert.Empty(rows.Items);
+        Assert.True(((ILiveStatus)table).IsSynced);
+    }
+
+    [Fact]
+    public async Task OvertakenCreate_IsDisposed_AndTheNewestSwitchWins()
+    {
+        using var bobEntered = new ManualResetEventSlim();
+        using var bobRelease = new ManualResetEventSlim();
+        var disposed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var identity = new DirectIdentity();
+        using var rig = Rig.Create(
+            u => u.Identity!.Name!,
+            onCreate: key =>
+            {
+                if (key == "bob")
+                {
+                    bobEntered.Set();
+                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            },
+            onDispose: disposed.Enqueue);
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["bob"].Reset([new Todo(2, "bob")]);
+        rig.Source["carol"].Reset([new Todo(3, "carol")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(), identity, scope.ServiceProvider, TimeProvider.System);
+        identity.Emit(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+
+        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
+        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        // Carol's create isn't blocked: she is attached while bob's create is still running.
+        identity.Emit(TestIdentity.Principal("carol"));
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal(["alice"], disposed);
+
+        bobRelease.Set();
+        await switchToBob;
+
+        // Bob's source, created for an overtaken switch, is disposed and never shown.
+        Assert.Equal(["alice", "bob"], disposed);
+        Assert.Equal(0, rig.RefCount("bob"));
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Null(table.Error);
+    }
+
     /// <summary>Invokes subscribers directly on the caller thread without serializing OnError behind an in-flight OnNext.</summary>
     private sealed class DirectIdentity : ILiveIdentity, IObservable<ClaimsPrincipal>
     {
@@ -632,8 +719,8 @@ public sealed class ReviewFindingsTests
         Assert.Equal("bob", Assert.Single(rows.Items.Values).Title);
     }
 
-    // Cursor (PR #392, LiveTable.cs:1062): suppressing deltas on _switching dropped batches from the newly installed
-    // collection while previous.Dispose() was still running outside the lock.
+    // A batch from the new source that arrives while the previous source is still disposing must be published.
+    // Dispose runs after the new source is installed, outside the gate.
     [Fact]
     public async Task DeltaOnTheNewSourceWhilePreviousIsDisposing_PublishesImmediately()
     {
@@ -659,7 +746,7 @@ public sealed class ReviewFindingsTests
         var switching = Task.Run(() => scope.Identity.Set(TestIdentity.Principal("bob")));
         Assert.True(disposingAlice.Wait(TimeSpan.FromSeconds(10)));
 
-        // bob is now _attachment, while _switching is still true until alice finishes disposing.
+        // bob is installed, and alice's dispose is still running outside the gate.
         rig.Source["bob"].Upsert(new Todo(2, "bob two"));
         Assert.True(rows.Items.ContainsKey(2));
         Assert.Equal("bob two", rows.Items[2].Title);
@@ -712,16 +799,18 @@ public sealed class ReviewFindingsTests
         var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
         Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
 
-        identity.Emit(TestIdentity.Principal("carol"));
-        bobRelease.Set();
+        // Carol's switch creates on its own thread while bob's create is still blocked; bob's then fails, overtaken.
+        var switchToCarol = Task.Run(() => identity.Emit(TestIdentity.Principal("carol")));
         Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
+        bobRelease.Set();
+        await switchToBob;
 
         Assert.False(sawEmpty);
         Assert.Equal("alice", rows.Items[1].Title);
         Assert.Null(table.Error);
 
         carolRelease.Set();
-        await switchToBob;
+        await switchToCarol;
 
         Assert.False(sawEmpty);
         Assert.Equal([3], rows.Items.Keys);
@@ -863,18 +952,19 @@ public sealed class ReviewFindingsTests
         Assert.Same(fault, table.Error);
 
         // Carol arrives (and even refreshes claims) before bob's Create returns: alice's "carol planted" row must stay hidden.
-        identity.Emit(TestIdentity.Principal("carol"));
+        var switchToCarol = Task.Run(() => identity.Emit(TestIdentity.Principal("carol")));
+        Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
         identity.Emit(TestIdentity.Principal("carol", admin: true));
         Assert.Empty(rows.Items);
         Assert.False(table.Lookup(2).HasValue);
         Assert.Null(table.Error);
 
         bobRelease.Set();
-        Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
+        await switchToBob;
         Assert.Empty(rows.Items);
 
         carolRelease.Set();
-        await switchToBob;
+        await switchToCarol;
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("carol real", rows.Items[3].Title);
     }

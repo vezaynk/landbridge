@@ -26,6 +26,8 @@ namespace LiveSet;
 /// Deferred work (<see cref="Defer"/>: timers, drains a section schedules for after itself) is kept apart from
 /// deliveries. It runs when the outermost section leaves, or on a thread-pool turn, and never inside a delivery or a
 /// re-entrant <see cref="Post"/>: so never on a source's stack, and never in the middle of the section that deferred it.
+/// Work a delivery asks to run after the gate (<see cref="AfterExit"/>: a source factory, a detached source's
+/// disposal) also runs on a thread-pool turn after <see cref="Post"/> has returned to the source.
 /// </para>
 /// <para>
 /// Work items must not throw. If one does, the scope contains it: the item is dropped, the rest of the queue still runs,
@@ -38,6 +40,9 @@ internal sealed class LiveScope
     private readonly ConcurrentQueue<Action> _queue = new();
     private readonly ConcurrentQueue<Action> _deferred = new();
     private int _depth;
+
+    // Work for the holder to run on its own thread once it has left the gate (only the holder adds to it).
+    private List<Action>? _afterExit;
 
     // Set while a background turn has been scheduled to pick up work a delivery left behind.
     private int _turnScheduled;
@@ -96,6 +101,23 @@ internal sealed class LiveScope
     }
 
     /// <summary>
+    /// Runs work on this thread once it has left the gate (at once if it isn't inside it): for work that must not hold
+    /// the gate, such as a source factory that may block, but should still happen before the caller's thread moves on.
+    /// Inside a <see cref="Post"/> that found the gate free, it runs on a thread-pool turn after that delivery returns.
+    /// <paramref name="work"/> must not throw.
+    /// </summary>
+    public void AfterExit(Action work)
+    {
+        if (!_lock.IsHeldByCurrentThread)
+        {
+            work();
+            return;
+        }
+
+        (_afterExit ??= []).Add(work);
+    }
+
+    /// <summary>
     /// Queues a delivery without draining, as when it is posted just as the holder leaves (between its last drain and its
     /// exit) (tests).
     /// </summary>
@@ -104,6 +126,7 @@ internal sealed class LiveScope
     private void Exit()
     {
         bool outermost;
+        List<Action>? afterExit = null;
         try
         {
             if (_depth == 1)
@@ -116,37 +139,47 @@ internal sealed class LiveScope
         {
             _depth--;
             outermost = _depth == 0;
+            if (outermost)
+            {
+                afterExit = TakeAfterExit();
+            }
+
             _lock.Exit();
         }
 
         if (outermost)
         {
+            RunAfterExit(afterExit);
+
             // Work queued between RunQueued and Exit found the gate taken; pick it up now.
             DrainIfFree();
         }
     }
 
-    // Either the enqueuer finds the gate free after the holder left, or the holder sees the work in its last check.
-    private void DrainIfFree()
+    private List<Action>? TakeAfterExit()
     {
-        while (HasWork && _lock.TryEnter())
+        var work = _afterExit;
+        _afterExit = null;
+        return work;
+    }
+
+    private static void RunAfterExit(List<Action>? work)
+    {
+        if (work is null)
         {
-            _depth++;
-            try
-            {
-                RunQueued();
-            }
-            finally
-            {
-                _depth--;
-                _lock.Exit();
-            }
+            return;
+        }
+
+        foreach (var item in work)
+        {
+            RunContained(item);
         }
     }
 
     /// <summary>
     /// A delivery from a source that found the gate free: runs the deliveries queued up to and including it, and nothing
-    /// else (deferred work, another thread's later post). That runs on a later turn, off the source's stack.
+    /// else (deferred work, another thread's later post). That, and its after-exit work, runs on a later turn, off the
+    /// source's stack.
     /// </summary>
     private void Deliver()
     {
@@ -156,6 +189,7 @@ internal sealed class LiveScope
             return;
         }
 
+        List<Action>? afterExit;
         _depth++;
         try
         {
@@ -167,36 +201,43 @@ internal sealed class LiveScope
         finally
         {
             _depth--;
+            afterExit = TakeAfterExit();
             _lock.Exit();
         }
 
-        if (HasWork)
+        if (afterExit is not null || HasWork)
         {
-            ScheduleTurn();
+            ScheduleTurn(afterExit);
         }
     }
 
     /// <summary>Continues on the thread pool, off the delivering source's stack (and without its execution context).</summary>
-    private void ScheduleTurn()
+    private void ScheduleTurn(List<Action>? afterExit)
     {
-        if (Interlocked.Exchange(ref _turnScheduled, 1) == 1)
+        if (afterExit is null && Interlocked.Exchange(ref _turnScheduled, 1) == 1)
         {
             // A turn is already on its way and will drain the queue.
             return;
         }
 
         ThreadPool.UnsafeQueueUserWorkItem(
-            static scope =>
+            static state =>
             {
-                Volatile.Write(ref scope._turnScheduled, 0);
+                var (scope, afterExit) = state;
+                if (afterExit is null)
+                {
+                    Volatile.Write(ref scope._turnScheduled, 0);
+                }
+
+                RunAfterExit(afterExit);
                 scope.DrainIfFree();
             },
-            this,
+            (this, afterExit),
             preferLocal: false);
     }
 
-    // A work item must not throw. If one does, drop it: never strand the rest of the queue, and never let it reach a
-    // source that is delivering to other scopes.
+    // A work item must not throw. If one does, drop it: never strand the rest of the queue or the after-exit list, and
+    // never let it reach a source that is delivering to other scopes.
     private static void RunContained(Action work)
     {
         try
@@ -205,6 +246,28 @@ internal sealed class LiveScope
         }
         catch (Exception)
         {
+        }
+    }
+
+    // Either the enqueuer finds the gate free after the holder left, or the holder sees the work in its last check.
+    private void DrainIfFree()
+    {
+        while (HasWork && _lock.TryEnter())
+        {
+            _depth++;
+            List<Action>? afterExit;
+            try
+            {
+                RunQueued();
+            }
+            finally
+            {
+                _depth--;
+                afterExit = TakeAfterExit();
+                _lock.Exit();
+            }
+
+            RunAfterExit(afterExit);
         }
     }
 

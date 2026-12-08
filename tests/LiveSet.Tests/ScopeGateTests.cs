@@ -11,6 +11,26 @@ public sealed class ScopeGateTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Fact]
+    public void AfterExit_RunsOnThisThreadOnceItLeavesTheOutermostSection_OutsideTheGate()
+    {
+        var scope = new LiveScope();
+        var log = new List<string>();
+        using (scope.Enter())
+        {
+            using (scope.Enter())
+            {
+                scope.AfterExit(() => log.Add($"after:{scope.IsEntered}"));
+            }
+
+            log.Add("inner left");
+        }
+
+        log.Add("outer left");
+        scope.AfterExit(() => log.Add("outside: at once"));
+        Assert.Equal(["inner left", "after:False", "outer left", "outside: at once"], log);
+    }
+
+    [Fact]
     public void Enter_IsReentrant_AndDeferRunsAfterTheOutermostSection()
     {
         var scope = new LiveScope();
