@@ -28,6 +28,7 @@ public static class AppTables
             .AddBlazor()
             .AddElectricTable<Project, Guid>(p => p.Id, t => t
                 .Shape(Projects)
+                .Shared()
                 .Persist(AppJson.Default.Project))
             .AddElectricTable<Todo, Guid>(t => t.Id, t => t
                 .Shape(user => TodosFor(UserId(user)))

@@ -344,35 +344,7 @@ public sealed class LocalTableTests
 public sealed class SourceLifetimeTests
 {
     [Fact]
-    public void Transient_IsRejected()
-    {
-        var services = new ServiceCollection();
-        Assert.Throws<ArgumentOutOfRangeException>(() => services.AddLiveSet().AddTable<Todo, int>(
-            t => t.Id, t => t.Source(_ => new InMemoryLiveSource<Todo, int>(x => x.Id), ServiceLifetime.Transient)));
-    }
-
-    [Fact]
-    public void Scoped_FactoryPerScope_CollectionSharedWithinScope()
-    {
-        var created = 0;
-        var services = new ServiceCollection();
-        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ =>
-        {
-            created++;
-            return new InMemoryLiveSource<Todo, int>(x => x.Id);
-        }, ServiceLifetime.Scoped));
-        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-
-        using var a = root.CreateScope();
-        using var b = root.CreateScope();
-        var collectionA = a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>();
-        Assert.Same(collectionA, a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
-        Assert.NotSame(collectionA, b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
-        Assert.Equal(2, created);
-    }
-
-    [Fact]
-    public void Singleton_IsTheDefault_AndShared()
+    public void PerScope_IsTheDefault_FactoryAndPoolPerScope()
     {
         var created = 0;
         var services = new ServiceCollection();
@@ -381,11 +353,58 @@ public sealed class SourceLifetimeTests
             created++;
             return new InMemoryLiveSource<Todo, int>(x => x.Id);
         }));
-        using var root = services.BuildServiceProvider();
+        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        var registrationA = a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
+        Assert.Same(registrationA, a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>());
+        Assert.NotSame(registrationA.Pool, b.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Pool);
+        Assert.NotSame(registrationA.Pool, root.GetRequiredService<LiveCollectionPool>());
+        Assert.Equal(2, created);
+
+        // Singleton read access exists only for shared tables.
+        Assert.Null(a.ServiceProvider.GetService<ILiveCollection<Todo, int>>());
+        Assert.Null(a.ServiceProvider.GetService<ILiveCollectionSource<Todo, int>>());
+    }
+
+    [Fact]
+    public void Shared_FactoryOnce_CollectionPooledAcrossScopes()
+    {
+        var created = 0;
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ =>
+        {
+            created++;
+            return new InMemoryLiveSource<Todo, int>(x => x.Id);
+        }).Shared());
+        using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         using var a = root.CreateScope();
         using var b = root.CreateScope();
         Assert.Same(a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>(), b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
+        Assert.Same(root.GetRequiredService<LiveCollectionPool>(), a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Pool);
         Assert.Equal(1, created);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LocalSource_CannotBeShared(bool sharedFirst)
+    {
+        var services = new ServiceCollection();
+        var error = Assert.Throws<InvalidOperationException>(() => services.AddLiveSet().AddTable<Todo, int>(
+            t => t.Id, t =>
+            {
+                if (sharedFirst)
+                {
+                    t.Shared().Local();
+                }
+                else
+                {
+                    t.Local().Shared();
+                }
+            }));
+        Assert.Contains("Shared()", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -396,17 +415,15 @@ public sealed class SourceLifetimeTests
         using var root = services.BuildServiceProvider();
         var scope = root.CreateScope();
         var registration = scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
-        var collection = scope.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>();
-        var sub = collection.Connect().Subscribe(_ => { });
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var sub = table.Connect().Subscribe(_ => { });
         Assert.Equal(1, registration.Pool.Count);
-        Assert.True(collection.IsSynced);
+        Assert.True(table.IsSynced);
 
+        sub.Dispose();
         scope.Dispose();
 
-        // The local source ended, so its collection terminated: no longer synced, and gone from the scope's pool once
-        // the last holder lets go (a held collection stays readable until then).
-        Assert.False(collection.IsSynced);
-        sub.Dispose();
+        // The local source ended with the scope, so its collection is gone from the scope's pool.
         Assert.Equal(0, registration.Pool.Count);
     }
 }

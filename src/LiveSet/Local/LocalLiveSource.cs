@@ -5,8 +5,8 @@ namespace LiveSet;
 
 /// <summary>
 /// The source behind <see cref="LocalLiveSetExtensions"/>: rows held in memory for one scope, optionally loaded from and
-/// saved to an <see cref="ILocalStore{TRow}"/>. Registered with <see cref="Microsoft.Extensions.DependencyInjection.ServiceLifetime.Scoped"/>
-/// lifetime, so each scope (a WebAssembly app, a Server circuit, a test scope) has its own rows.
+/// saved to an <see cref="ILocalStore{TRow}"/>. Created per scope and never shared,
+/// so each scope (a WebAssembly app, a Server circuit, a test scope) has its own rows.
 /// </summary>
 internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IDisposable
     where TRow : notnull

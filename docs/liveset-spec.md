@@ -19,8 +19,10 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 2. **Plain DynamicData and Rx.** Tables expose `IObservable<IChangeSet<TRow, TKey>>`. No query DSL, no wrapper types.
    LiveSet adds extension methods only where DynamicData has a real gap, and documents the DynamicData pattern
    everywhere else (joins: §7.3).
-3. **Shared truth, scoped intent.** Synced data lives in collections shared by every scope that uses the same source.
-   What belongs to one circuit or tab (optimistic changes, queries, subscriptions) lives in a scoped table on top (§4).
+3. **Per-scope by default, sharing as an optimization.** By default each scope (a Blazor Server circuit, a WebAssembly
+   app, a test scope) syncs and holds its own rows, as each browser tab does in TanStack DB. A table can opt into
+   sharing (`.Shared()`): its synced rows then live in collections pooled across scopes, while what belongs to one
+   circuit or tab (optimistic changes, queries, subscriptions) stays in a scoped table on top (§4).
 4. **The source decides visibility.** What a user may see is expressed in the source definition (for Electric, the
    shape's `where`), not reconstructed in memory. An in-memory predicate exists only as a fallback (§4.3).
 5. **Isomorphic components.** Component code and table registrations are identical on Blazor Server, Blazor
@@ -52,7 +54,7 @@ and produced the same output as the JIT build. Each package's test run repeats t
 ## 4. Architecture
 
 ```
-          process-wide pool (singleton), keyed by source         per circuit / per tab (scoped)
+   pool keyed by source: per scope, or process-wide if .Shared()     per circuit / per tab (scoped)
  ┌──────────────┐  SyncBatch  ┌───────────────────────┐        ┌───────────────────────────────────────┐
  │ ILiveSync    │ ──────────▶ │ LiveCollection        │ ─────▶ │ LiveTable                             │
  │ (one shape)  │             │ synced rows           │        │  (optional VisibleWhen predicate)     │
@@ -67,8 +69,9 @@ and produced the same output as the JIT build. Each package's test run repeats t
 - **`LiveCollection<TRow, TKey>`**: the synced truth for exactly one source (for Electric, one shape). Owns one
   `SourceCache<TRow, TKey>`, connects to its `ILiveSync` lazily on first subscriber, and exposes status. Rows are
   immutable records shared by reference; scoped tables hold references, never copies.
-- **Pool.** Collections live in a singleton `LiveCollectionPool`, keyed by the source's identity (for Electric,
-  value-equal `ShapeStreamOptions`). Every scope that resolves an equal key gets the same collection:
+- **Pool.** Collections live in a `LiveCollectionPool`, keyed by the source's identity (for Electric, value-equal
+  `ShapeStreamOptions`). By default each scope has a pool of its own (see "Sharing" below). For a `.Shared()` table the
+  pool is a process-wide singleton, and every scope that resolves an equal key gets the same collection:
   - a shared shape (`table = projects`) → one collection for the whole process;
   - a team shape (`team_id = $1`) → one collection per active team, shared by its members' circuits;
   - a per-user shape (`owner_id = $1`) → one collection per active user, shared by that user's tabs and circuits.
@@ -78,10 +81,12 @@ and produced the same output as the JIT build. Each package's test run repeats t
   not by lookups. When the count reaches zero it stops observing its source; the Electric connector's idle policy then
   disconnects the stream and later evicts the shape (`ElectricClientOptions.Cache`: 30 s / 10 min). The pool drops a
   collection when its source is evicted, so a later lookup builds a fresh one.
-- **Source lifetime.** `Source(factory)` is `Singleton`: the factory is built once from the root provider and its
-  collections live in the process-wide pool, as above. `Source(factory, ServiceLifetime.Scoped)` builds the factory per
-  scope with a pool of its own, so collections are shared by the tables of one scope and by nothing else. Local sources
-  (§9.6) use it: in WebAssembly the app has one scope, on Server each circuit does. `Transient` is rejected.
+- **Sharing.** By default `Source(factory)` builds the factory per scope with a pool of its own, so a collection is
+  shared by the tables of one scope and by nothing else: in WebAssembly the app has one scope, on Server each circuit
+  does. `.Shared()` builds the factory once from the root provider and pools its collections process-wide, as above.
+  Sharing trades per-circuit copies of the rows for cross-scope locking; use it for large tables read by many circuits.
+  Local sources (§9.6) can't be shared. With Electric, per-scope tables on equal shapes still share one HTTP stream and
+  materialized shape through the client's shape cache; only the collections are per scope.
 - **Invariant: one table, one collection, one shape.** A scoped `LiveTable` reads from exactly one collection at a time;
   LiveSet never merges several sources into one table. Merging would deliver a row that moves between sources as a
   remove from one and an add from another (a flash, or a lost row if the add lands first). When a user's view of a
@@ -89,7 +94,7 @@ and produced the same output as the JIT build. Each package's test run repeats t
 
 ### 4.2 `LiveTable` and injection
 
-Every registered table is resolvable two ways:
+Every registered table is resolvable as a scoped `ILiveTable`; a `.Shared()` table also has singleton access:
 
 - **`ILiveTable<TRow, TKey>` (scoped):** for components and per-request code. Its effective view is its current
   collection, restricted by the optional `VisibleWhen` predicate (§4.3), with this scope's optimistic overlay (§6) on
@@ -134,7 +139,7 @@ The current user comes from `AuthenticationStateProvider`, consumed as a stream 
     old collection, acquires the new one from the pool, reconciles its visible rows with `EditDiff` (old rows → new
     rows, no empty flash), and fails every pending transaction with `LiveIdentityChangedException`, so no optimistic
     change survives into another identity's view.
-- On WebAssembly, "shared" and "scoped" are the same lifetime; the model holds unchanged.
+- On WebAssembly the app is one scope, so shared and per-scope tables behave the same.
 
 ## 5. Core contracts (`LiveSet`)
 
@@ -490,7 +495,8 @@ serialized through a `JsonTypeInfo<TRow>` the app supplies.
   the same Electric and produces the same shape. If the token is rejected (409, rotated or unknown handle) or the keys
   differ (the user changed in between), the source syncs from scratch and its first reset replaces the seed via
   `EditDiff` (no flash).
-- On Blazor Server no seeding is needed: prerender and circuit share the same pooled collection.
+- On Blazor Server no seeding is needed for `.Shared()` tables: prerender and circuit share the same pooled collection.
+  Per-scope tables resync in the circuit (for Electric, from the client's cached shape).
 - **Trimming/AOT.** `PersistentComponentState` only offers reflection-based JSON (its byte API is internal), so the
   seeding entry points (`LiveSeedState.Persist`, `LiveComponentBase.UsePersistedTable`) carry
   `[RequiresUnreferencedCode]`/`[RequiresDynamicCode]`. Seeds themselves are written with the app's
@@ -598,8 +604,9 @@ builder.Services.AddLiveSet()
 
 `.VisibleWhen((user, row) => …)` adds the optional in-memory restriction (§4.3) to either overload.
 
-Each registration adds a scoped `ILiveTable<TRow, TKey>` and either a singleton `ILiveCollection<TRow, TKey>` (fixed
-shape) or a singleton `ILiveCollectionSource<TRow, TKey>` (user-dependent shape) (§4.2). An app can group tables in a
+Each registration adds a scoped `ILiveTable<TRow, TKey>`. A `.Shared()` registration also adds either a singleton
+`ILiveCollection<TRow, TKey>` (fixed shape) or a singleton `ILiveCollectionSource<TRow, TKey>` (user-dependent shape)
+(§4.2). An app can group tables in a
 typed scoped context class (`AppDb.Todos`, `AppDb.Projects`). The host is detected at registration
 (`OperatingSystem.IsBrowser()`), overridable for tests; it only selects where the identity stream comes from and
 whether the Electric base URL is the proxy.
@@ -681,8 +688,9 @@ TanStack DB's `queryCollectionOptions` is covered in core `LiveSet` by `.Fetch(.
   pull full snapshots from any async delegate (such as `HttpClient.GetFromJsonAsync`), apply updates atomically through
   `EditDiff` using the table's row comparer, and optionally poll while active subscribers exist via
   `LiveFetchOptions.PollEvery(interval)` (driven by `TimeProvider`).
-- **Scoping:** Defaults to `ServiceLifetime.Singleton` (pooled across scopes by key, creating a fresh `AsyncServiceScope`
-  per fetch invocation so scoped `HttpClient` / auth handlers resolve cleanly), or `ServiceLifetime.Scoped` when desired.
+- **Scoping:** per scope by default, with the delegate receiving the scope's services. On a `.Shared()` table the
+  collection is pooled across scopes by key and a fresh `AsyncServiceScope` is created per fetch invocation, so scoped
+  `HttpClient` / auth handlers resolve cleanly.
 - **Refetch fence & prerender revalidation:** `await ctx.RefetchAsync()` inside mutation/batch/transaction handlers (and
   `await table.RefreshAsync()` from components) triggers a fresh fetch started at or after a monotonic sequence token
   (`LiveFetchRefresh` via `ITxFence<LiveFetchRefresh>`) and completes after the post-write snapshot is applied. When

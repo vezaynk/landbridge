@@ -16,7 +16,7 @@ Reactive, normalized client tables for `.NET 10` in the spirit of [TanStack DB](
 using LiveSet;
 
 builder.Services.AddLiveSet()
-    // 1. HTTP / async pull source (pooled singleton by default; creates a DI scope per fetch)
+    // 1. HTTP / async pull source (per scope by default)
     .AddTable<Project, Guid>(p => p.Id, t => t
         .Fetch(
             async (sp, ct) => await sp.GetRequiredService<IProjectApi>().ListAsync(ct),
@@ -33,17 +33,21 @@ builder.Services.AddLiveSet()
         .Local([new DraftFilter("default", ShowCompleted: false)]));
 ```
 
-| Connector | Package | Lifetime | Optimistic Handoff |
+| Connector | Package | Can be `.Shared()` | Optimistic Handoff |
 | --- | --- | --- | --- |
-| `.Shape(...)` | `LiveSet.ElectricSql` | `Singleton` (pooled by shape) | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
-| `.Fetch(...)` | `LiveSet` | `Singleton` (default) or `Scoped` | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
-| `.Local(...)` | `LiveSet` | `Scoped` | Automatic (commits to memory / `ILocalStore<TRow>`) |
-| `.LocalStorage(...)` / `.SessionStorage(...)` | `LiveSet.BrowserStorage` | `Scoped` | Automatic (serializes via `JsonTypeInfo<TRow>`) |
+| `.Shape(...)` | `LiveSet.ElectricSql` | Yes | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
+| `.Fetch(...)` | `LiveSet` | Yes (then creates a DI scope per fetch) | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
+| `.Local(...)` | `LiveSet` | No | Automatic (commits to memory / `ILocalStore<TRow>`) |
+| `.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)` | `LiveSet.BrowserStorage` | No | Automatic (serializes via `JsonTypeInfo<TRow>`) |
+
+Every table is per scope by default: each Blazor Server circuit, WebAssembly app or test scope syncs and holds its own
+rows, as each tab does in TanStack DB. `.Shared()` is a performance option for large tables read by many circuits: the
+synced rows are pooled process-wide and only pending changes and queries stay per circuit.
 
 ### Resolving Tables in DI
 
 - **Components & per-request/per-circuit code** inject **`ILiveTable<TRow, TKey>`** (scoped) and **`ILiveTransactions`** (scoped).
-- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (for fixed singleton sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned singleton sources). Never inject `ILiveTable` into a singleton.
+- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (fixed sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned sources). Both exist only for `.Shared()` tables. Never inject `ILiveTable` into a singleton.
 
 ---
 

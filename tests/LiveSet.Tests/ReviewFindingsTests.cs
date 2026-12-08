@@ -1140,7 +1140,7 @@ public sealed class ReviewFindingsTests
                 obs.OnError(sharedFault);
                 return System.Reactive.Disposables.Disposable.Empty;
             });
-        })));
+        })).Shared());
         using var root = services.BuildServiceProvider();
         var collection = root.GetRequiredService<ILiveCollection<Todo, int>>();
 
@@ -1301,7 +1301,7 @@ public sealed class ReviewFindingsTests
             services.AddScoped<TestIdentity>();
             services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t =>
             {
-                t.Source(_ => factory);
+                t.Source(_ => factory).Shared();
                 configure?.Invoke(t);
             });
             var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });

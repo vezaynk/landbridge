@@ -338,7 +338,7 @@ public sealed class FetchSourceTests
 
                     await Task.Yield();
                     return YieldDeferred(scoped, user);
-                }));
+                }).Shared());
 
         static IEnumerable<Todo> YieldDeferred(ScopedCounter scoped, ClaimsPrincipal user)
         {

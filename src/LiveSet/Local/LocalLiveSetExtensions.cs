@@ -6,7 +6,7 @@ namespace LiveSet;
 /// Local tables: rows that live in the app, not on a server (TanStack DB's <c>localOnlyCollectionOptions</c>). Queries,
 /// optimistic mutations and rollback work as for any table; mutations apply to the local rows (and the optional
 /// <see cref="ILocalStore{TRow}"/>) instead of calling a backend. The source is
-/// <see cref="ServiceLifetime.Scoped"/>: one set of rows per WebAssembly app, per Server circuit, or per test scope.
+/// per scope: one set of rows per WebAssembly app, per Server circuit, or per test scope.
 /// </summary>
 public static class LocalLiveSetExtensions
 {
@@ -43,7 +43,7 @@ public static class LocalLiveSetExtensions
         where TKey : notnull
     {
         builder
-            .Source(create, ServiceLifetime.Scoped)
+            .Source(create)
             .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services).InsertAsync(ctx.Modified!, ctx.CancellationToken, ctx.BeforeLocalPublish))
             .OnUpdate(ctx =>
             {
@@ -53,6 +53,7 @@ public static class LocalLiveSetExtensions
             .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish))
             .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken, ctx.BeforeLocalPublish));
         builder.Options.IsBuiltInLocalPersistence = true;
+        builder.Options.CanShare = false;
         return builder;
     }
 
