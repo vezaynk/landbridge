@@ -2,7 +2,7 @@ namespace LiveSet;
 
 /// <summary>
 /// Shields a shared delivery from one subscriber: exceptions thrown by the wrapped observer are handed to
-/// <c>onFault</c> instead of propagating back into the producer (a shared collection or table cache), where they would
+/// <c>onFault</c> instead of propagating back into the producer (a shared source or table cache), where they would
 /// starve every later subscriber (spec §4.1).
 /// </summary>
 internal sealed class GuardedObserver<T>(IObserver<T> inner, Action<Exception> onFault) : IObserver<T>
@@ -44,7 +44,7 @@ internal sealed class GuardedObserver<T>(IObserver<T> inner, Action<Exception> o
     }
 }
 
-/// <summary>Guards subscribers of shared collections that have nowhere to report their faults.</summary>
+/// <summary>Guards subscribers of shared sources that have nowhere to report their faults.</summary>
 internal static class GuardedSubscriber
 {
     /// <summary>

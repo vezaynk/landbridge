@@ -119,10 +119,11 @@ public sealed class IdentityTests
     }
 }
 
-public sealed class PoolTests
+/// <summary>Each table owns its sources; tables on an equal key share only what the source shares (the upstream).</summary>
+public sealed class SourceOwnershipTests
 {
     [Fact]
-    public void EqualKeys_ShareOneCollection_WithIndependentOverlays()
+    public void EqualKeys_EachTableHasItsOwnSource_OverTheSharedUpstream_WithIndependentOverlays()
     {
         var gate = new TaskCompletionSource();
         using var host = Host.Create(t => t.OnUpdate(_ => gate.Task), userDependent: true, manualIdentity: true);
@@ -135,8 +136,7 @@ public sealed class PoolTests
         using var b = new Recorder<Todo, int>(second.Todos.Connect());
 
         Assert.Equal(2, host.RefCount("team"));
-        Assert.Equal(1, host.Todos["team"].ConnectCount);
-        Assert.Single(host.Todos.Creates);
+        Assert.Equal(2, host.Todos.Creates.Count);
 
         first.Todos.Update(1, t => t with { Title = "Mine" });
         Assert.Equal("Mine", a.Items[1].Title);
@@ -187,8 +187,7 @@ public sealed class PoolTests
         second.Dispose();
         Assert.Equal(0, host.RefCount(InMemoryLiveSource<Todo, int>.DefaultKey));
         Assert.Equal(0, host.Todos.Default.SubscriberCount);
-        Assert.Equal(1, host.Todos.Default.DisposeCount);
-        Assert.Equal(0, host.Pool.Count);
+        Assert.Equal(2, host.Todos.Default.DisposeCount); // each table disposed its own source
         a.Dispose();
         b.Dispose();
     }
@@ -235,87 +234,13 @@ public sealed class PoolTests
         Assert.Equal(0, host.RefCount(InMemoryLiveSource<Todo, int>.DefaultKey));
     }
 
-    [Fact]
-    public void Lease_PinsUntilDisposed_AcquireOfTableWithoutSubscriptionDoesNot()
-    {
-        using var host = Host.Create(userDependent: true, manualIdentity: true);
-        host.Todos["alice"].Reset([new Todo(1, "A")]);
-        var source = host.Root.GetRequiredService<ILiveCollectionSource<Todo, int>>();
-
-        // Resolving a table and setting the user does not pin.
-        using (var scope = host.CreateScope())
-        {
-            _ = scope.Todos;
-            scope.Identity.Set(TestIdentity.Principal("alice"));
-            Assert.Equal(0, host.RefCount("alice"));
-        }
-
-        var lease = source.Acquire(TestIdentity.Principal("alice"));
-        Assert.Equal("alice", lease.Source.Key);
-        Assert.Equal(1, host.RefCount("alice"));
-        Assert.Equal(new Todo(1, "A"), lease.Lookup(1).Value);
-        Assert.True(lease.IsSynced);
-        Assert.Equal(0, lease.PendingCount);
-
-        using var second = source.Acquire(new LiveSourceRef("alice"));
-        Assert.Equal(2, host.RefCount("alice"));
-
-        lease.Dispose();
-        lease.Dispose();
-        Assert.Equal(1, host.RefCount("alice"));
-        Assert.Throws<ObjectDisposedException>(() => lease.Connect().Subscribe());
-    }
 }
 
-public sealed class SingletonAccessTests
+public sealed class RegistrationTests
 {
     private sealed class CaptiveSingleton(ILiveTable<Todo, int> table)
     {
         public ILiveTable<Todo, int> Table { get; } = table;
-    }
-
-    [Fact]
-    public void CollectionInterfaces_HaveNoMutationApi()
-    {
-        foreach (var type in new[] { typeof(ILiveCollection<,>), typeof(ILiveCollectionLease<,>), typeof(ILiveCollectionSource<,>) })
-        {
-            var names = type.GetMethods().Select(m => m.Name).ToList();
-            Assert.DoesNotContain("Insert", names);
-            Assert.DoesNotContain("Update", names);
-            Assert.DoesNotContain("Delete", names);
-        }
-    }
-
-    [Fact]
-    public void SingletonCollection_IsUnaffectedByScopeOverlay()
-    {
-        using var host = Host.Create(t => t.OnUpdate(_ => new TaskCompletionSource().Task));
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-
-        // A lookup without a subscription doesn't create or pin anything.
-        Assert.False(collection.Lookup(1).HasValue);
-        Assert.Equal(0, host.Pool.Count);
-
-        using var shared = new Recorder<Todo, int>(collection.Connect());
-        Assert.Equal(1, host.RefCount(InMemoryLiveSource<Todo, int>.DefaultKey));
-        using var scope = host.CreateScope();
-        scope.Todos.Update(1, t => t with { Title = "Optimistic" });
-
-        Assert.Equal("Optimistic", scope.Todos.Lookup(1).Value.Title);
-        Assert.Equal("A", shared.Items[1].Title);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        Assert.Equal(0, collection.PendingCount);
-        Assert.True(collection.IsSynced);
-    }
-
-    [Fact]
-    public void WrongSingletonForSourceKind_Throws()
-    {
-        using var fixedHost = Host.Create();
-        Assert.Throws<InvalidOperationException>(() => fixedHost.Root.GetRequiredService<ILiveCollectionSource<Todo, int>>());
-        using var userHost = Host.Create(userDependent: true, manualIdentity: true);
-        Assert.Throws<InvalidOperationException>(() => userHost.Root.GetRequiredService<ILiveCollection<Todo, int>>());
     }
 
     [Fact]
@@ -335,7 +260,7 @@ public sealed class SingletonAccessTests
         var services = new ServiceCollection();
         services.AddLiveSet();
         services.AddLiveSet();
-        Assert.Single(services, d => d.ServiceType == typeof(LiveCollectionPool));
+        Assert.Single(services, d => d.ServiceType == typeof(LiveScope));
         Assert.Single(services, d => d.ServiceType == typeof(ILiveIdentity));
         Assert.Single(services, d => d.ServiceType == typeof(TimeProvider));
         var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
@@ -353,17 +278,13 @@ public sealed class CollectionTests
         using var host = Host.Create();
         host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B")]);
         using var scope = host.CreateScope();
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var shared = new Recorder<Todo, int>(collection.Connect());
         using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
         using var meta = new Recorder<LiveItem<Todo>, int>(scope.Todos.ConnectWithMetadata());
-        shared.Clear();
         rows.Clear();
         meta.Clear();
 
         host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B")]);
 
-        Assert.Equal(0, shared.Changes);
         Assert.Equal(0, rows.Changes);
         Assert.Equal(0, meta.Changes);
     }
@@ -374,22 +295,16 @@ public sealed class CollectionTests
         using var host = Host.Create();
         host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B"), new Todo(3, "C")]);
         using var scope = host.CreateScope();
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var shared = new Recorder<Todo, int>(collection.Connect(), items => Assert.NotEmpty(items));
         using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items => Assert.NotEmpty(items));
-        shared.Clear();
         rows.Clear();
 
         host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B2"), new Todo(4, "D")]);
 
-        foreach (var recorder in new[] { shared, rows })
-        {
-            var changes = Assert.Single(recorder.ChangeSets);
-            Assert.Equal(1, changes.Adds);
-            Assert.Equal(1, changes.Updates);
-            Assert.Equal(1, changes.Removes);
-            Assert.Equal([1, 2, 4], recorder.Items.Keys.Order());
-        }
+        var changes = Assert.Single(rows.ChangeSets);
+        Assert.Equal(1, changes.Adds);
+        Assert.Equal(1, changes.Updates);
+        Assert.Equal(1, changes.Removes);
+        Assert.Equal([1, 2, 4], rows.Items.Keys.Order());
     }
 
     [Fact]
@@ -398,16 +313,33 @@ public sealed class CollectionTests
         using var host = Host.Create();
         using var scope = host.CreateScope();
         var tableStatus = new List<bool>();
-        var collectionStatus = new List<bool>();
         using var a = scope.Todos.IsSyncedChanged.Subscribe(tableStatus.Add);
-        using var b = host.Root.GetRequiredService<ILiveCollection<Todo, int>>().IsSyncedChanged.Subscribe(collectionStatus.Add);
 
         host.Todos.Default.SetSynced();
         host.Todos.Default.SetSynced();
 
         Assert.Equal([false, true], tableStatus);
-        Assert.Equal([false, true], collectionStatus);
         Assert.True(scope.Todos.IsSynced);
+    }
+
+    [Fact]
+    public void BecomingSynced_IsPublishedAfterTheRows()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var rowsWhenSynced = new List<int>();
+        using var status = scope.Todos.IsSyncedChanged.Subscribe(synced =>
+        {
+            if (synced)
+            {
+                rowsWhenSynced.Add(rows.Items.Count);
+            }
+        });
+
+        host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B")]);
+
+        Assert.Equal([2], rowsWhenSynced);
     }
 
     [Fact]
@@ -461,8 +393,8 @@ public sealed class SeedingTests
         var seeding = scope.Services.GetRequiredService<ILiveTableSeeding<Todo>>();
         Assert.Same(scope.Todos, seeding);
 
-        // The in-memory source delivers its first reset synchronously, so the seed is replaced (via EditDiff) at once;
-        // CollectionStartsFromSeed covers the seeded state itself.
+        // The in-memory source delivers its first reset synchronously, so the seed is replaced (by a diff) at once;
+        // TableStartsFromSeed covers the seeded state itself.
         host.Todos["alice"].Reset([new Todo(1, "Server")], isSynced: false);
         var seed = new LiveSeed<Todo>("alice", "token", [new LiveSeedRow<Todo>("1", new Todo(1, "Server")), new LiveSeedRow<Todo>("2", new Todo(2, "Stale"))]);
         Assert.True(seeding.TrySeed(seed));
@@ -475,27 +407,31 @@ public sealed class SeedingTests
     }
 
     [Fact]
-    public void CollectionStartsFromSeed()
+    public void TableStartsFromSeed_ThenAppliesTheFirstResetAsADiff()
     {
-        var sync = new InMemoryLiveSync<Todo, int>(t => t.Id);
-        var seed = new LiveSeed<Todo>("k", null, [new LiveSeedRow<Todo>("1", new Todo(1, "Seeded"))]);
-        using var collection = new LiveCollection<Todo, int>(new LiveSourceRef("k"), new LiveSource<Todo, int>(sync), t => t.Id, EqualityComparer<Todo>.Default, seed);
+        using var host = Host.Create(userDependent: true, manualIdentity: true);
+        using var scope = host.CreateScope();
+        scope.Identity.Set(TestIdentity.Principal("k"));
+        var seeding = scope.Services.GetRequiredService<ILiveTableSeeding<Todo>>();
 
-        Assert.Equal(new Todo(1, "Seeded"), collection.Lookup(1).Value);
-        Assert.False(collection.IsSynced);
+        // The in-memory source sends its current rows when subscribed; they match the seed, so nothing changes.
+        host.Todos["k"].Reset([new Todo(1, "Seeded")], isSynced: false);
+        Assert.True(seeding.TrySeed(new LiveSeed<Todo>("k", null, [new LiveSeedRow<Todo>("1", new Todo(1, "Seeded"))])));
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
 
-        sync.Reset([new Todo(1, "Seeded"), new Todo(2, "New")]);
-        using var rows = new Recorder<Todo, int>(collection.Connect());
+        Assert.Equal(new Todo(1, "Seeded"), rows.Items[1]);
+        Assert.False(scope.Todos.IsSynced);
+
         rows.Clear();
-        collection.Start();
+        host.Todos["k"].Reset([new Todo(1, "Seeded"), new Todo(2, "New")]);
         var changes = Assert.Single(rows.ChangeSets);
         Assert.Equal(1, changes.Adds);
         Assert.Equal(0, changes.Updates);
-        Assert.True(collection.IsSynced);
+        Assert.True(scope.Todos.IsSynced);
     }
 
     [Fact]
-    public void TrySeed_MismatchedKeyOrExistingCollection_IsIgnored()
+    public void TrySeed_MismatchedKey_IsIgnored_AnotherScopesTableDoesNotMatter()
     {
         using var host = Host.Create(userDependent: true, manualIdentity: true);
         using var other = host.CreateScope();
@@ -506,7 +442,7 @@ public sealed class SeedingTests
         scope.Identity.Set(TestIdentity.Principal("alice"));
         var seeding = scope.Services.GetRequiredService<ILiveTableSeeding<Todo>>();
         Assert.False(seeding.TrySeed(new LiveSeed<Todo>("bob", null, [])));
-        Assert.False(seeding.TrySeed(new LiveSeed<Todo>("alice", null, [])));
+        Assert.True(seeding.TrySeed(new LiveSeed<Todo>("alice", null, [])));
     }
 
     [Fact]

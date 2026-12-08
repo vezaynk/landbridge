@@ -5,8 +5,9 @@ namespace LiveSet.Testing;
 
 /// <summary>
 /// An <see cref="ILiveSourceFactory{TRow, TKey}"/> over <see cref="InMemoryLiveSync{TRow, TKey}"/>s keyed by an arbitrary
-/// string, so tests can exercise the pool and identity switches without a real backend (spec §5). The sync for a key
-/// persists across creates; tests prepare data through <see cref="this[string]"/> before or after the pool connects.
+/// string, so tests can exercise shared upstreams and identity switches without a real backend (spec §5). The sync for a key
+/// persists across creates and is shared by every table on the key; tests prepare data through
+/// <see cref="this[string]"/> before or after a table connects.
 /// </summary>
 public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
     where TRow : notnull

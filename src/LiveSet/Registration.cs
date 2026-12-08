@@ -10,7 +10,7 @@ namespace LiveSet;
 public static class LiveSetServiceCollectionExtensions
 {
     /// <summary>
-    /// Adds LiveSet's shared services: the collection pool (singleton), <see cref="TimeProvider"/> if missing, and a
+    /// Adds LiveSet's services: the scope's gate, <see cref="TimeProvider"/> if missing, and a
     /// default anonymous <see cref="ILiveIdentity"/> (scoped, replaced by <c>LiveSet.Blazor</c>). Idempotent.
     /// </summary>
     public static LiveSetBuilder AddLiveSet(this IServiceCollection services)
@@ -30,9 +30,8 @@ public sealed class LiveSetBuilder
     public IServiceCollection Services { get; }
 
     /// <summary>
-    /// Registers a table: scoped <see cref="ILiveTable{TRow, TKey}"/> (also <see cref="ILiveTableSeeding{TRow}"/>), and
-    /// <see cref="ILiveCollection{TRow, TKey}"/> (fixed source) or <see cref="ILiveCollectionSource{TRow, TKey}"/>
-    /// (user-dependent source) with the source's lifetime, plus the <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
+    /// Registers a table: scoped <see cref="ILiveTable{TRow, TKey}"/> (also <see cref="ILiveTableSeeding{TRow}"/>), plus the
+    /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
     public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
@@ -72,28 +71,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableOptions<TRow, TKey> Options { get; }
 
     /// <summary>
-    /// Sets the source factory with <see cref="ServiceLifetime.Singleton"/> lifetime: it is resolved once from the root
-    /// provider and its collections are pooled process-wide.
+    /// Sets the source factory. It is resolved per scope, and the table owns the sources it creates: each Blazor Server
+    /// circuit, WebAssembly app or test scope holds its own rows. A source may share work between scopes itself (the
+    /// Electric client shares one stream per shape).
     /// </summary>
-    public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory) =>
-        Source(factory, ServiceLifetime.Singleton);
-
-    /// <summary>
-    /// Sets the source factory with a lifetime. <see cref="ServiceLifetime.Singleton"/>: resolved once from the root
-    /// provider, collections pooled process-wide (shared data such as Electric shapes).
-    /// <see cref="ServiceLifetime.Scoped"/>: resolved per scope, collections pooled per scope (data that belongs to one
-    /// circuit or one WebAssembly app, such as local and browser-storage sources). Transient is not supported.
-    /// </summary>
-    public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory, ServiceLifetime lifetime)
+    public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory)
     {
         ArgumentNullException.ThrowIfNull(factory);
-        if (lifetime is not (ServiceLifetime.Singleton or ServiceLifetime.Scoped))
-        {
-            throw new ArgumentOutOfRangeException(nameof(lifetime), lifetime, "A LiveSet source must be Singleton or Scoped.");
-        }
-
         Options.SourceFactory = factory;
-        Options.SourceLifetime = lifetime;
         return this;
     }
 
@@ -182,9 +167,6 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Creates the source factory.</summary>
     public Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>>? SourceFactory { get; internal set; }
-
-    /// <summary>The source's lifetime: <see cref="ServiceLifetime.Singleton"/> (default) or <see cref="ServiceLifetime.Scoped"/>.</summary>
-    public ServiceLifetime SourceLifetime { get; internal set; } = ServiceLifetime.Singleton;
 
     /// <summary>The optional visibility predicate.</summary>
     public Func<ClaimsPrincipal, TRow, bool>? VisibleWhen { get; internal set; }

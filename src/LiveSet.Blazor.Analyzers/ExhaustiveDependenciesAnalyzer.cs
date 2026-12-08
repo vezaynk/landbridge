@@ -2034,9 +2034,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         private static readonly string[] DirectOnlyExemptMetadataNames =
         [
             "LiveSet.ILiveTable`2",
-            "LiveSet.ILiveCollection`2",
-            "LiveSet.ILiveCollectionLease`2",
-            "LiveSet.ILiveCollectionSource`2",
             "LiveSet.ILiveStatus",
             "LiveSet.LiveStream`2",
             "LiveSet.ReactiveVar`1",
@@ -2067,9 +2064,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         private static readonly string[] LocalBuilderInspectMetadataNames =
         [
             "LiveSet.ILiveTable`2",
-            "LiveSet.ILiveCollection`2",
-            "LiveSet.ILiveCollectionLease`2",
-            "LiveSet.ILiveCollectionSource`2",
             "LiveSet.ILiveStatus",
             "LiveSet.LiveStream`2",
             "LiveSet.ReactiveVar`1",

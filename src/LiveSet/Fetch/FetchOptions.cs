@@ -9,7 +9,7 @@ namespace LiveSet;
 public readonly record struct LiveFetchRefresh(long MinStartSequence);
 
 /// <summary>
-/// Options for HTTP / async pull sources registered with <see cref="FetchLiveSetExtensions.Fetch{TRow, TKey}(LiveTableBuilder{TRow, TKey}, Func{IServiceProvider, CancellationToken, Task{IEnumerable{TRow}}}, Action{LiveFetchOptions}?, Microsoft.Extensions.DependencyInjection.ServiceLifetime)"/>
+/// Options for HTTP / async pull sources registered with <see cref="FetchLiveSetExtensions.Fetch{TRow, TKey}(LiveTableBuilder{TRow, TKey}, Func{IServiceProvider, CancellationToken, Task{IEnumerable{TRow}}}, Action{LiveFetchOptions}?)"/>
 /// (TanStack DB's <c>queryCollectionOptions</c>).
 /// </summary>
 public sealed class LiveFetchOptions

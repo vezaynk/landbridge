@@ -53,10 +53,6 @@ internal sealed class Host : IDisposable
 
     public FakeTimeProvider Time { get; }
 
-    public LiveCollectionPool Pool => Root.GetRequiredService<LiveCollectionPool>();
-
-    internal LiveTableRegistration<Todo, int> TodoRegistration => Root.GetRequiredService<LiveTableRegistration<Todo, int>>();
-
     public static Host Create(
         Action<LiveTableBuilder<Todo, int>>? configure = null,
         bool userDependent = false,
@@ -93,7 +89,8 @@ internal sealed class Host : IDisposable
 
     public Scope CreateScope() => new(Root.CreateScope());
 
-    public int RefCount(string key) => Pool.ReferenceCount(TodoRegistration, new LiveSourceRef(key));
+    /// <summary>How many tables are subscribed to <paramref name="key"/>'s sync (each attached table holds one subscription).</summary>
+    public int RefCount(string key) => Todos[key].SubscriberCount;
 
     public void Dispose() => Root.Dispose();
 }

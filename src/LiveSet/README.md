@@ -16,7 +16,7 @@ Reactive, normalized client tables for `.NET 10` in the spirit of [TanStack DB](
 using LiveSet;
 
 builder.Services.AddLiveSet()
-    // 1. HTTP / async pull source (pooled singleton by default; creates a DI scope per fetch)
+    // 1. HTTP / async pull source (per scope by default)
     .AddTable<Project, Guid>(p => p.Id, t => t
         .Fetch(
             async (sp, ct) => await sp.GetRequiredService<IProjectApi>().ListAsync(ct),
@@ -33,23 +33,28 @@ builder.Services.AddLiveSet()
         .Local([new DraftFilter("default", ShowCompleted: false)]));
 ```
 
-| Connector | Package | Lifetime | Optimistic Handoff |
+| Connector | Package | Shared between scopes | Optimistic Handoff |
 | --- | --- | --- | --- |
-| `.Shape(...)` | `LiveSet.ElectricSql` | `Singleton` (pooled by shape) | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
-| `.Fetch(...)` | `LiveSet` | `Singleton` (default) or `Scoped` | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
-| `.Local(...)` | `LiveSet` | `Scoped` | Automatic (commits to memory / `ILocalStore<TRow>`) |
-| `.LocalStorage(...)` / `.SessionStorage(...)` | `LiveSet.BrowserStorage` | `Scoped` | Automatic (serializes via `JsonTypeInfo<TRow>`) |
+| `.Shape(...)` | `LiveSet.ElectricSql` | One stream and materialized shape per shape (the client's cache) | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
+| `.Fetch(...)` | `LiveSet` | Nothing | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
+| `.Local(...)` | `LiveSet` | Nothing | Automatic (commits to memory / `ILocalStore<TRow>`) |
+| `.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)` | `LiveSet.BrowserStorage` | The browser storage | Automatic (serializes via `JsonTypeInfo<TRow>`) |
+
+Every table belongs to its scope: each Blazor Server circuit, WebAssembly app or test scope holds its own rows, as each
+tab does in TanStack DB. The table creates its source and folds its batches into its own rows; whatever is shared
+between scopes is shared by the source, which already knows what can be (the Electric client shares one stream per
+shape across every circuit that reads it).
 
 ### Resolving Tables in DI
 
 - **Components & per-request/per-circuit code** inject **`ILiveTable<TRow, TKey>`** (scoped) and **`ILiveTransactions`** (scoped).
-- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (for fixed singleton sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned singleton sources). Never inject `ILiveTable` into a singleton.
+- **Singleton/background services** read the source directly (for Electric, a shape from `IElectricClient`), or create a DI scope and resolve the table in it. Never inject `ILiveTable` into a singleton.
 
 ---
 
 ## Incremental Queries
 
-`ILiveTable<TRow, TKey>` and `ILiveCollection<TRow, TKey>` compose directly with LINQ-style `LiveStream<T, TKey>` operators (and expose raw `IObservable<IChangeSet<TRow, TKey>>` via `Connect()` when you want any DynamicData operator, then `.ToLiveStream(table)`):
+`ILiveTable<TRow, TKey>` composes directly with LINQ-style `LiveStream<T, TKey>` operators (and expose raw `IObservable<IChangeSet<TRow, TKey>>` via `Connect()` when you want any DynamicData operator, then `.ToLiveStream(table)`):
 
 ```csharp
 var search = new ReactiveVar<string>("");

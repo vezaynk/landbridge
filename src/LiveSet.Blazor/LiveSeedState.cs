@@ -27,7 +27,7 @@ namespace LiveSet.Blazor;
 /// <see cref="LiveQuery{TView}.WaitForLoadAsync"/> in <c>OnInitializedAsync</c> to prerender synced content.</item>
 /// <item><b>On the interactive side</b>, the persisted seed is passed to <see cref="ILiveTableSeeding{TRow}.TrySeed"/>
 /// before the table first connects. The table uses it only if the source key matches the source it resolves for the
-/// current user and no pooled collection exists yet; it then shows the rows at once with <c>IsSynced = false</c> and
+/// current user and the table hasn't connected yet; it then shows the rows at once with <c>IsSynced = false</c> and
 /// resumes from the token. Otherwise the seed is ignored and the table syncs normally.</item>
 /// </list>
 /// <para>Rows are serialized through the table's <c>LiveTableBuilder.Persist(JsonTypeInfo)</c> contract (or the one

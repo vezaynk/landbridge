@@ -16,7 +16,6 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private static readonly LiveSourceRef DefaultRef = new(DefaultKey);
 
     private readonly IServiceProvider _services;
-    private readonly bool _createScopePerFetch;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly Func<ClaimsPrincipal, string>? _keyForUser;
     private readonly Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
@@ -26,7 +25,6 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
     public FetchLiveSource(
         IServiceProvider services,
-        bool createScopePerFetch,
         Func<TRow, TKey> keySelector,
         Func<ClaimsPrincipal, string>? keyForUser,
         Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> fetch,
@@ -34,7 +32,6 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         TimeProvider time)
     {
         _services = services;
-        _createScopePerFetch = createScopePerFetch;
         _keySelector = keySelector;
         _keyForUser = keyForUser;
         _fetch = fetch;
@@ -84,7 +81,6 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
         var sync = new FetchLiveSync<TRow, TKey>(
             _services,
-            _createScopePerFetch,
             _keySelector,
             getPrincipal,
             _fetch,
@@ -113,7 +109,6 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private readonly Lock _gate = new();
     private readonly Lock _deliveryGate = new();
     private readonly IServiceProvider _services;
-    private readonly bool _createScopePerFetch;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly Func<ClaimsPrincipal> _getPrincipal;
     private readonly Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
@@ -137,7 +132,6 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     public FetchLiveSync(
         IServiceProvider services,
-        bool createScopePerFetch,
         Func<TRow, TKey> keySelector,
         Func<ClaimsPrincipal> getPrincipal,
         Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> fetch,
@@ -146,7 +140,6 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         LiveSeed<TRow>? seed)
     {
         _services = services;
-        _createScopePerFetch = createScopePerFetch;
         _keySelector = keySelector;
         _getPrincipal = getPrincipal;
         _fetch = fetch;
@@ -422,16 +415,6 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private async Task<IReadOnlyList<TRow>> InvokeFetchAsync(CancellationToken ct)
     {
         var principal = _getPrincipal();
-        if (_createScopePerFetch)
-        {
-            var scope = _services.CreateAsyncScope();
-            await using (scope.ConfigureAwait(false))
-            {
-                var scopedResult = await _fetch(scope.ServiceProvider, principal, ct).ConfigureAwait(false);
-                return Materialize(scopedResult);
-            }
-        }
-
         var directResult = await _fetch(_services, principal, ct).ConfigureAwait(false);
         return Materialize(directResult);
 

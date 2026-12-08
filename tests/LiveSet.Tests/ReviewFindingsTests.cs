@@ -446,19 +446,16 @@ public sealed class ReviewFindingsTests
         Assert.Equal(0, scope.Todos.PendingCount);
     }
 
-    // Cursor (PR #392, LiveCollection.cs:183, second review): the key selector or comparer failing inside the cache
-    // edit leaves rows that can't be trusted. The error sticks (a later clean batch doesn't clear it) and the pool
-    // evicts the collection.
     [Fact]
-    public void CacheEditThatThrows_FailsTheCollection_AndTheErrorSticks()
+    public void BatchThatThrowsWhileApplying_FailsTheSource_AndTheErrorSticksUntilReconnect()
     {
         var armed = false;
         var comparer = new ThrowingComparer(() => armed);
         using var host = Host.Create(t => t.Comparer(comparer));
         host.Todos.Default.Reset([new Todo(1, "A")]);
-        using var lease = host.Pool.Acquire(host.TodoRegistration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey));
-        var collection = lease.Collection;
-        Assert.True(collection.IsSynced);
+        using var scope = host.CreateScope();
+        var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        Assert.True(scope.Todos.IsSynced);
 
         armed = true;
         var escaped = Record.Exception(() => host.Todos.Default.Upsert(new Todo(1, "B")));
@@ -466,51 +463,15 @@ public sealed class ReviewFindingsTests
         host.Todos.Default.Upsert(new Todo(2, "C"));
 
         Assert.Null(escaped);
-        Assert.False(collection.IsSynced);
-        Assert.Equal("comparer bug", Assert.IsType<InvalidOperationException>(collection.Error).Message);
-        // Lookups keep reading the failed collection while it is held; the next acquire starts a fresh one.
-        var source = new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey);
-        Assert.Same(collection, host.Pool.Find(host.TodoRegistration, source));
-        using var fresh = host.Pool.Acquire(host.TodoRegistration, source);
-        Assert.NotSame(collection, fresh.Collection);
-    }
+        Assert.False(scope.Todos.IsSynced);
+        Assert.Equal("comparer bug", Assert.IsType<InvalidOperationException>(scope.Todos.Error).Message);
+        Assert.Equal([1], rows.Items.Keys); // no longer kept current
 
-    // Cursor (PR #392, LiveTableRegistration.cs:76): a throwing ILiveCollection subscriber registered before a table
-    // threw back into the shared cache, so the table's mirror missed the row.
-    [Fact]
-    public void ThrowingSingletonSubscriber_DoesNotStarveATableSubscribedAfterIt()
-    {
-        using var host = Host.Create();
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        var armed = false;
-        using var throwing = collection.Connect().Subscribe(_ =>
-        {
-            if (armed)
-            {
-                throw new InvalidOperationException("subscriber bug");
-            }
-        });
-        using var throwingStatus = collection.IsSyncedChanged.Subscribe(_ =>
-        {
-            if (armed)
-            {
-                throw new InvalidOperationException("status subscriber bug");
-            }
-        });
-        using var scope = host.CreateScope();
-        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
-
-        armed = true;
-        var escaped = Record.Exception(() =>
-        {
-            host.Todos.Default.Upsert(new Todo(2, "B"));
-            host.Todos.Default.SetSynced(false);
-        });
-
-        Assert.Null(escaped);
-        Assert.Equal([1, 2], rows.Items.Keys.Order());
-        Assert.Null(collection.Error);
+        // Released and observed again: a fresh source.
+        rows.Dispose();
+        using var again = new Recorder<Todo, int>(scope.Todos.Connect());
+        Assert.Null(scope.Todos.Error);
+        Assert.Equal([1, 2], again.Items.Keys.Order());
     }
 
     // Cursor (PR #392, LiveTable.cs:358): a handler finishing while the new identity's collection was being created
@@ -809,118 +770,6 @@ public sealed class ReviewFindingsTests
         Assert.True(second.Todos.Lookup(2).HasValue);
     }
 
-    // Cursor (PR #392, LiveCollectionPool.cs:47): the failed entry left the pool before the replacement's Create, so
-    // lookups read nothing while that Create ran.
-    [Fact]
-    public async Task FailedCollection_StaysFindableWhileItsReplacementIsCreated()
-    {
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        var creates = 0;
-        using var rig = Rig.Create(null, onCreate: _ =>
-        {
-            if (Interlocked.Increment(ref creates) == 2)
-            {
-                entered.Set();
-                release.Wait(TimeSpan.FromSeconds(10));
-            }
-        });
-        rig.Source.Default.Reset([new Todo(1, "A")]);
-        var collection = rig.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var rows = collection.Connect().Subscribe(_ => { });
-        var fault = new InvalidOperationException("source died");
-        rig.Source.Default.Fail(fault);
-
-        var registration = rig.Root.GetRequiredService<LiveTableRegistration<Todo, int>>();
-        var pool = rig.Root.GetRequiredService<LiveCollectionPool>();
-        var acquiring = Task.Run(() => pool.Acquire(registration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey)));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-
-        Assert.Same(fault, collection.Error);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        release.Set();
-        using var lease = await acquiring;
-    }
-
-    [Fact]
-    public void FailedCollection_StaysFindableWhenReplacementCreateThrows()
-    {
-        var creates = 0;
-        using var rig = Rig.Create(null, onCreate: _ =>
-        {
-            if (Interlocked.Increment(ref creates) == 2)
-            {
-                throw new InvalidOperationException("create boom");
-            }
-        });
-        rig.Source.Default.Reset([new Todo(1, "A")]);
-        var collection = rig.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var rows = collection.Connect().Subscribe(_ => { });
-        var fault = new InvalidOperationException("source died");
-        rig.Source.Default.Fail(fault);
-
-        var registration = rig.Root.GetRequiredService<LiveTableRegistration<Todo, int>>();
-        var pool = rig.Root.GetRequiredService<LiveCollectionPool>();
-        Assert.Throws<InvalidOperationException>(() =>
-            pool.Acquire(registration, new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey)));
-
-        Assert.Same(fault, collection.Error);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        Assert.False(collection.IsSynced);
-    }
-
-    // Cursor (PR #392, LiveCollectionPool.cs:86): a second Connect while the source was still failed replaced the
-    // pooled entry with an empty shell, and disposing that second Connect left the pool empty while the first Connect
-    // still held the rows.
-    [Fact]
-    public void SecondConnectWhileSourceStillFailed_KeepsHeldRowsAndError_ThroughDisposal()
-    {
-        using var host = Host.Create();
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var first = new Recorder<Todo, int>(collection.Connect());
-        var fault = new InvalidOperationException("source died");
-        host.Todos.Default.Fail(fault);
-
-        var second = new Recorder<Todo, int>(collection.Connect());
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        Assert.Same(fault, collection.Error);
-        Assert.Equal("A", second.Items[1].Title);
-
-        second.Dispose();
-        Assert.Equal(1, host.Pool.Count);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        Assert.Same(fault, collection.Error);
-        Assert.False(collection.IsSynced);
-    }
-
-    [Fact]
-    public void ReleasingARecoveredReplacementWhileAFailedHolderRemains_RestoresTheHeldEntryInThePool()
-    {
-        using var host = Host.Create();
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        var first = new Recorder<Todo, int>(collection.Connect());
-        var fault = new InvalidOperationException("source died");
-        host.Todos.Default.Fail(fault);
-
-        host.Todos.Default.Recover();
-        host.Todos.Default.Reset([new Todo(2, "B")]);
-        var second = new Recorder<Todo, int>(collection.Connect());
-        Assert.Equal("B", collection.Lookup(2).Value.Title);
-        Assert.Null(collection.Error);
-        Assert.True(collection.IsSynced);
-
-        second.Dispose();
-        Assert.Equal(1, host.Pool.Count);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        Assert.Same(fault, collection.Error);
-        Assert.False(collection.IsSynced);
-
-        first.Dispose();
-        Assert.Equal(0, host.Pool.Count);
-    }
-
     // Cursor (PR #392, LiveTable.cs:918): after fail-closed set _resolved = null while _attachment was still alice's
     // source (bob's Create blocked), the next principal took the !switching token-refresh branch and applied its
     // VisibleWhen to alice's rows.
@@ -1093,90 +942,23 @@ public sealed class ReviewFindingsTests
         Assert.True(table.IsSynced);
     }
 
-    // Cursor (PR #392, LiveCollectionPool.cs:71): after Recover + Reset + a new Fail, Acquire reused the previous
-    // failed entry, hiding the later failure and restoring stale rows on the new subscription.
     [Fact]
-    public void RecoverResetAndLaterFailureWhileHolderRemains_SurfacesNewFailureAndRestoresPreviousOnRelease()
+    public void SourceFailingUnderAnActiveConnect_KeepsLookupAndError()
     {
         using var host = Host.Create();
         host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        var first = new Recorder<Todo, int>(collection.Connect());
-        var firstFault = new InvalidOperationException("first failure");
-        host.Todos.Default.Fail(firstFault);
-
-        host.Todos.Default.Recover();
-        host.Todos.Default.Reset([new Todo(2, "B")]);
-        var secondFault = new InvalidOperationException("second failure");
-        host.Todos.Default.Fail(secondFault);
-
-        var second = new Recorder<Todo, int>(collection.Connect());
-        Assert.Same(secondFault, collection.Error);
-        Assert.False(collection.Lookup(1).HasValue);
-        Assert.Empty(second.Items);
-
-        second.Dispose();
-        Assert.Equal(1, host.Pool.Count);
-        Assert.Same(firstFault, collection.Error);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-
-        first.Dispose();
-        Assert.Equal(0, host.Pool.Count);
-    }
-
-    [Fact]
-    public void ReplacementThatEmitsSnapshotBeforeSameFailure_ReplacesHeldEntryInsteadOfDiscardingSnapshot()
-    {
-        var sharedFault = new InvalidOperationException("same cached fault");
-        var attempt = 0;
-        var services = new ServiceCollection();
-        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ => new InlineSyncFactory(() =>
-        {
-            attempt++;
-            return System.Reactive.Linq.Observable.Create<SyncBatch<Todo, int>>(obs =>
-            {
-                var row = attempt == 1 ? new Todo(1, "A") : new Todo(2, "B");
-                obs.OnNext(new SyncBatch<Todo, int>([row], [], IsReset: true, IsSynced: true));
-                obs.OnError(sharedFault);
-                return System.Reactive.Disposables.Disposable.Empty;
-            });
-        })));
-        using var root = services.BuildServiceProvider();
-        var collection = root.GetRequiredService<ILiveCollection<Todo, int>>();
-
-        var first = new Recorder<Todo, int>(collection.Connect());
-        Assert.Equal([1], first.Items.Keys);
-        Assert.Same(sharedFault, collection.Error);
-
-        var second = new Recorder<Todo, int>(collection.Connect());
-        Assert.Equal([2], second.Items.Keys);
-        Assert.Equal("B", collection.Lookup(2).Value.Title);
-        Assert.False(collection.Lookup(1).HasValue);
-
-        second.Dispose();
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        first.Dispose();
-    }
-
-    // Cursor (PR #392, LiveTableRegistration.cs:66): a failed source evicted the collection while a Connect still held
-    // it, so the singleton's Lookup and Error read nothing.
-    [Fact]
-    public void SourceFailingUnderAnActiveConnect_KeepsLookupAndErrorOnTheHeldCollection()
-    {
-        using var host = Host.Create();
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
+        using var scope = host.CreateScope();
         Exception? emitted = null;
-        using var rows = collection.Connect().Subscribe(_ => { });
-        using var errors = collection.ErrorChanged.Subscribe(e => emitted ??= e);
+        using var rows = scope.Todos.Connect().Subscribe(_ => { });
+        using var errors = scope.Todos.ErrorChanged.Subscribe(e => emitted ??= e);
         var fault = new InvalidOperationException("source died");
 
         host.Todos.Default.Fail(fault);
 
         Assert.Same(fault, emitted);
-        Assert.Equal("A", collection.Lookup(1).Value.Title);
-        Assert.Same(fault, collection.Error);
-        Assert.False(collection.IsSynced);
+        Assert.Equal("A", scope.Todos.Lookup(1).Value.Title);
+        Assert.Same(fault, scope.Todos.Error);
+        Assert.False(scope.Todos.IsSynced);
     }
 
     // Cursor (PR #392, LiveTable.cs:812): a faulted identity stream left the last user's rows attached with no error.
@@ -1248,35 +1030,6 @@ public sealed class ReviewFindingsTests
         public int GetHashCode(Todo obj) => obj.GetHashCode();
     }
 
-    // Cursor (PR #392, LiveCollectionPool.cs:43): an acquire between a collection's termination and its eviction was
-    // handed the dead collection.
-    [Fact]
-    public void AcquireBetweenTerminationAndEviction_GetsAFreshCollection()
-    {
-        using var host = Host.Create();
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        var source = new LiveSourceRef(InMemoryLiveSource<Todo, int>.DefaultKey);
-        PoolLease<Todo, int>? acquired = null;
-        using var rows = collection.Connect().Subscribe(_ => { });
-        var original = host.Pool.Find(host.TodoRegistration, source)!;
-        using var errors = original.ErrorChanged.Subscribe(error =>
-        {
-            // Runs inside termination, before the pool evicts the collection.
-            if (error is not null && acquired is null)
-            {
-                host.Todos.Default.Recover();
-                acquired = host.Pool.Acquire(host.TodoRegistration, source);
-            }
-        });
-
-        host.Todos.Default.Fail(new InvalidOperationException("source died"));
-
-        Assert.NotNull(acquired);
-        Assert.NotSame(original, acquired.Collection);
-        acquired.Dispose();
-    }
-
     private sealed class Rig : IDisposable
     {
         private Rig(ServiceProvider root, InMemoryLiveSource<Todo, int> source)
@@ -1314,9 +1067,8 @@ public sealed class ReviewFindingsTests
             return new RigScope(scope, manualIdentity);
         }
 
-        public int RefCount(string key) =>
-            Root.GetRequiredService<LiveCollectionPool>().ReferenceCount(
-                Root.GetRequiredService<LiveTableRegistration<Todo, int>>(), new LiveSourceRef(key));
+        /// <summary>How many tables are subscribed to <paramref name="key"/>'s sync.</summary>
+        public int RefCount(string key) => Source[key].SubscriberCount;
 
         public void Dispose() => Root.Dispose();
     }

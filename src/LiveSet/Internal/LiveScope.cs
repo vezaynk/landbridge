@@ -13,11 +13,11 @@ namespace LiveSet;
 /// for the gate, and re-enter it freely on the same thread.
 /// </para>
 /// <para>
-/// Background work never waits (<see cref="Post"/>, <see cref="Defer"/>): sync batches from a collection, which may be
+/// Background work never waits (<see cref="Post"/>, <see cref="Defer"/>): sync batches from a source, which may be
 /// shared with other scopes and is delivering under its own lock, and timers. If the gate is free the work runs at once
 /// on the calling thread; if another thread holds it, the work is queued and that thread runs it, in arrival order,
 /// before it leaves the gate; anyone entering next runs what is still queued before its own code. A busy scope
-/// therefore never holds up a shared collection's delivery to other scopes, and posted work is never overtaken.
+/// therefore never holds up a shared source's delivery to other scopes, and posted work is never overtaken.
 /// </para>
 /// </remarks>
 internal sealed class LiveScope
@@ -64,7 +64,7 @@ internal sealed class LiveScope
         if (_lock.IsHeldByCurrentThread)
         {
             // Re-entrant delivery (a source pushing a batch while the scope's own code runs): earlier queued work
-            // first, so deliveries from one collection stay in order.
+            // first, so deliveries from one source stay in order.
             RunQueued();
             work();
             return;

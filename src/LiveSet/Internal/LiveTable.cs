@@ -8,25 +8,27 @@ using DynamicData.Kernel;
 namespace LiveSet;
 
 /// <summary>
-/// The scoped table (spec §4.2, §6): the current pooled collection, restricted by <c>VisibleWhen</c>, with this scope's
-/// optimistic overlay on top.
+/// The scoped table (spec §4.2, §6): the rows of the source the current user resolves to, restricted by
+/// <c>VisibleWhen</c>, with this scope's optimistic overlay on top.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The table holds a reference on its collection only while it is in use: while anything is subscribed to one of its
-/// observables or a transaction is in flight (spec §4.1, §8.2). <see cref="Lookup"/>, the mutations and
-/// <see cref="CreateSeed"/> attach temporarily when nothing else holds it.
+/// The table creates and owns its source, and keeps it only while it is in use: while anything is subscribed to one of
+/// its observables or a transaction is in flight (spec §4.1, §8.2). <see cref="Lookup"/>, the mutations and
+/// <see cref="CreateSeed"/> attach temporarily when nothing else holds it. Sharing between scopes, if any, is the
+/// source's own.
 /// </para>
 /// <para>
 /// Threading: the table's state is guarded by its scope's gate (<see cref="LiveScope"/>), shared by every table of the
-/// scope, so a scope runs one thing at a time. The collection's deliveries are posted to the gate and never wait for it.
-/// The gate is not held while calling into the pool or subscribing to a collection. Collection switches are
+/// scope, so a scope runs one thing at a time. The source's batches are posted to the gate and never wait for it.
+/// The gate is not held while creating or subscribing to a source. Source switches are
 /// <c>Idle</c>, <c>Running</c>, or <c>Again</c>: a switch requested while another runs is picked up by the running
 /// one, which also finishes disposal.
 /// </para>
 /// <para>
-/// Failure isolation: the collection is shared by every scope, so nothing this table runs (its subscribers, update
-/// lambdas, <c>VisibleWhen</c>, the comparer) may throw back into the collection's delivery. Subscriber and predicate
+/// Failure isolation: a source may deliver to many scopes (the Electric client shares one stream per shape), so nothing
+/// this table runs (its subscribers, update lambdas, <c>VisibleWhen</c>, the comparer) may throw back into the source's
+/// delivery. Subscriber and predicate
 /// failures surface as this table's <see cref="Error"/>; a throwing update lambda fails its own transaction. Identity
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
@@ -67,7 +69,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private TableLife _life;
     private AttachmentSwitch _switch;
 
-    // A delta arrived while the attached collection wasn't the resolved source's (a switch in progress): its rows were
+    // A delta arrived while the attached source wasn't the resolved source's (a switch in progress): its rows were
     // stored but not published, because visibility already follows the new principal. The install publishes them.
     private bool _deferredRecompute;
     private bool _attachmentCheckQueued;
@@ -149,9 +151,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
+    /// <summary>The current attachment, compared by identity (tests).</summary>
+    internal object? CurrentAttachment
+    {
+        get
+        {
+            using (_scope.Enter())
+            {
+                return _attachment;
+            }
+        }
+    }
+
     /// <summary>
-    /// Status follows the attached collection; not synced while switching or without a current source. Errors, in order:
-    /// identity resolution, attaching, the collection's own, then this table's local failures.
+    /// Status follows the attached source; not synced while switching or without a current source. Errors, in order:
+    /// identity resolution, attaching, the source's own, then this table's local failures.
     /// </summary>
     private void PublishStatus()
     {
@@ -161,8 +175,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
-        _isSynced.Set(_switch == AttachmentSwitch.Idle && attachment is not null && attachment.Collection.IsSynced);
-        _error.Set(_identityError ?? _attachError ?? attachment?.Collection.Error ?? _localError);
+        _isSynced.Set(_switch == AttachmentSwitch.Idle && attachment is not null && attachment.IsSynced);
+        _error.Set(_identityError ?? _attachError ?? attachment?.Error ?? _localError);
     }
 
     /// <summary>Whether <paramref name="attachment"/> reads the source the current user resolves to.</summary>
@@ -437,7 +451,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
-            fence = IsCurrent(_attachment) ? _attachment!.Collection.Source.Fence : null;
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
             timeout = _options.FenceTimeout;
         }
 
@@ -459,7 +473,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
-            if (IsCurrent(_attachment) && _attachment!.Collection.IsTerminated)
+            if (IsCurrent(_attachment) && _attachment!.IsTerminated)
             {
                 _reconnectTerminated = true;
             }
@@ -478,7 +492,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     _identityError ?? _attachError);
             }
 
-            fence = IsCurrent(_attachment) ? _attachment!.Collection.Source.Fence : null;
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
             timeout = _options.FenceTimeout;
         }
 
@@ -672,7 +686,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             mutations,
             _services,
             stagedPrincipal ?? Anonymous,
-            attachment.Collection.Source.Fence,
+            attachment.Created.Fence,
             _options.FenceTimeout,
             cancellationToken)
         {
@@ -771,7 +785,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         object? fence;
         using (_scope.Enter())
         {
-            fence = IsCurrent(_attachment) ? _attachment!.Collection.Source.Fence : null;
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
         }
 
         foreach (var mutation in batch.Mutations)
@@ -968,7 +982,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 transaction, key,
                 original.HasValue ? original.Value.Value : default,
                 modified.HasValue ? modified.Value : default,
-                _services, _principal ?? Anonymous, attachment.Collection.Source.Fence, _options.FenceTimeout, _cts.Token)
+                _services, _principal ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
                 Change = change,
                 BeforeLocalPublish = () => BeginLocalHandoff(transaction),
@@ -1252,7 +1266,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Drops every transaction on an identity switch. The overlay is removed against the still-attached collection (its
+    /// Drops every transaction on an identity switch. The overlay is removed against the still-attached source (its
     /// synced rows stay until the switch replaces them) and only then are the tasks failed, before any attach: a handler
     /// that finishes during the switch finds its transaction already failed. Call under the scope's gate.
     /// </summary>
@@ -1506,7 +1520,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         // Each cache is edited separately so a failure downstream of one (e.g. a throwing comparer in an operator) can
-        // neither skip the other nor escape into the shared collection's delivery.
+        // neither skip the other nor escape into the shared source's delivery.
         if (rowUpserts is not null || removes is not null)
         {
             try
@@ -1568,7 +1582,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return keys;
     }
 
-    /// <summary>Re-evaluates the attachment later, off the current (possibly collection-delivery) call stack.</summary>
+    /// <summary>Re-evaluates the attachment later, off the current (possibly source-delivery) call stack.</summary>
     private void QueueAttachmentCheck()
     {
         if (_attachmentCheckQueued)
@@ -1605,7 +1619,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
         });
 
-    /// <summary>Keeps the table attached to its collection until disposed.</summary>
+    /// <summary>Keeps the table attached to its source until disposed.</summary>
     private IDisposable Hold()
     {
         bool initialize;
@@ -1791,8 +1805,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Attaches to the collection the table should read now, or detaches. Never called under the scope's gate and never
-    /// throws: an attach failure detaches the previous collection (fail closed) and surfaces as <see cref="Error"/>.
+    /// Attaches to the source the table should read now, or detaches. Never called under the scope's gate and never
+    /// throws: an attach failure detaches the previous source (fail closed) and surfaces as <see cref="Error"/>.
     /// </summary>
     private void UpdateAttachment()
     {
@@ -1811,7 +1825,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
                 desired = _life == TableLife.Live && WantsAttachment() ? _resolved : null;
                 previous = _attachment;
-                var forceReconnect = _reconnectTerminated && previous is { Collection.IsTerminated: true };
+                var forceReconnect = _reconnectTerminated && previous is { IsTerminated: true };
                 _reconnectTerminated = false;
                 if (!forceReconnect && Equals(desired, previous?.Source))
                 {
@@ -1856,7 +1870,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 var nowDesired = _life == TableLife.Live && WantsAttachment() ? _resolved : null;
                 if (desired is not null && nowDesired is not null && !Equals(desired, nowDesired))
                 {
-                    // Another user became current while attaching (whether Attach returned a collection or threw):
+                    // Another user became current while attaching (whether Attach returned a source or threw):
                     // never install or fail-close for an abandoned principal. Keep the previous attachment until the
                     // loop attaches whoever is wanted now (no empty flash).
                     stale = true;
@@ -1903,7 +1917,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             catch (Exception)
             {
-                // Releasing the previous collection must not leave the table mid-switch.
+                // Releasing the previous source must not leave the table mid-switch.
             }
 
             using (_scope.Enter())
@@ -1911,7 +1925,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 var again = _switch == AttachmentSwitch.Again;
                 _switch = AttachmentSwitch.Idle;
 
-                // A status change of the new collection may have landed while the switch was still running.
+                // A status change of the new source may have landed while the switch was still running.
                 PublishStatus();
                 if (!again)
                 {
@@ -1932,13 +1946,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private bool WantsAttachment() =>
         _holders > 0 || _byTransaction.Count > 0 || (_everAttached && _registration.Factory is LocalLiveSource<TRow, TKey>);
 
+    /// <summary>
+    /// Creates the source for <paramref name="source"/> and subscribes to it. The table owns it: detaching disposes it.
+    /// Sharing between scopes, if any, is the source's own (the Electric client shares one stream per shape).
+    /// </summary>
     private Attachment Attach(LiveSourceRef source, LiveSeed<TRow>? seed)
     {
-        var lease = _registration.Acquire(source, seed);
-        var attachment = new Attachment(this, lease);
+        var usableSeed = seed is not null && string.Equals(seed.SourceKey, source.Key, StringComparison.Ordinal) ? seed : null;
+        var created = _registration.Factory.Create(source, usableSeed);
+        var attachment = new Attachment(this, source, created, usableSeed);
         try
         {
-            attachment.Subscribe();
+            attachment.Start();
         }
         catch
         {
@@ -1949,7 +1968,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return attachment;
     }
 
-    private void OnDelta(Attachment attachment, IChangeSet<TRow, TKey> changes)
+    /// <summary>Applies a batch from the attachment's source to its rows, then publishes the keys that changed.</summary>
+    private void OnBatch(Attachment attachment, SyncBatch<TRow, TKey> batch)
     {
         using (_scope.Enter())
         {
@@ -1958,35 +1978,40 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            if (attachment.IsTerminated)
+            {
+                return;
+            }
+
+            List<TKey> changed;
             try
             {
-                foreach (var change in changes)
-                {
-                    if (change.Reason == ChangeReason.Remove)
-                    {
-                        attachment.Rows.Remove(change.Key);
-                    }
-                    else
-                    {
-                        attachment.Rows[change.Key] = change.Current;
-                    }
-                }
+                changed = attachment.Apply(batch);
+            }
+            catch (Exception ex)
+            {
+                // The key selector or the comparer threw: the rows can no longer be trusted. Fail like a source error.
+                OnSourceEndedCore(attachment, ex);
+                return;
+            }
 
-                if (!ReferenceEquals(attachment, _attachment))
-                {
-                    return;
-                }
+            if (!ReferenceEquals(attachment, _attachment))
+            {
+                return;
+            }
 
-                foreach (var change in changes)
+            try
+            {
+                foreach (var key in changed)
                 {
-                    ObserveUpstreamEcho(attachment, change.Key);
+                    ObserveUpstreamEcho(attachment, key);
                 }
 
                 if (!IsCurrent(attachment))
                 {
                     // Outgoing attachment: the principal (and so VisibleWhen) is already the next user's, while these
                     // rows are still the previous source's. Publishing them would flash the next user's view of the
-                    // wrong rows (or none); the switch publishes one diff when it installs the new collection (spec §4.4).
+                    // wrong rows (or none); the switch publishes one diff when it installs the new source (spec §4.4).
                     _deferredRecompute = true;
                     return;
                 }
@@ -1998,12 +2023,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 }
                 else
                 {
-                    Recompute(changes.Select(c => c.Key));
+                    Recompute(changed);
                 }
             }
             catch (Exception ex)
             {
                 SetLocalError(ex);
+            }
+
+            // Status after rows, as a source delivers them: whoever sees IsSynced flip already sees the rows.
+            try
+            {
+                PublishStatus();
+            }
+            catch (Exception ex)
+            {
+                _localError = ex;
             }
 
             if (_multiTableAborts is { Count: > 0 })
@@ -2013,20 +2048,32 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
-    private void OnCollectionStatus(Attachment attachment)
+    /// <summary>The attachment's source errored or completed: its rows stay, no longer kept current.</summary>
+    private void OnSourceEnded(Attachment attachment, Exception? error)
     {
         using (_scope.Enter())
         {
-            if (ReferenceEquals(attachment, _attachment))
+            OnSourceEndedCore(attachment, error);
+        }
+    }
+
+    private void OnSourceEndedCore(Attachment attachment, Exception? error)
+    {
+        if (attachment.IsDisposed || attachment.IsTerminated)
+        {
+            return;
+        }
+
+        attachment.Terminate(error);
+        if (ReferenceEquals(attachment, _attachment))
+        {
+            try
             {
-                try
-                {
-                    PublishStatus();
-                }
-                catch (Exception ex)
-                {
-                    _localError = ex;
-                }
+                PublishStatus();
+            }
+            catch (Exception ex)
+            {
+                _localError = ex;
             }
         }
     }
@@ -2052,12 +2099,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             user = _principal;
         }
 
-        if (attachment is null || !attachment.Collection.IsSynced || attachment.Collection.Error is not null)
+        if (attachment is null || !attachment.IsSynced || attachment.Error is not null)
         {
             return null;
         }
 
-        var seed = attachment.Collection.Source.CreateSeed();
+        var seed = attachment.Created.CreateSeed();
         if (seed is null)
         {
             return null;
@@ -2112,8 +2159,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return false;
             }
 
-            if (!string.Equals(resolved.Key, seed.SourceKey, StringComparison.Ordinal)
-                || _registration.Pool.Find(_registration, resolved) is not null)
+            if (!string.Equals(resolved.Key, seed.SourceKey, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -2428,35 +2474,154 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public TxEntry Entry { get; } = entry;
     }
 
-    /// <summary>The table's link to one collection: its lease, its row mirror and its subscriptions.</summary>
-    private sealed class Attachment(LiveTable<TRow, TKey> table, PoolLease<TRow, TKey> lease) : IDisposable
+    /// <summary>
+    /// The table's link to one source: the source itself (owned, disposed on detach), its rows and its status. Batches
+    /// are posted to the scope's gate and folded into <see cref="Rows"/> there.
+    /// </summary>
+    private sealed class Attachment(LiveTable<TRow, TKey> table, LiveSourceRef source, LiveSource<TRow, TKey> created, LiveSeed<TRow>? seed) : IDisposable
     {
-        private readonly CompositeDisposable _subscriptions = [];
+        private IDisposable? _subscription;
         private int _disposed;
 
-        public LiveCollection<TRow, TKey> Collection => lease.Collection;
+        public LiveSourceRef Source { get; } = source;
 
-        public LiveSourceRef Source => lease.Collection.SourceRef;
+        public LiveSource<TRow, TKey> Created { get; } = created;
 
-        /// <summary>The collection's rows as seen through this attachment (guarded by the scope's gate).</summary>
-        public Dictionary<TKey, TRow> Rows { get; } = [];
+        /// <summary>The source's rows (guarded by the scope's gate).</summary>
+        public Dictionary<TKey, TRow> Rows { get; } = seed is null
+            ? new(table._keyComparer)
+            : seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer);
+
+        public bool IsSynced { get; private set; }
+
+        public Exception? Error { get; private set; }
+
+        /// <summary>The source errored or completed: the rows are no longer kept current. A refresh reconnects.</summary>
+        public bool IsTerminated { get; private set; }
 
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-        public void Subscribe()
+        /// <summary>Subscribes to the source. Its batches may arrive synchronously, and on any thread.</summary>
+        public void Start()
         {
-            // The collection delivers under its own lock, possibly to many scopes: post, never wait for this scope.
-            _subscriptions.Add(Collection.Connect().Subscribe(changes => table._scope.Post(() => table.OnDelta(this, changes))));
-            _subscriptions.Add(Collection.IsSyncedChanged.Subscribe(_ => table._scope.Post(() => table.OnCollectionStatus(this))));
-            _subscriptions.Add(Collection.ErrorChanged.Subscribe(_ => table._scope.Post(() => table.OnCollectionStatus(this))));
+            var subscription = Created.Sync.Batches.Subscribe(
+                batch => table._scope.Post(() => table.OnBatch(this, batch)),
+                error => table._scope.Post(() => table.OnSourceEnded(this, error)),
+                () => table._scope.Post(() => table.OnSourceEnded(this, null)));
+            if (Interlocked.CompareExchange(ref _subscription, subscription, null) is not null || IsDisposed)
+            {
+                subscription.Dispose();
+            }
         }
 
+        /// <summary>Folds <paramref name="batch"/> into <see cref="Rows"/> and returns the keys whose row changed (by the table's comparer).</summary>
+        public List<TKey> Apply(SyncBatch<TRow, TKey> batch)
+        {
+            var keySelector = table._options.KeySelector;
+            var comparer = table._options.Comparer;
+            var changed = new List<TKey>();
+            if (batch.IsReset)
+            {
+                // Atomic reset: only rows that actually changed reach the table (spec §5).
+                var next = new Dictionary<TKey, TRow>(table._keyComparer);
+                foreach (var row in batch.Upserts)
+                {
+                    next[keySelector(row)] = row;
+                }
+
+                foreach (var key in batch.Deletes)
+                {
+                    next.Remove(key);
+                }
+
+                foreach (var (key, row) in next)
+                {
+                    if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
+                    {
+                        changed.Add(key);
+                    }
+                }
+
+                foreach (var key in Rows.Keys)
+                {
+                    if (!next.ContainsKey(key))
+                    {
+                        changed.Add(key);
+                    }
+                }
+
+                Rows.Clear();
+                foreach (var (key, row) in next)
+                {
+                    Rows[key] = row;
+                }
+            }
+            else
+            {
+                foreach (var row in batch.Upserts)
+                {
+                    var key = keySelector(row);
+                    if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
+                    {
+                        Rows[key] = row;
+                        changed.Add(key);
+                    }
+                }
+
+                foreach (var key in batch.Deletes)
+                {
+                    if (Rows.Remove(key))
+                    {
+                        changed.Add(key);
+                    }
+                }
+            }
+
+            IsSynced = batch.IsSynced;
+            return changed;
+        }
+
+        public void Terminate(Exception? error)
+        {
+            IsTerminated = true;
+            IsSynced = false;
+            Error ??= error;
+        }
+
+        /// <summary>Unsubscribes and disposes the source. An asynchronous dispose is observed, not awaited.</summary>
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                _subscriptions.Dispose();
-                lease.Dispose();
+                return;
+            }
+
+            Interlocked.Exchange(ref _subscription, Disposable.Empty)?.Dispose();
+            ValueTask dispose;
+            try
+            {
+                dispose = Created.DisposeAsync();
+            }
+            catch (Exception)
+            {
+                return;
+            }
+
+            if (!dispose.IsCompletedSuccessfully)
+            {
+                _ = ObserveAsync(dispose);
+            }
+
+            static async Task ObserveAsync(ValueTask task)
+            {
+                try
+                {
+                    await task.ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Disposal faults of a released source have no one to report to.
+                }
             }
         }
     }

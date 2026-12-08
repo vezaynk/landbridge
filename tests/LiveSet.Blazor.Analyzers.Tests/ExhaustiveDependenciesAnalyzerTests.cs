@@ -237,7 +237,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 private readonly List<int> _pinnedIds = [1, 2, 3];
 
                 [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
-                [Inject] public ILiveCollection<Project, int> Projects { get; set; } = default!;
+                [Inject] public ILiveTable<Project, int> Projects { get; set; } = default!;
                 [Inject] public MyService Svc { get; set; } = default!;
                 [Inject] public ILogger<ExemptSymbolsComponent> Logger { get; set; } = default!;
                 [Inject] public IServiceProvider Services { get; set; } = default!;

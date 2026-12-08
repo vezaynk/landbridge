@@ -13,45 +13,37 @@ public static class FetchLiveSetExtensions
     /// diffing updates incrementally via the table's comparer and optionally polling on a schedule.
     /// </summary>
     /// <remarks>
-    /// When <paramref name="lifetime"/> is <see cref="ServiceLifetime.Singleton"/> (default), the collection is pooled
-    /// across scopes and a fresh DI scope is created for each fetch call so scoped services (such as typed
-    /// <c>HttpClient</c>s) resolve safely. When <paramref name="lifetime"/> is <see cref="ServiceLifetime.Scoped"/>, the
-    /// owning scope's <see cref="IServiceProvider"/> is passed directly.
+    /// The source belongs to the table's scope, and the delegate receives that scope's <see cref="IServiceProvider"/>.
     /// </remarks>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
         Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
-        Action<LiveFetchOptions>? configure = null,
-        ServiceLifetime lifetime = ServiceLifetime.Singleton)
+        Action<LiveFetchOptions>? configure = null)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(fetch);
         var options = BuildOptions(configure);
-        var createScopePerFetch = lifetime == ServiceLifetime.Singleton;
         return builder.Source(
             sp => new FetchLiveSource<TRow, TKey>(
                 sp,
-                createScopePerFetch,
                 builder.Options.KeySelector,
                 keyForUser: null,
                 (services, _, ct) => fetch(services, ct),
                 options,
-                sp.GetRequiredService<TimeProvider>()),
-            lifetime);
+                sp.GetRequiredService<TimeProvider>()));
     }
 
     /// <summary>
-    /// Configures a user-dependent pull source partitioned by <paramref name="keyForUser"/>. Equal keys share one pooled
-    /// collection within <paramref name="lifetime"/>; switching users switches collections atomically.
+    /// Configures a user-dependent pull source partitioned by <paramref name="keyForUser"/>. Switching to a user
+    /// with another key switches sources atomically.
     /// </summary>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
         Func<ClaimsPrincipal, string> keyForUser,
         Func<IServiceProvider, ClaimsPrincipal, CancellationToken, Task<IEnumerable<TRow>>> fetch,
-        Action<LiveFetchOptions>? configure = null,
-        ServiceLifetime lifetime = ServiceLifetime.Singleton)
+        Action<LiveFetchOptions>? configure = null)
         where TRow : notnull
         where TKey : notnull
     {
@@ -59,17 +51,14 @@ public static class FetchLiveSetExtensions
         ArgumentNullException.ThrowIfNull(keyForUser);
         ArgumentNullException.ThrowIfNull(fetch);
         var options = BuildOptions(configure);
-        var createScopePerFetch = lifetime == ServiceLifetime.Singleton;
         return builder.Source(
             sp => new FetchLiveSource<TRow, TKey>(
                 sp,
-                createScopePerFetch,
                 builder.Options.KeySelector,
                 keyForUser,
                 fetch,
                 options,
-                sp.GetRequiredService<TimeProvider>()),
-            lifetime);
+                sp.GetRequiredService<TimeProvider>()));
     }
 
     /// <summary>

@@ -9,8 +9,9 @@ namespace LiveSet.ElectricSql;
 public static class ElectricLiveSetExtensions
 {
     /// <summary>
-    /// Syncs the table from a fixed shape, shared by every scope: one pooled collection for the process. Resolves
-    /// <see cref="IElectricClient"/> (and <see cref="TimeProvider"/>, if registered) from the root provider.
+    /// Syncs the table from a fixed shape. Each scope's table holds its own rows; the <see cref="IElectricClient"/> shares
+    /// one stream and one materialized shape between every scope that reads it. Resolves <see cref="IElectricClient"/>
+    /// (and <see cref="TimeProvider"/>, if registered) from the scope.
     /// </summary>
     /// <example><code>t.Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project))</code></example>
     public static LiveTableBuilder<TRow, TKey> Shape<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, ShapeDefinition<TRow> shape)
@@ -29,8 +30,8 @@ public static class ElectricLiveSetExtensions
     }
 
     /// <summary>
-    /// Syncs the table from a shape computed from the user (spec §9.3): each distinct shape is one pooled collection,
-    /// shared by every scope whose user maps to an equal shape. Put the user's identity in <c>Where</c>/<c>WhereParams</c>
+    /// Syncs the table from a shape computed from the user (spec §9.3). Scopes whose users map to equal shapes share one
+    /// stream through the client's shape cache. Put the user's identity in <c>Where</c>/<c>WhereParams</c>
     /// (for lists, <c>= ANY($n)</c> with <see cref="PgArray.Literal(IEnumerable{string?})"/>). Dynamic
     /// <see cref="RequestValue"/>s are rejected when the factory runs.
     /// </summary>
@@ -61,14 +62,5 @@ public static class ElectricLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         return builder.AddTable(keySelector, configure);
-    }
-
-    /// <summary>Leases the pooled collection for <paramref name="shape"/> (spec §4.2). Dispose the lease.</summary>
-    public static ILiveCollectionLease<TRow, TKey> Acquire<TRow, TKey>(this ILiveCollectionSource<TRow, TKey> source, ShapeDefinition<TRow> shape)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(source);
-        return source.Acquire(ElectricSourceKey.For<TRow, TKey>(shape));
     }
 }
