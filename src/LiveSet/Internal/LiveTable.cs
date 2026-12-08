@@ -18,8 +18,9 @@ namespace LiveSet;
 /// </para>
 /// <para>
 /// Locking: one lock (<c>_gate</c>) guards all table state. It is never held while calling into the pool or subscribing
-/// to a collection, so the order is always collection → table → table caches. Collection switches are serialized by a
-/// flag: a switch requested while another runs is picked up by the running one, which also finishes disposal.
+/// to a collection, so the order is always collection → table → table caches. Collection switches are
+/// <c>Idle</c>, <c>Running</c>, or <c>Again</c>: a switch requested while another runs is picked up by the running
+/// one, which also finishes disposal.
 /// </para>
 /// <para>
 /// Failure isolation: the collection is shared by every scope, so nothing this table runs (its subscribers, update
@@ -58,15 +59,29 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private int _transactionCount;
     private int _holders;
     private bool _initialized;
-    private bool _disposed;
-    private bool _tornDown;
-    private bool _switching;
+    private TableLife _life;
+    private AttachmentSwitch _switch;
 
     // A delta arrived while the attached collection wasn't the resolved source's (a switch in progress): its rows were
     // stored but not published, because visibility already follows the new principal. The install publishes them.
     private bool _deferredRecompute;
-    private bool _switchRequested;
     private bool _attachmentCheckQueued;
+
+    /// <summary>A disposed table can still be mid-switch, so lifetime and the switch are separate.</summary>
+    private enum TableLife
+    {
+        Live,
+        Disposed,
+        TornDown,
+    }
+
+    /// <summary>Coalesced attachment switch. <see cref="Again"/> means another pass was requested while one was running.</summary>
+    private enum AttachmentSwitch
+    {
+        Idle,
+        Running,
+        Again,
+    }
     private int _recomputeDepth;
     private bool _recomputeDirty;
     private List<(TxEntry Entry, Exception Error)>? _failed;
@@ -132,13 +147,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </summary>
     private void PublishStatus()
     {
-        if (_tornDown)
+        if (_life == TableLife.TornDown)
         {
             return;
         }
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
-        _isSynced.Set(!_switching && attachment is not null && attachment.Collection.IsSynced);
+        _isSynced.Set(_switch == AttachmentSwitch.Idle && attachment is not null && attachment.Collection.IsSynced);
         _error.Set(_identityError ?? _attachError ?? attachment?.Collection.Error ?? _localError);
     }
 
@@ -187,7 +202,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         lock (_gate)
         {
-            if (_disposed)
+            if (_life != TableLife.Live)
             {
                 return Optional<TRow>.None;
             }
@@ -201,7 +216,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using var hold = Hold();
         lock (_gate)
         {
-            return !_disposed && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
+            return _life == TableLife.Live && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
         }
     }
 
@@ -228,7 +243,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         MutationContext<TRow, TKey> context;
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             var attachment = _attachment;
             if (attachment is not null && !IsCurrent(attachment))
             {
@@ -497,7 +512,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     private void PublishPending()
     {
-        if (_tornDown)
+        if (_life == TableLife.TornDown)
         {
             return;
         }
@@ -592,7 +607,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </remarks>
     private void Recompute(IEnumerable<TKey> keys)
     {
-        if (_disposed)
+        if (_life != TableLife.Live)
         {
             return;
         }
@@ -607,7 +622,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         try
         {
             var pending = keys;
-            for (var pass = 0; pass < 4 && !_disposed; pass++)
+            for (var pass = 0; pass < 4 && _life == TableLife.Live; pass++)
             {
                 _recomputeDirty = false;
                 RecomputeCore(pending);
@@ -768,7 +783,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         bool initialize;
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             _holders++;
             initialize = !_initialized;
             _initialized = true;
@@ -844,7 +859,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         lock (_gate)
         {
-            if (_disposed)
+            if (_life != TableLife.Live)
             {
                 return;
             }
@@ -889,7 +904,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         lock (_gate)
         {
-            if (_disposed)
+            if (_life != TableLife.Live)
             {
                 return;
             }
@@ -958,13 +973,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             LiveSeed<TRow>? seed = null;
             lock (_gate)
             {
-                if (_switching)
+                if (_switch != AttachmentSwitch.Idle)
                 {
-                    _switchRequested = true;
+                    _switch = AttachmentSwitch.Again;
                     return;
                 }
 
-                desired = !_disposed && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                desired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
                 previous = _attachment;
                 if (Equals(desired, previous?.Source))
                 {
@@ -978,8 +993,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     break;
                 }
 
-                _switching = true;
-                _switchRequested = false;
+                _switch = AttachmentSwitch.Running;
                 PublishStatus();
                 if (desired is not null && !_everAttached)
                 {
@@ -1007,14 +1021,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var stale = false;
             lock (_gate)
             {
-                var nowDesired = !_disposed && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                var nowDesired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
                 if (desired is not null && nowDesired is not null && !Equals(desired, nowDesired))
                 {
                     // Another user became current while attaching (whether Attach returned a collection or threw):
                     // never install or fail-close for an abandoned principal. Keep the previous attachment until the
                     // loop attaches whoever is wanted now (no empty flash).
                     stale = true;
-                    _switchRequested = true;
+                    _switch = AttachmentSwitch.Again;
                 }
                 else if (desired is not null && nowDesired is null)
                 {
@@ -1062,11 +1076,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             lock (_gate)
             {
-                _switching = false;
+                var again = _switch == AttachmentSwitch.Again;
+                _switch = AttachmentSwitch.Idle;
 
-                // A status change of the new collection may have landed while _switching was still set.
+                // A status change of the new collection may have landed while the switch was still running.
                 PublishStatus();
-                if (!_switchRequested)
+                if (!again)
                 {
                     break;
                 }
@@ -1097,7 +1112,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         lock (_gate)
         {
-            if (attachment.IsDisposed || _tornDown)
+            if (attachment.IsDisposed || _life == TableLife.TornDown)
             {
                 return;
             }
@@ -1171,7 +1186,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         lock (_gate)
         {
-            if (_disposed)
+            if (_life != TableLife.Live)
             {
                 return null;
             }
@@ -1217,7 +1232,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         bool initialize;
         lock (_gate)
         {
-            if (_disposed || _everAttached)
+            if (_life != TableLife.Live || _everAttached)
             {
                 return false;
             }
@@ -1263,12 +1278,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         lock (_gate)
         {
-            if (_disposed)
+            if (_life != TableLife.Live)
             {
                 return;
             }
 
-            _disposed = true;
+            _life = TableLife.Disposed;
 
             // In-flight transactions keep running; their outcome only resolves IsPersisted now.
             _transactions.Clear();
@@ -1297,12 +1312,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         lock (_gate)
         {
-            if (!_disposed || _tornDown || _switching || _attachment is not null)
+            if (_life != TableLife.Disposed || _switch != AttachmentSwitch.Idle || _attachment is not null)
             {
                 return;
             }
 
-            _tornDown = true;
+            _life = TableLife.TornDown;
             _rows.Dispose();
             _items.Dispose();
             _isSynced.Dispose();
