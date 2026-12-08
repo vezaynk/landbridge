@@ -15,7 +15,7 @@ public sealed class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
     where TKey : notnull
 {
     /// <summary>Creates a stream over <paramref name="changes"/> backed by <paramref name="sources"/>.</summary>
-    public LiveStream(IObservable<IChangeSet<T, TKey>> changes, IReadOnlyList<ILiveStatus> sources)
+    public LiveStream(IObservable<IChangeSet<T, TKey>> changes, params IReadOnlyList<ILiveStatus> sources)
     {
         ArgumentNullException.ThrowIfNull(changes);
         ArgumentNullException.ThrowIfNull(sources);

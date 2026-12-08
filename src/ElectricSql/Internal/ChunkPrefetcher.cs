@@ -7,7 +7,7 @@ namespace ElectricSql.Internal;
 internal sealed class ChunkPrefetcher(Func<Uri, Dictionary<string, string>, CancellationToken, Task<HttpResponseMessage>> send) : IDisposable
 {
     private const int MaxPrefetched = 2;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly Queue<Entry> _queue = new();
     private int _generation;
 

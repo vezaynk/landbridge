@@ -24,7 +24,7 @@ namespace ElectricSql;
 public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
 {
     private readonly JsonTypeInfo<TRow> _typeInfo;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly ImmutableDictionary<string, TRow>.Builder _rows = ImmutableDictionary.CreateBuilder<string, TRow>(StringComparer.Ordinal);
     private readonly HashSet<string> _insertedKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SubsetParams> _requestedSnapshots = new(StringComparer.Ordinal);
@@ -690,7 +690,7 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     /// <summary>Delivers states in version order, at most once each, and isolates observer exceptions from the stream.</summary>
     private sealed class ObserverBox(IObserver<ShapeState<TRow>> observer)
     {
-        private readonly object _gate = new();
+        private readonly Lock _gate = new();
         private long _lastVersion = -1;
         private bool _stopped;
 

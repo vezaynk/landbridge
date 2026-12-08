@@ -40,10 +40,6 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
     [Inject]
     private IServiceProvider Services { get; set; } = default!;
 
-#if NET9_0_OR_GREATER
-    internal IComponentRenderMode? ComponentAssignedRenderMode => AssignedRenderMode;
-#endif
-
     private LiveBinder Binder
     {
         get
@@ -149,8 +145,8 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
     protected void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null) =>
         Binder.TrackMutation(transaction, onError);
 
-    /// <inheritdoc cref="LiveBinder.ObserveStatus(ILiveStatus[])"/>
-    protected void ObserveStatus(params ILiveStatus[] tables) => Binder.ObserveStatus(tables);
+    /// <inheritdoc cref="LiveBinder.ObserveStatus(ReadOnlySpan{ILiveStatus})"/>
+    protected void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables) => Binder.ObserveStatus(tables);
 
     /// <summary>
     /// Opts <paramref name="table"/> into prerender seeding (spec §8.3) through <see cref="LiveSeedState"/>: while

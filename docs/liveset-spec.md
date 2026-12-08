@@ -29,7 +29,7 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
    WebAssembly and Auto render mode (§9.3).
 6. **No phantom renders.** A component re-renders only when its final projected output changes, or when a table status
    it observes (`IsSynced`, `Error`, `PendingCount`) changes.
-7. **AOT and trimming clean.** Target `net8.0` and `net10.0`, mark packages `IsAotCompatible`. No reflection, no
+7. **AOT and trimming clean.** Target `net10.0`, mark packages `IsAotCompatible`. No reflection, no
    expression-tree compilation; serialization through source-generated `JsonSerializerContext`.
 
 ## 3. Packages
@@ -37,18 +37,18 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 | Package | Depends on | Contents |
 | --- | --- | --- |
 | `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 6.1.0, DynamicData 9.5's own floor) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
-| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (8.0 / 10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
+| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
-| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (8.0 / 10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
+| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
-implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/ElectricSql.Package.props`
-(generalized to a shared package props file) for multi-targeting, package validation, SourceLink and the MIT license.
+implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/Package.props`
+for `net10.0` targeting, package validation, SourceLink and the MIT license.
 The repo does not use Central Package Management; versions are set per project as today.
 
 AOT check (done): a Native AOT publish using `SourceCache`, `RightJoin`, `Filter(IObservable<Func<T,bool>>)`,
 `IgnoreUpdateWhen` and `SortAndBind` with DynamicData 9.5.0 produced no trim or AOT warnings, with per-member warnings
-enabled, on both `net8.0` and `net10.0` and with both System.Reactive 6.1.0 and 7.0.0. The `net10.0` native binary ran
+enabled, on `net10.0` and with both System.Reactive 6.1.0 and 7.0.0. The `net10.0` native binary ran
 and produced the same output as the JIT build. Each package's test run repeats this with the real code (§12.6).
 
 ## 4. Architecture
@@ -382,8 +382,8 @@ void ObserveStatus(params ILiveStatus[] tables);
 
 ### 8.3 Prerender seeding
 
-`LiveSet.Blazor` persists table snapshots across prerendering with `PersistentComponentState` (.NET 8) /
-`[PersistentState]` (.NET 10), serialized through a `JsonTypeInfo<TRow>` the app supplies.
+`LiveSet.Blazor` persists table snapshots across prerendering with `PersistentComponentState`,
+serialized through a `JsonTypeInfo<TRow>` the app supplies.
 
 - The snapshot holds the table's visible synced rows, the source key, and an opaque connector resume token (for
   Electric: shape handle and offset).

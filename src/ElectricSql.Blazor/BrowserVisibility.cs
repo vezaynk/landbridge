@@ -10,7 +10,7 @@ namespace ElectricSql.Blazor;
 public sealed class BrowserVisibility : IRuntimeVisibility, IAsyncDisposable
 {
     private readonly IJSRuntime _js;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private Action<RuntimeVisibilityState>[] _callbacks = [];
     private Task? _start;
     private IJSObjectReference? _module;

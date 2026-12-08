@@ -1,4 +1,6 @@
+using System.Collections.Frozen;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace ElectricSql.AspNetCore.Internal;
@@ -15,7 +17,8 @@ internal sealed class RequestQuery
         "offset", "handle", "live", "live_sse", "experimental_live_sse", "cursor", "expired_handle", "cache-buster",
     ];
 
-    private static readonly HashSet<string> BooleanParameters = new(StringComparer.Ordinal) { "live", "live_sse", "experimental_live_sse" };
+    private static readonly FrozenSet<string> BooleanParameters =
+        new[] { "live", "live_sse", "experimental_live_sse" }.ToFrozenSet(StringComparer.Ordinal);
 
     private readonly Dictionary<string, List<string>> _values = new(StringComparer.Ordinal);
 
@@ -34,11 +37,18 @@ internal sealed class RequestQuery
     public static RequestQuery Parse(string? queryString)
     {
         var query = new RequestQuery();
-        foreach (var part in (queryString ?? "").TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        var raw = (queryString ?? string.Empty).AsSpan().TrimStart('?');
+        foreach (var range in raw.Split('&'))
         {
-            var eq = part.IndexOf('=', StringComparison.Ordinal);
+            var part = raw[range];
+            if (part.IsEmpty)
+            {
+                continue;
+            }
+
+            var eq = part.IndexOf('=');
             if (!TryUnescape(eq < 0 ? part : part[..eq], out var key)
-                || !TryUnescape(eq < 0 ? "" : part[(eq + 1)..], out var value))
+                || !TryUnescape(eq < 0 ? ReadOnlySpan<char>.Empty : part[(eq + 1)..], out var value))
             {
                 query.HasMalformedEscape = true;
                 continue;
@@ -61,23 +71,24 @@ internal sealed class RequestQuery
     /// Form-style unescape (<c>+</c> is a space) that rejects what <c>Uri.UnescapeDataString</c> would silently
     /// pass through: a <c>%</c> not followed by two hex digits, and escapes that aren't valid UTF-8.
     /// </summary>
-    private static bool TryUnescape(string text, out string value)
+    private static bool TryUnescape(ReadOnlySpan<char> text, out string value)
     {
-        if (text.IndexOf('%', StringComparison.Ordinal) < 0)
+        if (!text.Contains('%'))
         {
-            value = text.Replace('+', ' ');
+            value = text.Contains('+') ? text.ToString().Replace('+', ' ') : text.ToString();
             return true;
         }
 
         var bytes = new List<byte>(text.Length);
         Span<byte> utf8 = stackalloc byte[4];
+        Span<char> single = stackalloc char[1];
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
             if (c == '%')
             {
                 if (i + 2 >= text.Length
-                    || !byte.TryParse(text.AsSpan(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var b))
+                    || !byte.TryParse(text.Slice(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var b))
                 {
                     value = "";
                     return false;
@@ -86,22 +97,23 @@ internal sealed class RequestQuery
                 bytes.Add(b);
                 i += 2;
             }
-            else if (char.IsSurrogatePair(text, i))
+            else if (i + 1 < text.Length && char.IsSurrogatePair(c, text[i + 1]))
             {
-                var n = System.Text.Encoding.UTF8.GetBytes(text.AsSpan(i, 2), utf8);
-                bytes.AddRange(utf8[..n].ToArray());
+                var n = System.Text.Encoding.UTF8.GetBytes(text.Slice(i, 2), utf8);
+                bytes.AddRange(utf8[..n]);
                 i++;
             }
             else
             {
-                var n = System.Text.Encoding.UTF8.GetBytes([c == '+' ? ' ' : c], utf8);
-                bytes.AddRange(utf8[..n].ToArray());
+                single[0] = c == '+' ? ' ' : c;
+                var n = System.Text.Encoding.UTF8.GetBytes(single, utf8);
+                bytes.AddRange(utf8[..n]);
             }
         }
 
         try
         {
-            value = StrictUtf8.GetString(bytes.ToArray());
+            value = StrictUtf8.GetString(CollectionsMarshal.AsSpan(bytes));
             return true;
         }
         catch (System.Text.DecoderFallbackException)
@@ -187,18 +199,8 @@ internal sealed class RequestQuery
 
 internal static class SpanDigits
 {
-    public static bool ContainsOnlyDigits(this ReadOnlySpan<char> span)
-    {
-        foreach (var c in span)
-        {
-            if (!char.IsAsciiDigit(c))
-            {
-                return false;
-            }
-        }
-
-        return span.Length > 0;
-    }
+    public static bool ContainsOnlyDigits(this ReadOnlySpan<char> span) =>
+        span.Length > 0 && !span.ContainsAnyExceptInRange('0', '9');
 }
 
 /// <summary>A validation failure: 400 for a malformed value, 403 for something the policy doesn't allow, 405 for a disallowed method.</summary>

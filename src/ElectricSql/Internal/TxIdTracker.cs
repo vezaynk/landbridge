@@ -20,7 +20,7 @@ internal sealed class TxIdTracker
     private readonly List<ulong> _staged = [];
     private readonly Queue<SnapshotMetadata> _snapshots = new(MaxRememberedSnapshots);
 
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly Queue<ulong> _ring = new(MaxRememberedTxIds);
     private readonly HashSet<ulong> _seen = [];
     private readonly HashSet<ulong> _pending = [];

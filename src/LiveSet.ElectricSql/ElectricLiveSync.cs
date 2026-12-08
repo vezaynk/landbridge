@@ -25,7 +25,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     private readonly ShapeDefinition<TRow> _shape;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly TimeProvider _time;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly List<Subscription> _subscriptions = [];
     private ShapeSeed<TRow>? _seed;
     private Shape<TRow>? _current;
@@ -292,7 +292,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     private sealed class Subscription(ElectricLiveSync<TRow, TKey> owner, IObserver<SyncBatch<TRow, TKey>> observer)
         : IObserver<ShapeState<TRow>>, IDisposable
     {
-        private readonly object _gate = new();
+        private readonly Lock _gate = new();
         private IDisposable? _upstream;
         private long _last = -1;
         private bool _stopped;

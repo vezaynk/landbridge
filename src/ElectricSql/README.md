@@ -4,7 +4,7 @@ A .NET client for the [ElectricSQL](https://electric-sql.com) HTTP sync API. It 
 [`@electric-sql/client`](https://electric-sql.com/docs/api/clients/typescript): `ShapeStream` streams a shape's log,
 `Shape<TRow>` materializes it into typed rows, and the client caches both like `@electric-sql/react`.
 
-Targets .NET 8 and .NET 10. Trimming- and AOT-compatible when rows use source-generated `System.Text.Json` contracts.
+Targets .NET 10. Trimming- and AOT-compatible when rows use source-generated `System.Text.Json` contracts.
 
 ## Quick start
 

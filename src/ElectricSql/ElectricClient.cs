@@ -67,7 +67,7 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
     private readonly ILoggerFactory _loggerFactory;
     private readonly TimeProvider _time;
     private readonly ShapeCacheOptions? _cache;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly Dictionary<ShapeStreamOptions, CacheEntry> _entries = [];
     private readonly Internal.ExpiredShapesCache _expiredShapes = new();
     private readonly ITimer? _sweeper;

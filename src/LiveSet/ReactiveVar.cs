@@ -10,7 +10,7 @@ public sealed class ReactiveVar<T> : IObservable<T>, IDisposable
 {
     private readonly BehaviorSubject<T> _subject;
     private readonly IEqualityComparer<T> _comparer;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     /// <summary>Creates the variable with an initial value.</summary>
     public ReactiveVar(T initial, IEqualityComparer<T>? comparer = null)

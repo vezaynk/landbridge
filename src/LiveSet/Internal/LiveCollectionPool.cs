@@ -7,7 +7,7 @@ namespace LiveSet;
 /// </summary>
 internal sealed class LiveCollectionPool
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly Dictionary<(object Registration, LiveSourceRef Source), Entry> _entries = [];
 
     /// <summary>Number of pooled collections (tests).</summary>
