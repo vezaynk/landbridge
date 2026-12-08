@@ -40,8 +40,36 @@ internal sealed class RowCodec<TRow, TKey>
     /// else (a missing or unbound key field, a row filed under another name) would be written back under a different name
     /// and could replace the row that really has that key. Unreadable rows are logged.
     /// </summary>
-    public bool TryRead(JsonProperty property, out TRow row, out TKey key)
+    public bool TryRead(JsonProperty property, out TRow row, out TKey key) => TryRead(property.Name, property.Value, out row, out key);
+
+    /// <summary>Reads an IndexedDB record: the row's JSON text as written (a string, so numbers keep every digit).</summary>
+    public bool TryReadRecord(JsonProperty property, out TRow row, out TKey key)
     {
+        try
+        {
+            if (property.Value.ValueKind != JsonValueKind.String)
+            {
+                throw new JsonException("The record is not the row's JSON text.");
+            }
+
+            using var document = JsonDocument.Parse(property.Value.GetString()!);
+            return TryRead(property.Name, document.RootElement, out row, out key);
+        }
+        catch (JsonException ex)
+        {
+            LogUnreadableRow(_logger, property.Name, _area, _key, ex);
+            row = default!;
+            key = default!;
+            return false;
+        }
+    }
+
+    /// <summary>The row's JSON text, as stored in an IndexedDB record.</summary>
+    public string Text(TRow row) => JsonSerializer.Serialize(row, _typeInfo);
+
+    private bool TryRead(string propertyName, JsonElement value, out TRow row, out TKey key)
+    {
+        var property = (Name: propertyName, Value: value);
         try
         {
             if (property.Value.Deserialize(_typeInfo) is { } read)

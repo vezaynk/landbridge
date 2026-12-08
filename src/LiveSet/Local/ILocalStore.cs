@@ -58,7 +58,9 @@ public interface IWatchableLocalStore<TRow, TKey> : ILocalStore<TRow>
     /// <summary>
     /// Starts watching, before the first <see cref="ILocalStore{TRow}.LoadAsync"/>. When the stored rows change
     /// elsewhere, call <paramref name="changed"/> with a reader for the new state (the local source runs it under its
-    /// write lock). Don't report this store's own writes. Disposing the result stops watching.
+    /// write lock). Don't report this store's own writes. Disposing the result stops watching. A watch that starts
+    /// asynchronously should hold the store's first read until it is listening, so a change made in between is either
+    /// in the read or reported.
     /// </summary>
     IDisposable Watch(Func<LocalStoreChangeReader<TRow, TKey>, Task> changed);
 }

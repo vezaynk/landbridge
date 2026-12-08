@@ -629,8 +629,11 @@ LiveSet's.
   `IIncrementalLocalStore`, so each mutation writes only its rows, in one IndexedDB transaction, and an aborted write is
   undone the same way. After a write it posts the changed names on a `BroadcastChannel`; other tabs read only those
   records. Unreadable records are skipped and left in place. The JS ships as a static web asset
-  (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`); without it (prerendering, tests) the table works
-  without cross-tab sync.
+  (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`). Without it (prerendering, tests) `localStorage` and
+  `sessionStorage` tables work without cross-tab sync; IndexedDB tables fail to load, since their reads and writes go
+  through it. Each IndexedDB record holds the row's JSON text as written, so numbers beyond 2^53 survive a reload.
+  A watched store reads only once its listener is installed (or failed to install), so a write from another tab is
+  either in the first read or reported after it.
 - **Store extension points.** `IIncrementalLocalStore<TRow, TKey>.ApplyAsync(upserts, deletes)` replaces
   `SaveAsync` (and the full-save revert) for stores that can write rows individually.
   `IWatchableLocalStore<TRow, TKey>.Watch(changed)` reports changes made elsewhere. It starts before the load. The

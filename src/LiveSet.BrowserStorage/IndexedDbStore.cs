@@ -12,7 +12,8 @@ namespace LiveSet.BrowserStorage;
 /// A local store in IndexedDB (TanStack DB's <c>indexedDBCollectionOptions</c>): one database per table, one record
 /// per row keyed by the row key's name. Each mutation writes only the rows it changed, in one IndexedDB transaction,
 /// and tells the origin's other tabs which rows changed (over a <c>BroadcastChannel</c>); they read just those rows.
-/// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/> and stored as plain objects.
+/// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/> and each record holds the row's JSON text as
+/// written, so a reload reads exactly what was saved (a JS object would round numbers beyond 2^53).
 /// </summary>
 public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TKey>, IWatchableLocalStore<TRow, TKey>
     where TRow : notnull
@@ -26,6 +27,8 @@ public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TK
     // Row name -> key, for every readable row this tab knows is stored. Turns another tab's deleted names back into
     // keys, and catches two keys with the same name. Used only under the local source's write lock.
     private readonly Dictionary<string, TKey> _names = new(StringComparer.Ordinal);
+
+    private StorageWatch? _watch;
 
     /// <summary>Creates the store over the IndexedDB database <paramref name="database"/>.</summary>
     public IndexedDbStore(
@@ -49,6 +52,12 @@ public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TK
     /// <summary>Reads every row. Rows that don't deserialize are skipped with a warning and left in the database.</summary>
     public async ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken)
     {
+        // Read only once other tabs' writes are heard: one landing in between would otherwise be missed.
+        if (_watch is { } watch)
+        {
+            await watch.Listening.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         var module = await BrowserStorageModule.ImportAsync(_js).ConfigureAwait(false);
         var json = await module.InvokeAsync<string>("idbReadAll", cancellationToken, _database).ConfigureAwait(false);
         _names.Clear();
@@ -75,7 +84,7 @@ public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TK
                     throw RowCodec<TRow, TKey>.DuplicateName(name);
                 }
 
-                _codec.Write(writer, name, row);
+                writer.WriteString(name, _codec.Text(row));
                 written.Add((name, key));
             }
 
@@ -113,7 +122,9 @@ public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TK
     public IDisposable Watch(Func<LocalStoreChangeReader<TRow, TKey>, Task> changed)
     {
         ArgumentNullException.ThrowIfNull(changed);
-        return StorageWatch.Start(_js, "idbWatch", _database, $"indexedDB \"{_database}\"", names => changed(cancellationToken => ReadChangesAsync(names, cancellationToken)), _logger);
+        var watch = StorageWatch.Start(_js, "idbWatch", _database, $"indexedDB \"{_database}\"", names => changed(cancellationToken => ReadChangesAsync(names, cancellationToken)), _logger);
+        _watch = watch;
+        return watch;
     }
 
     private async ValueTask<LocalStoreChanges<TRow, TKey>> ReadChangesAsync(string? namesJson, CancellationToken cancellationToken)
@@ -145,17 +156,18 @@ public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TK
         return new LocalStoreChanges<TRow, TKey>(rows, deleted);
     }
 
-    // Parses an object of row name -> row, recording each readable row's name. Names present but unreadable count as
-    // found (they are still stored), so they are not reported as deleted.
+    // Parses an object of row name -> record, recording each readable row's name. A record this tab can't read counts
+    // as absent, as on a full load: its previous row leaves the table (the record itself stays in the database), and
+    // this tab no longer writes over it by name.
     private List<TRow> Read(string json, HashSet<string>? found = null)
     {
         List<TRow> rows = [];
         using var document = JsonDocument.Parse(json);
         foreach (var property in document.RootElement.EnumerateObject())
         {
-            found?.Add(property.Name);
-            if (_codec.TryRead(property, out var row, out var key))
+            if (_codec.TryReadRecord(property, out var row, out var key))
             {
+                found?.Add(property.Name);
                 _names[property.Name] = key;
                 rows.Add(row);
             }

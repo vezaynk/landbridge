@@ -41,6 +41,7 @@ internal sealed class StorageWatch : IDisposable
         "Couldn't apply a change another tab made to {Target}.");
 
     private readonly Lock _gate = new();
+    private readonly TaskCompletionSource _listening = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly string _target;
     private readonly Func<string?, Task> _onChanged;
     private readonly ILogger _logger;
@@ -61,6 +62,12 @@ internal sealed class StorageWatch : IDisposable
         _ = watch.StartAsync(js, function, name);
         return watch;
     }
+
+    /// <summary>
+    /// Completes once the JS listener is installed, or installing it failed or was abandoned (never faults). A store
+    /// reads after this, so another tab's write is either in the read or reported to the listener.
+    /// </summary>
+    public Task Listening => _listening.Task;
 
     /// <summary>Called from JS with the changed row names as a JSON array, or null when anything may have changed.</summary>
     [JSInvokable]
@@ -98,6 +105,7 @@ internal sealed class StorageWatch : IDisposable
             }
 
             _disposed = true;
+            _listening.TrySetResult();
             handle = _handle;
             self = _self;
             _handle = null;
@@ -146,6 +154,10 @@ internal sealed class StorageWatch : IDisposable
 #pragma warning restore CA1031
         {
             LogWatchFailed(_logger, _target, ex);
+        }
+        finally
+        {
+            _listening.TrySetResult();
         }
     }
 

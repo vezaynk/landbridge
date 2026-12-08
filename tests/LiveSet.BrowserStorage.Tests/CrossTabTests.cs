@@ -106,6 +106,99 @@ public sealed class CrossTabTests
         Assert.Equal("""{"Id":"not a number"}""", browser.Database("notes")["2"]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AWriteBeforeTheListenerIsInstalled_IsInTheFirstRead(bool indexedDb)
+    {
+        var browser = new FakeBrowser();
+        var install = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        browser.ListenerInstall = install.Task;
+        using var b = Tab.Open(browser, t =>
+        {
+            if (indexedDb)
+            {
+                t.IndexedDB("notes", TestJson.Default.Note);
+            }
+            else
+            {
+                t.LocalStorage("notes", TestJson.Default.Note);
+            }
+        });
+
+        await Task.Delay(50);
+        Assert.Equal(0, browser.SnapshotReads); // B doesn't read before it can hear other tabs
+
+        // Another tab writes while B's listener isn't up yet: no event reaches B.
+        if (indexedDb)
+        {
+            browser.Database("notes")["1"] = """{"Id":1,"Text":"early"}""";
+        }
+        else
+        {
+            browser.Local["notes"] = """{"1":{"Id":1,"Text":"early"}}""";
+        }
+
+        install.SetResult();
+        await b.Loaded();
+        Assert.Equal("early", b.Cache.Lookup(1).Value.Text);
+    }
+
+    [Fact]
+    public async Task IndexedDB_NumbersBeyondJsPrecision_SurviveAReload()
+    {
+        var browser = new FakeBrowser();
+        var row = new Big(9007199254740993, 1234567890.123456789012345m);
+        using (var a = BigTab.Open(browser))
+        {
+            await a.Loaded();
+            await a.Table.Insert(row).IsPersisted;
+        }
+
+        using var reopened = BigTab.Open(browser);
+        await reopened.Loaded();
+        Assert.Equal(row, reopened.Table.Lookup(9007199254740993).Value);
+    }
+
+    [Fact]
+    public async Task IndexedDB_AnotherTabsRecordThisTabCantRead_LeavesTheTable_AndStaysStored()
+    {
+        var browser = new FakeBrowser();
+        browser.Database("notes")["1"] = """{"Id":1,"Text":"one"}""";
+        browser.Database("notes")["2"] = """{"Id":2,"Text":"two"}""";
+        using var b = Tab.Open(browser, t => t.IndexedDB("notes", TestJson.Default.Note));
+        await b.Loaded();
+        await browser.Watching(1);
+
+        // A newer tab writes record 1 in a shape this tab can't read.
+        browser.Database("notes")["1"] = """{"Id":1,"Text":{"rich":true}}""";
+        browser.Raise(new FakeTab(browser), "idb", "notes", """["1"]""");
+        await browser.Settled();
+
+        Assert.Equal([2], b.Cache.Keys);
+        await b.Table.Update(2, n => n with { Text = "TWO" }).IsPersisted;
+        Assert.Equal("""{"Id":1,"Text":{"rich":true}}""", browser.Database("notes")["1"]);
+    }
+
+    [Fact]
+    public async Task LocalStorage_FailedReload_KeepsTheUnreadableRowsItPreserves()
+    {
+        var browser = new FakeBrowser();
+        browser.Local["notes"] = """{"1":{"Id":1,"Text":"ok"},"2":{"Id":"not a number"}}""";
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+        await browser.Watching(1);
+
+        browser.FailNextGetItem = true;
+        browser.Raise(new FakeTab(browser), "storage", "notes", null); // the reload's read fails
+        await browser.Settled();
+
+        await a.Table.Insert(new Note(3, "three")).IsPersisted;
+        var saved = JsonNode.Parse(browser.Local["notes"])!.AsObject();
+        Assert.Equal(["1", "2", "3"], saved.Select(p => p.Key).Order());
+        Assert.Equal("""{"Id":"not a number"}""", saved["2"]!.ToJsonString());
+    }
+
     [Fact]
     public async Task ClosingATab_RemovesItsListener()
     {
@@ -170,6 +263,46 @@ public sealed class CrossTabTests
         }
     }
 
+    private sealed class BigTab : IDisposable
+    {
+        private readonly ServiceProvider _root;
+        private readonly IServiceScope _scope;
+
+        private BigTab(ServiceProvider root)
+        {
+            _root = root;
+            _scope = root.CreateScope();
+            Table = _scope.ServiceProvider.GetRequiredService<ILiveTable<Big, long>>();
+        }
+
+        public ILiveTable<Big, long> Table { get; }
+
+        public static BigTab Open(FakeBrowser browser)
+        {
+            var services = new ServiceCollection();
+            services.AddSingleton<IJSRuntime>(new FakeTab(browser));
+            services.AddLiveSet().AddTable<Big, long>(n => n.Id, t => t.IndexedDB("big", TestJson.Default.Big));
+            return new BigTab(services.BuildServiceProvider());
+        }
+
+        public async Task Loaded()
+        {
+            using var watch = Table.Connect().Subscribe(_ => { });
+            for (var i = 0; i < 200 && !((ILiveStatus)Table).IsSynced; i++)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.True(((ILiveStatus)Table).IsSynced);
+        }
+
+        public void Dispose()
+        {
+            _scope.Dispose();
+            _root.Dispose();
+        }
+    }
+
     /// <summary>One origin: localStorage and IndexedDB shared by its tabs, with storage events and broadcast channels.</summary>
     private sealed class FakeBrowser
     {
@@ -185,6 +318,14 @@ public sealed class CrossTabTests
         public List<(FakeTab Tab, string[] Names)> Reads { get; } = [];
 
         public bool FailWrites { get; set; }
+
+        public bool FailNextGetItem { get; set; }
+
+        /// <summary>Listener installs wait for this (a slow module import or JS call).</summary>
+        public Task ListenerInstall { get; set; } = Task.CompletedTask;
+
+        /// <summary>Full reads of stored rows (<c>getItem</c>, <c>idbReadAll</c>).</summary>
+        public int SnapshotReads;
 
         public int Listeners
         {
@@ -305,6 +446,13 @@ public sealed class CrossTabTests
                     result = this;
                     break;
                 case "localStorage.getItem":
+                    Interlocked.Increment(ref browser.SnapshotReads);
+                    if (browser.FailNextGetItem)
+                    {
+                        browser.FailNextGetItem = false;
+                        throw new JSException("SecurityError");
+                    }
+
                     result = browser.Local.GetValueOrDefault((string)args[0]!);
                     break;
                 case "localStorage.setItem":
@@ -316,12 +464,15 @@ public sealed class CrossTabTests
                     result = null;
                     break;
                 case "watchStorage":
+                    await browser.ListenerInstall;
                     result = browser.Listen(this, "storage", (string)args[0]!, (DotNetObjectReference<StorageWatch>)args[1]!);
                     break;
                 case "idbWatch":
+                    await browser.ListenerInstall;
                     result = browser.Listen(this, "idb", (string)args[0]!, (DotNetObjectReference<StorageWatch>)args[1]!);
                     break;
                 case "idbReadAll":
+                    Interlocked.Increment(ref browser.SnapshotReads);
                     result = Serialize(browser.Database((string)args[0]!));
                     break;
                 case "idbRead":
@@ -351,7 +502,8 @@ public sealed class CrossTabTests
 
                     foreach (var (key, row) in puts)
                     {
-                        database[key] = row!.ToJsonString();
+                        // Records hold the row's JSON text; anything else would be parsed by JS and lose precision.
+                        database[key] = row!.GetValue<string>();
                     }
 
                     browser.Applies.Add((this, string.Join(' ', puts.Select(p => p.Key).Concat(deletes.Select(d => "-" + d)))));
@@ -370,6 +522,6 @@ public sealed class CrossTabTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
         private static string Serialize(Dictionary<string, string> rows) =>
-            new JsonObject(rows.Select(r => KeyValuePair.Create(r.Key, JsonNode.Parse(r.Value)))).ToJsonString();
+            new JsonObject(rows.Select(r => KeyValuePair.Create(r.Key, (JsonNode?)JsonValue.Create(r.Value)))).ToJsonString();
     }
 }

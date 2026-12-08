@@ -15,7 +15,8 @@ export function watchStorage(key, listener) {
   return { dispose: () => window.removeEventListener('storage', handler) };
 }
 
-// IndexedDB: one database per table, holding one "rows" store of row name -> row object.
+// IndexedDB: one database per table, holding one "rows" store of row name -> the row's JSON text as .NET wrote it
+// (never parsed here, so numbers beyond 2^53 keep every digit).
 const databases = new Map();
 const channels = new Map();
 

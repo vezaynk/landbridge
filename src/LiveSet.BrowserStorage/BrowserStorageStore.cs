@@ -47,7 +47,9 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
     private readonly BrowserStorageKind _kind;
     private readonly RowCodec<TRow, TKey> _codec;
     private readonly ILogger _logger;
-    private readonly Dictionary<string, string> _unreadableRows = new(StringComparer.Ordinal);
+    // Rows kept as stored because they don't read, written back on save. Replaced only by a load that succeeded.
+    private Dictionary<string, string> _unreadableRows = new(StringComparer.Ordinal);
+    private StorageWatch? _watch;
 
     /// <summary>Creates the store.</summary>
     public BrowserStorageStore(
@@ -88,8 +90,10 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
             return NoWatch.Instance;
         }
 
-        return StorageWatch.Start(_js, "watchStorage", _key, $"{_area}[\"{_key}\"]", _ => changed(async cancellationToken =>
+        var watch = StorageWatch.Start(_js, "watchStorage", _key, $"{_area}[\"{_key}\"]", _ => changed(async cancellationToken =>
             new LocalStoreChanges<TRow, TKey>(await LoadAsync(cancellationToken).ConfigureAwait(false), isComplete: true)), _logger);
+        _watch = watch;
+        return watch;
     }
 
     /// <summary>
@@ -106,10 +110,16 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
     /// </summary>
     public async ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken)
     {
-        _unreadableRows.Clear();
+        // Read only once other tabs' writes are heard: one landing in between would otherwise be missed.
+        if (_watch is { } watch)
+        {
+            await watch.Listening.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         var json = await _js.InvokeAsync<string?>(_area + ".getItem", cancellationToken, _key).ConfigureAwait(false);
         if (string.IsNullOrEmpty(json))
         {
+            _unreadableRows = new(StringComparer.Ordinal);
             return [];
         }
 
@@ -121,6 +131,7 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
         catch (JsonException ex)
         {
             await SetAsideAsync(json, ex, cancellationToken).ConfigureAwait(false);
+            _unreadableRows = new(StringComparer.Ordinal);
             return [];
         }
 
@@ -129,10 +140,12 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
                 await SetAsideAsync(json, new JsonException("Expected a JSON object of rows."), cancellationToken).ConfigureAwait(false);
+                _unreadableRows = new(StringComparer.Ordinal);
                 return [];
             }
 
             List<TRow> rows = [];
+            Dictionary<string, string> unreadable = new(StringComparer.Ordinal);
             HashSet<string> seen = new(StringComparer.Ordinal);
             var setAside = false;
             foreach (var property in document.RootElement.EnumerateObject())
@@ -158,9 +171,10 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
                     continue;
                 }
 
-                _unreadableRows[property.Name] = property.Value.GetRawText();
+                unreadable[property.Name] = property.Value.GetRawText();
             }
 
+            _unreadableRows = unreadable;
             return rows;
         }
     }

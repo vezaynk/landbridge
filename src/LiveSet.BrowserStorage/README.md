@@ -30,8 +30,9 @@ builder.Services.AddLiveSet()
   `localStorage` key at nearly the same moment still race: the later save wins, and both tabs then show it.
   `sessionStorage` belongs to one tab, so it isn't watched.
 - **JavaScript.** The package ships a small module as a static web asset
-  (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`), loaded on first use. Without it the storage
-  tables still work, minus cross-tab sync (a warning is logged).
+  (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`), loaded on first use. Without it `localStorage` and
+  `sessionStorage` tables still work, minus cross-tab sync (a warning is logged). IndexedDB reads and writes go through
+  the module, so an IndexedDB table without it fails to load (its `Error` says why).
 - **Scope.** The source is scoped, so a WebAssembly app has one set of rows. On Blazor Server each circuit has its
   own, read through that circuit's JS interop. Storage can't be read during prerendering; turn it off for pages that
   use a browser-storage table, or show a loading state.
