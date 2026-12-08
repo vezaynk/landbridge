@@ -393,6 +393,10 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 - **What it indexes.** On a table, the effective rows (§6): visible rows with this scope's optimistic changes, so the
   index lives per scope like the table's own rows. On an `ILiveCollection`, the synced rows of the pooled collection,
   shared by every caller of that collection instance.
+- **Failures stay with their query.** The shared groups never stop for one row or one query. A row whose value is null
+  joins no group (no lookup matches it). A selector that throws for a row puts it in no group and fails the queries on
+  that index with the exception, as a throwing `Where` predicate fails its query; the table's own `Error` is not set,
+  and new queries work again once the row changes or leaves. A query whose subscriber throws ends alone.
 - **Toward #409.** `ByProject.Is(x)` is an equality condition on a known value with a parameter, the shape the
   query-driven sync design needs to send a condition to the source. `Where(t => t.ProjectId == p)` does not pick an
   index automatically yet; TanStack does this by inspecting

@@ -104,7 +104,12 @@ public static class LiveIndexExtensions
     }
 }
 
-/// <summary>The groups of one index over one table or collection, built on first use and dropped with the last query.</summary>
+/// <summary>
+/// The groups of one index over one table or collection, built on first use and dropped with the last query. Shared by
+/// every query on the index, so nothing one row or one query does can stop it for the others: a row whose value is null
+/// or whose selector throws joins no group (a throw fails the queries on the index, as a throwing <c>Where</c>
+/// predicate fails its query, until the row changes or leaves), and a query whose subscriber throws ends on its own.
+/// </summary>
 internal sealed class LiveIndexHost<TRow, TKey, TValue>
     where TRow : notnull
     where TKey : notnull
@@ -115,7 +120,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     private readonly Lock _gate = new();
     private readonly Func<IObservable<IChangeSet<TRow, TKey>>> _connect;
     private readonly Func<TRow, TValue> _selector;
-    private IObservableCache<IGroup<TRow, TKey, TValue>, TValue>? _groups;
+    private Built? _built;
     private int _references;
 
     private LiveIndexHost(Func<IObservable<IChangeSet<TRow, TKey>>> connect, Func<TRow, TValue> selector)
@@ -131,7 +136,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         {
             lock (_gate)
             {
-                return _groups is not null;
+                return _built is not null;
             }
         }
     }
@@ -154,11 +159,37 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<TValue> value) =>
         Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
-            var groups = Acquire();
-            IDisposable subscription;
+            var built = Acquire();
+            var subscription = new SingleAssignmentDisposable();
+            var ended = 0;
+
+            // This query's subscriber throwing must not reach the shared groups (it would stop them for every query):
+            // the query ends instead (offered the error, though Rx has usually detached a subscriber that threw).
+            void Fault(Exception error)
+            {
+                if (Interlocked.Exchange(ref ended, 1) == 0)
+                {
+                    subscription.Dispose();
+                    try
+                    {
+                        observer.OnError(error);
+                    }
+#pragma warning disable CA1031 // The subscriber threw again; it is already detached.
+                    catch (Exception)
+#pragma warning restore CA1031
+                    {
+                    }
+                }
+            }
+
             try
             {
-                subscription = ObservableCacheEx.Switch(value.DistinctUntilChanged().Select(v => Group(groups, v))).SubscribeSafe(observer);
+                var rows = ObservableCacheEx.Switch(value.DistinctUntilChanged().Select(v => Group(built.Groups, v)));
+                var failures = built.Failure
+                    .Where(error => error is not null)
+                    .Take(1)
+                    .SelectMany(error => Observable.Throw<IChangeSet<TRow, TKey>>(error!));
+                subscription.Disposable = rows.Merge(failures).SubscribeSafe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, Fault));
             }
             catch
             {
@@ -175,33 +206,113 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
     // The group's rows, or nothing while no row has the value. The group can disappear (its last row left) and come
     // back as a new instance, so follow it by value rather than holding on to one.
-    private static IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, TValue>, TValue> groups, TValue value) =>
-        ObservableCacheEx.Switch(groups.Watch(value).Select(change => change.Reason == ChangeReason.Remove
+    private static IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups, TValue value) =>
+        ObservableCacheEx.Switch(groups.Watch(new Slot(value)).Select(change => change.Reason == ChangeReason.Remove
             ? Observable.Empty<IChangeSet<TRow, TKey>>()
             : change.Current.Cache.Connect()));
 
-    private IObservableCache<IGroup<TRow, TKey, TValue>, TValue> Acquire()
+    private Built Acquire()
     {
         lock (_gate)
         {
-            _groups ??= _connect().Group(_selector).AsObservableCache();
+            if (_built is null)
+            {
+                var built = new Built();
+                built.Groups = _connect().Do(built.Track(_selector)).Group(row => SlotOf(row)).AsObservableCache();
+                _built = built;
+            }
+
             _references++;
-            return _groups;
+            return _built;
+        }
+    }
+
+    // Never throws into the shared grouping: a null value or a throwing selector puts the row in no group.
+    private Slot SlotOf(TRow row)
+    {
+        try
+        {
+            return _selector(row) is { } value ? new Slot(value) : default;
+        }
+#pragma warning disable CA1031 // Reported to the queries by Built.Track.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return default;
         }
     }
 
     private void Release()
     {
-        IObservableCache<IGroup<TRow, TKey, TValue>, TValue>? drop = null;
+        Built? drop = null;
         lock (_gate)
         {
             if (--_references == 0)
             {
-                drop = _groups;
-                _groups = null;
+                drop = _built;
+                _built = null;
             }
         }
 
         drop?.Dispose();
+    }
+
+    /// <summary>A group key: an indexed value, or (default) no value, which no lookup matches.</summary>
+    private readonly record struct Slot(TValue? Value);
+
+    /// <summary>The groups, and the rows whose selector currently throws.</summary>
+    private sealed class Built : IDisposable
+    {
+        private readonly Lock _gate = new();
+        private readonly Dictionary<TKey, Exception> _failures = [];
+
+        public IObservableCache<IGroup<TRow, TKey, Slot>, Slot> Groups { get; set; } = null!;
+
+        /// <summary>The first row failure while any row's selector throws, else null. Replays the current value.</summary>
+        public System.Reactive.Subjects.BehaviorSubject<Exception?> Failure { get; } = new(null);
+
+        public Action<IChangeSet<TRow, TKey>> Track(Func<TRow, TValue> selector) => changes =>
+        {
+            Exception? first;
+            lock (_gate)
+            {
+                foreach (var change in changes)
+                {
+                    if (change.Reason == ChangeReason.Remove)
+                    {
+                        _failures.Remove(change.Key);
+                        continue;
+                    }
+
+                    if (change.Reason is ChangeReason.Add or ChangeReason.Update or ChangeReason.Refresh)
+                    {
+                        try
+                        {
+                            _ = selector(change.Current);
+                            _failures.Remove(change.Key);
+                        }
+#pragma warning disable CA1031 // Reported to the queries on the index.
+                        catch (Exception ex)
+#pragma warning restore CA1031
+                        {
+                            _failures[change.Key] = ex;
+                        }
+                    }
+                }
+
+                first = _failures.Count == 0 ? null : _failures.Values.First();
+            }
+
+            if (!ReferenceEquals(first, Failure.Value))
+            {
+                Failure.OnNext(first);
+            }
+        };
+
+        public void Dispose()
+        {
+            Groups.Dispose();
+            Failure.Dispose();
+        }
     }
 }

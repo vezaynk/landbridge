@@ -7,6 +7,76 @@ public sealed class IndexTests
 {
     private static readonly LiveIndex<Todo, int> ByProject = new(t => t.ProjectId);
 
+    private static readonly LiveIndex<Todo, string> ByTitle = new(t => t.Title);
+
+    private static readonly LiveIndex<Todo, string> ByTitleOrThrow = new(t => t.Title == "boom" ? throw new FormatException("bad row") : t.Title);
+
+    [Fact]
+    public void NullIndexedValue_JoinsNoGroup_AndTheIndexKeepsGoing()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a")]);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByTitle.Is("a")));
+
+        host.Todos.Default.Upsert(new Todo(2, null!));
+        host.Todos.Default.Upsert(new Todo(3, "a"));
+
+        Assert.Equal([1, 3], recorder.Items.Keys.Order());
+        Assert.Null(recorder.Error);
+        Assert.Null(((ILiveStatus)scope.Todos).Error);
+    }
+
+    [Fact]
+    public void ThrowingSelector_FailsTheIndexQueries_NotTheTable_AndClearsWhenTheRowChanges()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a")]);
+        using var indexed = new Recorder<Todo, int>(scope.Todos.Where(ByTitleOrThrow.Is("a")));
+        using var other = new Recorder<Todo, int>(scope.Todos.Where(t => t.Title == "a"));
+
+        host.Todos.Default.Upsert(new Todo(2, "boom"));
+
+        Assert.IsType<FormatException>(indexed.Error);
+        Assert.Null(other.Error);
+        Assert.Null(((ILiveStatus)scope.Todos).Error);
+
+        // A query while the bad row is there fails too; once it is fixed, queries work again.
+        using var during = new Recorder<Todo, int>(scope.Todos.Where(ByTitleOrThrow.Is("a")));
+        Assert.IsType<FormatException>(during.Error);
+        host.Todos.Default.Upsert(new Todo(2, "a"));
+        using var after = new Recorder<Todo, int>(scope.Todos.Where(ByTitleOrThrow.Is("a")));
+        Assert.Null(after.Error);
+        Assert.Equal([1, 2], after.Items.Keys.Order());
+        host.Todos.Default.Upsert(new Todo(3, "a"));
+        Assert.Equal([1, 2, 3], after.Items.Keys.Order());
+    }
+
+    [Fact]
+    public void SubscriberThatThrows_EndsOnlyItsOwnQuery()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
+        using var steady = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)));
+        using var throwing = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)), rows =>
+        {
+            if (rows.ContainsKey(2))
+            {
+                throw new InvalidOperationException("render failed");
+            }
+        });
+
+        host.Todos.Default.Upsert(new Todo(2, "b", ProjectId: 1));
+        host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 1));
+
+        Assert.Equal([1, 2, 3], steady.Items.Keys.Order());
+        Assert.Null(steady.Error);
+        Assert.False(throwing.Items.ContainsKey(3)); // detached: Rx drops a subscriber that throws
+        Assert.Null(((ILiveStatus)scope.Todos).Error);
+    }
+
     [Fact]
     public void Lookup_FollowsInsertsUpdatesMovesAndDeletes()
     {
