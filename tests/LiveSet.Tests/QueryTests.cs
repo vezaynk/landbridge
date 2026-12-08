@@ -54,7 +54,7 @@ public sealed class QueryTests
     [Fact]
     public void UnprojectedColumnUpdate_EmitsNothingDownstream()
     {
-        using var host = Host.Create();
+        using var host = Host.Create(t => t.OnUpdate(_ => new TaskCompletionSource().Task)); // stays pending
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "A")]);
         using var recorder = new Recorder<TitleView, int>(

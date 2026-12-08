@@ -199,13 +199,16 @@ public sealed class ReviewFindingsTests
     {
         RigScope? scope = null;
         Exception? error = null;
-        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
-        {
-            if (key == "bob")
+        using var rig = Rig.Create(
+            request => request.Context.User.Identity!.Name!,
+            onCreate: key =>
             {
-                error = Record.Exception(() => scope!.Todos.Update(1, todo => todo with { Title = "bob wrote this" }));
-            }
-        });
+                if (key == "bob")
+                {
+                    error = Record.Exception(() => scope!.Todos.Update(1, todo => todo with { Title = "bob wrote this" }));
+                }
+            },
+            configure: t => t.OnUpdate(_ => Task.CompletedTask));
         rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
         scope = rig.CreateScope();
         using var _ = scope;
