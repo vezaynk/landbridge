@@ -246,13 +246,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public long ParticipantOrderId => _participantOrderId;
 
-    public bool SupportsAtomicCrossTableDefaultPersist =>
-        _options.IsBuiltInLocalPersistence
-        || (_options.OnBatch is null && _options.OnInsert is null && _options.OnUpdate is null && _options.OnDelete is null);
+    // A table with no handlers can't persist anything (LiveMissingHandlerException), so it supports neither.
+    public bool SupportsAtomicCrossTableDefaultPersist => _options.IsBuiltInLocalPersistence;
 
-    public bool SupportsMultiMutationDefaultPersist =>
-        _options.OnBatch is not null
-        || (_options.OnInsert is null && _options.OnUpdate is null && _options.OnDelete is null);
+    public bool SupportsMultiMutationDefaultPersist => _options.OnBatch is not null;
 
     public IReadOnlyList<TRow> ReadSnapshot()
     {
@@ -842,12 +839,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         var table = $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>";
         return new LiveMissingHandlerException(kind, viaBatch
-            ? $"A batched {kind} on {table} has nothing to persist it: the table has no OnBatch or On{kind} handler and no " +
+            ? $"A batched {kind.ToString().ToLowerInvariant()} on {table} has nothing to persist it: the table has no OnBatch or On{kind} handler and no " +
               "persist callback was passed. Pass persist to Batch(...) / Execute(...), or configure the table's handlers."
             : $"{table}.{kind} was called directly but the table has no On{kind} handler, so the change can't be persisted. " +
               $"Configure On{kind} (or a source that provides it, such as .Local(...)), or use Batch(...) / " +
               "ILiveTransactions.Execute(...) with a persist callback.");
     }
+
+    /// <summary>"An insert", "An update" or "A delete", for messages.</summary>
+    internal static string Describe(LiveMutationKind kind) => kind switch
+    {
+        LiveMutationKind.Insert => "An insert",
+        LiveMutationKind.Update => "An update",
+        _ => "A delete",
+    };
 
     private LiveTransaction Mutate(MutationKind kind, TKey key, TRow? row, Func<TRow, TRow>? change)
     {

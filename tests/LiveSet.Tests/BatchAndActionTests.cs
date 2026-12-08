@@ -524,21 +524,77 @@ public sealed class BatchAndActionTests
         Assert.Equal("Beta", projectCache.Lookup(1).Value.Name);
     }
 
-    [Fact]
-    public void Transactions_MultiTableCustomHandlersWithoutPersistCallback_ThrowsClearInvalidOperationException()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Transactions_MultiTableCustomHandlersWithoutPersistCallback_ThrowsClearInvalidOperationException(bool todosFirst)
     {
-        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask));
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask), configureProjects: p => p.OnUpdate(_ => Task.CompletedTask));
         host.Todos.Default.Reset([new Todo(1, "t")]);
         host.Projects.Default.Reset([new Project(1, "p")]);
 
         using var scope = host.CreateScope();
         var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
 
-        Assert.Throws<InvalidOperationException>(() => transactions.Execute(b =>
+        Assert.Throws<InvalidOperationException>(() => transactions.Execute(b => UpdateBoth(b, scope, todosFirst)));
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal(0, scope.Projects.PendingCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Transactions_HandlerlessParticipant_ThrowsMissingHandler_InEitherOrder(bool todosFirst)
+    {
+        // Todos can persist updates, Projects has no handlers: the missing handler wins over the cross-table rule.
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask));
+        host.Todos.Default.Reset([new Todo(1, "t")]);
+        host.Projects.Default.Reset([new Project(1, "p")]);
+
+        using var scope = host.CreateScope();
+        using var todos = scope.Todos.Connect().AsObservableCache();
+        using var projects = scope.Projects.Connect().AsObservableCache();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        var error = Assert.Throws<LiveMissingHandlerException>(() => transactions.Execute(b => UpdateBoth(b, scope, todosFirst)));
+
+        Assert.Equal(LiveMutationKind.Update, error.Kind);
+        Assert.StartsWith("An update on ILiveTable<Project, Int32>", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal(0, scope.Projects.PendingCount);
+        Assert.False(todos.Lookup(1).Value.Done);
+        Assert.Equal("p", projects.Lookup(1).Value.Name);
+    }
+
+    [Fact]
+    public void Transactions_MultipleMutationsOnAHandlerlessTable_ThrowMissingHandler()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "t"), new Todo(2, "u")]);
+
+        using var scope = host.CreateScope();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        Assert.Throws<LiveMissingHandlerException>(() => transactions.Execute(b =>
+        {
+            b.Update(scope.Todos, 1, t => t with { Done = true });
+            b.Update(scope.Todos, 2, t => t with { Done = true });
+        }));
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    private static void UpdateBoth(ILiveTransactionBuilder b, Scope scope, bool todosFirst)
+    {
+        if (todosFirst)
         {
             b.Update(scope.Todos, 1, t => t with { Done = true });
             b.Update(scope.Projects, 1, p => p with { Name = "P2" });
-        }));
+        }
+        else
+        {
+            b.Update(scope.Projects, 1, p => p with { Name = "P2" });
+            b.Update(scope.Todos, 1, t => t with { Done = true });
+        }
     }
 
     [Fact]

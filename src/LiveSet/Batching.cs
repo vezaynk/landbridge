@@ -452,9 +452,15 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
 
         if (persist is null)
         {
+            // Every participant first: a table that can't persist a mutation at all is reported as such, whatever
+            // order the callback touched the tables in.
             foreach (var plan in builder.Plans)
             {
                 plan.EnsureDefaultPersistence();
+            }
+
+            foreach (var plan in builder.Plans)
+            {
                 if (builder.Plans.Count > 1 && !plan.Participant.SupportsAtomicCrossTableDefaultPersist)
                 {
                     throw new InvalidOperationException(
@@ -772,7 +778,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, ILiveIden
             {
                 throw new LiveMissingHandlerException(
                     kind,
-                    $"A {kind} on ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}> in Execute(...) has nothing to persist it: " +
+                    $"{LiveTable<TRow, TKey>.Describe(kind)} on ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}> in Execute(...) has nothing to persist it: " +
                     $"the table has no OnBatch or On{kind} handler and no persist callback was passed. Pass persist to " +
                     "Execute(...), or configure the table's handlers.");
             }

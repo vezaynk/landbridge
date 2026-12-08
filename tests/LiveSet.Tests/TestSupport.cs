@@ -61,7 +61,8 @@ internal sealed class Host : IDisposable
         Action<LiveTableBuilder<Todo, int>>? configure = null,
         bool userDependent = false,
         bool manualIdentity = false,
-        Action<IServiceCollection>? services = null)
+        Action<IServiceCollection>? services = null,
+        Action<LiveTableBuilder<Project, int>>? configureProjects = null)
     {
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var todos = new InMemoryLiveSource<Todo, int>(t => t.Id, userDependent ? u => u.Identity?.Name ?? "anonymous" : null, time);
@@ -81,7 +82,11 @@ internal sealed class Host : IDisposable
                 t.InMemory(todos);
                 configure?.Invoke(t);
             })
-            .AddTable<Project, int>(p => p.Id, t => t.InMemory(projects));
+            .AddTable<Project, int>(p => p.Id, t =>
+            {
+                t.InMemory(projects);
+                configureProjects?.Invoke(t);
+            });
         var root = collection.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         return new Host(root, todos, projects, time);
     }
