@@ -25,7 +25,7 @@ namespace LiveSet.Blazor;
 ///     private LiveBinder Live => _live ??= new LiveBinder(InvokeAsync, StateHasChanged);
 ///     public void Dispose() => _live?.Dispose();
 /// }
-/// @foreach (var todo in Live.UseLiveQuery(() => Todos.Connect()).Items) { ... }
+/// @foreach (var todo in Live.UseLiveQuery(Todos).Items) { ... }
 /// </code>
 /// </example>
 /// </remarks>
@@ -34,7 +34,10 @@ public sealed class LiveBinder : IDisposable
     private readonly Func<Action, Task> _invokeAsync;
     private readonly Action _stateHasChanged;
     private readonly Dictionary<string, ILiveBindingHolder> _slots = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IDisposable> _vars = new(StringComparer.Ordinal);
     private readonly Dictionary<ILiveStatus, StatusBinding> _statuses = new(ReferenceEqualityComparer.Instance);
+    private long _mutationSeq;
+    private long _settledMutationSeq;
     private bool _disposed;
 
     /// <summary>Creates a binder for one component.</summary>
@@ -48,8 +51,71 @@ public sealed class LiveBinder : IDisposable
         _stateHasChanged = stateHasChanged;
     }
 
-    /// <summary>Active subscriptions (query, value and status bindings). For diagnostics and tests.</summary>
+    /// <summary>Active subscriptions (query, row, value and status bindings). For diagnostics and tests.</summary>
     public int ActiveBindings => _slots.Count + _statuses.Count;
+
+    /// <summary>The error from the most recent faulted mutation passed to <see cref="TrackMutation"/>, or <see langword="null"/>.</summary>
+    public Exception? MutationError { get; private set; }
+
+    /// <summary>Clears <see cref="MutationError"/> and ignores completions from earlier in-flight mutations.</summary>
+    public void ClearMutationError()
+    {
+        _settledMutationSeq = ++_mutationSeq;
+        MutationError = null;
+    }
+
+    /// <summary>
+    /// Binds all visible rows of <paramref name="table"/> directly, tracking <paramref name="table"/>'s loading and
+    /// error status automatically.
+    /// </summary>
+    public LiveQuery<TRow> UseLiveQuery<TRow, TKey>(
+        ILiveTable<TRow, TKey> table,
+        IComparer<TRow>? order = null,
+        int? limit = null,
+        object? dependencies = null,
+        IEqualityComparer<TRow>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        object bindingDeps = (table, limit, dependencies);
+        return Bind<LiveQueryBinding<TRow, TKey>>(
+            SlotKey(key, callerFile, callerLine),
+            bindingDeps,
+            () => new LiveQueryBinding<TRow, TKey>(table.Connect, [table], order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit));
+    }
+
+    /// <summary>
+    /// Binds a source-tracked <see cref="LiveStream{T, TKey}"/> query (built with <c>Where</c>, <c>Select</c>,
+    /// <c>LeftJoin</c>, <c>InnerJoin</c> or <c>Query()</c>), automatically wiring <see cref="LiveQuery{TView}.IsLoading"/>
+    /// and <see cref="LiveQuery{TView}.Error"/> to every table the query touches.
+    /// </summary>
+    public LiveQuery<TView> UseLiveQuery<TView, TKey>(
+        Func<LiveStream<TView, TKey>> query,
+        IComparer<TView>? order = null,
+        int? limit = null,
+        object? dependencies = null,
+        IEqualityComparer<TView>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0)
+        where TView : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        object bindingDeps = (limit, dependencies);
+        return Bind<LiveQueryBinding<TView, TKey>>(
+            SlotKey(key, callerFile, callerLine),
+            bindingDeps,
+            () =>
+            {
+                var stream = query() ?? throw new InvalidOperationException("The query factory returned null.");
+                return new LiveQueryBinding<TView, TKey>(() => stream.Changes, stream.Sources, order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
+            });
+    }
 
     /// <summary>
     /// Binds a query pipeline and returns its live result. The pipeline runs once per call site and is rebuilt only
@@ -116,6 +182,29 @@ public sealed class LiveBinder : IDisposable
     }
 
     /// <summary>
+    /// Binds a single row in <paramref name="table"/> by <paramref name="rowKey"/> (TanStack DB's <c>findOne</c>).
+    /// Rebinds automatically if <paramref name="rowKey"/> changes across renders.
+    /// </summary>
+    public LiveRow<TRow> UseLiveRow<TRow, TKey>(
+        ILiveTable<TRow, TKey> table,
+        TKey rowKey,
+        IEqualityComparer<TRow>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(rowKey);
+        object deps = (table, rowKey);
+        return Bind<LiveRowBinding<TRow, TKey>>(
+            SlotKey(key, callerFile, callerLine),
+            deps,
+            () => new LiveRowBinding<TRow, TKey>(table, rowKey, comparer, deps, _invokeAsync, _stateHasChanged));
+    }
+
+    /// <summary>
     /// Binds an observable value, for example a DynamicData aggregate (<c>Todos.Connect().Count()</c>) or a status stream.
     /// Renders only when the value changes under <see cref="EqualityComparer{T}.Default"/>.
     /// </summary>
@@ -138,6 +227,51 @@ public sealed class LiveBinder : IDisposable
             SlotKey(key, callerFile, callerLine),
             dependencies,
             () => new LiveValueBinding<T>(value, initial, dependencies, _invokeAsync, _stateHasChanged));
+    }
+
+    /// <summary>
+    /// Creates or updates a call-site-scoped <see cref="ReactiveVar{T}"/> from a component parameter or state expression,
+    /// so queries can react to parameter changes inline without <c>OnParametersSet</c> boilerplate.
+    /// </summary>
+    public ReactiveVar<T> UseReactiveVar<T>(
+        T value,
+        IEqualityComparer<T>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var slot = SlotKey(key, callerFile, callerLine);
+        if (_vars.TryGetValue(slot, out var existing) && existing is ReactiveVar<T> typed)
+        {
+            typed.Value = value;
+            return typed;
+        }
+
+        existing?.Dispose();
+        var created = new ReactiveVar<T>(value, comparer);
+        _vars[slot] = created;
+        return created;
+    }
+
+    /// <summary>
+    /// Observes <paramref name="transaction"/>'s <see cref="LiveTransaction.IsPersisted"/> without <c>async void</c>:
+    /// clears <see cref="MutationError"/> now, and if persistence faults, sets <see cref="MutationError"/>, invokes
+    /// <paramref name="onError"/> (if provided), and triggers a component re-render.
+    /// </summary>
+    public void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var seq = ++_mutationSeq;
+        MutationError = null;
+        if (transaction.IsPersisted.IsCompletedSuccessfully)
+        {
+            _settledMutationSeq = seq;
+            return;
+        }
+
+        _ = ObserveMutationAsync(transaction.IsPersisted, seq, onError);
     }
 
     /// <summary>
@@ -184,19 +318,118 @@ public sealed class LiveBinder : IDisposable
             TryDispose(status, ref errors);
         }
 
+        foreach (var variable in _vars.Values)
+        {
+            TryDisposeDisposable(variable, ref errors);
+        }
+
         _slots.Clear();
         _statuses.Clear();
+        _vars.Clear();
         if (errors is not null)
         {
             throw new AggregateException("Disposing LiveSet subscriptions failed.", errors);
         }
     }
 
-    private static void TryDispose(LiveBinding binding, ref List<Exception>? errors)
+    private async Task ObserveMutationAsync(Task persisted, long seq, Action<Exception>? onError)
     {
         try
         {
-            binding.Dispose();
+            await persisted.ConfigureAwait(false);
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                await _invokeAsync(() =>
+                {
+                    if (_disposed || seq <= _settledMutationSeq)
+                    {
+                        return;
+                    }
+
+                    _settledMutationSeq = seq;
+                    if (MutationError is not null)
+                    {
+                        MutationError = null;
+                        RenderSafe();
+                    }
+                }).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+#pragma warning disable CA1031 // Surfaced through MutationError and optional callback on the component's dispatcher.
+        catch (Exception ex) when (ex is not OperationCanceledException)
+#pragma warning restore CA1031
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                await _invokeAsync(() =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    if (seq > _settledMutationSeq)
+                    {
+                        _settledMutationSeq = seq;
+                        MutationError = ex;
+                        RenderSafe();
+                    }
+
+                    if (onError is not null)
+                    {
+                        try
+                        {
+                            onError(ex);
+                        }
+#pragma warning disable CA1031 // User callback exceptions must not fault an unobserved background task.
+                        catch (Exception)
+#pragma warning restore CA1031
+                        {
+                        }
+                    }
+                }).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void RenderSafe()
+    {
+        try
+        {
+            _stateHasChanged();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void TryDispose(LiveBinding binding, ref List<Exception>? errors) =>
+        TryDisposeDisposable(binding, ref errors);
+
+    private static void TryDisposeDisposable(IDisposable resource, ref List<Exception>? errors)
+    {
+        try
+        {
+            resource.Dispose();
         }
 #pragma warning disable CA1031 // Every subscription must be released even if one throws; the errors are rethrown together.
         catch (Exception ex)
@@ -219,7 +452,6 @@ public sealed class LiveBinder : IDisposable
             {
                 return same;
             }
-
         }
 
         // Subscribe the replacement before releasing the old binding, so the tables and pooled collections it reads

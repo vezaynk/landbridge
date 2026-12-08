@@ -21,18 +21,28 @@ builder.Services.AddLiveSet()
 ```razor
 @inherits LiveComponentBase
 @inject ILiveTable<Todo, Guid> Todos
+@inject ILiveTable<Project, Guid> Projects
 @{
-    var todos = UseLiveQuery(() => Todos.Connect().Filter(search, (t, s) => t.Title.Contains(s)),
-                             waitFor: [Todos], order: TodoOrder.ByTitle);
+    var search = UseReactiveVar(_search);
+    var todos = UseLiveQuery(
+        () => Todos
+            .Where(search, (t, s) => t.Title.Contains(s, StringComparison.OrdinalIgnoreCase))
+            .LeftJoin(Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
+        order: LiveOrder.By(((Todo Todo, string? ProjectName) v) => v.Todo.Title));
 }
 @if (todos.IsLoading) { <p>Loading…</p> }
-else { @foreach (var todo in todos.Items) { <TodoRow Todo="todo" /> } }
-@code { private readonly ReactiveVar<string> search = new(""); }
+else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName="row.ProjectName" /> } }
+@code { private string _search = ""; }
 ```
 
-- `UseLiveQuery(pipeline, order?, dependencies?, comparer?)` and the `waitFor` overload; `UseLiveValue(value, initial)`;
-  `ObserveStatus(tables)`. Hooks are keyed by call site (or `key:`); the pipeline is rebuilt only when `dependencies`
-  changes. `order`, `comparer` and `waitFor` are captured when the pipeline is built.
+- `UseLiveQuery(table, order?, limit?)` and `UseLiveQuery(() => LiveStream, order?, limit?)` discover every table the
+  query touches (`Where`, `Select`, `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for
+  `IsLoading` and `Error`; raw `IObservable<IChangeSet<TView, TKey>>` overloads remain available.
+- `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
+- `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
+  `OnParametersSet` or `Dispose` boilerplate.
+- `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
+  `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every
   listed table has been synced, and stays cleared; `WaitForLoadAsync()` awaits it (useful while prerendering).
 - Components that can't inherit use `LiveBinder` (`new LiveBinder(InvokeAsync, StateHasChanged)`, disposed with the

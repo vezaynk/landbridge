@@ -78,9 +78,15 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         IEqualityComparer<TView>? comparer,
         object? dependencies,
         Func<Action, Task> dispatch,
-        Action changed)
+        Action changed,
+        int? limit = null)
     {
-        _binding = new Binding(this, pipeline, waitFor, order, comparer, dependencies, dispatch, changed);
+        if (limit is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(limit), limit, "The query limit must be positive.");
+        }
+
+        _binding = new Binding(this, pipeline, waitFor, order, comparer, dependencies, dispatch, changed, limit);
         IsLoading = waitFor is { Count: > 0 };
     }
 
@@ -99,9 +105,11 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         IEqualityComparer<TView>? comparer,
         object? dependencies,
         Func<Action, Task> dispatch,
-        Action changed) : LiveBinding(dependencies, dispatch, changed)
+        Action changed,
+        int? limit) : LiveBinding(dependencies, dispatch, changed)
     {
         private readonly ILiveStatus[] _waitFor = waitFor is null ? [] : [.. waitFor];
+        private readonly IEqualityComparer<TView> _viewComparer = comparer ?? EqualityComparer<TView>.Default;
         private readonly TaskCompletionSource _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Producer-side state (guarded by Gate).
@@ -110,6 +118,7 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         private readonly EqualityComparer<TKey> _keyComparer = EqualityComparer<TKey>.Default;
         private bool[] _synced = [];
         private Exception?[] _tableErrors = [];
+        private TView[]? _lastLimitedSlice;
         private IReadOnlyList<TView>? _pendingItems;
         private Exception? _pipelineError;
         private bool _loadedLatched;
@@ -303,12 +312,66 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                     return;
                 }
 
-                _pendingItems = order is null
-                    ? Array.AsReadOnly(_rows.Values.ToArray())
-                    : Array.AsReadOnly(_sorted.Select(e => e.View).ToArray());
+                if (limit is { } max)
+                {
+                    var slice = BuildLimitedSlice(max);
+                    if (_lastLimitedSlice is not null && SliceEquals(_lastLimitedSlice, slice, _viewComparer))
+                    {
+                        return;
+                    }
+
+                    _lastLimitedSlice = slice;
+                    _pendingItems = Array.AsReadOnly(slice);
+                }
+                else
+                {
+                    _pendingItems = order is null
+                        ? Array.AsReadOnly(_rows.Values.ToArray())
+                        : Array.AsReadOnly(_sorted.Select(e => e.View).ToArray());
+                }
             }
 
             Publish();
+        }
+
+        private TView[] BuildLimitedSlice(int max)
+        {
+            if (order is null)
+            {
+                return _rows.Values.Take(max).ToArray();
+            }
+
+            var count = Math.Min(max, _sorted.Count);
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var result = new TView[count];
+            for (var i = 0; i < count; i++)
+            {
+                result[i] = _sorted[i].View;
+            }
+
+            return result;
+        }
+
+        private static bool SliceEquals(TView[] a, TView[] b, IEqualityComparer<TView> comparer)
+        {
+            if (a.Length != b.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < a.Length; i++)
+            {
+                if (!comparer.Equals(a[i], b[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private void InsertSorted(TKey key, TView item)
