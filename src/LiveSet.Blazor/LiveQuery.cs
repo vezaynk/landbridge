@@ -419,7 +419,10 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         /// </summary>
         private bool ApplyBatchSorted(DynamicData.IChangeSet<TView, TKey> changes)
         {
-            var moved = new HashSet<TKey>(_keyComparer);
+            // Moved keys and their tie-break sequence: the order in which each took its current sort position, as
+            // ApplyEach would place them one at a time (each re-placed row goes after the equal rows already there).
+            var moved = new Dictionary<TKey, int>(_keyComparer);
+            var nextSeq = 0;
             var touched = false;
             foreach (var change in changes)
             {
@@ -428,12 +431,27 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                     case DynamicData.ChangeReason.Add:
                     case DynamicData.ChangeReason.Update:
                     case DynamicData.ChangeReason.Refresh:
-                        if (!moved.Contains(change.Key)
-                            && _rows.TryGetValue(change.Key, out var previous)
-                            && !IsSameInstance(previous, change.Current)
-                            && order!.Compare(previous, change.Current) == 0)
+                        var hasPrevious = _rows.TryGetValue(change.Key, out var previous);
+                        var keepsPlace = hasPrevious
+                            && !IsSameInstance(previous!, change.Current)
+                            && order!.Compare(previous!, change.Current) == 0;
+                        if (moved.ContainsKey(change.Key))
                         {
-                            var at = IndexOfSorted(change.Key, previous);
+                            // Already re-placed in this change set: an edit that keeps the sort key keeps the staged
+                            // place among ties; anything else (another sort key, or re-added after a remove) goes last.
+                            if (!keepsPlace)
+                            {
+                                moved[change.Key] = nextSeq++;
+                            }
+
+                            _rows[change.Key] = change.Current;
+                            touched = true;
+                            break;
+                        }
+
+                        if (keepsPlace)
+                        {
+                            var at = IndexOfSorted(change.Key, previous!);
                             if (at >= 0)
                             {
                                 _sorted[at] = (change.Key, change.Current);
@@ -444,13 +462,13 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                         }
 
                         _rows[change.Key] = change.Current;
-                        moved.Add(change.Key);
+                        moved[change.Key] = nextSeq++;
                         touched = true;
                         break;
                     case DynamicData.ChangeReason.Remove:
                         if (_rows.Remove(change.Key))
                         {
-                            moved.Add(change.Key);
+                            moved[change.Key] = nextSeq++;
                             touched = true;
                         }
 
@@ -467,12 +485,11 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
 
             // Incoming rows in sort order; ties keep change-set order (stable), after existing equal rows.
             var incoming = new List<(TKey Key, TView View, int Seq)>(moved.Count);
-            var seq = 0;
-            foreach (var key in moved)
+            foreach (var (key, seq) in moved)
             {
                 if (_rows.TryGetValue(key, out var view))
                 {
-                    incoming.Add((key, view, seq++));
+                    incoming.Add((key, view, seq));
                 }
             }
 
@@ -482,7 +499,7 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                 return c != 0 ? c : a.Seq.CompareTo(b.Seq);
             });
 
-            var kept = _sorted.FindAll(e => !moved.Contains(e.Key));
+            var kept = _sorted.FindAll(e => !moved.ContainsKey(e.Key));
             _sorted.Clear();
             _sorted.Capacity = Math.Max(_sorted.Capacity, kept.Count + incoming.Count);
             var from = 0;

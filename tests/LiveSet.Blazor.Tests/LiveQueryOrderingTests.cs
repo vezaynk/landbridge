@@ -23,53 +23,70 @@ public sealed class LiveQueryOrderingTests : IDisposable
     [InlineData(3)]
     [InlineData(4)]
     [InlineData(5)]
-    public void RandomBatches_SmallAndLarge_MatchAFullSort(int seed)
+    public void RandomBatches_SmallAndLarge_MatchPerRowPlacement(int seed)
     {
+        // The reference query sees the same changes one change set per row (always per-row placement), so the two
+        // must agree on the full order, ties included, whichever path the batched query takes.
         var random = new Random(seed);
-        var model = new Dictionary<int, Row>();
+        using var reference = new FakeLiveTable<Row, int>(r => r.Id);
         var query = _binder.UseLiveQuery(() => _table.Connect(), order: ByTitle);
+        var perRow = _binder.UseLiveQuery(() => reference.Connect(), order: ByTitle);
+        var model = new Dictionary<int, Row>();
 
         for (var step = 0; step < 60; step++)
         {
-            // Alternate small change sets (one shift per row) and large ones (the merge path).
+            // Alternate small change sets (one shift per row) and large ones (the merge path). Keys repeat within a
+            // change set, so a row can be inserted, moved and removed several times in one.
             var size = step % 3 == 0 ? random.Next(17, 400) : random.Next(1, 16);
-            var upserts = new Dictionary<int, Row>();
-            var removes = new HashSet<int>();
+            var ops = new List<(int Id, Row? Row)>(size);
             for (var i = 0; i < size; i++)
             {
                 var id = random.Next(0, 600);
-                if (random.Next(5) == 0)
-                {
-                    removes.Add(id);
-                    upserts.Remove(id);
-                }
-                else
-                {
-                    // Few distinct titles, so ties are common.
-                    upserts[id] = new Row(id, "t" + random.Next(0, 40), Note: "v" + step);
-                    removes.Remove(id);
-                }
+                ops.Add(random.Next(5) == 0
+                    ? (id, null)
+                    : (id, new Row(id, "t" + random.Next(0, 40), Note: $"v{step}.{i}"))); // few titles: many ties
             }
 
             _table.Edit(cache =>
             {
-                cache.AddOrUpdate(upserts.Values);
-                cache.RemoveKeys(removes);
+                foreach (var (id, row) in ops)
+                {
+                    if (row is null)
+                    {
+                        cache.RemoveKey(id);
+                    }
+                    else
+                    {
+                        cache.AddOrUpdate(row);
+                    }
+                }
             });
-            foreach (var (id, row) in upserts)
+            foreach (var (id, row) in ops)
             {
-                model[id] = row;
+                reference.Edit(cache =>
+                {
+                    if (row is null)
+                    {
+                        cache.RemoveKey(id);
+                    }
+                    else
+                    {
+                        cache.AddOrUpdate(row);
+                    }
+                });
+                if (row is null)
+                {
+                    model.Remove(id);
+                }
+                else
+                {
+                    model[id] = row;
+                }
             }
 
-            foreach (var id in removes)
-            {
-                model.Remove(id);
-            }
-
-            var expected = model.Values.OrderBy(r => r.Title, StringComparer.Ordinal).Select(r => r.Id).ToHashSet();
             var actual = query.Items;
+            Assert.Equal(perRow.Items.Select(r => r.Id), actual.Select(r => r.Id));
             Assert.Equal(model.Count, actual.Count);
-            Assert.Equal(expected, actual.Select(r => r.Id).ToHashSet());
             for (var i = 1; i < actual.Count; i++)
             {
                 Assert.True(string.CompareOrdinal(actual[i - 1].Title, actual[i].Title) <= 0, $"seed {seed}, step {step}: out of order at {i}");
@@ -80,6 +97,24 @@ public sealed class LiveQueryOrderingTests : IDisposable
                 Assert.Same(model[row.Id], row);
             }
         }
+    }
+
+    [Fact]
+    public void LargeBatch_RowMovedTwice_TakesItsPlaceFromTheLastMove()
+    {
+        var query = _binder.UseLiveQuery(() => _table.Connect(), order: ByTitle);
+        _table.Upsert([new Row(1, "a"), .. Enumerable.Range(2, 30).Select(i => new Row(i, "m"))]);
+
+        // One change set over the merge threshold: 100 enters as "z", 200 joins the "a" ties, then 100 moves to "a".
+        _table.Edit(cache =>
+        {
+            cache.AddOrUpdate(new Row(100, "z"));
+            cache.AddOrUpdate(new Row(200, "a"));
+            cache.AddOrUpdate(new Row(100, "a"));
+            cache.AddOrUpdate(Enumerable.Range(2, 30).Select(i => new Row(i, "m", Note: "edited")));
+        });
+
+        Assert.Equal([1, 200, 100], query.Items.Take(3).Select(r => r.Id));
     }
 
     [Fact]
