@@ -537,9 +537,13 @@ LiveSet's.
   failed save rolls the mutation back.
 - **`.LocalStorage(key, typeInfo)` / `.SessionStorage(key, typeInfo)`** (`LiveSet.BrowserStorage`): an `ILocalStore`
   over JS interop. One storage key holds a JSON object of row key → row, written with the required
-  `JsonTypeInfo<TRow>`; unreadable data loads as empty with a warning. Browser storage can't be read while
-  prerendering, so pages using it render without prerendering or show a loading state. Changes from other tabs are not
-  observed (a later opt-in through the `storage` event).
+  `JsonTypeInfo<TRow>`; row keys must format to unique property names (an optional key format covers types without a
+  useful `ToString()`). Nothing unreadable is discarded: bad rows, and rows whose key doesn't format to the property
+  name they are stored under, are kept verbatim and not loaded; only the first occurrence of a repeated name counts; a
+  value that is unreadable or repeats a name is copied to `"{key}.unreadable"`. Browser storage can't be read while prerendering, so pages using it render without
+  prerendering or show a loading state. On Blazor Server the value crosses SignalR, so tables over 32 KB need a larger
+  `MaximumReceiveMessageSize`. Each save overwrites the key; changes from other tabs are not observed and are
+  overwritten (cross-tab sync through the `storage` event is a later opt-in).
 
 ## 10. Non-goals for v1
 
