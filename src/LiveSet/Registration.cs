@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Reactive.Linq;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
@@ -33,13 +35,21 @@ public sealed class LiveSetBuilder
     /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
-    public LiveSetBuilder AddTable<TRow, TKey>(Func<TRow, TKey> keySelector, Action<LiveTableBuilder<TRow, TKey>> configure)
+    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
+        Func<TRow, TKey> keySelector,
+        Action<LiveTableBuilder<TRow, TKey>> configure)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(keySelector);
         ArgumentNullException.ThrowIfNull(configure);
         var builder = new LiveTableBuilder<TRow, TKey>(keySelector);
+        builder.Options.ReadableProperties =
+        [
+            .. typeof(TRow)
+                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
+        ];
         configure(builder);
         if (builder.Options.SourceFactory is null)
         {
@@ -125,6 +135,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnInsert = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -133,6 +144,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnUpdate = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -141,6 +153,20 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnDelete = handler;
+        Options.IsBuiltInLocalPersistence = false;
+        return this;
+    }
+
+    /// <summary>
+    /// Persists multi-mutation batches (<c>table.Batch</c> and single-table default-persisted <see cref="ILiveTransactions"/>)
+    /// in a single atomic call. Required when batching more than one mutation on a table with custom persistence handlers
+    /// unless a per-call <c>persist</c> callback is passed to <c>Batch</c>.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        Options.OnBatch = handler;
+        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -193,6 +219,13 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Delete handler, or <see langword="null"/>.</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnDelete { get; internal set; }
+
+    /// <summary>Batch mutation handler, or <see langword="null"/> (single-mutation batches may use item handlers; multi-mutation batches require <c>OnBatch</c> or an inline <c>persist</c> callback).</summary>
+    public Func<BatchMutationContext<TRow, TKey>, Task>? OnBatch { get; internal set; }
+
+    internal bool IsBuiltInLocalPersistence { get; set; }
+
+    internal PropertyInfo[] ReadableProperties { get; set; } = [];
 
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;

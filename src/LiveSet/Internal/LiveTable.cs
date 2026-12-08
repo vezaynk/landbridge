@@ -1,4 +1,5 @@
 using System.Reactive.Disposables;
+using System.Reflection;
 using System.Reactive.Linq;
 using System.Security.Claims;
 using DynamicData;
@@ -32,13 +33,15 @@ namespace LiveSet;
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
-internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, IDisposable
+internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, IDisposable
     where TRow : notnull
     where TKey : notnull
 {
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
     private static readonly LiveContext AnonymousContext = new(Anonymous);
-    private static long s_sequence;
+    private static readonly Func<object, object> ShallowCloneObject = (Func<object, object>)Delegate.CreateDelegate(
+        typeof(Func<object, object>),
+        typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic)!);
 
     [ThreadStatic]
     private static bool t_reportingLocalError;
@@ -57,6 +60,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly StatusValue<int> _pendingCount = new(0);
     private readonly StatusValue<IReadOnlySet<TKey>> _pendingKeys = new(new HashSet<TKey>(), SetComparer.Instance);
     private readonly Dictionary<TKey, List<TxEntry>> _transactions = [];
+    private readonly Dictionary<LiveTransaction, List<TxEntry>> _byTransaction = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LiveTransaction, BatchMutationContext<TRow, TKey>> _stagedBatchContexts = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<LiveTransaction> _retiringTransactions = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LiveTransaction, List<Func<bool>>> _fenceProbes = new(ReferenceEqualityComparer.Instance);
+    private readonly long _participantOrderId = LiveSequence.Next();
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _contextSubscription = new();
 
@@ -84,7 +92,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
     private int _recomputeDepth;
     private bool _recomputeDirty;
-    private List<(TxEntry Entry, Exception Error)>? _failed;
+    private List<(LiveTransaction Transaction, Exception Error)>? _failed;
+    private List<(LiveTransaction Transaction, Exception Error)>? _multiTableAborts;
     private LiveContext? _context;
     private LiveSourceRef? _resolved;
     private Attachment? _attachment;
@@ -271,6 +280,572 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public LiveTransaction Delete(TKey key) => Mutate(MutationKind.Delete, key, default, null);
 
+    Func<TRow, TKey> ILiveTableBatchTarget<TRow, TKey>.KeySelector => _options.KeySelector;
+
+    public long ParticipantOrderId => _participantOrderId;
+
+    public bool SupportsAtomicCrossTableDefaultPersist =>
+        _options.IsBuiltInLocalPersistence
+        || (_options.OnBatch is null && _options.OnInsert is null && _options.OnUpdate is null && _options.OnDelete is null);
+
+    public bool SupportsMultiMutationDefaultPersist =>
+        _options.OnBatch is not null
+        || (_options.OnInsert is null && _options.OnUpdate is null && _options.OnDelete is null);
+
+    public IReadOnlyList<TRow> ReadSnapshot()
+    {
+        using (_scope.Enter())
+        {
+            if (_life != TableLife.Live)
+            {
+                return [];
+            }
+
+            if (_attachment is not null)
+            {
+                return IsCurrent(_attachment) ? [.. _rows.Items] : [];
+            }
+        }
+
+        using var hold = Hold();
+        using (_scope.Enter())
+        {
+            return _life == TableLife.Live && IsCurrent(_attachment) ? [.. _rows.Items] : [];
+        }
+    }
+
+    public LiveTransaction ExecuteBatch(
+        IReadOnlyList<StagedOp<TRow, TKey>> operations,
+        Func<BatchMutationContext<TRow, TKey>, Task>? persist)
+    {
+        var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
+        if (operations.Count == 0 && persist is null)
+        {
+            transaction.TryComplete();
+            return transaction;
+        }
+
+        if (persist is null
+            && operations.Count > 1
+            && _options.OnBatch is null
+            && (_options.OnInsert is not null || _options.OnUpdate is not null || _options.OnDelete is not null))
+        {
+            throw new InvalidOperationException(
+                $"Batching multiple mutations on {typeof(TRow).Name} requires an OnBatch handler on the table or a persist callback on Batch(...), because individual OnInsert/OnUpdate/OnDelete handlers cannot roll back earlier writes.");
+        }
+
+        transaction.SetState(LiveTransactionState.Persisting);
+        var batchCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        transaction.ConfigureCoordinator(batchCts, null);
+        BatchMutationContext<TRow, TKey> context;
+        var hold = Hold();
+        var keepHoldForEmptyBatch = operations.Count == 0;
+        try
+        {
+            using (_scope.Enter())
+            {
+                context = StageCoreUnderGate(transaction, operations, batchCts.Token, out _);
+                if (persist is null && operations.Count > 0 && transaction.State != LiveTransactionState.Failed)
+                {
+                    _stagedBatchContexts[transaction] = context;
+                }
+            }
+        }
+        catch
+        {
+            DrainMultiTableAborts();
+            hold.Dispose();
+            batchCts.Dispose();
+            throw;
+        }
+
+        DrainMultiTableAborts();
+        if (transaction.State == LiveTransactionState.Failed || batchCts.IsCancellationRequested)
+        {
+            using (_scope.Enter())
+            {
+                _stagedBatchContexts.Remove(transaction);
+            }
+
+            FailTransaction(transaction, transaction.AbortError ?? new LiveContextChangedException(), finishTransaction: true);
+            hold.Dispose();
+            batchCts.Dispose();
+            return transaction;
+        }
+        if (!keepHoldForEmptyBatch)
+        {
+            hold.Dispose();
+            RunBatch(transaction, persist, context, extraHold: null, batchCts);
+        }
+        else
+        {
+            RunBatch(transaction, persist, context, extraHold: hold, batchCts);
+        }
+
+        return transaction;
+    }
+
+    public IReadOnlyList<TableMutation<TRow, TKey>> StageParticipant(
+        LiveTransaction transaction,
+        IReadOnlyList<StagedOp<TRow, TKey>> operations,
+        CancellationToken cancellationToken,
+        out ClaimsPrincipal? principal)
+    {
+        if (operations.Count == 0)
+        {
+            using (_scope.Enter())
+            {
+                principal = _context?.User;
+            }
+
+            return [];
+        }
+
+        using (Hold())
+        {
+            try
+            {
+                using (_scope.Enter())
+                {
+                    var context = StageCoreUnderGate(transaction, operations, cancellationToken, out principal);
+                    _stagedBatchContexts[transaction] = context;
+                    return context.Mutations;
+                }
+            }
+            finally
+            {
+                DrainMultiTableAborts();
+            }
+        }
+    }
+
+    public void CompleteParticipant(LiveTransaction transaction) =>
+        CompleteTransaction(transaction, finishTransaction: false);
+
+    public void RollBackParticipant(LiveTransaction transaction, Exception error) =>
+        FailTransaction(transaction, error, finishTransaction: false);
+
+    public Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken)
+    {
+        BatchMutationContext<TRow, TKey>? context;
+        using (_scope.Enter())
+        {
+            _stagedBatchContexts.TryGetValue(transaction, out context);
+        }
+
+        return context is null ? Task.CompletedTask : RunDefaultBatchPersistenceAsync(context, cancellationToken);
+    }
+
+    public Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken)
+    {
+        BatchMutationContext<TRow, TKey>? context;
+        using (_scope.Enter())
+        {
+            _stagedBatchContexts.TryGetValue(transaction, out context);
+        }
+
+        if (context is null || context.Mutations.Count == 0 || !_options.IsBuiltInLocalPersistence)
+        {
+            return Task.FromResult<ILocalPreparedBatch?>(null);
+        }
+
+        var localSource = (LocalLiveSource<TRow, TKey>)_registration.Factory;
+        return WrapPreparedAsync(localSource, context.Mutations, () => BeginLocalHandoff(transaction), cancellationToken);
+
+        static async Task<ILocalPreparedBatch?> WrapPreparedAsync(
+            LocalLiveSource<TRow, TKey> src,
+            IReadOnlyList<TableMutation<TRow, TKey>> mutations,
+            Action beforePublish,
+            CancellationToken ct) =>
+            await src.PrepareBatchAsync(mutations, beforePublish, ct).ConfigureAwait(false);
+    }
+
+    public async Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken)
+    {
+        using var hold = Hold();
+        object? fence;
+        TimeSpan timeout;
+        using (_scope.Enter())
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
+            timeout = _options.FenceTimeout;
+        }
+
+        if (fence is not ITxFence<TTxToken> typed)
+        {
+            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+        }
+
+        if (fence is ITxFenceDeliveryProbe<TTxToken> probe)
+        {
+            AddFenceProbe(transaction, () => probe.IsDeliveringOrSeen(token));
+        }
+
+        await typed.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    private BatchMutationContext<TRow, TKey> StageCoreUnderGate(
+        LiveTransaction transaction,
+        IReadOnlyList<StagedOp<TRow, TKey>> operations,
+        CancellationToken cancellationToken,
+        out ClaimsPrincipal? principal)
+    {
+        ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+        var attachment = _attachment;
+        if (attachment is not null && !IsCurrent(attachment))
+        {
+            throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is switching to another context's source; retry.");
+        }
+
+        if (attachment is null)
+        {
+            if (operations.Count > 0 && operations[0].Kind != LiveMutationKind.Insert)
+            {
+                throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{operations[0].Key}'.");
+            }
+
+            throw new InvalidOperationException(
+                $"The LiveSet table for {typeof(TRow).Name} has no source (the context is not known yet, or attaching failed: see Error).",
+                _contextError ?? _attachError);
+        }
+
+        var mutations = new List<TableMutation<TRow, TKey>>(operations.Count);
+        var touchedKeys = new HashSet<TKey>(_keyComparer);
+        var poisonedKeys = new HashSet<TKey>(_keyComparer);
+        var syncedBaseByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+        var insertEpochBaseByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+        var supersedesInsertByKey = new Dictionary<TKey, bool>(_keyComparer);
+        try
+        {
+            foreach (var op in operations)
+            {
+                var rawBefore = ComputeSafe(op.Key, out _, poisonedKeys);
+                var visibleBefore = rawBefore.HasValue && IsVisible(rawBefore.Value)
+                    ? Optional.Some(rawBefore.Value)
+                    : Optional<TRow>.None;
+                if (!syncedBaseByKey.ContainsKey(op.Key))
+                {
+                    if (HasSyncedUpdateBaseUnderGate(attachment, op.Key, out var initBase))
+                    {
+                        syncedBaseByKey[op.Key] = Optional.Some(initBase);
+                        insertEpochBaseByKey[op.Key] = Optional<TRow>.None;
+                    }
+                    else
+                    {
+                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
+                        insertEpochBaseByKey[op.Key] = TryGetInsertEpochBaseUnderGate(op.Key, out var initEpochBase)
+                            ? Optional.Some(initEpochBase)
+                            : Optional<TRow>.None;
+                    }
+                }
+
+                if (!supersedesInsertByKey.ContainsKey(op.Key))
+                {
+                    supersedesInsertByKey[op.Key] = HasUncompletedInsertUnderGate(op.Key);
+                }
+
+                MutationKind internalKind;
+                Optional<TRow> expectedPostImage = Optional<TRow>.None;
+                (PropertyInfo Property, object? ExpectedValue)[]? expectedDiffs = null;
+                (PropertyInfo Property, object? ExpectedValue)[]? epochDiffs = null;
+                OwnPropDiff[]? epochOwnPropDiffs = null;
+                var supersedesInsert = false;
+                switch (op.Kind)
+                {
+                    case LiveMutationKind.Insert:
+                        if (!IsVisible(op.Row!))
+                        {
+                            throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{op.Key}' would not be visible to the current context.");
+                        }
+
+                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
+                        insertEpochBaseByKey[op.Key] = Optional.Some(op.Row!);
+                        supersedesInsertByKey[op.Key] = true;
+                        internalKind = MutationKind.Insert;
+                        break;
+
+                    case LiveMutationKind.Update:
+                        if (!visibleBefore.HasValue)
+                        {
+                            throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
+                        }
+
+                        var probe = op.Change!(visibleBefore.Value);
+                        if (!_keyComparer.Equals(_options.KeySelector(probe), op.Key))
+                        {
+                            throw new ArgumentException("An update must not change the row's key.", nameof(operations));
+                        }
+
+                        expectedPostImage = Optional.Some(probe);
+                        if (syncedBaseByKey[op.Key].HasValue)
+                        {
+                            expectedDiffs = ComputePropertyDiffs(syncedBaseByKey[op.Key].Value, visibleBefore.Value, probe);
+                        }
+                        else if (insertEpochBaseByKey[op.Key].HasValue)
+                        {
+                            var initSyncOpt = attachment.Rows.TryGetValue(op.Key, out var curSync) ? Optional.Some(curSync) : Optional<TRow>.None;
+                            epochDiffs = ComputePropertyDiffs(insertEpochBaseByKey[op.Key].Value, visibleBefore.Value, probe);
+                            epochOwnPropDiffs = ComputeOwnEpochPropDiffs(insertEpochBaseByKey[op.Key].Value, initSyncOpt, visibleBefore.Value, probe);
+                        }
+
+                        internalKind = MutationKind.Update;
+                        break;
+
+                    default:
+                        if (!visibleBefore.HasValue)
+                        {
+                            throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
+                        }
+
+                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
+                        insertEpochBaseByKey[op.Key] = Optional<TRow>.None;
+                        supersedesInsert = supersedesInsertByKey[op.Key];
+                        internalKind = MutationKind.Delete;
+                        break;
+                }
+
+                var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
+                {
+                    OptimisticBefore = visibleBefore,
+                    ExpectedPostImage = expectedPostImage,
+                    ExpectedDiffs = expectedDiffs,
+                    EpochDiffs = epochDiffs,
+                    EpochOwnPropDiffs = epochOwnPropDiffs,
+                    SupersedesPendingInsert = supersedesInsert,
+                };
+                if (internalKind == MutationKind.Update && attachment.Rows.TryGetValue(op.Key, out var initOpSynced))
+                {
+                    entry.ExpectedMatchesInitialSynced = MatchesExpected(entry, initOpSynced);
+                    entry.EpochMatchesInitialSynced = MatchesPropertyDiffs(initOpSynced, entry.EpochDiffs);
+                }
+
+                AddTransaction(entry);
+                touchedKeys.Add(op.Key);
+
+                var rawAfter = ComputeSafe(op.Key, out _, poisonedKeys);
+                var modified = op.Kind == LiveMutationKind.Insert
+                    ? op.Row
+                    : (rawAfter.HasValue && IsVisible(rawAfter.Value) ? rawAfter.Value : default);
+                mutations.Add(new TableMutation<TRow, TKey>(
+                    op.Kind,
+                    op.Key,
+                    visibleBefore.HasValue ? visibleBefore.Value : default,
+                    modified,
+                    op.Change));
+            }
+        }
+        catch
+        {
+            RemoveAllForTransaction(transaction, out _);
+            if (poisonedKeys.Count > 0)
+            {
+                Recompute(poisonedKeys);
+                PublishPending();
+            }
+
+            throw;
+        }
+
+        if (_byTransaction.TryGetValue(transaction, out var stagedEntries))
+        {
+            var finalByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
+            var lastByKey = new Dictionary<TKey, TxEntry>(_keyComparer);
+            foreach (var staged in stagedEntries)
+            {
+                lastByKey[staged.Key] = staged;
+                finalByKey[staged.Key] = staged.Kind switch
+                {
+                    MutationKind.Insert => Optional.Some(staged.Row!),
+                    MutationKind.Update => staged.ExpectedPostImage,
+                    _ => Optional<TRow>.None,
+                };
+            }
+
+            foreach (var last in lastByKey.Values)
+            {
+                last.IsLastOpForTransactionOnKey = true;
+            }
+
+            foreach (var staged in stagedEntries)
+            {
+                if (staged.Kind == MutationKind.Update && finalByKey.TryGetValue(staged.Key, out var finalPost))
+                {
+                    staged.TransactionFinalPostImage = finalPost;
+                    if (finalPost.HasValue && staged.OptimisticBefore.HasValue)
+                    {
+                        if (syncedBaseByKey.TryGetValue(staged.Key, out var syncedBase) && syncedBase.HasValue)
+                        {
+                            staged.FinalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: false);
+                        }
+                        else if (insertEpochBaseByKey.TryGetValue(staged.Key, out var epochBase) && epochBase.HasValue)
+                        {
+                            staged.EpochFinalDiffs = ComputeFinalPropertyDiffs(epochBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: true);
+                        }
+                    }
+
+                    if (attachment.Rows.TryGetValue(staged.Key, out var initSynced))
+                    {
+                        staged.ExpectedMatchesInitialSynced = MatchesExpected(staged, initSynced);
+                        staged.FinalMatchesInitialSynced = MatchesFinal(staged, initSynced);
+                        staged.EpochMatchesInitialSynced = MatchesPropertyDiffs(initSynced, staged.EpochDiffs);
+                        staged.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(initSynced, staged.EpochFinalDiffs);
+                    }
+                }
+            }
+        }
+
+        var stagedPrincipal = _context?.User;
+        touchedKeys.UnionWith(poisonedKeys);
+        if (touchedKeys.Count > 0)
+        {
+            Recompute(touchedKeys);
+            PublishPending();
+        }
+
+        principal = stagedPrincipal;
+        return new BatchMutationContext<TRow, TKey>(
+            transaction,
+            mutations,
+            _services,
+            stagedPrincipal ?? Anonymous,
+            attachment.Created.Fence,
+            _options.FenceTimeout,
+            cancellationToken)
+        {
+            BeforeLocalPublish = () => BeginLocalHandoff(transaction),
+            RegisterFenceProbe = p => AddFenceProbe(transaction, p),
+        };
+    }
+
+    private void RunBatch(
+        LiveTransaction transaction,
+        Func<BatchMutationContext<TRow, TKey>, Task>? persist,
+        BatchMutationContext<TRow, TKey> context,
+        IDisposable? extraHold,
+        CancellationTokenSource batchCts)
+    {
+        Task task;
+        try
+        {
+            task = (persist is not null
+                ? persist(context)
+                : RunDefaultBatchPersistenceAsync(context, context.CancellationToken)) ?? Task.CompletedTask;
+        }
+        catch (Exception ex)
+        {
+            FailTransaction(transaction, ex, finishTransaction: true);
+            extraHold?.Dispose();
+            batchCts.Dispose();
+            return;
+        }
+
+        if (task.IsCompletedSuccessfully)
+        {
+            CompleteTransaction(transaction, finishTransaction: true);
+            extraHold?.Dispose();
+            batchCts.Dispose();
+        }
+        else
+        {
+            _ = AwaitBatchAsync(transaction, task, extraHold, batchCts);
+        }
+    }
+
+    private async Task AwaitBatchAsync(LiveTransaction transaction, Task task, IDisposable? extraHold, CancellationTokenSource batchCts)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            FailTransaction(transaction, ex, finishTransaction: true);
+            extraHold?.Dispose();
+            batchCts.Dispose();
+            return;
+        }
+
+        CompleteTransaction(transaction, finishTransaction: true);
+        extraHold?.Dispose();
+        batchCts.Dispose();
+    }
+
+    private Task RunDefaultBatchPersistenceAsync(BatchMutationContext<TRow, TKey> context, CancellationToken cancellationToken)
+    {
+        if (context.Mutations.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (_options.OnBatch is { } onBatch)
+        {
+            return onBatch(context) ?? Task.CompletedTask;
+        }
+
+        var hasAnyItemHandler = false;
+        foreach (var m in context.Mutations)
+        {
+            var handler = m.Kind switch
+            {
+                LiveMutationKind.Insert => _options.OnInsert,
+                LiveMutationKind.Update => _options.OnUpdate,
+                _ => _options.OnDelete,
+            };
+            if (handler is not null)
+            {
+                hasAnyItemHandler = true;
+                break;
+            }
+        }
+
+        return !hasAnyItemHandler ? Task.CompletedTask : RunSequentialItemHandlersAsync(context, cancellationToken);
+    }
+
+    private async Task RunSequentialItemHandlersAsync(BatchMutationContext<TRow, TKey> batch, CancellationToken cancellationToken)
+    {
+        object? fence;
+        using (_scope.Enter())
+        {
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
+        }
+
+        foreach (var mutation in batch.Mutations)
+        {
+            var handler = mutation.Kind switch
+            {
+                LiveMutationKind.Insert => _options.OnInsert,
+                LiveMutationKind.Update => _options.OnUpdate,
+                _ => _options.OnDelete,
+            };
+            if (handler is null)
+            {
+                continue;
+            }
+
+            var itemCtx = new MutationContext<TRow, TKey>(
+                batch.Transaction,
+                mutation.Key,
+                mutation.Original,
+                mutation.Modified,
+                batch.Services,
+                batch.User,
+                fence,
+                _options.FenceTimeout,
+                cancellationToken)
+            {
+                Change = mutation.Change,
+                BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
+                RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
+            };
+            var task = handler(itemCtx);
+            if (task is not null)
+            {
+                await task.ConfigureAwait(false);
+            }
+        }
+    }
+
     private LiveTransaction Mutate(MutationKind kind, TKey key, TRow? row, Func<TRow, TRow>? change)
     {
         using var hold = Hold();
@@ -297,6 +872,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
 
             var original = _items.Lookup(key);
+            Optional<TRow> expectedPostImage = Optional<TRow>.None;
             switch (kind)
             {
                 case MutationKind.Insert:
@@ -319,6 +895,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         throw new ArgumentException("An update must not change the row's key.", nameof(change));
                     }
 
+                    expectedPostImage = Optional.Some(probe);
                     break;
                 default:
                     if (!original.HasValue)
@@ -329,9 +906,54 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     break;
             }
 
-            var transaction = new LiveTransaction(Interlocked.Increment(ref s_sequence), _time.GetUtcNow());
+            var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
             transaction.SetState(LiveTransactionState.Persisting);
-            entry = new TxEntry(transaction, key, kind, row, change);
+            TRow syncedBase = default!;
+            var hasSyncedBase = kind == MutationKind.Update &&
+                                original.HasValue &&
+                                expectedPostImage.HasValue &&
+                                HasSyncedUpdateBaseUnderGate(attachment, key, out syncedBase);
+            var expectedDiffs = hasSyncedBase
+                ? ComputePropertyDiffs(syncedBase!, original.Value.Value, expectedPostImage.Value)
+                : null;
+            TRow insertEpochBase = default!;
+            var hasInsertEpochBase = !hasSyncedBase &&
+                                     kind == MutationKind.Update &&
+                                     original.HasValue &&
+                                     expectedPostImage.HasValue &&
+                                     TryGetInsertEpochBaseUnderGate(key, out insertEpochBase);
+            var epochDiffs = hasInsertEpochBase
+                ? ComputePropertyDiffs(insertEpochBase, original.Value.Value, expectedPostImage.Value)
+                : null;
+            var initSyncedOpt = attachment.Rows.TryGetValue(key, out var initSyncedForEpoch)
+                ? Optional.Some(initSyncedForEpoch)
+                : Optional<TRow>.None;
+            var epochOwnPropDiffs = hasInsertEpochBase
+                ? ComputeOwnEpochPropDiffs(insertEpochBase, initSyncedOpt, original.Value.Value, expectedPostImage.Value)
+                : null;
+            var supersedesInsert = kind == MutationKind.Delete && HasUncompletedInsertUnderGate(key);
+            entry = new TxEntry(transaction, key, kind, row, change)
+            {
+                OptimisticBefore = original.HasValue ? Optional.Some(original.Value.Value) : Optional<TRow>.None,
+                ExpectedPostImage = expectedPostImage,
+                TransactionFinalPostImage = expectedPostImage,
+                ExpectedDiffs = expectedDiffs,
+                FinalDiffs = expectedDiffs,
+                EpochDiffs = epochDiffs,
+                EpochFinalDiffs = epochDiffs,
+                EpochOwnPropDiffs = epochOwnPropDiffs,
+                SupersedesPendingInsert = supersedesInsert,
+                IsLastOpForTransactionOnKey = true,
+            };
+            if (kind == MutationKind.Update && attachment.Rows.TryGetValue(key, out var initSynced))
+            {
+                var matchesInit = MatchesExpected(entry, initSynced);
+                entry.ExpectedMatchesInitialSynced = matchesInit;
+                entry.FinalMatchesInitialSynced = matchesInit;
+                var matchesEpochInit = MatchesPropertyDiffs(initSynced, epochDiffs);
+                entry.EpochMatchesInitialSynced = matchesEpochInit;
+                entry.EpochFinalMatchesInitialSynced = matchesEpochInit;
+            }
             AddTransaction(entry);
             Recompute([key]);
             PublishPending();
@@ -344,9 +966,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _services, _context?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
                 Change = change,
+                BeforeLocalPublish = () => BeginLocalHandoff(transaction),
+                RegisterFenceProbe = p => AddFenceProbe(transaction, p),
             };
         }
 
+        DrainMultiTableAborts();
         var handler = kind switch
         {
             MutationKind.Insert => _options.OnInsert,
@@ -402,76 +1027,355 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>Handoff (spec §6.4): remove the transaction and recompute its key in one edit.</summary>
-    private void Complete(TxEntry entry)
+    private void Complete(TxEntry entry) => CompleteTransaction(entry.Transaction, finishTransaction: true);
+
+    private void CompleteTransaction(LiveTransaction transaction, bool finishTransaction)
     {
         using (_scope.Enter())
         {
-            if (RemoveTransaction(entry))
+            _stagedBatchContexts.Remove(transaction);
+            if (CompleteEntriesForTransaction(transaction, out var keys))
             {
-                Recompute([entry.Key]);
+                Recompute(keys);
                 PublishPending();
-                entry.Transaction.TryComplete();
+                if (finishTransaction)
+                {
+                    transaction.TryComplete();
+                }
             }
-            else if (!IsQueuedFailure(entry))
+            else if (finishTransaction && !IsQueuedFailure(transaction))
             {
                 // Not tracked any more (the table was disposed): nothing shows it, so it can complete now. One already
                 // dropped by a context switch or a rollback stays failed.
-                entry.Transaction.TryComplete();
+                transaction.TryComplete();
             }
         }
 
+        DrainMultiTableAborts();
         UpdateAttachment();
     }
 
     /// <summary>Rollback (spec §6.3).</summary>
-    private void Fail(TxEntry entry, Exception error)
+    private void Fail(TxEntry entry, Exception error) => FailTransaction(entry.Transaction, error, finishTransaction: true);
+
+    private void FailTransaction(LiveTransaction transaction, Exception error, bool finishTransaction)
     {
         using (_scope.Enter())
         {
-            if (RollBack(entry, error))
+            _stagedBatchContexts.Remove(transaction);
+            if (RollBackTransaction(transaction, error, finishTransaction, out var keys))
             {
-                Recompute([entry.Key]);
+                Recompute(keys);
             }
-            else if (!IsQueuedFailure(entry))
+            else if (finishTransaction && !IsQueuedFailure(transaction))
             {
                 // No longer tracked (the table was disposed, or already failed): nothing is shown for it, but IsPersisted
                 // must still resolve. One queued by a rollback or a context switch keeps that error.
-                entry.Transaction.TryFail(error);
+                transaction.TryFail(error);
             }
         }
 
+        DrainMultiTableAborts();
         UpdateAttachment();
     }
 
     /// <summary>
-    /// Removes a failed transaction and every other <c>Pending</c> one on its key (one level) and publishes the pending
+    /// Removes a failed transaction and every other <c>Pending</c> one on its keys (one level) and publishes the pending
     /// state. The task is failed only after the caches show the rollback (<see cref="FlushFailures"/>), so a continuation
     /// never observes the dropped overlay. Returns whether the transaction was still active.
     /// </summary>
-    private bool RollBack(TxEntry entry, Exception error)
+    private bool RollBackTransaction(LiveTransaction transaction, Exception error, bool queueFailure, out List<TKey> affectedKeys)
     {
-        var removed = RemoveTransaction(entry);
-        if (removed && _transactions.TryGetValue(entry.Key, out var list))
+        if (!RemoveAllForTransaction(transaction, out affectedKeys))
         {
-            foreach (var other in list.Where(e => e.Transaction.State == LiveTransactionState.Pending).ToList())
+            return false;
+        }
+
+        var initialKeys = affectedKeys.ToList();
+        foreach (var key in initialKeys)
+        {
+            if (_transactions.TryGetValue(key, out var list))
             {
-                RemoveTransaction(other);
-                (_failed ??= []).Add((other, error));
+                var pending = list
+                    .Where(e => !e.IsCompletedOverlay)
+                    .Select(e => e.Transaction)
+                    .Where(t => t.State == LiveTransactionState.Pending)
+                    .Distinct()
+                    .ToList();
+                foreach (var other in pending)
+                {
+                    if (RemoveAllForTransaction(other, out var otherKeys))
+                    {
+                        _stagedBatchContexts.Remove(other);
+                        affectedKeys.AddRange(otherKeys);
+                        (_failed ??= []).Add((other, error));
+                    }
+                }
             }
         }
 
-        if (removed)
+        PublishPending();
+        if (queueFailure)
         {
-            PublishPending();
-            (_failed ??= []).Add((entry, error));
+            (_failed ??= []).Add((transaction, error));
         }
 
-        return removed;
+        if (affectedKeys.Count > 1 && _recomputeDepth > 0)
+        {
+            _recomputeDirty = true;
+        }
+
+        return true;
     }
 
-    private bool IsQueuedFailure(TxEntry entry) => _failed?.Exists(f => ReferenceEquals(f.Entry, entry)) == true;
+    private void BeginLocalHandoff(LiveTransaction transaction)
+    {
+        using (_scope.Enter())
+        {
+            if (_byTransaction.TryGetValue(transaction, out var entries))
+            {
+                _retiringTransactions.Add(transaction);
+                if (IsCurrent(_attachment))
+                {
+                    foreach (var entry in entries)
+                    {
+                        TryRetireSettledEpochEchoesUnderGate(_attachment, entry.Key);
+                    }
+                }
+            }
+        }
+    }
 
-    /// <summary>Fails the transactions <see cref="RollBack"/> removed. Call after the rollback is visible in the caches.</summary>
+    private void AddFenceProbe(LiveTransaction transaction, Func<bool> probe)
+    {
+        using (_scope.Enter())
+        {
+            if (!_byTransaction.ContainsKey(transaction))
+            {
+                return;
+            }
+
+            if (!_fenceProbes.TryGetValue(transaction, out var list))
+            {
+                list = [];
+                _fenceProbes.Add(transaction, list);
+            }
+
+            list.Add(probe);
+        }
+    }
+
+    private bool IsFenceSatisfiedUnderGate(LiveTransaction transaction)
+    {
+        if (!_fenceProbes.TryGetValue(transaction, out var list) || list.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var probe in list)
+        {
+            if (!probe())
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool CompleteEntriesForTransaction(LiveTransaction transaction, out List<TKey> keys)
+    {
+        _retiringTransactions.Remove(transaction);
+        _fenceProbes.Remove(transaction);
+        if (!_byTransaction.Remove(transaction, out var entries))
+        {
+            keys = [];
+            return false;
+        }
+
+        var touched = new HashSet<TKey>(_keyComparer);
+        keys = new List<TKey>(entries.Count);
+        foreach (var entry in entries)
+        {
+            entry.IsCompletedOverlay = true;
+            keys.Add(entry.Key);
+            touched.Add(entry.Key);
+        }
+
+        foreach (var key in touched)
+        {
+            TryRetireSettledEpochEchoesUnderGate(_attachment, key);
+            PruneCompletedOverlays(key);
+        }
+
+        _transactionCount = _byTransaction.Count;
+        return true;
+    }
+
+    private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
+    {
+        _retiringTransactions.Remove(transaction);
+        _fenceProbes.Remove(transaction);
+        if (!_byTransaction.Remove(transaction, out var entries))
+        {
+            keys = [];
+            return false;
+        }
+
+        var touched = new HashSet<TKey>(_keyComparer);
+        keys = new List<TKey>(entries.Count);
+        foreach (var entry in entries)
+        {
+            keys.Add(entry.Key);
+            if (_transactions.TryGetValue(entry.Key, out var list) && list.Remove(entry))
+            {
+                touched.Add(entry.Key);
+            }
+        }
+
+        foreach (var key in touched)
+        {
+            TryRetireSettledEpochEchoesUnderGate(_attachment, key);
+            PruneCompletedOverlays(key);
+        }
+
+        _transactionCount = _byTransaction.Count;
+        return true;
+    }
+
+    private void PruneCompletedOverlays(TKey key)
+    {
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        var startIndex = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].EchoObserved)
+            {
+                startIndex = i + 1;
+                break;
+            }
+        }
+
+        var hasPrecedingActiveReplace = false;
+        var write = 0;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var entry = list[i];
+            if (entry.IsCompletedOverlay)
+            {
+                if ((i >= startIndex && hasPrecedingActiveReplace) || HasActiveTombstoneUnderGate(list, i))
+                {
+                    list[write++] = entry;
+                }
+            }
+            else
+            {
+                if (i >= startIndex && entry.Kind != MutationKind.Update)
+                {
+                    hasPrecedingActiveReplace = true;
+                }
+
+                list[write++] = entry;
+            }
+        }
+
+        if (write < list.Count)
+        {
+            list.RemoveRange(write, list.Count - write);
+        }
+
+        if (list.Count == 0)
+        {
+            _transactions.Remove(key);
+        }
+    }
+
+    private bool HasUncompletedInsertUnderGate(TKey key)
+    {
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (!list[i].IsCompletedOverlay && list[i].Kind == MutationKind.Insert)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasActiveTombstoneUnderGate(List<TxEntry> list, int index)
+    {
+        var entry = list[index];
+        if (entry.Kind != MutationKind.Delete || !entry.SupersedesPendingInsert)
+        {
+            return false;
+        }
+
+        for (var k = index + 1; k < list.Count; k++)
+        {
+            if (list[k].Kind != MutationKind.Update)
+            {
+                return false;
+            }
+        }
+
+        if (!entry.UpstreamRemoveObserved)
+        {
+            return true;
+        }
+
+        for (var k = 0; k < index; k++)
+        {
+            if (!list[k].IsCompletedOverlay && !list[k].EchoObserved)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // An upstream removal satisfies only the active tombstone: the last insert or delete on the key, if it is a delete.
+    // An earlier delete that a later insert superseded no longer hides the key, so stamping it would lose the removal.
+    // The removal stays recorded across later upserts (a row synced after it, the pending insert's own landing
+    // included, is the server's current row); the tombstone keeps hiding the key only while an earlier entry is pending.
+    private void RecordUpstreamRemoveUnderGate(TKey key)
+    {
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var entry = list[i];
+            if (entry.Kind == MutationKind.Update)
+            {
+                continue;
+            }
+
+            if (entry.Kind == MutationKind.Delete)
+            {
+                entry.UpstreamRemoveObserved = true;
+            }
+
+            return;
+        }
+    }
+
+    private bool IsQueuedFailure(LiveTransaction transaction) =>
+        _failed?.Exists(f => ReferenceEquals(f.Transaction, transaction)) == true;
+
+    /// <summary>Fails the transactions <see cref="RollBackTransaction"/> removed. Call after the rollback is visible in the caches.</summary>
     private void FlushFailures()
     {
         if (_failed is not { Count: > 0 } failed)
@@ -480,31 +1384,65 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         _failed = null;
-        foreach (var (entry, error) in failed)
+        foreach (var (tx, error) in failed)
         {
-            entry.Transaction.TryFail(error);
+            if (tx.IsMultiTable)
+            {
+                tx.BeginAbort(error);
+                (_multiTableAborts ??= []).Add((tx, error));
+            }
+            else
+            {
+                tx.CancelPersistence();
+                tx.TryFail(error);
+            }
+        }
+    }
+
+    private void DrainMultiTableAborts()
+    {
+        List<(LiveTransaction Transaction, Exception Error)>? aborts;
+        using (_scope.Enter())
+        {
+            if (_multiTableAborts is not { Count: > 0 })
+            {
+                return;
+            }
+
+            aborts = _multiTableAborts;
+            _multiTableAborts = null;
+        }
+
+        foreach (var (tx, error) in aborts)
+        {
+            tx.NotifyAborted(error, this);
         }
     }
 
     /// <summary>
-    /// Drops every transaction on a context switch. The overlay is removed against the still-attached source (its
+    /// Drops every transaction on a context switch. The overlay is removed against the still-attached collection (its
     /// synced rows stay until the switch replaces them) and only then are the tasks failed, before any attach: a handler
     /// that finishes during the switch finds its transaction already failed. Call under the scope's gate.
     /// </summary>
     private void FailAllTransactions()
     {
-        var all = _transactions.Values.SelectMany(l => l).ToList();
+        var allKeys = _transactions.Keys.ToList();
+        var allTxs = _byTransaction.Keys.ToList();
         _transactions.Clear();
+        _byTransaction.Clear();
         _transactionCount = 0;
+        _stagedBatchContexts.Clear();
+        _retiringTransactions.Clear();
+        _fenceProbes.Clear();
         PublishPending();
-        foreach (var entry in all)
+        foreach (var tx in allTxs)
         {
-            (_failed ??= []).Add((entry, new LiveContextChangedException()));
+            (_failed ??= []).Add((tx, new LiveContextChangedException()));
         }
 
         // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
         // the keys that had transactions: everything else is reconciled by the switch.
-        Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
+        Recompute(allKeys);
     }
 
     private void AddTransaction(TxEntry entry)
@@ -523,29 +1461,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         list.Insert(index, entry);
-        _transactionCount++;
+        if (!_byTransaction.TryGetValue(entry.Transaction, out var txList))
+        {
+            txList = [];
+            _byTransaction.Add(entry.Transaction, txList);
+        }
+
+        txList.Add(entry);
+        _transactionCount = _byTransaction.Count;
 
         static int Compare(TxEntry a, TxEntry b)
         {
             var c = a.Transaction.CreatedAt.CompareTo(b.Transaction.CreatedAt);
             return c != 0 ? c : a.Transaction.Sequence.CompareTo(b.Transaction.Sequence);
         }
-    }
-
-    private bool RemoveTransaction(TxEntry entry)
-    {
-        if (!_transactions.TryGetValue(entry.Key, out var list) || !list.Remove(entry))
-        {
-            return false;
-        }
-
-        if (list.Count == 0)
-        {
-            _transactions.Remove(entry.Key);
-        }
-
-        _transactionCount--;
-        return true;
     }
 
     private void PublishPending()
@@ -555,8 +1484,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
+        _transactionCount = _byTransaction.Count;
         _pendingCount.Set(_transactionCount);
-        _pendingKeys.Set(new HashSet<TKey>(_transactions.Keys, _keyComparer));
+        var pendingKeySet = new HashSet<TKey>(_keyComparer);
+        foreach (var txEntries in _byTransaction.Values)
+        {
+            foreach (var e in txEntries)
+            {
+                pendingKeySet.Add(e.Key);
+            }
+        }
+
+        _pendingKeys.Set(pendingKeySet);
     }
 
     // ---- overlay ------------------------------------------------------------------------------------------------
@@ -573,21 +1512,125 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return row;
         }
 
-        foreach (var entry in list)
+        if (IsCurrent(_attachment))
         {
+            TryRetireSettledEpochEchoesUnderGate(_attachment, key);
+        }
+
+        var startIndex = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].EchoObserved)
+            {
+                // Synced has observed the post-image up through this entry: retire this entry and every earlier
+                // entry in the stack (even if this entry is already fence-satisfied or retiring), while keeping
+                // IsOptimistic true as long as any covered entry is still pending.
+                startIndex = i + 1;
+                for (var k = 0; k <= i; k++)
+                {
+                    var covered = list[k];
+                    if (!covered.IsCompletedOverlay &&
+                        !_retiringTransactions.Contains(covered.Transaction) &&
+                        !IsFenceSatisfiedUnderGate(covered.Transaction))
+                    {
+                        optimistic = true;
+                        break;
+                    }
+                }
+
+                break;
+            }
+        }
+
+        var replacedSyncedRow = false;
+        for (var i = startIndex; i < list.Count; i++)
+        {
+            var entry = list[i];
+            var settled = entry.IsCompletedOverlay ||
+                          _retiringTransactions.Contains(entry.Transaction) ||
+                          IsFenceSatisfiedUnderGate(entry.Transaction);
+            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
+            if (settled && !replacedSyncedRow && !retainTombstone)
+            {
+                continue;
+            }
+
             switch (entry.Kind)
             {
                 case MutationKind.Insert:
                     row = Optional.Some(entry.Row!);
-                    optimistic = true;
+                    replacedSyncedRow = true;
+                    if (!settled)
+                    {
+                        optimistic = true;
+                    }
+
                     break;
                 case MutationKind.Update:
                     if (row.HasValue)
                     {
+                        var observedOwnCount = 0;
+                        var ownProps = !replacedSyncedRow ? entry.EpochOwnPropDiffs : null;
+                        if (ownProps is { Length: > 0 })
+                        {
+                            for (var p = 0; p < ownProps.Length; p++)
+                            {
+                                if (ownProps[p].PropEchoObserved)
+                                {
+                                    observedOwnCount++;
+                                }
+                            }
+
+                            if (observedOwnCount == ownProps.Length)
+                            {
+                                if (!settled)
+                                {
+                                    optimistic = true;
+                                }
+
+                                break;
+                            }
+                        }
+
+                        var beforeRow = row.Value;
+                        var inputRow = beforeRow;
+                        if (observedOwnCount > 0 && ownProps is not null)
+                        {
+                            object? boxedInput = null;
+                            for (var p = 0; p < ownProps.Length; p++)
+                            {
+                                var d = ownProps[p];
+                                if (!d.PropEchoObserved || !d.Property.CanWrite)
+                                {
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    if (!Equals(d.Property.GetValue(beforeRow), d.PreValue))
+                                    {
+                                        boxedInput ??= typeof(TRow).IsValueType
+                                            ? (object)beforeRow!
+                                            : ShallowCloneObject(beforeRow!);
+                                        d.Property.SetValue(boxedInput, d.PreValue);
+                                    }
+                                }
+                                catch
+                                {
+                                    // Leave inputRow as beforeRow if reflection write fails.
+                                }
+                            }
+
+                            if (boxedInput is not null)
+                            {
+                                inputRow = (TRow)boxedInput;
+                            }
+                        }
+
                         TRow changed;
                         try
                         {
-                            changed = entry.Change!(row.Value);
+                            changed = entry.Change!(inputRow);
                             if (!_keyComparer.Equals(_options.KeySelector(changed), key))
                             {
                                 // Rolled back like a throwing change, rather than silently skipped while still pending.
@@ -599,14 +1642,56 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             throw new PoisonedTransactionException(entry, ex);
                         }
 
+                        if (observedOwnCount > 0 && ownProps is not null)
+                        {
+                            object? boxed = null;
+                            for (var p = 0; p < ownProps.Length; p++)
+                            {
+                                var d = ownProps[p];
+                                if (!d.PropEchoObserved || !d.Property.CanWrite)
+                                {
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    var keepVal = d.Property.GetValue(beforeRow);
+                                    if (!Equals(d.Property.GetValue(changed), keepVal))
+                                    {
+                                        boxed ??= typeof(TRow).IsValueType || !ReferenceEquals(changed, beforeRow)
+                                            ? (object)changed!
+                                            : ShallowCloneObject(changed!);
+                                        d.Property.SetValue(boxed, keepVal);
+                                    }
+                                }
+                                catch
+                                {
+                                    // Leave changed as computed if reflection write fails.
+                                }
+                            }
+
+                            if (boxed is not null)
+                            {
+                                changed = (TRow)boxed;
+                            }
+                        }
+
                         row = Optional.Some(changed);
-                        optimistic = true;
+                        if (!settled)
+                        {
+                            optimistic = true;
+                        }
                     }
 
                     break;
                 default:
                     row = Optional<TRow>.None;
-                    optimistic = true;
+                    replacedSyncedRow = true;
+                    if (!settled)
+                    {
+                        optimistic = true;
+                    }
+
                     break;
             }
         }
@@ -615,7 +1700,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary><see cref="ComputeRaw"/>, failing (and dropping) any transaction whose update lambda throws.</summary>
-    private Optional<TRow> ComputeSafe(TKey key, out bool optimistic)
+    private Optional<TRow> ComputeSafe(TKey key, out bool optimistic, HashSet<TKey>? poisonedAffectedKeys = null)
     {
         while (true)
         {
@@ -625,8 +1710,24 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             catch (PoisonedTransactionException poisoned)
             {
-                RollBack(poisoned.Entry, poisoned.InnerException!);
-                if (_transactionCount == 0)
+                if (poisoned.Entry.IsCompletedOverlay)
+                {
+                    if (_transactions.TryGetValue(poisoned.Entry.Key, out var list))
+                    {
+                        list.Remove(poisoned.Entry);
+                        PruneCompletedOverlays(poisoned.Entry.Key);
+                    }
+
+                    continue;
+                }
+
+                _stagedBatchContexts.Remove(poisoned.Entry.Transaction);
+                if (RollBackTransaction(poisoned.Entry.Transaction, poisoned.InnerException!, queueFailure: true, out var keys))
+                {
+                    poisonedAffectedKeys?.UnionWith(keys);
+                }
+
+                if (_byTransaction.Count == 0)
                 {
                     QueueAttachmentCheck();
                 }
@@ -940,6 +2041,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         UpdateAttachment();
+        DrainMultiTableAborts();
     }
 
     private void OnContext(LiveContext context)
@@ -1019,6 +2121,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         UpdateAttachment();
+        DrainMultiTableAborts();
     }
 
     /// <summary>
@@ -1267,6 +2370,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             try
             {
+                foreach (var key in changed)
+                {
+                    if (!attachment.Rows.ContainsKey(key))
+                    {
+                        RecordUpstreamRemoveUnderGate(key);
+                    }
+
+                    ObserveUpstreamEcho(attachment, key);
+                }
+
                 if (!IsCurrent(attachment))
                 {
                     // Outgoing attachment: the context (and so VisibleWhen) is already the next one's, while these
@@ -1301,6 +2414,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _localError = ex;
             }
         }
+
+        DrainMultiTableAborts();
     }
 
     /// <summary>The attachment's source errored or completed: its rows stay, no longer kept current.</summary>
@@ -1439,9 +2554,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             // In-flight transactions keep running; their outcome only resolves IsPersisted now.
             _transactions.Clear();
+            _byTransaction.Clear();
+            _stagedBatchContexts.Clear();
+            _retiringTransactions.Clear();
+            _fenceProbes.Clear();
             _transactionCount = 0;
             FlushFailures();
         }
+
+        DrainMultiTableAborts();
 
         _contextSubscription.Dispose();
         try
@@ -1490,6 +2611,544 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public TRow? Row { get; } = row;
 
         public Func<TRow, TRow>? Change { get; } = change;
+
+        public Optional<TRow> OptimisticBefore { get; init; }
+
+        public Optional<TRow> ExpectedPostImage { get; init; }
+
+        public Optional<TRow> TransactionFinalPostImage { get; set; }
+
+        public (PropertyInfo Property, object? ExpectedValue)[]? ExpectedDiffs { get; init; }
+
+        public (PropertyInfo Property, object? ExpectedValue)[]? FinalDiffs { get; set; }
+
+        public (PropertyInfo Property, object? ExpectedValue)[]? EpochDiffs { get; init; }
+
+        public (PropertyInfo Property, object? ExpectedValue)[]? EpochFinalDiffs { get; set; }
+
+        public OwnPropDiff[]? EpochOwnPropDiffs { get; init; }
+
+        public bool IsLastOpForTransactionOnKey { get; set; }
+
+        public bool ExpectedMatchesInitialSynced { get; set; }
+
+        public bool FinalMatchesInitialSynced { get; set; }
+
+        public bool EpochMatchesInitialSynced { get; set; }
+
+        public bool EpochFinalMatchesInitialSynced { get; set; }
+
+        public bool SupersedesPendingInsert { get; set; }
+
+        public bool UpstreamRemoveObserved { get; set; }
+
+        public bool EchoObserved { get; set; }
+
+        public bool IsCompletedOverlay { get; set; }
+    }
+
+    private sealed class OwnPropDiff(PropertyInfo property, object? preValue, object? expectedValue)
+    {
+        public PropertyInfo Property { get; } = property;
+
+        public object? PreValue { get; } = preValue;
+
+        public object? ExpectedValue { get; } = expectedValue;
+
+        public bool MatchesBaseline { get; set; }
+
+        public bool PropEchoObserved { get; set; }
+    }
+
+    private OwnPropDiff[]? ComputeOwnEpochPropDiffs(TRow insertEpochBase, Optional<TRow> initialSynced, TRow optimisticBefore, TRow after)
+    {
+        var props = _options.ReadableProperties;
+        if (props.Length == 0)
+        {
+            return null;
+        }
+
+        List<OwnPropDiff>? diffs = null;
+        foreach (var prop in props)
+        {
+            try
+            {
+                var beforeVal = prop.GetValue(optimisticBefore);
+                var afterVal = prop.GetValue(after);
+                if (!Equals(beforeVal, afterVal))
+                {
+                    var matchesBase = Equals(prop.GetValue(insertEpochBase), afterVal) ||
+                                      (initialSynced.HasValue && Equals(prop.GetValue(initialSynced.Value), afterVal));
+                    (diffs ??= []).Add(new OwnPropDiff(prop, beforeVal, afterVal) { MatchesBaseline = matchesBase });
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return diffs?.ToArray();
+    }
+
+    private bool TryGetInsertEpochBaseUnderGate(TKey key, out TRow insertBase)
+    {
+        insertBase = default!;
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return false;
+        }
+
+        var startIndex = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].EchoObserved)
+            {
+                startIndex = i + 1;
+                break;
+            }
+        }
+
+        var replaced = false;
+        var currentBase = Optional<TRow>.None;
+        for (var i = startIndex; i < list.Count; i++)
+        {
+            var entry = list[i];
+            var settled = entry.IsCompletedOverlay ||
+                          _retiringTransactions.Contains(entry.Transaction) ||
+                          IsFenceSatisfiedUnderGate(entry.Transaction);
+            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
+            if (settled && !replaced && !retainTombstone)
+            {
+                continue;
+            }
+
+            if (entry.Kind == MutationKind.Insert)
+            {
+                replaced = true;
+                currentBase = Optional.Some(entry.Row!);
+            }
+            else if (entry.Kind == MutationKind.Delete)
+            {
+                replaced = true;
+                currentBase = Optional<TRow>.None;
+            }
+        }
+
+        if (currentBase.HasValue)
+        {
+            insertBase = currentBase.Value;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool HasSyncedUpdateBaseUnderGate(Attachment attachment, TKey key, out TRow syncedBase)
+    {
+        if (!attachment.Rows.TryGetValue(key, out syncedBase!))
+        {
+            return false;
+        }
+
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return true;
+        }
+
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var entry = list[i];
+            if (entry.EchoObserved)
+            {
+                break;
+            }
+
+            if (HasActiveTombstoneUnderGate(list, i))
+            {
+                return false;
+            }
+
+            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            {
+                continue;
+            }
+
+            if (entry.Kind != MutationKind.Update)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private (PropertyInfo Property, object? ExpectedValue)[]? ComputePropertyDiffs(TRow syncedBase, TRow optimisticBefore, TRow after)
+    {
+        var props = _options.ReadableProperties;
+        if (props.Length == 0)
+        {
+            return null;
+        }
+
+        List<(PropertyInfo Property, object? ExpectedValue)>? diffs = null;
+        foreach (var prop in props)
+        {
+            try
+            {
+                var baseVal = prop.GetValue(syncedBase);
+                var beforeVal = prop.GetValue(optimisticBefore);
+                var afterVal = prop.GetValue(after);
+                if (!Equals(baseVal, afterVal) || !Equals(beforeVal, afterVal))
+                {
+                    (diffs ??= []).Add((prop, afterVal));
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return diffs?.ToArray();
+    }
+
+    private (PropertyInfo Property, object? ExpectedValue)[]? ComputeFinalPropertyDiffs(
+        TRow syncedBase,
+        List<TxEntry> stagedEntries,
+        TKey key,
+        TRow finalAfter,
+        bool useEpochDiffs)
+    {
+        var props = _options.ReadableProperties;
+        if (props.Length == 0)
+        {
+            return null;
+        }
+
+        List<(PropertyInfo Property, object? ExpectedValue)>? diffs = null;
+        foreach (var prop in props)
+        {
+            try
+            {
+                var finalVal = prop.GetValue(finalAfter);
+                var changed = !Equals(prop.GetValue(syncedBase), finalVal);
+                if (!changed)
+                {
+                    foreach (var op in stagedEntries)
+                    {
+                        var candidateDiffs = useEpochDiffs ? op.EpochDiffs : op.ExpectedDiffs;
+                        if (op.Kind == MutationKind.Update &&
+                            _keyComparer.Equals(op.Key, key) &&
+                            candidateDiffs is { Length: > 0 } opDiffs &&
+                            Array.Exists(opDiffs, d => ReferenceEquals(d.Property, prop) || d.Property == prop))
+                        {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (changed)
+                {
+                    (diffs ??= []).Add((prop, finalVal));
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return diffs?.ToArray();
+    }
+
+    private bool MatchesExpected(TxEntry entry, TRow row) =>
+        (entry.ExpectedPostImage.HasValue && _options.Comparer.Equals(row, entry.ExpectedPostImage.Value)) ||
+        MatchesPropertyDiffs(row, entry.ExpectedDiffs);
+
+    private bool MatchesFinal(TxEntry entry, TRow row) =>
+        (entry.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(row, entry.TransactionFinalPostImage.Value)) ||
+        MatchesPropertyDiffs(row, entry.FinalDiffs);
+
+    private static bool MatchesPropertyDiffs(TRow row, (PropertyInfo Property, object? ExpectedValue)[]? diffs)
+    {
+        if (diffs is not { Length: > 0 })
+        {
+            return false;
+        }
+
+        foreach (var (prop, expected) in diffs)
+        {
+            try
+            {
+                if (!Equals(prop.GetValue(row), expected))
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void ObserveUpstreamEcho(Attachment attachment, TKey key)
+    {
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        if (!attachment.Rows.TryGetValue(key, out var synced))
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                list[i].ExpectedMatchesInitialSynced = false;
+                list[i].FinalMatchesInitialSynced = false;
+                list[i].EpochMatchesInitialSynced = false;
+                list[i].EpochFinalMatchesInitialSynced = false;
+                if (list[i].EpochOwnPropDiffs is { } ownProps)
+                {
+                    for (var p = 0; p < ownProps.Length; p++)
+                    {
+                        ownProps[p].MatchesBaseline = false;
+                    }
+                }
+            }
+
+            PruneCompletedOverlays(key);
+            return;
+        }
+
+        var retireUpTo = -1;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var candidate = list[i];
+            if (candidate.Kind != MutationKind.Update)
+            {
+                continue;
+            }
+
+            var exactExpected = candidate.ExpectedPostImage.HasValue && _options.Comparer.Equals(synced, candidate.ExpectedPostImage.Value);
+            var diffExpected = MatchesPropertyDiffs(synced, candidate.ExpectedDiffs);
+            var matchesExpected = exactExpected || diffExpected;
+
+            var exactFinal = candidate.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(synced, candidate.TransactionFinalPostImage.Value);
+            var diffFinal = MatchesPropertyDiffs(synced, candidate.FinalDiffs);
+            var matchesFinal = exactFinal || diffFinal;
+
+            if (candidate.ExpectedMatchesInitialSynced && !matchesExpected)
+            {
+                candidate.ExpectedMatchesInitialSynced = false;
+            }
+
+            if (candidate.FinalMatchesInitialSynced && !matchesFinal)
+            {
+                candidate.FinalMatchesInitialSynced = false;
+            }
+
+            if (candidate.EpochMatchesInitialSynced && !MatchesPropertyDiffs(synced, candidate.EpochDiffs))
+            {
+                candidate.EpochMatchesInitialSynced = false;
+            }
+
+            if (candidate.EpochFinalMatchesInitialSynced && !MatchesPropertyDiffs(synced, candidate.EpochFinalDiffs))
+            {
+                candidate.EpochFinalMatchesInitialSynced = false;
+            }
+
+            if (candidate.EpochOwnPropDiffs is { } candOwnProps)
+            {
+                for (var p = 0; p < candOwnProps.Length; p++)
+                {
+                    var d = candOwnProps[p];
+                    if (d.MatchesBaseline)
+                    {
+                        try
+                        {
+                            if (!Equals(d.Property.GetValue(synced), d.ExpectedValue))
+                            {
+                                d.MatchesBaseline = false;
+                            }
+                        }
+                        catch
+                        {
+                            d.MatchesBaseline = false;
+                        }
+                    }
+                }
+            }
+
+            var triggeredExpected = !candidate.ExpectedMatchesInitialSynced && matchesExpected;
+            var triggeredFinal = !candidate.FinalMatchesInitialSynced && matchesFinal;
+
+            if (triggeredExpected || triggeredFinal)
+            {
+                retireUpTo = i;
+                if (triggeredFinal)
+                {
+                    for (var k = i + 1; k < list.Count; k++)
+                    {
+                        if (ReferenceEquals(list[k].Transaction, candidate.Transaction))
+                        {
+                            retireUpTo = k;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (var i = 0; i <= retireUpTo; i++)
+        {
+            list[i].EchoObserved = true;
+        }
+
+        TryRetireSettledEpochEchoesUnderGate(attachment, key);
+        PruneCompletedOverlays(key);
+    }
+
+    private void TryRetireSettledEpochEchoesUnderGate(Attachment? attachment, TKey key)
+    {
+        if (attachment is null ||
+            !attachment.Rows.TryGetValue(key, out var synced) ||
+            !_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        var startIndex = 0;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].EchoObserved)
+            {
+                startIndex = i + 1;
+                break;
+            }
+        }
+
+        var retireUpTo = -1;
+        for (var i = startIndex; i < list.Count; i++)
+        {
+            var candidate = list[i];
+            var settled = candidate.IsCompletedOverlay ||
+                          _retiringTransactions.Contains(candidate.Transaction) ||
+                          IsFenceSatisfiedUnderGate(candidate.Transaction);
+            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
+            if (candidate.Kind != MutationKind.Update)
+            {
+                if (!settled || retainTombstone)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            var matchesEpoch = MatchesPropertyDiffs(synced, candidate.EpochDiffs);
+            var matchesEpochFinal = MatchesPropertyDiffs(synced, candidate.EpochFinalDiffs);
+            var triggeredEpoch = !candidate.EpochMatchesInitialSynced && matchesEpoch;
+            var triggeredEpochFinal = !candidate.EpochFinalMatchesInitialSynced && matchesEpochFinal;
+            if (triggeredEpoch || triggeredEpochFinal)
+            {
+                retireUpTo = i;
+                if (triggeredEpochFinal)
+                {
+                    for (var k = i + 1; k < list.Count; k++)
+                    {
+                        var next = list[k];
+                        if (next.Kind != MutationKind.Update)
+                        {
+                            var nextSettled = next.IsCompletedOverlay ||
+                                              _retiringTransactions.Contains(next.Transaction) ||
+                                              IsFenceSatisfiedUnderGate(next.Transaction);
+                            if (!nextSettled || HasActiveTombstoneUnderGate(list, k))
+                            {
+                                break;
+                            }
+                        }
+
+                        if (ReferenceEquals(next.Transaction, candidate.Transaction))
+                        {
+                            retireUpTo = k;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (retireUpTo >= 0)
+        {
+            for (var i = 0; i <= retireUpTo; i++)
+            {
+                list[i].EchoObserved = true;
+            }
+
+            startIndex = retireUpTo + 1;
+        }
+
+        for (var i = startIndex; i < list.Count; i++)
+        {
+            var candidate = list[i];
+            if (candidate.Kind != MutationKind.Update)
+            {
+                var settled = candidate.IsCompletedOverlay ||
+                              _retiringTransactions.Contains(candidate.Transaction) ||
+                              IsFenceSatisfiedUnderGate(candidate.Transaction);
+                if (!settled || HasActiveTombstoneUnderGate(list, i))
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            if (candidate.EpochOwnPropDiffs is not { Length: > 0 } ownProps)
+            {
+                continue;
+            }
+
+            for (var p = 0; p < ownProps.Length; p++)
+            {
+                var d = ownProps[p];
+                if (d.MatchesBaseline)
+                {
+                    continue;
+                }
+
+                bool matchesProp;
+                try
+                {
+                    matchesProp = Equals(d.Property.GetValue(synced), d.ExpectedValue);
+                }
+                catch
+                {
+                    matchesProp = false;
+                }
+
+                if (!matchesProp)
+                {
+                    continue;
+                }
+
+                for (var k = 0; k <= i; k++)
+                {
+                    if (list[k].EpochOwnPropDiffs is { } earlierProps)
+                    {
+                        for (var ep = 0; ep < earlierProps.Length; ep++)
+                        {
+                            if (ReferenceEquals(earlierProps[ep].Property, d.Property) || earlierProps[ep].Property == d.Property)
+                            {
+                                earlierProps[ep].PropEchoObserved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>An update lambda threw while replaying; carries the transaction to roll back.</summary>

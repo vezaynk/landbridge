@@ -71,6 +71,27 @@ internal sealed class TxIdTracker
         }
     }
 
+    public bool IsStagedOrCommitted(ulong txid)
+    {
+        lock (_gate)
+        {
+            if (IsCommitted(txid) || _staged.Contains(txid))
+            {
+                return true;
+            }
+
+            foreach (var snapshot in _stagedSnapshots)
+            {
+                if (snapshot.IsVisible(txid))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
     /// <summary>
     /// The evidence of every published batch (remembered txids, oldest first, and snapshots), for a seed. A batch still
     /// being applied is not included.

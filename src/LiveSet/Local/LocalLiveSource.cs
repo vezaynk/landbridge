@@ -55,20 +55,20 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 
-    public Task InsertAsync(TRow row, CancellationToken cancellationToken) => WriteAsync(rows =>
+    public Task InsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
     {
         var key = _keySelector(row);
         if (!rows.TryAdd(key, row))
         {
             throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{key}' already exists.");
         }
-    }, cancellationToken);
+    }, cancellationToken, beforePublish);
 
     /// <summary>
     /// Applies <paramref name="change"/> to the stored row: only this update's intent is saved, not other pending changes
     /// to the key (which may still fail and roll back).
     /// </summary>
-    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken) => WriteAsync(rows =>
+    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
     {
         if (!rows.TryGetValue(key, out var current))
         {
@@ -76,15 +76,87 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
 
         rows[key] = change(current);
-    }, cancellationToken);
+    }, cancellationToken, beforePublish);
 
-    public Task DeleteAsync(TKey key, CancellationToken cancellationToken) =>
-        WriteAsync(rows => rows.Remove(key), cancellationToken);
+    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null) =>
+        WriteAsync(rows => rows.Remove(key), cancellationToken, beforePublish);
+
+    /// <summary>
+    /// Applies a sequence of mutations atomically, calling <see cref="ILocalStore{TRow}.SaveAsync"/> once and publishing
+    /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
+    /// </summary>
+    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null) =>
+        WriteAsync(rows => Apply(rows, mutations), cancellationToken, beforePublish);
+
+    /// <summary>
+    /// Phase 1 of a multi-table local commit: acquires the write lock and stages the changes without saving or
+    /// publishing yet, so all participating local tables validate before any store write and can revert cleanly if a
+    /// sibling table's store save fails.
+    /// </summary>
+    public async Task<ILocalPreparedBatch> PrepareBatchAsync(
+        IReadOnlyList<TableMutation<TRow, TKey>> mutations,
+        Action? beforePublish,
+        CancellationToken cancellationToken)
+    {
+        await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureLoading().ConfigureAwait(false);
+            if (_loadError is { } loadError)
+            {
+                throw new InvalidOperationException("The local table could not be loaded.", loadError);
+            }
+
+            var changes = new RowChanges(_rows);
+            Apply(changes, mutations);
+            return new PreparedBatch(this, changes, beforePublish);
+        }
+        catch
+        {
+            _writes.Release();
+            throw;
+        }
+    }
+
+    private void Apply(RowChanges rows, IReadOnlyList<TableMutation<TRow, TKey>> mutations)
+    {
+        foreach (var mutation in mutations)
+        {
+            switch (mutation.Kind)
+            {
+                case LiveMutationKind.Insert:
+                    var inserted = mutation.Modified!;
+                    var insertKey = _keySelector(inserted);
+                    if (!rows.TryAdd(insertKey, inserted))
+                    {
+                        throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{insertKey}' already exists.");
+                    }
+
+                    break;
+
+                case LiveMutationKind.Update:
+                    if (!rows.TryGetValue(mutation.Key, out var current))
+                    {
+                        throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{mutation.Key}' no longer exists.");
+                    }
+
+                    rows[mutation.Key] = (mutation.Change ?? (_ => mutation.Modified!))(current);
+                    break;
+
+                case LiveMutationKind.Delete:
+                    rows.Remove(mutation.Key);
+                    break;
+            }
+        }
+    }
 
     // Stages the change over the committed rows (no copy), saves the staged view, and only then commits and publishes
     // it, so a failed save leaves the rows as they were and LiveSet rolls the optimistic change back. This is TanStack
-    // DB's order (save first, then the synced write). Writes are serialized so saves land in mutation order.
-    private async Task WriteAsync(Action<RowChanges> change, CancellationToken cancellationToken)
+    // DB's order (handler / save first, then the synced write). Writes are serialized so saves land in mutation order.
+    private async Task WriteAsync(
+        Action<RowChanges> change,
+        CancellationToken cancellationToken,
+        Action? beforePublish = null)
     {
         await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -104,15 +176,56 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             if (_store is not null)
             {
-                await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
+                // Until the commit below, _rows still holds the previous state, so reverting saves _rows.Values.
+                var previousRows = _rows.Values;
+                try
+                {
+                    await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception saveEx) when (cancellationToken.IsCancellationRequested || saveEx is OperationCanceledException)
+                {
+                    try
+                    {
+                        await _store.SaveAsync(previousRows, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        _sync.Fail(revertEx);
+                        throw new AggregateException(
+                            "Reverting an aborted local store write failed.",
+                            saveEx,
+                            revertEx);
+                    }
+
+                    throw;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await _store.SaveAsync(previousRows, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        _sync.Fail(revertEx);
+                        throw new AggregateException(
+                            "Reverting an aborted local store write failed.",
+                            new OperationCanceledException(cancellationToken),
+                            revertEx);
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
             }
 
+            beforePublish?.Invoke();
             rows.CommitTo(_rows);
             _sync.Push(batch);
         }
         finally
         {
-            _writes.Release();
+            ReleaseWriteLock();
         }
     }
 
@@ -121,6 +234,17 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     {
         _sync.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _writes.Dispose();
+    }
+
+    private void ReleaseWriteLock()
+    {
+        try
+        {
+            _writes.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     /// <summary>The load, started on first use. Never faults; a failure is in the table's <c>Error</c>.</summary>
@@ -174,6 +298,97 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         public IObservable<SyncBatch<TRow, TKey>> Batches => inner.Batches;
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class PreparedBatch(
+        LocalLiveSource<TRow, TKey> owner,
+        RowChanges changes,
+        Action? beforePublish) : ILocalPreparedBatch
+    {
+        private readonly SyncBatch<TRow, TKey>? _batch = changes.ToBatch();
+        private RowChanges? _undo;
+        private bool _savedToStore;
+        private bool _released;
+
+        public async Task SaveStoreAsync(CancellationToken cancellationToken)
+        {
+            if (_batch is null || owner._store is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await owner._store.SaveAsync(changes.Values, cancellationToken).ConfigureAwait(false);
+                _savedToStore = true;
+            }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested || ex is OperationCanceledException)
+            {
+                _savedToStore = true;
+                throw;
+            }
+        }
+
+        public void PublishAndRelease()
+        {
+            try
+            {
+                if (_batch is not null)
+                {
+                    beforePublish?.Invoke();
+                    _undo = changes.CommitTo(owner._rows);
+                    owner._sync.Push(_batch);
+                }
+            }
+            finally
+            {
+                ReleaseOnce();
+            }
+        }
+
+        public async Task RollbackAndReleaseAsync()
+        {
+            try
+            {
+                if (_undo is not null)
+                {
+                    // Published: put the previous rows back and publish the inverse change.
+                    var inverse = _undo.ToBatch();
+                    _undo.CommitTo(owner._rows);
+                    _undo = null;
+                    if (inverse is not null)
+                    {
+                        owner._sync.Push(inverse);
+                    }
+                }
+
+                if (_savedToStore && owner._store is not null)
+                {
+                    try
+                    {
+                        await owner._store.SaveAsync(owner._rows.Values, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        owner._sync.Fail(revertEx);
+                        throw;
+                    }
+                }
+            }
+            finally
+            {
+                ReleaseOnce();
+            }
+        }
+
+        private void ReleaseOnce()
+        {
+            if (!_released)
+            {
+                _released = true;
+                owner.ReleaseWriteLock();
+            }
+        }
     }
 
     /// <summary>
@@ -312,3 +527,13 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }
+
+internal interface ILocalPreparedBatch
+{
+    Task SaveStoreAsync(CancellationToken cancellationToken);
+
+    void PublishAndRelease();
+
+    Task RollbackAndReleaseAsync();
+}
+

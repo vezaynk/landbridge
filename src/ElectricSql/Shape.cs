@@ -185,6 +185,8 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     public Task WaitForTxIdAsync(ulong txid, CancellationToken cancellationToken = default) =>
         _txIds.WaitAsync(txid, () => Subscribe(_ => { }), cancellationToken);
 
+    internal bool IsTxIdStagedOrCommitted(ulong txid) => _txIds.IsStagedOrCommitted(txid);
+
     /// <summary>Calls <paramref name="onState"/> with each new state, starting with the current one if there is one.</summary>
     /// <returns>Disposing the result unsubscribes.</returns>
     public IDisposable Subscribe(Action<ShapeState<TRow>> onState)

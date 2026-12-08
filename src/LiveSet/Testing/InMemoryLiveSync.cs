@@ -11,7 +11,7 @@ namespace LiveSet.Testing;
 /// <see cref="long"/> tokens. Disposing completes current subscribers but the instance stays usable, so a table can
 /// release and later re-create a source over the same data.
 /// </summary>
-public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<long>
+public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<long>, ITxFenceDeliveryProbe<long>
     where TRow : notnull
     where TKey : notnull
 {
@@ -25,6 +25,7 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     private readonly Dictionary<TKey, TRow> _rows = [];
     private readonly List<IObserver<SyncBatch<TRow, TKey>>> _observers = [];
     private readonly HashSet<long> _seenTokens = [];
+    private readonly Dictionary<long, int> _deliveringTokens = [];
     private readonly List<(long Token, TaskCompletionSource Tcs)> _waiters = [];
     private bool _synced;
     private Exception? _error;
@@ -135,16 +136,52 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
                 }
 
                 _synced = batch.IsSynced;
+                foreach (var token in txTokens)
+                {
+                    _deliveringTokens[token] = _deliveringTokens.GetValueOrDefault(token) + 1;
+                }
+
                 observers = [.. _observers];
             }
 
-            foreach (var observer in observers)
+            try
             {
-                observer.OnNext(batch);
+                foreach (var observer in observers)
+                {
+                    observer.OnNext(batch);
+                }
+            }
+            finally
+            {
+                if (txTokens.Length > 0)
+                {
+                    lock (_gate)
+                    {
+                        foreach (var token in txTokens)
+                        {
+                            if (_deliveringTokens.TryGetValue(token, out var count) && count > 1)
+                            {
+                                _deliveringTokens[token] = count - 1;
+                            }
+                            else
+                            {
+                                _deliveringTokens.Remove(token);
+                            }
+                        }
+                    }
+                }
             }
         }
 
         CompleteTx(txTokens);
+    }
+
+    bool ITxFenceDeliveryProbe<long>.IsDeliveringOrSeen(long token)
+    {
+        lock (_gate)
+        {
+            return _seenTokens.Contains(token) || _deliveringTokens.ContainsKey(token);
+        }
     }
 
     /// <summary>Marks tokens as applied without a batch and completes their waits.</summary>

@@ -40,20 +40,25 @@ public static class LocalLiveSetExtensions
     private static LiveTableBuilder<TRow, TKey> Configure<TRow, TKey>(
         LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, LocalLiveSource<TRow, TKey>> create)
         where TRow : notnull
-        where TKey : notnull =>
+        where TKey : notnull
+    {
         builder
             .Source(create)
-            .OnInsert(ctx => SourceOf(ctx).InsertAsync(ctx.Modified!, ctx.CancellationToken))
+            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services).InsertAsync(ctx.Modified!, ctx.CancellationToken, ctx.BeforeLocalPublish))
             .OnUpdate(ctx =>
             {
                 var modified = ctx.Modified!;
-                return SourceOf(ctx).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken);
+                return SourceOf<TRow, TKey>(ctx.Services).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken, ctx.BeforeLocalPublish);
             })
-            .OnDelete(ctx => SourceOf(ctx).DeleteAsync(ctx.Key, ctx.CancellationToken));
+            .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish))
+            .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken, ctx.BeforeLocalPublish));
+        builder.Options.IsBuiltInLocalPersistence = true;
+        return builder;
+    }
 
     // The handlers are registered once, but the source is per scope: find this scope's through the table's registration.
-    private static LocalLiveSource<TRow, TKey> SourceOf<TRow, TKey>(MutationContext<TRow, TKey> ctx)
+    private static LocalLiveSource<TRow, TKey> SourceOf<TRow, TKey>(IServiceProvider services)
         where TRow : notnull
         where TKey : notnull =>
-        (LocalLiveSource<TRow, TKey>)ctx.Services.GetRequiredService<LiveTableRegistration<TRow, TKey>>().Factory;
+        (LocalLiveSource<TRow, TKey>)services.GetRequiredService<LiveTableRegistration<TRow, TKey>>().Factory;
 }
