@@ -13,9 +13,11 @@ A Blazor Web App (interactive Server and WebAssembly) on LiveSet, LiveSet.Blazor
   minimal API (`/api/todos`); Blazor Server calls the same store directly.
 - Identity: a fake cookie sign-in (`/account/signin/alice`, `/account/signin/bob`); WebAssembly gets the principal
   through `AddAuthenticationStateSerialization` / `AddAuthenticationStateDeserialization`.
-- The browser never talks to Electric. `/electric/v1/shape` on the server rebuilds the shape from the same definitions:
-  `todos` always gets the signed-in user's `owner_id` restriction (whatever the browser sent), only `todos` and
-  `projects` are reachable, and only Electric protocol parameters pass through.
+- The browser never talks to Electric, which runs with a secret only the server knows. `/electric/v1/shape` is
+  `MapElectricShapes` from ElectricSql.AspNetCore: only `todos` and `projects` are reachable, each built on the server
+  from the same definitions the tables use (`todos` always gets the signed-in user's `owner_id`), and only Electric
+  protocol parameters pass through. A request whose definition differs from the server's (another user's id, a
+  different `where`) gets 403.
 - WebAssembly starts from the prerendered rows and resumes the shapes from the prerender's handle and offset (§8.3).
 - `/todos/auto` uses `InteractiveAuto`: the first visit runs on a Server circuit (sharing the server's pooled
   collections) while the WebAssembly bundle downloads; later visits run in the browser, resuming from the prerender.
@@ -27,13 +29,17 @@ Postgres 16 (logical replication) and Electric are resources in `LiveSet.Sample.
 from `src/Landbridge.AppHost`. `schema.sql` is applied once, when the `liveset-sample-pgdata` volume is created.
 
 ```sh
-aspire run --apphost samples/LiveSet.Sample/LiveSet.Sample.AppHost/LiveSet.Sample.AppHost.csproj
+cd samples/LiveSet.Sample
+aspire run
 ```
+
+Run it from this folder: its `aspire.config.json` selects the sample's AppHost. Starting it from the repository root
+with `--apphost` makes the Aspire CLI rewrite the root `aspire.config.json`, which belongs to the Landbridge AppHost.
 
 If the Landbridge AppHost is already running, add `--isolated` so the two do not share one resource-service port.
 
 Open <http://localhost:5180>, sign in as `alice` or `bob`, then compare `/todos/server`, `/todos/wasm` and `/todos/auto`. Use a
 second browser (or a private window) for the other user, or a second tab to watch changes arrive.
 
-The AppHost injects `ConnectionStrings__Postgres` and `Electric__Url`. Reset the data by removing the
+The AppHost injects `ConnectionStrings__Postgres`, `Electric__Url` and `Electric__Secret` (generated once and kept in the AppHost's user secrets). Reset the data by removing the
 `liveset-sample-pgdata` volume, then start again.
