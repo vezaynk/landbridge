@@ -211,13 +211,16 @@ public sealed class LiveTableOptions<TRow, TKey>
     /// <summary>The optional visibility predicate.</summary>
     public Func<LiveContext, TRow, bool>? VisibleWhen { get; internal set; }
 
-    /// <summary>Insert handler, or <see langword="null"/> (inserts then complete immediately).</summary>
+    /// <summary>
+    /// Insert handler, or <see langword="null"/>. Without it (or <see cref="OnBatch"/>, or a local source), a direct
+    /// <c>Insert</c> throws <see cref="LiveMissingHandlerException"/>; use a <c>persist</c> callback instead.
+    /// </summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnInsert { get; internal set; }
 
-    /// <summary>Update handler, or <see langword="null"/>.</summary>
+    /// <summary>Update handler, or <see langword="null"/> (a direct <c>Update</c> then throws <see cref="LiveMissingHandlerException"/>).</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnUpdate { get; internal set; }
 
-    /// <summary>Delete handler, or <see langword="null"/>.</summary>
+    /// <summary>Delete handler, or <see langword="null"/> (a direct <c>Delete</c> then throws <see cref="LiveMissingHandlerException"/>).</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnDelete { get; internal set; }
 
     /// <summary>Batch mutation handler, or <see langword="null"/> (single-mutation batches may use item handlers; multi-mutation batches require <c>OnBatch</c> or an inline <c>persist</c> callback).</summary>

@@ -20,16 +20,24 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     /// <summary>The effective row, or none if missing or not visible.</summary>
     Optional<TRow> Lookup(TKey key);
 
-    /// <summary>Optimistically inserts <paramref name="row"/> and starts persisting it.</summary>
+    /// <summary>
+    /// Optimistically inserts <paramref name="row"/> and starts persisting it with the table's <c>OnInsert</c> handler.
+    /// Throws <see cref="LiveMissingHandlerException"/>, with nothing applied, if the table has no insert handler.
+    /// </summary>
     LiveTransaction Insert(TRow row);
 
     /// <summary>
     /// Optimistically applies <paramref name="change"/> and starts persisting it. The lambda must be pure: it is replayed
-    /// on every recompute of the key (spec §6.3). Throws <see cref="KeyNotFoundException"/> if the row is missing or not visible.
+    /// on every recompute of the key (spec §6.3). Throws <see cref="LiveMissingHandlerException"/>, with nothing applied, if
+    /// the table has no <c>OnUpdate</c> handler, and <see cref="KeyNotFoundException"/> if the row is missing or not visible.
     /// </summary>
     LiveTransaction Update(TKey key, Func<TRow, TRow> change);
 
-    /// <summary>Optimistically deletes the row and starts persisting. Throws <see cref="KeyNotFoundException"/> if missing or not visible.</summary>
+    /// <summary>
+    /// Optimistically deletes the row and starts persisting it with the table's <c>OnDelete</c> handler. Throws
+    /// <see cref="LiveMissingHandlerException"/>, with nothing applied, if the table has no delete handler, and
+    /// <see cref="KeyNotFoundException"/> if the row is missing or not visible.
+    /// </summary>
     LiveTransaction Delete(TKey key);
 
     /// <summary>Keys with at least one active transaction; replays the current set on subscribe.</summary>
