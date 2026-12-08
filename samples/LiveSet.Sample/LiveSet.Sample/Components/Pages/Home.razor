@@ -1,0 +1,19 @@
+@page "/"
+
+<PageTitle>LiveSet sample</PageTitle>
+
+<h1>LiveSet: Todos + Projects</h1>
+
+<p>
+    Projects sync from one shape shared by everyone; todos sync from a per-user shape (<code>owner_id = $1</code>).
+    The same component runs on <a href="/todos/server">Blazor Server</a> and on
+    <a href="/todos/wasm">WebAssembly</a> (through this server's authorizing Electric proxy), and on
+    <a href="/todos/auto">Auto</a>, which starts on the server and switches to WebAssembly once the bundle is cached.
+</p>
+
+<p>
+    Pick a user (fake sign-in):
+    <a href="/account/signin/alice?returnUrl=/todos/server">alice</a> ·
+    <a href="/account/signin/bob?returnUrl=/todos/server">bob</a>.
+    Open two browsers (or a private window) to compare users, or two tabs to watch changes sync.
+</p>

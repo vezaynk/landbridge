@@ -22,6 +22,12 @@
     <Project Path="tests/LiveSet.Tests/LiveSet.Tests.csproj" />
     <Project Path="tests/LiveSet.ElectricSql.Tests/LiveSet.ElectricSql.Tests.csproj" />
     <Project Path="tests/LiveSet.Blazor.Tests/LiveSet.Blazor.Tests.csproj" />
+    <Project Path="tests/LiveSet.AotCheck/LiveSet.AotCheck.csproj" />
     <Project Path="tests/Landbridge.Tests/Landbridge.Tests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/LiveSet.Sample/LiveSet.Sample.AppHost/LiveSet.Sample.AppHost.csproj" />
+    <Project Path="samples/LiveSet.Sample/LiveSet.Sample/LiveSet.Sample.csproj" />
+    <Project Path="samples/LiveSet.Sample/LiveSet.Sample.Client/LiveSet.Sample.Client.csproj" />
   </Folder>
 </Solution>

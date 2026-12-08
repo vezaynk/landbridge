@@ -1,0 +1,9 @@
+@page "/todos/auto"
+@attribute [Authorize]
+@rendermode InteractiveAuto
+
+@* Auto: the first visit runs on a Server circuit while the WebAssembly bundle downloads; later visits run in the
+   browser. Both start from the prerendered rows; the browser resumes the shapes from the prerender (spec §8.3). *@
+<PageTitle>Todos · Auto</PageTitle>
+<h1>Todos <small>(interactive Auto)</small></h1>
+<TodoBoard />
