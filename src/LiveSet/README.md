@@ -9,5 +9,5 @@ Sources are connectors:
   them with an `ILocalStore<TRow>`.
 - **Browser storage** (`LiveSet.BrowserStorage`): `.LocalStorage(key, typeInfo)` / `.SessionStorage(key, typeInfo)`.
 
-`LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, fences and identity switches; apps should
+`LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, fences and context switches; apps should
 use `.Local()`.

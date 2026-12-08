@@ -1,3 +1,4 @@
+using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using System.Security.Claims;
 using DynamicData;
@@ -11,12 +12,18 @@ public sealed record Todo(int Id, string Title, bool Done = false, int ProjectId
 
 public sealed record Project(int Id, string Name);
 
-/// <summary>A scoped identity tests drive by hand. Emits nothing until <see cref="Set"/> is called.</summary>
-public sealed class TestIdentity : ILiveIdentity, IDisposable
+/// <summary>
+/// A scoped user tests drive by hand. Emits nothing until <see cref="Set"/> is called. Registered as
+/// <see cref="ILiveUser"/> so <see cref="ILiveContext"/> still composes <c>WithContext</c> values; <see cref="Context"/>
+/// is the user alone, for rigs that pass this straight to a table.
+/// </summary>
+public sealed class TestIdentity : ILiveUser, ILiveContext, IDisposable
 {
     private readonly ReplaySubject<ClaimsPrincipal> _subject = new(1);
 
     public IObservable<ClaimsPrincipal> User => _subject;
+
+    public IObservable<LiveContext> Context => User.Select(user => new LiveContext(user));
 
     public void Set(ClaimsPrincipal user) => _subject.OnNext(user);
 
@@ -57,27 +64,32 @@ internal sealed class Host : IDisposable
         Action<LiveTableBuilder<Todo, int>>? configure = null,
         bool userDependent = false,
         bool manualIdentity = false,
-        Action<IServiceCollection>? services = null)
+        Action<IServiceCollection>? services = null,
+        Func<LiveSourceRequest, string>? keyForRequest = null,
+        Action<LiveSetBuilder>? contexts = null)
     {
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
-        var todos = new InMemoryLiveSource<Todo, int>(t => t.Id, userDependent ? u => u.Identity?.Name ?? "anonymous" : null, time);
+        Func<LiveSourceRequest, string>? key = keyForRequest
+            ?? (userDependent ? request => request.Context.User.Identity?.Name ?? "anonymous" : null);
+        var todos = new InMemoryLiveSource<Todo, int>(t => t.Id, key, time);
         var projects = new InMemoryLiveSource<Project, int>(p => p.Id, null, time);
         var collection = new ServiceCollection();
         collection.AddSingleton<TimeProvider>(time);
         if (manualIdentity)
         {
             collection.AddScoped<TestIdentity>();
-            collection.AddScoped<ILiveIdentity>(sp => sp.GetRequiredService<TestIdentity>());
+            collection.AddScoped<ILiveUser>(sp => sp.GetRequiredService<TestIdentity>());
         }
 
         services?.Invoke(collection);
-        collection.AddLiveSet()
+        var set = collection.AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t =>
             {
                 t.InMemory(todos);
                 configure?.Invoke(t);
             })
             .AddTable<Project, int>(p => p.Id, t => t.InMemory(projects));
+        contexts?.Invoke(set);
         var root = collection.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         return new Host(root, todos, projects, time);
     }

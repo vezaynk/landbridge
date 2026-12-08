@@ -1,4 +1,3 @@
-using System.Security.Claims;
 using ElectricSql;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -29,15 +28,15 @@ public static class ElectricLiveSetExtensions
     }
 
     /// <summary>
-    /// Syncs the table from a shape computed from the user (spec §9.3). Scopes whose users map to equal shapes share one
-    /// stream through the client's shape cache. Put the user's identity in <c>Where</c>/<c>WhereParams</c>
+    /// Syncs the table from a shape computed from the context (spec §9.3). Scopes whose contexts map to equal shapes share
+    /// one stream through the client's shape cache. Put the partition in <c>Where</c>/<c>WhereParams</c>
     /// (for lists, <c>= ANY($n)</c> with <see cref="PgArray.Literal(IEnumerable{string?})"/>). Dynamic
     /// <see cref="RequestValue"/>s are rejected when the factory runs.
     /// </summary>
-    /// <example><code>t.Shape(user => ShapeDefinition.ForTable("todos", "owner_id = $1", [user.FindFirstValue("sub")!], AppJson.Default.Todo))</code></example>
+    /// <example><code>t.Shape(context =&gt; ShapeDefinition.ForTable("todos", "owner_id = $1", [context.User.FindFirstValue("sub")!], AppJson.Default.Todo))</code></example>
     public static LiveTableBuilder<TRow, TKey> Shape<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
-        Func<ClaimsPrincipal, ShapeDefinition<TRow>> shapeFactory)
+        Func<LiveContext, ShapeDefinition<TRow>> shapeFactory)
         where TRow : notnull
         where TKey : notnull
     {

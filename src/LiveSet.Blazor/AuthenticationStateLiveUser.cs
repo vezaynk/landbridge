@@ -6,14 +6,15 @@ using Microsoft.AspNetCore.Components.Authorization;
 namespace LiveSet.Blazor;
 
 /// <summary>
-/// An <see cref="ILiveIdentity"/> backed by <see cref="AuthenticationStateProvider"/> (spec §4.4), registered scoped by
-/// <see cref="LiveSetBlazorExtensions.AddBlazor"/>. On first subscription it listens to
+/// The scope's user stream backed by <see cref="AuthenticationStateProvider"/> (spec §4.4), registered scoped by
+/// <see cref="LiveSetBlazorExtensions.AddBlazor"/>. It is not itself an <see cref="ILiveContext"/>; the core composes it
+/// with any <c>WithContext</c> values. On first subscription it listens to
 /// <see cref="AuthenticationStateProvider.AuthenticationStateChanged"/> and requests
 /// <see cref="AuthenticationStateProvider.GetAuthenticationStateAsync"/>; it never blocks, so resolving a table from DI
 /// never waits for authentication. <see cref="User"/> replays the latest principal once known and emits on each
 /// notification; a state that fails or is cancelled is skipped. Without a provider the user is anonymous.
 /// </summary>
-public sealed class AuthenticationStateLiveIdentity : ILiveIdentity, IDisposable
+public sealed class AuthenticationStateLiveUser : ILiveUser, IDisposable
 {
     private readonly AuthenticationStateProvider? _provider;
     private readonly ReplaySubject<ClaimsPrincipal> _users = new(1);
@@ -22,8 +23,8 @@ public sealed class AuthenticationStateLiveIdentity : ILiveIdentity, IDisposable
     private bool _started;
     private bool _disposed;
 
-    /// <summary>Creates the identity over <paramref name="provider"/>, or an anonymous one when it is <see langword="null"/>.</summary>
-    public AuthenticationStateLiveIdentity(AuthenticationStateProvider? provider)
+    /// <summary>Creates the user stream over <paramref name="provider"/>, or an anonymous one when it is <see langword="null"/>.</summary>
+    public AuthenticationStateLiveUser(AuthenticationStateProvider? provider)
     {
         _provider = provider;
         User = Observable.Defer(() =>
@@ -117,7 +118,7 @@ public sealed class AuthenticationStateLiveIdentity : ILiveIdentity, IDisposable
             {
                 if (t.IsCompletedSuccessfully)
                 {
-                    ((AuthenticationStateLiveIdentity)state!).Emit(t.Result.User, version);
+                    ((AuthenticationStateLiveUser)state!).Emit(t.Result.User, version);
                 }
                 else
                 {

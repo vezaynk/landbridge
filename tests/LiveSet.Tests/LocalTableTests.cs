@@ -177,7 +177,7 @@ public sealed class LocalTableTests
         // Cursor on #399: the next source can be created before the previous one is disposed; that
         // dispose must not complete the new source's subscription to the scope's shared rows.
         var source = new LocalLiveSource<Todo, int>(t => t.Id, store: null, [new Todo(1, "one")]);
-        var key = source.Resolve(new System.Security.Claims.ClaimsPrincipal());
+        var key = source.Resolve(new LiveSourceRequest(new LiveContext(new System.Security.Claims.ClaimsPrincipal())));
         var old = source.Create(key, seed: null);
         var next = source.Create(key, seed: null);
         var completed = false;

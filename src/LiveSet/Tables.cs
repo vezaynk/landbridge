@@ -45,7 +45,7 @@ public interface ILiveTableSeeding<TRow>
     where TRow : notnull
 {
     /// <summary>
-    /// Captures the table's synced rows and resume token, or <see langword="null"/> if not synced or no identity yet.
+    /// Captures the table's synced rows and resume token, or <see langword="null"/> if not synced or no context yet.
     /// With a <c>VisibleWhen</c> predicate, only visible rows are captured and the resume token is dropped.
     /// </summary>
     LiveSeed<TRow>? CreateSeed();
@@ -53,7 +53,7 @@ public interface ILiveTableSeeding<TRow>
     /// <summary>
     /// Offers a seed before the table first connects. Used only if <see cref="LiveSeed{TRow}.SourceKey"/> matches the
     /// source the table resolves and the table hasn't connected yet; otherwise ignored. Returns whether it was used.
-    /// Before the user is known it returns <see langword="false"/> (it can't tell yet) but keeps the seed: the first
+    /// Before the context is known it returns <see langword="false"/> (it can't tell yet) but keeps the seed: the first
     /// attach still uses it if the keys match, and a later call replaces it.
     /// </summary>
     bool TrySeed(LiveSeed<TRow> seed);

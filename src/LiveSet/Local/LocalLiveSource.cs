@@ -1,4 +1,3 @@
-using System.Security.Claims;
 using LiveSet.Testing;
 
 namespace LiveSet;
@@ -34,9 +33,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         _sync = new InMemoryLiveSync<TRow, TKey>(keySelector);
     }
 
-    public bool IsUserDependent => false;
+    public bool IsRequestDependent => false;
 
-    public LiveSourceRef Resolve(ClaimsPrincipal user) => Ref;
+    public LiveSourceRef Resolve(LiveSourceRequest request) => Ref;
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
     {

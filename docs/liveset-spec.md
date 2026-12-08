@@ -105,29 +105,38 @@ and produced the same output as the JIT build. Each package's test run repeats t
 
 ### 4.3 Visibility
 
-Visibility comes from the source: a user-dependent shape (§9.3) syncs only what that user may see, enforced by
-Electric on the server and by the app's auth proxy in the browser.
+Visibility comes from the source: the shape or store a request resolves to (§4.4) syncs only what that context may
+see. For Electric that partition is enforced on the server and by the app's auth proxy in the browser. The server
+partition (the source's `where` / the request) is the access control.
 
-`VisibleWhen((user, row) => bool)` is an optional, additional in-memory restriction for rules a shape's `where` can't
-express, or to narrow a shared shape. It applies to every way of reaching a row, not only `Connect()`: `Lookup` returns
-`Optional.None` for an invisible row; `Update`/`Delete` throw `KeyNotFoundException` before any optimistic change or
-handler runs; `Insert` of a row the user couldn't see is rejected the same way. Each scope filters its whole
-table: O(N) on connect and every write evaluated per scope. Documented as such.
+`VisibleWhen((context, row) => bool)` is defence in depth, not access control. It only filters rows already on the
+client, including optimistic rows: rules a shape's `where` can't express, or a narrowing of a shared shape. It applies
+to every way of reaching a row, not only `Connect()`: `Lookup` returns `Optional.None` for an invisible row;
+`Update`/`Delete` throw `KeyNotFoundException` before any optimistic change or handler runs; `Insert` of a row the
+context couldn't see is rejected the same way. Each scope filters its whole table: O(N) on connect and every write
+evaluated per scope.
 
-### 4.4 Identity
+A context value that only `VisibleWhen` reads (the factory returns an equal source ref) refilters the current rows as
+one diff. It does not switch sources and does not fail pending transactions.
 
-The current user comes from `AuthenticationStateProvider`, consumed as a stream (`GetAuthenticationStateAsync()` then
-`AuthenticationStateChanged`); tables never block on it during DI resolution.
+### 4.4 Context
 
-- Until the first state resolves, a table with a user-dependent shape or a `VisibleWhen` predicate is empty and
+A scope's context is the current user plus the values the app registered with `WithContext` (a workspace, tenant, or
+locale). `ILiveContext.Context` replays the current `LiveContext` once the user and every context value have emitted,
+then emits when any of them changes. Until that first full context, it emits nothing, and tables never block on it
+during DI resolution. `AddBlazor` supplies the user from `AuthenticationStateProvider`
+(`AuthenticationStateLiveUser`); the core's default user is one anonymous principal. With no `WithContext` bindings
+that is one context per principal.
+
+- Until the first context, a table with a request-dependent source or a `VisibleWhen` predicate is empty and
   `IsSynced = false`.
-- On each new principal, the table re-evaluates its shape factory:
-  - **Equal `ShapeDefinition`** (a token refresh with unchanged claims): nothing happens. `VisibleWhen` is
-    re-evaluated with the new principal and its result applied as one diff, if it changed.
-  - **Different `ShapeDefinition`** (sign-in, sign-out, a different user, changed team claims): the table disposes its
-    old source, creates the new one, reconciles its visible rows as one diff (old rows → new rows, no empty flash),
-    and fails every pending transaction with `LiveIdentityChangedException`, so no optimistic change survives into
-    another identity's view.
+- On each new context the table re-resolves its source (`Resolve(LiveSourceRequest)`):
+  - **Equal source ref** (a token refresh, or a context value the factory does not read): no source switch.
+    `VisibleWhen` is re-evaluated and applied as one diff, if it changed. Pending transactions stay.
+  - **Different source ref** (sign-in, sign-out, a different user, a workspace, tenant, or locale the factory includes
+    in the key): the table disposes its old source, creates the new one, reconciles its visible rows as one diff
+    (old rows → new rows, no empty flash), and fails every pending single-table transaction with
+    `LiveContextChangedException`, so no optimistic change survives into another context's view.
 - On WebAssembly, "shared" and "scoped" are the same lifetime; the model holds unchanged.
 
 ## 5. Core contracts (`LiveSet`)
@@ -238,7 +247,7 @@ exact.
   them until the overlay drops). Update lambdas must be pure and cheap; they run on every recompute of their key.
 - **Example.** Synced `{ Title = "A", Done = false }`; Tx1 sets `Done = true`; Tx2 sets `Title = "B"`; Tx1 fails. The
   overlay replays only Tx2 over the synced row: `{ Title = "B", Done = false }`.
-- **Rollback.** When a transaction fails (handler throws, fence times out, identity changes), it is removed, and so is
+- **Rollback.** When a transaction fails (handler throws, fence times out, the resolved source changes), it is removed, and so is
   every other transaction still in `Pending` state that touches any of its keys (one level, no cascade). In v1 every
   transaction is persisting immediately, so in practice only the failing one rolls back; the rule exists for v1.1
   manual transactions. Affected keys are then recomputed.
@@ -455,10 +464,10 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
 
 ```csharp
 .Shape(ShapeDefinition<Project> shape)                                  // fixed: same shape in every scope
-.Shape(Func<ClaimsPrincipal, ShapeDefinition<Todo>> shapeFactory)       // user-dependent
+.Shape(Func<LiveContext, ShapeDefinition<Todo>> shapeFactory)            // request-dependent
 ```
 
-- **Blazor Server.** The trusted server evaluates `shapeFactory(user)` from the circuit's identity stream (§4.4) and
+- **Blazor Server.** The trusted server evaluates `shapeFactory(context)` from the circuit's context stream (§4.4) and
   creates the matching source, which observes the shape through the singleton `IElectricClient`. Electric applies the
   `where`. The client holds a shape's rows while some table subscribes; each circuit's table holds its own copy.
 - **WebAssembly.** The tab evaluates the same factory and syncs through the app's auth proxy, which must enforce (or
@@ -506,8 +515,8 @@ builder.Services.AddLiveSet()
     .AddElectricTable<Project, Guid>(project => project.Id, t => t
         .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
     .AddElectricTable<Todo, Guid>(todo => todo.Id, t => t
-        .Shape(user => ShapeDefinition.ForTable(
-            "todos", where: "owner_id = $1", whereParams: [user.GetUserId().ToString()], AppJson.Default.Todo))
+        .Shape(context => ShapeDefinition.ForTable(
+            "todos", where: "owner_id = $1", whereParams: [context.User.GetUserId().ToString()], AppJson.Default.Todo))
         .OnUpdate(async ctx =>
         {
             var result = await api.SetDone(ctx.Key, ctx.Modified.Done);                         // persist the intent
@@ -515,7 +524,7 @@ builder.Services.AddLiveSet()
         }));
 ```
 
-`.VisibleWhen((user, row) => …)` adds the optional in-memory restriction (§4.3) to either overload.
+`.VisibleWhen((context, row) => …)` adds the defence-in-depth filter (§4.3) to either overload.
 
 Each registration adds a scoped `ILiveTable<TRow, TKey>` (§4.2). Background code reads `IElectricClient` or opens a
 scope. An app can group tables in a
@@ -610,8 +619,9 @@ LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
      example); fence timeout rolls back; an upstream change to an untouched column shows through a pending update.
    - `VisibleWhen`: `Lookup`/`Update`/`Delete`/`Insert` against an invisible row behave as a missing key and never
      reach a handler.
-   - Identity: an equal shape after a token refresh changes nothing; a different shape switches sources as one diff
-     with no empty intermediate state and fails pending transactions with `LiveIdentityChangedException`.
+   - Context: an equal source ref after a token refresh changes nothing; a different ref switches sources as one diff
+     with no empty intermediate state and fails pending transactions with `LiveContextChangedException`. A value only
+     `VisibleWhen` reads refilters without a new source and does not fail the pending transaction.
    - Sources: two scopes with equal source keys each create their own source over the shared upstream, with
      independent rows and overlays; different keys never observe each other's rows or overlays; disposing a scope
      disposes its sources; a released table creates a fresh source when observed again. A singleton depending on

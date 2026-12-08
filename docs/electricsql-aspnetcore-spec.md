@@ -241,13 +241,14 @@ public enum ShapeDefinitionMismatch
 
 ### 3.5 Alignment with LiveSet
 
-- **Same delegate.** LiveSet's `.Shape(user => TodosFor(UserId(user)))` and the proxy's
-  `.Add("todos", user => TodosFor(UserId(user)))` are the same function. On Blazor Server the circuit evaluates it
-  and syncs directly; on WASM the tab evaluates it (sending its parameters, which the proxy checks, §6.2), and the
-  proxy evaluates it again with the cookie's principal to build the upstream request.
+- **Same shape.** LiveSet's `.Shape(context => TodosFor(UserId(context.User)))` and the proxy's
+  `.Add("todos", user => TodosFor(UserId(user)))` build the same definition from the caller's principal. LiveSet reads
+  the scope's context; the proxy still reads the HTTP `ClaimsPrincipal`. On Blazor Server the circuit evaluates
+  LiveSet's factory and syncs directly; on WASM the tab evaluates it (sending its parameters, which the proxy checks,
+  §6.2), and the proxy evaluates its own factory again with the cookie's principal to build the upstream request.
 - **Resume across prerender** (liveset-spec §8.3). Prerender syncs through `IElectricClient` with
-  `factory(user)`; the seed carries Electric's handle and offset. The WASM stream resumes with that handle through the
-  proxy, which builds the upstream query from `factory(user)` with the shared builder (§5): same `table`, `where`,
+  `factory(context)`; the seed carries Electric's handle and offset. The WASM stream resumes with that handle through the
+  proxy, which builds the upstream query from its `factory(user)` with the shared builder (§5): same `table`, `where`,
   `params`, `columns`, `replica`, `log` and custom params, so Electric recognizes the handle. Only protocol params and
   the secret differ, and neither is part of shape identity. The browser's definition, and so its LiveSet source key, is
   the same as the server's, because nothing about the proxy is encoded in it.

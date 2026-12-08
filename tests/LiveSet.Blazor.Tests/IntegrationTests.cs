@@ -14,9 +14,9 @@ public sealed class IntegrationTests
 {
     private static readonly string Key = LiveSeedState.DefaultKey<Row, int>();
 
-    private static InMemoryLiveSource<Row, int> Register(BunitContext ctx, Func<ClaimsPrincipal, string>? keyForUser = null)
+    private static InMemoryLiveSource<Row, int> Register(BunitContext ctx, Func<LiveSourceRequest, string>? keyForRequest = null)
     {
-        var source = new InMemoryLiveSource<Row, int>(r => r.Id, keyForUser);
+        var source = new InMemoryLiveSource<Row, int>(r => r.Id, keyForRequest);
         ctx.Services.AddLiveSet()
             .AddBlazor()
             .AddTable<Row, int>(r => r.Id, t => t.InMemory(source).Persist(TestJson.Default.Row));
@@ -70,7 +70,7 @@ public sealed class IntegrationTests
         await using var ctx = new BunitContext();
         var auth = ctx.AddAuthorization();
         auth.SetAuthorized("alice");
-        var source = Register(ctx, user => $"todos:{user.Identity?.Name ?? "anon"}");
+        var source = Register(ctx, request => $"todos:{request.Context.User.Identity?.Name ?? "anon"}");
         source["todos:alice"].Reset([new Row(1, "alice's")]);
         source["todos:bob"].Reset([new Row(2, "bob's")]);
 
@@ -122,7 +122,7 @@ public sealed class IntegrationTests
             var state = other.AddBunitPersistentComponentState();
             var auth = other.AddAuthorization();
             auth.SetAuthorized("mallory");
-            var source = Register(other, user => $"todos:{user.Identity?.Name}");
+            var source = Register(other, request => $"todos:{request.Context.User.Identity?.Name}");
             state.Persist(Key, payload);
             var cut = other.Render<SeededPage>();
             Assert.Equal("loading:", cut.Markup);

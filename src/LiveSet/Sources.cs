@@ -60,11 +60,11 @@ public interface ILiveSourceFactory<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
-    /// <summary>True when <see cref="Resolve"/> depends on the user; false for a fixed source shared by every scope.</summary>
-    bool IsUserDependent { get; }
+    /// <summary>True when <see cref="Resolve"/> reads the request; false for a fixed source shared by every scope.</summary>
+    bool IsRequestDependent { get; }
 
-    /// <summary>The source a given user reads. Called on each identity change; equal refs mean no switch (spec §4.4).</summary>
-    LiveSourceRef Resolve(System.Security.Claims.ClaimsPrincipal user);
+    /// <summary>The source a request reads. Called on each context change; equal refs mean no switch (spec §4.4).</summary>
+    LiveSourceRef Resolve(LiveSourceRequest request);
 
     /// <summary>
     /// Creates the source for <paramref name="source"/>. Called by a table each time it connects; the table owns the result and disposes it when it detaches. A factory may
