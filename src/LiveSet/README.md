@@ -75,7 +75,7 @@ than through a predicate: the rows are grouped once and each query reads only it
 ```csharp
 static readonly LiveIndex<Todo, Guid> ByProject = new(todo => todo.ProjectId);
 
-LiveStream<Todo, Guid> inProject = todos.Where(ByProject, projectId);   // or a ReactiveVar<Guid>
+LiveStream<Todo, Guid> inProject = todos.Where(ByProject.Is(projectId));   // or a ReactiveVar<Guid>
 ```
 
 The index is built on first use and dropped when its last query unsubscribes (spec §7.4).

@@ -77,7 +77,7 @@ if (ordered is not [(1, "alpha", "One"), (2, "beta", "One")])
 
 var byProject = new LiveIndex<Item, int>(row => row.ProjectId);
 using var projectPick = new ReactiveVar<int>(1);
-using var indexed = todos.Where(byProject, projectPick).AsObservableCache();
+using var indexed = todos.Where(byProject.Is(projectPick)).AsObservableCache();
 projectPick.Value = 2;
 if (indexed.Count != 1 || indexed.Items.Single().Id != 3)
 {
