@@ -83,7 +83,7 @@ and produced the same output as the JIT build. Each package's test run repeats t
   collection when its source is evicted, so a later lookup builds a fresh one.
 - **Sharing.** By default `Source(factory)` builds the factory per scope with a pool of its own, so a collection is
   shared by the tables of one scope and by nothing else: in WebAssembly the app has one scope, on Server each circuit
-  does. `.Shared()` builds the factory once from the root provider and pools its collections process-wide, as above.
+  does. `.Shared()`, from the `LiveSet.Sharing` package, builds the factory once from the root provider and pools its collections process-wide, as above.
   Sharing trades per-circuit copies of the rows for cross-scope locking; use it for large tables read by many circuits.
   Local sources (§9.6) can't be shared. With Electric, per-scope tables on equal shapes still share one HTTP stream and
   materialized shape through the client's shape cache; only the collections are per scope.
@@ -94,7 +94,8 @@ and produced the same output as the JIT build. Each package's test run repeats t
 
 ### 4.2 `LiveTable` and injection
 
-Every registered table is resolvable as a scoped `ILiveTable`; a `.Shared()` table also has singleton access:
+Every registered table is resolvable as a scoped `ILiveTable`; a `.Shared()` table also has singleton access (these
+types, and their query overloads, live in `LiveSet.Sharing`):
 
 - **`ILiveTable<TRow, TKey>` (scoped):** for components and per-request code. Its effective view is its current
   collection, restricted by the optional `VisibleWhen` predicate (§4.3), with this scope's optimistic overlay (§6) on

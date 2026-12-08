@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Package.props" />
+  <PropertyGroup>
+    <RootNamespace>LiveSet.Sharing</RootNamespace>
+    <PackageId>LiveSet.Sharing</PackageId>
+    <Description>Shares LiveSet tables' synced rows across Blazor Server circuits: one pooled collection per source for the whole process, plus singleton read access for trusted server code.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageTags>reactive;dynamicdata;sync;blazor;liveset</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiveSet.Tests" />
+    <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+  </ItemGroup>
+</Project>

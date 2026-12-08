@@ -18,6 +18,7 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="LiveSet.Sharing" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\LiveSet.ElectricSql\LiveSet.ElectricSql.csproj" />

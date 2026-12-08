@@ -360,7 +360,7 @@ public sealed class SourceLifetimeTests
         var registrationA = a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>();
         Assert.Same(registrationA, a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>());
         Assert.NotSame(registrationA.Pool, b.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Pool);
-        Assert.NotSame(registrationA.Pool, root.GetRequiredService<LiveCollectionPool>());
+        Assert.Null(root.GetService<LiveCollectionPool>()); // no process-wide pool without a shared table
         Assert.Equal(2, created);
 
         // Singleton read access exists only for shared tables.
@@ -384,6 +384,17 @@ public sealed class SourceLifetimeTests
         Assert.Same(a.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>(), b.ServiceProvider.GetRequiredService<ILiveCollection<Todo, int>>());
         Assert.Same(root.GetRequiredService<LiveCollectionPool>(), a.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Pool);
         Assert.Equal(1, created);
+    }
+
+    [Fact]
+    public void Shared_CalledTwice_RegistersOnce()
+    {
+        var services = new ServiceCollection();
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.InMemory(source).Shared().Shared());
+        Assert.Single(services, d => d.ServiceType == typeof(ILiveCollection<Todo, int>));
+        Assert.Single(services, d => d.ServiceType == typeof(LiveTableRegistration<Todo, int>));
+        Assert.Single(services, d => d.ServiceType == typeof(LiveCollectionPool));
     }
 
     [Theory]

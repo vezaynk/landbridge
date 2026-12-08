@@ -13,6 +13,7 @@
     <InternalsVisibleTo Include="LiveSet.Tests" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
     <InternalsVisibleTo Include="LiveSet.Blazor.Tests" />
+    <InternalsVisibleTo Include="LiveSet.Sharing" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="DynamicData" Version="9.5.0" />

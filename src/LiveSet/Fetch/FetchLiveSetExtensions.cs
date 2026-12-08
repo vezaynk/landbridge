@@ -14,7 +14,7 @@ public static class FetchLiveSetExtensions
     /// </summary>
     /// <remarks>
     /// By default the collection is per scope and the delegate receives that scope's <see cref="IServiceProvider"/>. On a
-    /// <see cref="LiveTableBuilder{TRow, TKey}.Shared"/> table the collection is pooled across scopes and a fresh DI scope
+    /// shared table (<c>Shared()</c>, in <c>LiveSet.Sharing</c>) the collection is pooled across scopes and a fresh DI scope
     /// is created for each fetch call, so scoped services (such as typed <c>HttpClient</c>s) resolve safely.
     /// </remarks>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(

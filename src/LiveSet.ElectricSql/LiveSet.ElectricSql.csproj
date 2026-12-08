@@ -12,6 +12,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\LiveSet.Sharing\LiveSet.Sharing.csproj" />
     <ProjectReference Include="..\ElectricSql\ElectricSql.csproj" />
   </ItemGroup>
 </Project>

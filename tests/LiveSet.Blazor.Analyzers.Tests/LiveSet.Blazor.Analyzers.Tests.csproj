@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\LiveSet.Blazor\LiveSet.Blazor.csproj" />
+    <ProjectReference Include="..\..\src\LiveSet.Sharing\LiveSet.Sharing.csproj" />
     <ProjectReference Include="..\..\src\LiveSet.Blazor.Analyzers\LiveSet.Blazor.Analyzers.csproj" />
   </ItemGroup>
 </Project>

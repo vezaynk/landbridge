@@ -27,6 +27,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         using DynamicData.Aggregation;
         using LiveSet;
         using LiveSet.Blazor;
+        using LiveSet.Sharing;
         using Microsoft.AspNetCore.Components;
         using Microsoft.AspNetCore.Components.Rendering;
         using Microsoft.Extensions.Logging;
@@ -1205,6 +1206,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Type[] anchorTypes =
         [
             typeof(ILiveTable<,>),
+            typeof(LiveSet.Sharing.ILiveCollection<,>),
             typeof(LiveComponentBase),
             typeof(IChangeSet<,>),
             typeof(Observable),

@@ -42,12 +42,13 @@ builder.Services.AddLiveSet()
 
 Every table is per scope by default: each Blazor Server circuit, WebAssembly app or test scope syncs and holds its own
 rows, as each tab does in TanStack DB. `.Shared()` is a performance option for large tables read by many circuits: the
-synced rows are pooled process-wide and only pending changes and queries stay per circuit.
+synced rows are pooled process-wide and only pending changes and queries stay per circuit. It lives in the
+[`LiveSet.Sharing`](../LiveSet.Sharing/README.md) package.
 
 ### Resolving Tables in DI
 
 - **Components & per-request/per-circuit code** inject **`ILiveTable<TRow, TKey>`** (scoped) and **`ILiveTransactions`** (scoped).
-- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (fixed sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned sources). Both exist only for `.Shared()` tables. Never inject `ILiveTable` into a singleton.
+- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (fixed sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned sources). Both exist only for `.Shared()` tables (`LiveSet.Sharing`). Never inject `ILiveTable` into a singleton.
 
 ---
 

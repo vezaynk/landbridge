@@ -2,6 +2,7 @@ using System.Security.Claims;
 using ElectricSql;
 using LiveSet.Blazor;
 using LiveSet.ElectricSql;
+using LiveSet.Sharing;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Sample.Client;

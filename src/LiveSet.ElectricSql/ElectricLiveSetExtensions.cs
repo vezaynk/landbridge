@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Claims;
 using ElectricSql;
+using LiveSet.Sharing;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.ElectricSql;
@@ -9,8 +10,9 @@ namespace LiveSet.ElectricSql;
 public static class ElectricLiveSetExtensions
 {
     /// <summary>
-    /// Syncs the table from a fixed shape, shared by every scope: one pooled collection for the process. Resolves
-    /// <see cref="IElectricClient"/> (and <see cref="TimeProvider"/>, if registered) from the root provider.
+    /// Syncs the table from a fixed shape. Per scope by default; with <c>Shared()</c>, one pooled collection for the
+    /// process. Resolves <see cref="IElectricClient"/> (and <see cref="TimeProvider"/>, if registered); equal shapes share
+    /// one stream through the client's shape cache either way.
     /// </summary>
     /// <example><code>t.Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project))</code></example>
     public static LiveTableBuilder<TRow, TKey> Shape<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, ShapeDefinition<TRow> shape)
@@ -29,8 +31,8 @@ public static class ElectricLiveSetExtensions
     }
 
     /// <summary>
-    /// Syncs the table from a shape computed from the user (spec §9.3): each distinct shape is one pooled collection,
-    /// shared by every scope whose user maps to an equal shape. Put the user's identity in <c>Where</c>/<c>WhereParams</c>
+    /// Syncs the table from a shape computed from the user (spec §9.3): each distinct shape is one collection per scope,
+    /// or, with <c>Shared()</c>, one pooled collection shared by every scope whose user maps to an equal shape. Put the user's identity in <c>Where</c>/<c>WhereParams</c>
     /// (for lists, <c>= ANY($n)</c> with <see cref="PgArray.Literal(IEnumerable{string?})"/>). Dynamic
     /// <see cref="RequestValue"/>s are rejected when the factory runs.
     /// </summary>
@@ -63,7 +65,7 @@ public static class ElectricLiveSetExtensions
         return builder.AddTable(keySelector, configure);
     }
 
-    /// <summary>Leases the pooled collection for <paramref name="shape"/> (spec §4.2). Dispose the lease.</summary>
+    /// <summary>Leases the pooled collection for <paramref name="shape"/> of a shared table (spec §4.2). Dispose the lease.</summary>
     public static ILiveCollectionLease<TRow, TKey> Acquire<TRow, TKey>(this ILiveCollectionSource<TRow, TKey> source, ShapeDefinition<TRow> shape)
         where TRow : notnull
         where TKey : notnull

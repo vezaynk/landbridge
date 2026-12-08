@@ -87,21 +87,6 @@ public static class LiveIndexExtensions
         ArgumentNullException.ThrowIfNull(match);
         return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value), [table]);
     }
-
-    /// <summary>
-    /// The synced rows of <paramref name="collection"/> matching <paramref name="match"/>, read from the index. The index is
-    /// shared by every query on the same collection instance.
-    /// </summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
-        this ILiveCollection<TRow, TKey> collection, LiveIndexMatch<TRow, TValue> match)
-        where TRow : notnull
-        where TKey : notnull
-        where TValue : notnull
-    {
-        ArgumentNullException.ThrowIfNull(collection);
-        ArgumentNullException.ThrowIfNull(match);
-        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(collection, match.Index, collection.Connect).Lookup(match.Value), [collection]);
-    }
 }
 
 /// <summary>The groups of one index over one table or collection, built on first use and dropped with the last query.</summary>

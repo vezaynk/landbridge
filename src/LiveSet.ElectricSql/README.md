@@ -58,7 +58,7 @@ builder.Services.AddLiveSet()
 
 ## Service Lifetimes: Singleton vs. Scoped
 
-By default every table is per scope: each Blazor circuit, HTTP request or WebAssembly tab holds its own synced rows. Equal shapes still share one HTTP stream and materialized shape through `IElectricClient`'s cache. A `.Shared()` table separates **shared synced truth** (singleton, pooled across users/circuits that subscribe to the same shape) from **user identity and optimistic intent** (scoped):
+By default every table is per scope: each Blazor circuit, HTTP request or WebAssembly tab holds its own synced rows. Equal shapes still share one HTTP stream and materialized shape through `IElectricClient`'s cache. A `.Shared()` table (`LiveSet.Sharing`, referenced by this package) separates **shared synced truth** (singleton, pooled across users/circuits that subscribe to the same shape) from **user identity and optimistic intent** (scoped):
 
 ```text
 Singleton (Process-Wide Pool, .Shared())             Scoped (Per Circuit / Request / Tab)

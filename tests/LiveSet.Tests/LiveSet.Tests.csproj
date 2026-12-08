@@ -12,8 +12,10 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="LiveSet.Sharing" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\..\src\LiveSet.Sharing\LiveSet.Sharing.csproj" />
   </ItemGroup>
 </Project>

@@ -6,6 +6,7 @@ using LiveSet;
 using LiveSet.Blazor;
 using LiveSet.BrowserStorage;
 using LiveSet.ElectricSql;
+using LiveSet.Sharing;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -25,7 +26,7 @@ services.AddLiveSet()
     .AddTable<Item, int>(row => row.Id, table => table
         .InMemory(items)
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
-    .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
+    .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects).Shared())
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Announcement, int>(row => row.Id, table => table
         .Fetch((_, _) => Task.FromResult<IEnumerable<Announcement>>(remoteAnnouncements.Select(d => new Announcement(d.Id, d.Text)).ToArray()))
@@ -82,6 +83,14 @@ projectPick.Value = 2;
 if (indexed.Count != 1 || indexed.Items.Single().Id != 3)
 {
     throw new InvalidOperationException("Index lookup failed under AOT.");
+}
+
+// Shared table: singleton read access sees the same pooled rows as the scope's table.
+var sharedProjects = provider.GetRequiredService<ILiveCollection<Project, int>>();
+using var sharedProjectCache = sharedProjects.Connect().AsObservableCache();
+if (sharedProjectCache.Count != 1 || !sharedProjects.Lookup(1).HasValue)
+{
+    throw new InvalidOperationException("Shared collection access failed under AOT.");
 }
 
 using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => { });

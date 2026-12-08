@@ -335,7 +335,7 @@ public sealed class SingletonAccessTests
         var services = new ServiceCollection();
         services.AddLiveSet();
         services.AddLiveSet();
-        Assert.Single(services, d => d.ServiceType == typeof(LiveCollectionPool));
+        Assert.DoesNotContain(services, d => d.ServiceType == typeof(LiveCollectionPool)); // only shared tables add it
         Assert.Single(services, d => d.ServiceType == typeof(ILiveIdentity));
         Assert.Single(services, d => d.ServiceType == typeof(TimeProvider));
         var source = new InMemoryLiveSource<Todo, int>(t => t.Id);

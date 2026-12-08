@@ -7,7 +7,6 @@ internal static class LiveSetRegistration
 {
     public static void AddCore(IServiceCollection services)
     {
-        services.TryAddSingleton<LiveCollectionPool>();
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddScoped<ILiveIdentity>(_ => new FixedLiveIdentity());
         services.TryAddScoped<ILiveTransactions>(sp => new LiveTransactionRunner(sp, sp.GetRequiredService<ILiveIdentity>(), sp.GetRequiredService<TimeProvider>()));
@@ -30,14 +29,13 @@ internal static class LiveSetRegistration
         }
 
         // Default: one registration per scope, with the factory resolved from the scope and a pool of its own, so nothing
-        // is shared between scopes (circuits, or tests' scopes). Shared: one registration over the process-wide pool.
-        var lifetime = options.IsShared ? ServiceLifetime.Singleton : ServiceLifetime.Scoped;
-        services.Add(new ServiceDescriptor(
-            typeof(LiveTableRegistration<TRow, TKey>),
-            sp => options.IsShared
-                ? new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp), sp.GetRequiredService<LiveCollectionPool>())
-                : new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp), new LiveCollectionPool()),
-            lifetime));
+        // is shared between scopes (circuits, or tests' scopes). A shared table's registration (and its process-wide pool)
+        // is added by LiveSet.Sharing through options.Registrations.
+        if (!options.IsShared)
+        {
+            services.AddScoped(sp => new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp), new LiveCollectionPool()));
+        }
+
         services.AddScoped(sp => new LiveTable<TRow, TKey>(
             sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>(),
             sp.GetRequiredService<ILiveIdentity>(),
@@ -46,20 +44,9 @@ internal static class LiveSetRegistration
         services.AddScoped<ILiveTable<TRow, TKey>>(sp => sp.GetRequiredService<LiveTable<TRow, TKey>>());
         services.AddScoped<ILiveTableSeeding<TRow>>(sp => sp.GetRequiredService<LiveTable<TRow, TKey>>());
 
-        if (!options.IsShared)
+        foreach (var register in options.Registrations)
         {
-            return;
+            register(services);
         }
-
-        // Whether the source is user-dependent is known only once the factory is built (it may need services), so both
-        // are registered; resolving the one that doesn't match the source throws with a pointer to the other.
-        services.Add(new ServiceDescriptor(
-            typeof(ILiveCollection<TRow, TKey>),
-            sp => new PooledLiveCollection<TRow, TKey>(sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>()),
-            lifetime));
-        services.Add(new ServiceDescriptor(
-            typeof(ILiveCollectionSource<TRow, TKey>),
-            sp => new LiveCollectionSource<TRow, TKey>(sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>()),
-            lifetime));
     }
 }

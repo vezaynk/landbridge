@@ -8,6 +8,7 @@
     <Project Path="src/LiveSet.Blazor.Analyzers/LiveSet.Blazor.Analyzers.csproj" />
     <Project Path="src/LiveSet.Blazor/LiveSet.Blazor.csproj" />
     <Project Path="src/LiveSet.BrowserStorage/LiveSet.BrowserStorage.csproj" />
+    <Project Path="src/LiveSet.Sharing/LiveSet.Sharing.csproj" />
     <Project Path="src/Landbridge.Contracts/Landbridge.Contracts.csproj" />
     <Project Path="src/Landbridge.Acp/Landbridge.Acp.csproj" />
     <Project Path="src/Landbridge.Runner.Tunnel/Landbridge.Runner.Tunnel.csproj" />
