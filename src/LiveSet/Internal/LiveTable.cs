@@ -17,8 +17,9 @@ namespace LiveSet;
 /// <see cref="CreateSeed"/> attach temporarily when nothing else holds it.
 /// </para>
 /// <para>
-/// Locking: one lock (<c>_gate</c>) guards all table state. It is never held while calling into the pool or subscribing
-/// to a collection, so the order is always collection → table → table caches. Collection switches are
+/// Threading: the table's state is guarded by its scope's gate (<see cref="LiveScope"/>), shared by every table of the
+/// scope, so a scope runs one thing at a time. The collection's deliveries are posted to the gate and never wait for it.
+/// The gate is not held while calling into the pool or subscribing to a collection. Collection switches are
 /// <c>Idle</c>, <c>Running</c>, or <c>Again</c>: a switch requested while another runs is picked up by the running
 /// one, which also finishes disposal.
 /// </para>
@@ -39,7 +40,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     [ThreadStatic]
     private static bool t_reportingLocalError;
 
-    private readonly Lock _gate = new();
+    private readonly LiveScope _scope;
     private readonly LiveTableRegistration<TRow, TKey> _registration;
     private readonly LiveTableOptions<TRow, TKey> _options;
     private readonly ILiveIdentity _identity;
@@ -94,8 +95,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private Exception? _attachError;
     private Exception? _localError;
 
-    public LiveTable(LiveTableRegistration<TRow, TKey> registration, ILiveIdentity identity, IServiceProvider services, TimeProvider time)
+    public LiveTable(LiveTableRegistration<TRow, TKey> registration, ILiveIdentity identity, IServiceProvider services, TimeProvider time, LiveScope? scope = null)
     {
+        _scope = scope ?? new LiveScope();
         _registration = registration;
         _options = registration.Options;
         _identity = identity;
@@ -129,12 +131,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public IObservable<IReadOnlySet<TKey>> PendingKeys => Held(() => _pendingKeys.Changes);
 
+    /// <summary>The scope's gate (tests).</summary>
+    internal LiveScope Scope => _scope;
+
     /// <summary>The source currently attached (tests).</summary>
     internal LiveSourceRef? AttachedSource
     {
         get
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 return _attachment?.Source;
             }
@@ -177,7 +182,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         t_reportingLocalError = true;
         try
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 SetLocalError(error);
             }
@@ -200,7 +205,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public Optional<TRow> Lookup(TKey key)
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Live)
             {
@@ -214,7 +219,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         using var hold = Hold();
-        lock (_gate)
+        using (_scope.Enter())
         {
             return _life == TableLife.Live && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
         }
@@ -241,7 +246,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using var hold = Hold();
         TxEntry entry;
         MutationContext<TRow, TKey> context;
-        lock (_gate)
+        using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             var attachment = _attachment;
@@ -369,7 +374,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// <summary>Handoff (spec §6.4): remove the transaction and recompute its key in one edit.</summary>
     private void Complete(TxEntry entry)
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (RemoveTransaction(entry))
             {
@@ -391,7 +396,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// <summary>Rollback (spec §6.3).</summary>
     private void Fail(TxEntry entry, Exception error)
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (RollBack(entry, error))
             {
@@ -454,7 +459,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// <summary>
     /// Drops every transaction on an identity switch. The overlay is removed against the still-attached collection (its
     /// synced rows stay until the switch replaces them) and only then are the tasks failed, before any attach: a handler
-    /// that finishes during the switch finds its transaction already failed. Call under <c>_gate</c>.
+    /// that finishes during the switch finds its transaction already failed. Call under the scope's gate.
     /// </summary>
     private void FailAllTransactions()
     {
@@ -604,7 +609,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     /// <summary>Recomputes keys and publishes rows that differ (row comparer) in one edit per cache.</summary>
     /// <remarks>
-    /// Publishing notifies subscribers while <c>_gate</c> is held, and a subscriber (or a continuation it pumps) can
+    /// Publishing notifies subscribers while the scope's gate is held, and a subscriber (or a continuation it pumps) can
     /// re-enter and change transactions. A nested call just marks the pass dirty; the outer pass then starts over from
     /// the latest state so its already-built edits cannot overwrite the nested result.
     /// </remarks>
@@ -754,7 +759,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _attachmentCheckQueued = true;
         ThreadPool.QueueUserWorkItem(static table =>
         {
-            lock (table._gate)
+            using (table._scope.Enter())
             {
                 table._attachmentCheckQueued = false;
             }
@@ -784,7 +789,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private IDisposable Hold()
     {
         bool initialize;
-        lock (_gate)
+        using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             _holders++;
@@ -794,7 +799,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         var release = Disposable.Create(() =>
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _holders--;
             }
@@ -836,7 +841,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 failure = ex;
             }
 
-            lock (_gate)
+            using (_scope.Enter())
             {
                 _resolved ??= source;
                 _identityError ??= failure;
@@ -860,7 +865,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Live)
             {
@@ -905,7 +910,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             failure = ex;
         }
 
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Live)
             {
@@ -964,7 +969,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Attaches to the collection the table should read now, or detaches. Never called under <c>_gate</c> and never
+    /// Attaches to the collection the table should read now, or detaches. Never called under the scope's gate and never
     /// throws: an attach failure detaches the previous collection (fail closed) and surfaces as <see cref="Error"/>.
     /// </summary>
     private void UpdateAttachment()
@@ -974,7 +979,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             LiveSourceRef? desired;
             Attachment? previous;
             LiveSeed<TRow>? seed = null;
-            lock (_gate)
+            using (_scope.Enter())
             {
                 if (_switch != AttachmentSwitch.Idle)
                 {
@@ -1022,7 +1027,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             Attachment? extraDispose = null;
             var stale = false;
-            lock (_gate)
+            using (_scope.Enter())
             {
                 var nowDesired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
                 if (desired is not null && nowDesired is not null && !Equals(desired, nowDesired))
@@ -1077,7 +1082,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 // Releasing the previous collection must not leave the table mid-switch.
             }
 
-            lock (_gate)
+            using (_scope.Enter())
             {
                 var again = _switch == AttachmentSwitch.Again;
                 _switch = AttachmentSwitch.Idle;
@@ -1113,7 +1118,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     private void OnDelta(Attachment attachment, IChangeSet<TRow, TKey> changes)
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (attachment.IsDisposed || _life == TableLife.TornDown)
             {
@@ -1167,7 +1172,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     private void OnCollectionStatus(Attachment attachment)
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (ReferenceEquals(attachment, _attachment))
             {
@@ -1187,7 +1192,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public LiveSeed<TRow>? CreateSeed()
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Live)
             {
@@ -1198,7 +1203,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using var hold = Hold();
         Attachment? attachment;
         ClaimsPrincipal? user;
-        lock (_gate)
+        using (_scope.Enter())
         {
             attachment = IsCurrent(_attachment) ? _attachment : null;
             user = _principal;
@@ -1233,7 +1238,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         ArgumentNullException.ThrowIfNull(seed);
         bool initialize;
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Live || _everAttached)
             {
@@ -1249,7 +1254,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             Initialize();
         }
 
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_everAttached)
             {
@@ -1279,7 +1284,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public void Dispose()
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Live)
             {
@@ -1313,7 +1318,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// <summary>Disposes the caches and status streams once disposed and fully detached.</summary>
     private void TryTearDown()
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
             if (_life != TableLife.Disposed || _switch != AttachmentSwitch.Idle || _attachment is not null)
             {
@@ -1360,16 +1365,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public LiveSourceRef Source => lease.Collection.SourceRef;
 
-        /// <summary>The collection's rows as seen through this attachment (guarded by the table's lock).</summary>
+        /// <summary>The collection's rows as seen through this attachment (guarded by the scope's gate).</summary>
         public Dictionary<TKey, TRow> Rows { get; } = [];
 
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
         public void Subscribe()
         {
-            _subscriptions.Add(Collection.Connect().Subscribe(changes => table.OnDelta(this, changes)));
-            _subscriptions.Add(Collection.IsSyncedChanged.Subscribe(_ => table.OnCollectionStatus(this)));
-            _subscriptions.Add(Collection.ErrorChanged.Subscribe(_ => table.OnCollectionStatus(this)));
+            // The collection delivers under its own lock, possibly to many scopes: post, never wait for this scope.
+            _subscriptions.Add(Collection.Connect().Subscribe(changes => table._scope.Post(() => table.OnDelta(this, changes))));
+            _subscriptions.Add(Collection.IsSyncedChanged.Subscribe(_ => table._scope.Post(() => table.OnCollectionStatus(this))));
+            _subscriptions.Add(Collection.ErrorChanged.Subscribe(_ => table._scope.Post(() => table.OnCollectionStatus(this))));
         }
 
         public void Dispose()
