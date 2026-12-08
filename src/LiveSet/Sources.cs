@@ -1,8 +1,8 @@
 namespace LiveSet;
 
 /// <summary>
-/// Identifies one source for the collection pool. Two refs are equal when their <see cref="Key"/>s are equal; the pool
-/// shares one collection per key (spec §4.1). <see cref="State"/> carries whatever the factory needs to create the
+/// Identifies one source. Two refs are equal when their <see cref="Key"/>s are equal: an identity change that resolves an
+/// equal ref switches nothing (spec §4.4), and a seed is used only for an equal key (spec §8.3). <see cref="State"/> carries whatever the factory needs to create the
 /// source (for Electric, the <c>ShapeDefinition</c>) and is not part of equality.
 /// </summary>
 /// <param name="Key">A stable, value-based key. Must be identical across processes for equal sources (it is compared
@@ -67,9 +67,10 @@ public interface ILiveSourceFactory<TRow, TKey>
     LiveSourceRef Resolve(System.Security.Claims.ClaimsPrincipal user);
 
     /// <summary>
-    /// Creates the source for <paramref name="source"/>. Called by the pool once per active key. When
+    /// Creates the source for <paramref name="source"/>. Called by a table each time it connects; the table owns the result and disposes it when it detaches. A factory may
+    /// share the work behind equal keys (the Electric client shares one stream per shape). When
     /// <paramref name="seed"/> is given (its <see cref="LiveSeed{TRow}.SourceKey"/> equals <paramref name="source"/>'s key),
-    /// the factory should resume from <see cref="LiveSeed{TRow}.ResumeToken"/> when it can; the collection itself starts
+    /// the factory should resume from <see cref="LiveSeed{TRow}.ResumeToken"/> when it can; the table itself starts
     /// with the seed's rows either way.
     /// </summary>
     LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed);

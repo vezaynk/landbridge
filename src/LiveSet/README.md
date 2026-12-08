@@ -33,27 +33,28 @@ builder.Services.AddLiveSet()
         .Local([new DraftFilter("default", ShowCompleted: false)]));
 ```
 
-| Connector | Package | Can be `.Shared()` | Optimistic Handoff |
+| Connector | Package | Shared between scopes | Optimistic Handoff |
 | --- | --- | --- | --- |
-| `.Shape(...)` | `LiveSet.ElectricSql` | Yes | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
-| `.Fetch(...)` | `LiveSet` | Yes (then creates a DI scope per fetch) | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
-| `.Local(...)` | `LiveSet` | No | Automatic (commits to memory / `ILocalStore<TRow>`) |
-| `.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)` | `LiveSet.BrowserStorage` | No | Automatic (serializes via `JsonTypeInfo<TRow>`) |
+| `.Shape(...)` | `LiveSet.ElectricSql` | One stream and materialized shape per shape (the client's cache) | `await ctx.WaitForTxAsync(txid)` (`ulong` Postgres txid) |
+| `.Fetch(...)` | `LiveSet` | Nothing | `await ctx.RefetchAsync()` (or `await table.RefreshAsync()`) |
+| `.Local(...)` | `LiveSet` | Nothing | Automatic (commits to memory / `ILocalStore<TRow>`) |
+| `.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)` | `LiveSet.BrowserStorage` | The browser storage | Automatic (serializes via `JsonTypeInfo<TRow>`) |
 
-Every table is per scope by default: each Blazor Server circuit, WebAssembly app or test scope syncs and holds its own
-rows, as each tab does in TanStack DB. `.Shared()` is a performance option for large tables read by many circuits: the
-synced rows are pooled process-wide and only pending changes and queries stay per circuit.
+Every table belongs to its scope: each Blazor Server circuit, WebAssembly app or test scope holds its own rows, as each
+tab does in TanStack DB. The table creates its source and folds its batches into its own rows; whatever is shared
+between scopes is shared by the source, which already knows what can be (the Electric client shares one stream per
+shape across every circuit that reads it).
 
 ### Resolving Tables in DI
 
 - **Components & per-request/per-circuit code** inject **`ILiveTable<TRow, TKey>`** (scoped) and **`ILiveTransactions`** (scoped).
-- **Trusted singleton/background services** inject **`ILiveCollection<TRow, TKey>`** (fixed sources) or **`ILiveCollectionSource<TRow, TKey>`** (calling `using var lease = source.Acquire(...)` for user-partitioned sources). Both exist only for `.Shared()` tables. Never inject `ILiveTable` into a singleton.
+- **Singleton/background services** read the source directly (for Electric, a shape from `IElectricClient`), or create a DI scope and resolve the table in it. Never inject `ILiveTable` into a singleton.
 
 ---
 
 ## Incremental Queries
 
-`ILiveTable<TRow, TKey>` and `ILiveCollection<TRow, TKey>` compose directly with LINQ-style `LiveStream<T, TKey>` operators (and expose raw `IObservable<IChangeSet<TRow, TKey>>` via `Connect()` when you want any DynamicData operator, then `.ToLiveStream(table)`):
+`ILiveTable<TRow, TKey>` composes directly with LINQ-style `LiveStream<T, TKey>` operators (and expose raw `IObservable<IChangeSet<TRow, TKey>>` via `Connect()` when you want any DynamicData operator, then `.ToLiveStream(table)`):
 
 ```csharp
 var search = new ReactiveVar<string>("");

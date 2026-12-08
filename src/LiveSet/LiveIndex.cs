@@ -11,7 +11,7 @@ namespace LiveSet;
 /// predicate over every row for every query, the table groups its rows by the value once, and each query reads one group.
 /// </summary>
 /// <remarks>
-/// The groups are built the first time a query on a table or collection uses the index and dropped when its last such
+/// The groups are built the first time a query on a table uses the index and dropped when its last such
 /// query unsubscribes. Building costs one pass over the rows; afterwards a row change touches only the groups it leaves
 /// and joins, whatever the number of live queries. Identity is the <see cref="LiveIndex{TRow, TValue}"/> instance, so
 /// share one instance rather than creating one per query.
@@ -73,7 +73,7 @@ public sealed class LiveIndexMatch<TRow, TValue>
     public IObservable<TValue> Value { get; }
 }
 
-/// <summary>Index-backed queries over tables and collections (spec §7.4).</summary>
+/// <summary>Index-backed queries over tables and sources (spec §7.4).</summary>
 public static class LiveIndexExtensions
 {
     /// <summary>The rows of <paramref name="table"/> matching <paramref name="match"/>, read from the index.</summary>
@@ -87,24 +87,9 @@ public static class LiveIndexExtensions
         ArgumentNullException.ThrowIfNull(match);
         return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value), [table]);
     }
-
-    /// <summary>
-    /// The synced rows of <paramref name="collection"/> matching <paramref name="match"/>, read from the index. The index is
-    /// shared by every query on the same collection instance.
-    /// </summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
-        this ILiveCollection<TRow, TKey> collection, LiveIndexMatch<TRow, TValue> match)
-        where TRow : notnull
-        where TKey : notnull
-        where TValue : notnull
-    {
-        ArgumentNullException.ThrowIfNull(collection);
-        ArgumentNullException.ThrowIfNull(match);
-        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(collection, match.Index, collection.Connect).Lookup(match.Value), [collection]);
-    }
 }
 
-/// <summary>The groups of one index over one table or collection, built on first use and dropped with the last query.</summary>
+/// <summary>The groups of one index over one table, built on first use and dropped with the last query.</summary>
 internal sealed class LiveIndexHost<TRow, TKey, TValue>
     where TRow : notnull
     where TKey : notnull

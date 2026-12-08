@@ -97,7 +97,7 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal ILiveTransactionParticipant? Participant { get; init; }
 
-    /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
+    /// <summary>Waits until <paramref name="token"/> has synced into this table.</summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
     {
         if (_fence is not ITxFence<TTxToken> fence)
@@ -200,7 +200,7 @@ public sealed class LiveTransactionContext
             : [];
     }
 
-    /// <summary>Waits until <paramref name="token"/> has synced into <paramref name="table"/>'s collection.</summary>
+    /// <summary>Waits until <paramref name="token"/> has synced into <paramref name="table"/>.</summary>
     public Task WaitForTxAsync<TRow, TKey, TTxToken>(ILiveTable<TRow, TKey> table, TTxToken token, CancellationToken cancellationToken = default)
         where TRow : notnull
         where TKey : notnull

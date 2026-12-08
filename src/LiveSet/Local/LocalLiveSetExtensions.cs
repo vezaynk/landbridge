@@ -53,7 +53,6 @@ public static class LocalLiveSetExtensions
             .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish))
             .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken, ctx.BeforeLocalPublish));
         builder.Options.IsBuiltInLocalPersistence = true;
-        builder.Options.CanShare = false;
         return builder;
     }
 

@@ -482,8 +482,8 @@ public sealed class LiveBinder : IDisposable
             }
         }
 
-        // Subscribe the replacement before releasing the old binding, so the tables and pooled collections it reads
-        // never drop to zero references in between (which would detach, clear and resync them).
+        // Subscribe the replacement before releasing the old binding, so the tables it reads never drop to zero
+        // subscribers in between (which would detach, clear and resync them).
         var created = create();
         created.Binding.Start();
         _slots[slot] = created;

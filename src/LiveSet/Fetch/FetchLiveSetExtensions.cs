@@ -13,9 +13,7 @@ public static class FetchLiveSetExtensions
     /// diffing updates incrementally via the table's comparer and optionally polling on a schedule.
     /// </summary>
     /// <remarks>
-    /// By default the collection is per scope and the delegate receives that scope's <see cref="IServiceProvider"/>. On a
-    /// <see cref="LiveTableBuilder{TRow, TKey}.Shared"/> table the collection is pooled across scopes and a fresh DI scope
-    /// is created for each fetch call, so scoped services (such as typed <c>HttpClient</c>s) resolve safely.
+    /// The source belongs to the table's scope, and the delegate receives that scope's <see cref="IServiceProvider"/>.
     /// </remarks>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
@@ -30,7 +28,6 @@ public static class FetchLiveSetExtensions
         return builder.Source(
             sp => new FetchLiveSource<TRow, TKey>(
                 sp,
-                createScopePerFetch: builder.Options.IsShared,
                 builder.Options.KeySelector,
                 keyForUser: null,
                 (services, _, ct) => fetch(services, ct),
@@ -39,8 +36,8 @@ public static class FetchLiveSetExtensions
     }
 
     /// <summary>
-    /// Configures a user-dependent pull source partitioned by <paramref name="keyForUser"/>. Equal keys share one
-    /// collection within a scope (or process-wide, on a shared table); switching users switches collections atomically.
+    /// Configures a user-dependent pull source partitioned by <paramref name="keyForUser"/>. Switching to a user
+    /// with another key switches sources atomically.
     /// </summary>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
@@ -57,7 +54,6 @@ public static class FetchLiveSetExtensions
         return builder.Source(
             sp => new FetchLiveSource<TRow, TKey>(
                 sp,
-                createScopePerFetch: builder.Options.IsShared,
                 builder.Options.KeySelector,
                 keyForUser,
                 fetch,

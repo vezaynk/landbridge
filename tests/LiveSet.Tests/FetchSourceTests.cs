@@ -318,7 +318,7 @@ public sealed class FetchSourceTests
     }
 
     [Fact]
-    public async Task Fetch_UserDependent_UpdatesPrincipalOnSameKeyTokenRefresh_AndMaterializesDeferredEnumerableBeforeScopeDispose()
+    public async Task Fetch_UserDependent_ResolvesServicesFromTheTablesScope()
     {
         var disposedScopes = new List<ScopedCounter>();
         var services = new ServiceCollection();
@@ -338,7 +338,7 @@ public sealed class FetchSourceTests
 
                     await Task.Yield();
                     return YieldDeferred(scoped, user);
-                }).Shared());
+                }));
 
         static IEnumerable<Todo> YieldDeferred(ScopedCounter scoped, ClaimsPrincipal user)
         {
@@ -349,9 +349,6 @@ public sealed class FetchSourceTests
         }
 
         using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
-        var sourceStore = root.GetRequiredService<ILiveCollectionSource<Todo, int>>();
-        Assert.Throws<InvalidOperationException>(() => sourceStore.Acquire(new LiveSourceRef("fetch:unseeded")));
-
         using var scope = root.CreateScope();
         var identity = scope.ServiceProvider.GetRequiredService<TestIdentity>();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -361,7 +358,8 @@ public sealed class FetchSourceTests
 
         await WaitUntilAsync(() => table.IsSynced);
         Assert.Equal("hello-alice:t1", cache.Lookup(1).Value.Title);
-        Assert.All(disposedScopes, s => Assert.True(s.IsDisposed));
+        var own = scope.ServiceProvider.GetRequiredService<ScopedCounter>();
+        Assert.All(disposedScopes, s => Assert.Same(own, s));
 
         // Same keyForUser ("alice") with refreshed token ("t2"): next refresh uses the updated ClaimsPrincipal!
         identity.Set(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice"), new Claim("token", "t2")], "test")));

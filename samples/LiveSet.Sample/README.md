@@ -3,10 +3,10 @@
 A Blazor Web App (interactive Server and WebAssembly) on LiveSet, LiveSet.Blazor and LiveSet.ElectricSql
 (`docs/liveset-spec.md` §12.7).
 
-- `projects`: one fixed shape shared by every user (`AppTables.Projects`). It is `.Shared()`, so on Blazor Server every
-  circuit reads one pooled copy of the rows.
-- `todos`: a per-user shape, `owner_id = $1` with the signed-in user (`AppTables.TodosFor`). It keeps the default: each
-  circuit holds its own rows (the Electric client still shares one stream per shape).
+- `projects`: one fixed shape shared by every user (`AppTables.Projects`). On Blazor Server every circuit's table
+  reads the one stream the Electric client caches for it.
+- `todos`: a per-user shape, `owner_id = $1` with the signed-in user (`AppTables.TodosFor`): one cached stream per
+  user, shared by that user's circuits.
 - `TodoBoard.razor` (in `LiveSet.Sample.Client/Shared`, used by both pages): search through `ReactiveVar` + `Filter`,
   the many-to-one join todo → project name (`RightJoinMany` + `TransformMany`, spec §7.3), `ConnectWithMetadata()` for
   pending styling, sorted by done, then creation time.
@@ -21,8 +21,8 @@ A Blazor Web App (interactive Server and WebAssembly) on LiveSet, LiveSet.Blazor
   protocol parameters pass through. A request whose definition differs from the server's (another user's id, a
   different `where`) gets 403.
 - WebAssembly starts from the prerendered rows and resumes the shapes from the prerender's handle and offset (§8.3).
-- `/todos/auto` uses `InteractiveAuto`: the first visit runs on a Server circuit (sharing the server's pooled
-  `projects` collection) while the WebAssembly bundle downloads; later visits run in the browser, resuming from the prerender.
+- `/todos/auto` uses `InteractiveAuto`: the first visit runs on a Server circuit (reading the server's cached
+  `projects` shape) while the WebAssembly bundle downloads; later visits run in the browser, resuming from the prerender.
   The board shows which renderer is active.
 
 ## Run

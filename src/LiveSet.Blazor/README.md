@@ -48,7 +48,7 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
   `UseReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
   `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence
   `search.Value`). `[Inject]` services, `readonly`/`const`/`static` members, comparers, callbacks, and reactive streams
-  (`ILiveTable`, `ILiveCollection`, `LiveStream`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
+  (`ILiveTable`, `LiveStream`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
   `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when subscribed directly, while
   synchronous snapshot reads on them (`Value`, `IsSynced`, `PendingCount`, `Error`) still warn.
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in

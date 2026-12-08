@@ -134,22 +134,6 @@ public sealed class IndexTests
     }
 
     [Fact]
-    public void CollectionIndex_IsSharedAcrossScopes()
-    {
-        using var host = Host.Create();
-        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
-        var collection = host.Root.GetRequiredService<ILiveCollection<Todo, int>>();
-        using var first = new Recorder<Todo, int>(collection.Where(ByProject.Is(1)));
-        using var second = new Recorder<Todo, int>(collection.Where(ByProject.Is(2)));
-        Assert.Equal([1], first.Items.Keys);
-        Assert.Equal([2], second.Items.Keys);
-
-        host.Todos.Default.Upsert(new Todo(1, "a", ProjectId: 2));
-        Assert.Empty(first.Items);
-        Assert.Equal([1, 2], second.Items.Keys.Order());
-    }
-
-    [Fact]
     public void RandomChanges_MatchWhere()
     {
         using var host = Host.Create();

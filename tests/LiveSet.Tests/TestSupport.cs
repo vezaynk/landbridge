@@ -53,16 +53,11 @@ internal sealed class Host : IDisposable
 
     public FakeTimeProvider Time { get; }
 
-    public LiveCollectionPool Pool => Root.GetRequiredService<LiveCollectionPool>();
-
-    internal LiveTableRegistration<Todo, int> TodoRegistration => Root.GetRequiredService<LiveTableRegistration<Todo, int>>();
-
     public static Host Create(
         Action<LiveTableBuilder<Todo, int>>? configure = null,
         bool userDependent = false,
         bool manualIdentity = false,
-        Action<IServiceCollection>? services = null,
-        bool shared = true)
+        Action<IServiceCollection>? services = null)
     {
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var todos = new InMemoryLiveSource<Todo, int>(t => t.Id, userDependent ? u => u.Identity?.Name ?? "anonymous" : null, time);
@@ -80,28 +75,17 @@ internal sealed class Host : IDisposable
             .AddTable<Todo, int>(t => t.Id, t =>
             {
                 t.InMemory(todos);
-                if (shared)
-                {
-                    t.Shared();
-                }
-
                 configure?.Invoke(t);
             })
-            .AddTable<Project, int>(p => p.Id, t =>
-            {
-                t.InMemory(projects);
-                if (shared)
-                {
-                    t.Shared();
-                }
-            });
+            .AddTable<Project, int>(p => p.Id, t => t.InMemory(projects));
         var root = collection.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         return new Host(root, todos, projects, time);
     }
 
     public Scope CreateScope() => new(Root.CreateScope());
 
-    public int RefCount(string key) => Pool.ReferenceCount(TodoRegistration, new LiveSourceRef(key));
+    /// <summary>How many tables are subscribed to <paramref name="key"/>'s sync (each attached table holds one subscription).</summary>
+    public int RefCount(string key) => Todos[key].SubscriberCount;
 
     public void Dispose() => Root.Dispose();
 }

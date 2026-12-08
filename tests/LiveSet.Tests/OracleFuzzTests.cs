@@ -183,7 +183,6 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 _projectRows.Dispose();
                 pipeline.Dispose();
                 _scope.Dispose();
-                Assert.Equal(0, _host.Pool.Count);
                 foreach (var key in SourceKeys)
                 {
                     Assert.Equal(0, _host.Todos[key].SubscriberCount);

@@ -4,8 +4,8 @@ using ElectricSql;
 namespace LiveSet.ElectricSql;
 
 /// <summary>
-/// Creates Electric sources for one table registration (spec §9.3): a fixed shape shared by every scope, or a shape
-/// computed from the user. Pool keys come from <see cref="ElectricSourceKey"/>.
+/// Creates Electric sources for one table (spec §9.3): a fixed shape, or a shape computed from the user. Source keys
+/// come from <see cref="ElectricSourceKey"/>; the client's shape cache shares one stream per shape between scopes.
 /// </summary>
 /// <typeparam name="TRow">The row type.</typeparam>
 /// <typeparam name="TKey">The table's key.</typeparam>
@@ -19,7 +19,7 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
     private readonly LiveSourceRef? _fixed;
     private readonly TimeProvider? _time;
 
-    /// <summary>A factory for a fixed shape, shared by every scope.</summary>
+    /// <summary>A factory for a fixed shape.</summary>
     /// <param name="client">The Electric client (singleton).</param>
     /// <param name="keySelector">The table's key selector.</param>
     /// <param name="shape">The shape.</param>

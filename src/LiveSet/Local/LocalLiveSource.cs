@@ -48,9 +48,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     {
         EnsureLoading();
 
-        // The rows belong to the scope, not to one collection: the pool may stop a collection and build the next one
-        // while the old one is still being torn down, so a collection's source must not end the shared sync. Only
-        // Dispose (end of scope) does.
+        // The rows belong to the scope, not to one connection: the table may drop a source and create the next one while
+        // the old one is still being torn down, so a created source must not end the shared sync. Only Dispose (end of
+        // scope) does.
         return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 

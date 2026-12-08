@@ -1,6 +1,6 @@
 # LiveSet.ElectricSql
 
-[ElectricSQL](https://electric-sql.com) connector for `LiveSet` on `.NET 10` — syncs Postgres shapes into in-memory collections (per scope, or pooled process-wide with `.Shared()`) with per-scope optimistic overlays, relational queries, prerender resume, and `txid`-fenced handoff.
+[ElectricSQL](https://electric-sql.com) connector for `LiveSet` on `.NET 10` — syncs Postgres shapes into per-scope tables (sharing one stream per shape between scopes) with optimistic overlays, relational queries, prerender resume, and `txid`-fenced handoff.
 
 ## Quickstart
 
@@ -20,12 +20,11 @@ builder.Services.AddElectricSql(o =>
 builder.Services.AddScoped<ITodoApi, TodoApi>();
 
 builder.Services.AddLiveSet()
-    // Fixed shape, shared: one pooled collection for the whole process
+    // Fixed shape: every circuit reads one stream through the client's shape cache
     .AddElectricTable<Project, Guid>(p => p.Id, t => t
-        .Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project))
-        .Shared())
+        .Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project)))
 
-    // User-dependent shape, per scope (the default): each circuit holds its own rows
+    // User-dependent shape: one stream per distinct resolved shape
     .AddElectricTable<Todo, Guid>(t => t.Id, t => t
         .Shape(user => ShapeDefinition.ForTable(
             "todos",
@@ -58,16 +57,20 @@ builder.Services.AddLiveSet()
 
 ## Service Lifetimes: Singleton vs. Scoped
 
-By default every table is per scope: each Blazor circuit, HTTP request or WebAssembly tab holds its own synced rows. Equal shapes still share one HTTP stream and materialized shape through `IElectricClient`'s cache. A `.Shared()` table separates **shared synced truth** (singleton, pooled across users/circuits that subscribe to the same shape) from **user identity and optimistic intent** (scoped):
+Every table belongs to its scope: each Blazor circuit, HTTP request or WebAssembly tab holds its own rows, overlay and
+queries. What is shared lives in the singleton `IElectricClient`: one HTTP stream and one materialized shape per distinct
+shape, cached by its options, however many circuits read it. A table that connects later subscribes to the cached shape
+and gets its rows without a new request.
 
 ```text
-Singleton (Process-Wide Pool, .Shared())             Scoped (Per Circuit / Request / Tab)
-┌────────────────────┐      ┌──────────────────────┐  ┌──────────────────────────────────────┐
-│ IElectricClient    │ ───▶ │ LiveCollectionPool   │ ─▶ ILiveTable<TRow, TKey>               │
-│ (cached shapes)    │      │  ILiveCollection     │  │  + ILiveIdentity (ClaimsPrincipal)   │
-└────────────────────┘      │  (ref-counted)       │  │  + VisibleWhen filter                │
-                            └──────────────────────┘  │  + Optimistic overlay & transactions │
-                                                      └──────────────────────────────────────┘
+Singleton                                  Scoped (Per Circuit / Request / Tab)
+┌──────────────────────────┐  batches   ┌──────────────────────────────────────┐
+│ IElectricClient          │ ─────────▶ │ ILiveTable<TRow, TKey>               │
+│  one stream + shape per  │            │  + its rows (from the shape)         │
+│  distinct shape (cached) │ ─────────▶ │  + ILiveIdentity (ClaimsPrincipal)   │
+└──────────────────────────┘  (each     │  + VisibleWhen filter                │
+                               scope)   │  + Optimistic overlay & transactions │
+                                        └──────────────────────────────────────┘
 ```
 
 | Service | DI Lifetime | When to Inject | Notes |
@@ -75,9 +78,7 @@ Singleton (Process-Wide Pool, .Shared())             Scoped (Per Circuit / Reque
 | `ILiveTable<TRow, TKey>` | **Scoped** | Razor components, scoped view-models, minimal API / controller handlers | Includes the current user's shape, `VisibleWhen`, and this scope's optimistic mutations. **Never inject into a singleton** (fails DI scope validation). |
 | `ILiveTransactions` / `LiveAction<T>` | **Scoped** | Components & scoped services running multi-row or cross-table optimistic writes | Coordinates atomic rollback across participating scoped tables. |
 | `ILiveIdentity` | **Scoped** | Automatic (`AddBlazor()` wires `AuthenticationStateProvider`) | Consumed as a reactive stream; never blocks DI resolution. |
-| `ILiveCollection<TRow, TKey>` | **Singleton** | Hosted services, background workers, server-side caches (**fixed** `.Shape(def).Shared()` tables only) | Read-only synced rows (`Connect()`, `Lookup(key)`). No optimistic overlay and **bypasses `VisibleWhen`** — never render a user's UI directly from it. |
-| `ILiveCollectionSource<TRow, TKey>` | **Singleton** | Hosted services & background jobs inspecting **user-dependent** `.Shape(user => ...).Shared()` tables | Call `using var lease = source.Acquire(user)` or `source.Acquire(shape)` to borrow a ref-counted `ILiveCollectionLease<TRow, TKey>`. **Always dispose leases**; an undisposed lease pins the shape against idle eviction. |
-| `IElectricClient` | **Singleton** | Registered once via `AddElectricSql(...)` | Owns HTTP connections, shape caching, and idle eviction. |
+| `IElectricClient` | **Singleton** | Registered once via `AddElectricSql(...)`; hosted services and background jobs read shapes from it directly (`GetShape(...)`) | Owns HTTP connections, shape caching, and idle eviction. A shape read here has no overlay and **bypasses `VisibleWhen`**: never render a user's UI from it. |
 
 ### Resolving Scoped Services in Mutation Handlers
 
@@ -96,9 +97,9 @@ Singleton (Process-Wide Pool, .Shared())             Scoped (Per Circuit / Reque
 
 ## Partitioning & Visibility
 
-### Core Rule: One Table = One Pooled Shape per Scope
+### Core Rule: One Table = One Shape at a Time
 
-Each distinct shape resolved by `.Shape(...)` maps to **one** `LiveCollection` in the pool (the scope's, or the process-wide one for `.Shared()` tables) keyed by `ElectricSourceKey` (table, `where`, `params`, `columns`, `replica`, and `log`). LiveSet deliberately never merges multiple shapes into a single table, because a row moving between two shapes would arrive as an uncoordinated delete on one stream and insert on another.
+A table reads **one** shape at a time: the one `.Shape(...)` resolves for the current user, identified by `ElectricSourceKey` (table, `where`, `params`, `columns`, `replica`, and `log`). LiveSet deliberately never merges multiple shapes into a single table, because a row moving between two shapes would arrive as an uncoordinated delete on one stream and insert on another.
 
 Choose the shape pattern that matches your data's ownership:
 
@@ -139,14 +140,14 @@ t.Shape(user =>
 })
 ```
 
-- Sorting `teamIds` keeps the pool key deterministic regardless of claim order.
+- Sorting `teamIds` keeps the shape (and its source key) deterministic regardless of claim order, so equal teams share one cached stream.
 - Keeping `where` static (`= ANY($2)`) instead of interpolating `$2, $3, ...` avoids SQL template proliferation, and moving a row from one of the user's teams to another arrives on the single shape stream as one atomic `update`.
 
 ### Never Partition by Headers or Credentials
 
-- **Headers and secrets are excluded from `ElectricSourceKey`.** Parameters named `secret`, `api_secret`, `token`, `access_token`, `api_key`, or `password` (and all HTTP headers) are stripped from pool keys so secrets never leak into Blazor prerender seeds and token rotations do not duplicate collections.
-- **Consequence:** Never rely on an upstream proxy that serves different row slices for the same `(table, where, params)` based solely on a `Cookie` or `Authorization` header — two users on Blazor Server would compute the same `ElectricSourceKey` and share one pooled collection! Always include the partitioning identity (`owner_id = $1`, `tenant_id = $1`) in `where` / `whereParams`.
-- **Dynamic `RequestValue` delegates are rejected** on user-dependent shapes because per-call delegate instances defeat value-based pooling.
+- **Headers and secrets are excluded from `ElectricSourceKey`.** Parameters named `secret`, `api_secret`, `token`, `access_token`, `api_key`, or `password` (and all HTTP headers) are stripped from source keys so secrets never leak into Blazor prerender seeds and token rotations do not switch sources.
+- **Consequence:** Never rely on an upstream proxy that serves different row slices for the same `(table, where, params)` based solely on a `Cookie` or `Authorization` header — two users on Blazor Server would compute the same shape options and share one cached stream in `IElectricClient`! Always include the partitioning identity (`owner_id = $1`, `tenant_id = $1`) in `where` / `whereParams`.
+- **Dynamic `RequestValue` delegates are rejected** on user-dependent shapes because per-call delegate instances defeat the client's value-based shape cache.
 
 ### When to Use `VisibleWhen`
 
@@ -162,12 +163,12 @@ Prefer Postgres-side filtering in `.Shape(...)` whenever possible so unauthorize
 
 Component code and table registrations (`AddAppTables()`) stay **100% identical** across Blazor Server, WebAssembly, and Auto render modes. Only how `IElectricClient` and `ITodoApi` are wired differs per host:
 
-| Render Mode | Where `LiveTable` Runs | Where `IElectricClient` Connects | Collection Pooling | Prerender Seeding (`Persist` + `UsePersistedTable`) |
+| Render Mode | Where `LiveTable` Runs | Where `IElectricClient` Connects | Shared Between Scopes | Prerender Seeding (`Persist` + `UsePersistedTable`) |
 | --- | --- | --- | --- | --- |
-| **Interactive Server** | Server circuit | Directly to internal Electric (`http://electric:3000` + `Secret`) | Per circuit; `.Shared()` tables are shared across all circuits in the server process | Optional for `.Shared()` tables (prerender and circuit share the in-process pool) |
+| **Interactive Server** | Server circuit | Directly to internal Electric (`http://electric:3000` + `Secret`) | One stream per shape for all circuits in the process (client cache); rows per circuit | Optional: the circuit's table resubscribes to the shape prerendering already loaded in the client cache |
 | **Interactive WebAssembly** | Browser (`wasm`) | Browser → Your ASP.NET Core auth proxy (`MapElectricShapes`) → Electric | Per browser tab | Hydrates initial rows from HTML and resumes from `(handle, offset)` without re-downloading the snapshot |
 | **Interactive Auto** | Server on first visit; WASM once cached | Server → Electric directly; Browser → `MapElectricShapes` proxy | As Interactive Server on the server; per-tab in WASM | Seamless handoff for both initial visit and subsequent WASM loads |
-| **Static SSR (prerender)** | Server HTTP request | Directly to internal Electric | Reuses the server's singleton `LiveCollectionPool` for `.Shared()` tables | Serializes synced snapshot + resume token into `PersistentComponentState` |
+| **Static SSR (prerender)** | Server HTTP request | Directly to internal Electric | Loads the shape into the server's `IElectricClient` cache | Serializes synced snapshot + resume token into `PersistentComponentState` |
 
 ### Complete Isomorphic Setup (`InteractiveAuto` / `InteractiveWebAssembly` + Server)
 

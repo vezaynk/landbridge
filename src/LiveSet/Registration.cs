@@ -10,7 +10,7 @@ namespace LiveSet;
 public static class LiveSetServiceCollectionExtensions
 {
     /// <summary>
-    /// Adds LiveSet's services: the collection pool for shared tables (singleton), <see cref="TimeProvider"/> if missing, and a
+    /// Adds LiveSet's services: the scope's gate, <see cref="TimeProvider"/> if missing, and a
     /// default anonymous <see cref="ILiveIdentity"/> (scoped, replaced by <c>LiveSet.Blazor</c>). Idempotent.
     /// </summary>
     public static LiveSetBuilder AddLiveSet(this IServiceCollection services)
@@ -31,9 +31,7 @@ public sealed class LiveSetBuilder
 
     /// <summary>
     /// Registers a table: scoped <see cref="ILiveTable{TRow, TKey}"/> (also <see cref="ILiveTableSeeding{TRow}"/>), plus the
-    /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. Shared tables also register the singleton
-    /// <see cref="ILiveCollection{TRow, TKey}"/> (fixed source) or <see cref="ILiveCollectionSource{TRow, TKey}"/>
-    /// (user-dependent source). One registration per
+    /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
     public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
@@ -73,28 +71,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableOptions<TRow, TKey> Options { get; }
 
     /// <summary>
-    /// Sets the source factory. By default it is resolved per scope and its collections live in that scope: each Blazor
-    /// Server circuit, WebAssembly app or test scope syncs and holds its own rows, and nothing is shared between scopes.
-    /// Call <see cref="Shared"/> to pool the collections process-wide instead.
+    /// Sets the source factory. It is resolved per scope, and the table owns the sources it creates: each Blazor Server
+    /// circuit, WebAssembly app or test scope holds its own rows. A source may share work between scopes itself (the
+    /// Electric client shares one stream per shape).
     /// </summary>
     public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory)
     {
         ArgumentNullException.ThrowIfNull(factory);
         Options.SourceFactory = factory;
-        return this;
-    }
-
-    /// <summary>
-    /// Shares the table's synced rows between scopes (spec §4.1): the source factory is resolved once from the root
-    /// provider and each source key's collection is pooled process-wide, so every Blazor Server circuit reading it shares one
-    /// copy of the rows and one sync. Pending changes and queries stay per scope. A performance option for large tables
-    /// read by many circuits; it enables <see cref="ILiveCollection{TRow, TKey}"/> and
-    /// <see cref="ILiveCollectionSource{TRow, TKey}"/> for trusted server code. Not available for local sources, whose
-    /// rows belong to one scope.
-    /// </summary>
-    public LiveTableBuilder<TRow, TKey> Shared()
-    {
-        Options.IsShared = true;
         return this;
     }
 
@@ -183,12 +167,6 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Creates the source factory.</summary>
     public Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>>? SourceFactory { get; internal set; }
-
-    /// <summary>Whether the synced rows are pooled process-wide (<see cref="LiveTableBuilder{TRow, TKey}.Shared"/>) rather than per scope.</summary>
-    public bool IsShared { get; internal set; }
-
-    /// <summary>False for sources whose rows belong to one scope (local and browser-storage tables).</summary>
-    internal bool CanShare { get; set; } = true;
 
     /// <summary>The optional visibility predicate.</summary>
     public Func<ClaimsPrincipal, TRow, bool>? VisibleWhen { get; internal set; }
