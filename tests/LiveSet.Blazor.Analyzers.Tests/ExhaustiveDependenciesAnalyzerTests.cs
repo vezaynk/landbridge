@@ -2492,6 +2492,269 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task SetParametersMultiHopBackwardGoto_RenderTreeReplacement_OverloadDisambiguation_DeadStaleOverwrite_AndNonEmptyForEach_AreVerified()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            using System.Threading.Tasks;
+            using LiveSet;
+            using LiveSet.Blazor;
+            using Microsoft.AspNetCore.Components;
+            using Microsoft.AspNetCore.Components.Rendering;
+
+            namespace TestApp;
+
+            public sealed record Todo(int Id, int ProjectId, bool Done);
+
+            // 1. Multi-hop backward goto (4-hop and 20-hop) skipping assignment vs assigning before return
+            public sealed class MultiHopBackwardGotoComponent : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _fourHopSkipped;
+                private LiveStream<Todo, int>? _twentyHopSkipped;
+                private LiveStream<Todo, int>? _fourHopAssigned;
+
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public int Branch { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    if (Branch == 0)
+                    {
+                        _fourHopSkipped = Todos.Where(t => t.ProjectId == ProjectId);
+                        _twentyHopSkipped = Todos.Where(t => t.ProjectId == ProjectId);
+                        _fourHopAssigned = Todos.Where(t => t.ProjectId == ProjectId);
+                        return base.SetParametersAsync(ParameterView.Empty);
+                    }
+
+                    if (Branch == 1)
+                    {
+                        _twentyHopSkipped = Todos.Where(t => t.ProjectId == ProjectId);
+                        goto l1;
+                    }
+
+                    _fourHopSkipped = Todos.Where(t => t.ProjectId == ProjectId);
+                    _fourHopAssigned = Todos.Where(t => t.ProjectId == ProjectId);
+                    goto m1;
+
+                l5:
+                    _fourHopAssigned = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                l4:
+                    goto l5;
+                l3:
+                    goto l4;
+                l2:
+                    goto l3;
+                l1:
+                    goto l2;
+
+                m20:
+                    return base.SetParametersAsync(ParameterView.Empty);
+                m19: goto m20;
+                m18: goto m19;
+                m17: goto m18;
+                m16: goto m17;
+                m15: goto m16;
+                m14: goto m15;
+                m13: goto m14;
+                m12: goto m13;
+                m11: goto m12;
+                m10: goto m11;
+                m9: goto m10;
+                m8: goto m9;
+                m7: goto m8;
+                m6: goto m7;
+                m5: goto m6;
+                m4: goto m5;
+                m3: goto m4;
+                m2: goto m3;
+                m1: goto m2;
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _fourHopSkipped!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _twentyHopSkipped!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _fourHopAssigned!, dependencies: ProjectId);
+                }
+            }
+
+            // 2. Subtype replacing BuildRenderTree does not invalidate base SetParametersAsync guarantee,
+            //    while subtype calling base.BuildRenderTree without base.SetParametersAsync still warns.
+            public class BaseReplacedRenderTreeComponent : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _s;
+
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    _s = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                    => _ = UseLiveQuery(() => _s!, dependencies: ProjectId);
+            }
+
+            public sealed class DerivedReplacesRenderTreeComponent : BaseReplacedRenderTreeComponent
+            {
+                protected override void BuildRenderTree(RenderTreeBuilder builder) { }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    StateHasChanged();
+                    return Task.CompletedTask;
+                }
+            }
+
+            public class BaseChainedRenderTreeComponent : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _chainedWarn;
+
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    _chainedWarn = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                    => _ = UseLiveQuery(() => _chainedWarn!, dependencies: ProjectId);
+            }
+
+            public sealed class DerivedCallsBaseRenderTreeComponent : BaseChainedRenderTreeComponent
+            {
+                protected override void BuildRenderTree(RenderTreeBuilder builder) => base.BuildRenderTree(builder);
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    StateHasChanged();
+                    return Task.CompletedTask;
+                }
+            }
+
+            // 3. Non-override SetParametersAsync(object) overload declared above override SetParametersAsync(ParameterView)
+            public sealed class OverloadedSetParametersComponent : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _fromRealOverride;
+
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public Task SetParametersAsync(object unused) => Task.CompletedTask;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    _fromRealOverride = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                    => _ = UseLiveQuery(() => _fromRealOverride!, dependencies: ProjectId);
+            }
+
+            // 4. Stale pre-apply write overwritten on all render paths vs partial overwrite vs escaped before overwrite,
+            //    and 5. foreach over non-empty collection (new[] { 1 }) vs dynamic collection
+            public sealed class DeadStaleOverwriteAndForEachComponent : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _overwrittenDirect;
+                private LiveStream<Todo, int>? _overwrittenViaHelper;
+                private LiveStream<Todo, int>? _overwrittenOnOneBranchOnly;
+                private LiveStream<Todo, int>? _escapedBeforeOverwrite;
+                private LiveStream<Todo, int>? _forEachOneElement;
+                private LiveStream<Todo, int>? _forEachDynamic;
+
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public bool Flag { get; set; }
+                [Parameter] public IEnumerable<int> DynamicItems { get; set; } = Array.Empty<int>();
+
+                private void RebuildHelper() => _overwrittenViaHelper = Todos.Where(t => t.ProjectId == ProjectId);
+
+                private void LoadViaOneElementForEach(ref LiveStream<Todo, int>? local)
+                {
+                    foreach (var n in new[] { 1 })
+                    {
+                        local = Todos.Where(t => t.ProjectId == ProjectId);
+                    }
+                }
+
+                private void LoadViaDynamicForEach(ref LiveStream<Todo, int>? local)
+                {
+                    foreach (var n in DynamicItems)
+                    {
+                        local = Todos.Where(t => t.ProjectId == ProjectId);
+                    }
+                }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _overwrittenDirect = Todos.Where(t => t.ProjectId == ProjectId);
+                    RebuildHelper();
+                    _overwrittenOnOneBranchOnly = Todos.Where(t => t.ProjectId == ProjectId);
+                    var localOverwritten = Todos.Where(t => t.ProjectId == ProjectId);
+
+                    parameters.SetParameterProperties(this);
+
+                    _escapedBeforeOverwrite = _overwrittenDirect;
+                    _overwrittenDirect = Todos.Where(t => t.ProjectId == ProjectId);
+                    RebuildHelper();
+                    if (Flag)
+                    {
+                        _overwrittenOnOneBranchOnly = Todos.Where(t => t.ProjectId == ProjectId);
+                    }
+
+                    foreach (var n in new[] { 1 })
+                    {
+                        localOverwritten = Todos.Where(t => t.ProjectId == ProjectId);
+                    }
+
+                    _ = UseLiveQuery(() => localOverwritten, dependencies: ProjectId);
+
+                    LoadViaOneElementForEach(ref _forEachOneElement);
+                    LoadViaDynamicForEach(ref _forEachDynamic);
+
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _overwrittenDirect!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _overwrittenViaHelper!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _overwrittenOnOneBranchOnly!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _escapedBeforeOverwrite!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _forEachOneElement!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _forEachDynamic!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(
+            [
+                "_fourHopSkipped",
+                "_twentyHopSkipped",
+                "_chainedWarn",
+                "_overwrittenOnOneBranchOnly",
+                "_escapedBeforeOverwrite",
+                "_forEachDynamic",
+            ],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
