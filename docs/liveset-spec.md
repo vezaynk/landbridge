@@ -446,7 +446,7 @@ should not await the fence.
 Each table is registered with one of two `.Shape(...)` overloads; the same registration runs on both hosts.
 
 ```csharp
-.Shape(ShapeDefinition<Project> shape)                                  // fixed: shared by every scope
+.Shape(ShapeDefinition<Project> shape)                                  // fixed: same shape in every scope
 .Shape(Func<ClaimsPrincipal, ShapeDefinition<Todo>> shapeFactory)       // user-dependent
 ```
 
@@ -496,7 +496,7 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
 ```csharp
 builder.Services.AddLiveSet()
     .AddElectricTable<Project, Guid>(project => project.Id, t => t
-        .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed, shared
+        .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
     .AddElectricTable<Todo, Guid>(todo => todo.Id, t => t
         .Shape(user => ShapeDefinition.ForTable(
             "todos", where: "owner_id = $1", whereParams: [user.GetUserId().ToString()], AppJson.Default.Todo))

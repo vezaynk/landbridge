@@ -467,6 +467,55 @@ public sealed class ReviewFindingsTests
         Assert.Equal([1, 2], again.Items.Keys.Order());
     }
 
+    // Cursor (PR #422, LiveTable.cs:1519): an incremental batch wrote its first rows before a later row threw, so the
+    // source's rows (what the next recompute publishes) held half a batch.
+    [Fact]
+    public void BatchThatThrowsPartWay_LeavesTheSourcesRowsAsTheyWere()
+    {
+        var armed = false;
+        var comparer = new ThrowingComparer(() => armed);
+        using var host = Host.Create(t => t.Comparer(comparer));
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var scope = host.CreateScope();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        armed = true;
+        // Key 5 is new (no comparison); key 1 exists, and comparing it throws.
+        host.Todos.Default.Upsert(new Todo(5, "new"), new Todo(1, "B"));
+        armed = false;
+
+        Assert.Equal("comparer bug", scope.Todos.Error!.Message);
+        Assert.Equal([1], SourceRows(scope.Todos).Keys);
+        Assert.Equal("A", SourceRows(scope.Todos)[1].Title);
+    }
+
+    // Cursor (PR #422): a reset installed a new instance for a row the comparer called unchanged, so the next full
+    // recompute replayed overlays against an object subscribers never saw.
+    [Fact]
+    public void Reset_KeepsTheInstanceOfAnUnchangedRow()
+    {
+        using var host = Host.Create();
+        var original = new Todo(1, "A");
+        host.Todos.Default.Reset([original]);
+        using var scope = host.CreateScope();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B")]);
+
+        Assert.Same(original, SourceRows(scope.Todos)[1]);
+        Assert.Same(original, rows.Items[1]);
+        Assert.Equal([1, 2], rows.Items.Keys.Order());
+    }
+
+    /// <summary>The attached source's rows: what the table's next recompute publishes.</summary>
+    private static IReadOnlyDictionary<int, Todo> SourceRows(ILiveTable<Todo, int> table)
+    {
+        var attachment = typeof(LiveTable<Todo, int>)
+            .GetField("_attachment", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(table)!;
+        return (IReadOnlyDictionary<int, Todo>)attachment.GetType().GetProperty("Rows")!.GetValue(attachment)!;
+    }
+
     // Cursor (PR #392, LiveTable.cs:358): a handler finishing while the new identity's collection was being created
     // completed a transaction the switch had already dropped.
     [Theory]

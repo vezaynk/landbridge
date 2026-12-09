@@ -1484,9 +1484,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     next.Remove(key);
                 }
 
+                List<KeyValuePair<TKey, TRow>>? kept = null;
                 foreach (var (key, row) in next)
                 {
-                    if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
+                    if (!Rows.TryGetValue(key, out var current))
+                    {
+                        changed.Add(key);
+                    }
+                    else if (comparer.Equals(current, row))
+                    {
+                        // Unchanged: keep the instance subscribers already have, as an incremental batch does.
+                        (kept ??= []).Add(new(key, current));
+                    }
+                    else
                     {
                         changed.Add(key);
                     }
@@ -1500,6 +1510,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     }
                 }
 
+                if (kept is not null)
+                {
+                    foreach (var (key, current) in kept)
+                    {
+                        next[key] = current;
+                    }
+                }
+
                 Rows.Clear();
                 foreach (var (key, row) in next)
                 {
@@ -1508,14 +1526,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             else
             {
+                // Stage first: a key selector or comparer that throws part-way leaves Rows as it was.
+                var staged = new Dictionary<TKey, TRow>(table._keyComparer);
                 foreach (var row in batch.Upserts)
                 {
                     var key = keySelector(row);
-                    if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
+                    var has = staged.TryGetValue(key, out var current) || Rows.TryGetValue(key, out current);
+                    if (!has || !comparer.Equals(current!, row))
                     {
-                        Rows[key] = row;
-                        changed.Add(key);
+                        staged[key] = row;
                     }
+                }
+
+                foreach (var (key, row) in staged)
+                {
+                    Rows[key] = row;
+                    changed.Add(key);
                 }
 
                 foreach (var key in batch.Deletes)
