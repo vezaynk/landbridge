@@ -353,7 +353,9 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         var result = await _fetch(_services, cancellationToken).ConfigureAwait(false);
         return result switch
         {
-            null => [],
+            // GetFromJsonAsync returns null for an empty body or JSON null. That is a failed pull, not an empty table.
+            null => throw new InvalidOperationException(
+                $"The Fetch delegate for {typeof(TRow).Name} returned null. Return an empty sequence for an empty table."),
             TRow[] array => array,
             List<TRow> list => list,
             _ => [.. result],

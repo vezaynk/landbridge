@@ -78,6 +78,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private long _attachGeneration;
     private LiveSourceRef? _creating;
 
+    // Completes when the create for _creating has been installed, overtaken or abandoned (a fence wait joins it).
+    private TaskCompletionSource? _createDone;
+
     // A delta arrived while the attached source wasn't the resolved source's (a switch in progress): its rows were
     // stored but not published, because visibility already follows the new context. The install publishes them.
     private bool _deferredRecompute;
@@ -187,6 +190,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             _localError = ex;
         }
+    }
+
+    /// <summary>No create is in flight any more: release fence waits that joined it.</summary>
+    private void ClearCreating()
+    {
+        _creating = null;
+        var done = _createDone;
+        _createDone = null;
+        done?.TrySetResult();
     }
 
     private void PublishStatus()
@@ -480,9 +492,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
-            if (IsCurrent(_attachment) && _attachment!.IsTerminated)
+            if (IsCurrent(_attachment) && _attachment!.IsTerminated && !_attachment.Source.Equals(_creating))
             {
-                // One reconnect for this wait. The fresh source is created by the hold below.
+                // One reconnect for this wait. The fresh source is created by the hold below. If a reconnect of this
+                // source is already being created (another wait's), this wait joins that one instead.
                 _reconnectTerminated = true;
             }
         }
@@ -491,19 +504,34 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Attachment? attachment;
         object? fence;
         TimeSpan timeout;
-        using (_scope.Enter())
+        while (true)
         {
-            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
-            attachment = IsCurrent(_attachment) ? _attachment : null;
-            if (attachment is { IsTerminated: true })
+            Task? creating = null;
+            using (_scope.Enter())
             {
-                // The one reconnect already happened (or the source died as it attached). Do not try again.
-                throw _attachError ?? attachment.Error ?? new InvalidOperationException(
-                    $"The LiveSet table for {typeof(TRow).Name} source ended before the fence token was delivered.");
+                ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+                attachment = IsCurrent(_attachment) ? _attachment : null;
+                if (attachment is { IsTerminated: true } && attachment.Source.Equals(_creating) && _createDone is { } done)
+                {
+                    // Another wait's reconnect is still being created: wait for that one source.
+                    creating = done.Task;
+                }
+                else
+                {
+                    if (attachment is { IsTerminated: true })
+                    {
+                        // The one reconnect already happened (or the source died as it attached). Do not try again.
+                        throw _attachError ?? attachment.Error ?? new InvalidOperationException(
+                            $"The LiveSet table for {typeof(TRow).Name} source ended before the fence token was delivered.");
+                    }
+
+                    fence = attachment?.Created.Fence;
+                    timeout = _options.FenceTimeout;
+                    break;
+                }
             }
 
-            fence = attachment?.Created.Fence;
-            timeout = _options.FenceTimeout;
+            await creating.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         if (fence is not ITxFence<TTxToken> typed)
@@ -2327,6 +2355,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         LiveSourceRef? desired = null;
         long generation = 0;
         LiveSeed<TRow>? seed = null;
+        Dictionary<TKey, TRow>? carried = null;
         Attachment? detached = null;
         using (_scope.Enter())
         {
@@ -2350,7 +2379,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 {
                     // The switch swung back to the attached source before its create finished: overtake it.
                     _attachGeneration++;
-                    _creating = null;
+                    ClearCreating();
                     PublishStatusContained();
                 }
 
@@ -2368,7 +2397,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 // Released, disposed, or failed closed: detach now and overtake any create in flight.
                 _attachGeneration++;
-                _creating = null;
+                ClearCreating();
                 detached = current;
                 _attachment = null;
                 _attachError = null;
@@ -2380,7 +2409,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 desired = wanted;
                 generation = ++_attachGeneration;
+                ClearCreating();
                 _creating = desired;
+                _createDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (reconnect)
+                {
+                    // The fresh source starts from the rows on screen, so they stay until its snapshot replaces them
+                    // (and stay if it ends first). In-flight updates still find their base row.
+                    carried = new Dictionary<TKey, TRow>(current!.Rows, _keyComparer);
+                }
+
                 PublishStatusContained();
                 if (!_everAttached)
                 {
@@ -2404,12 +2442,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         if (createInline)
         {
-            CreateAndInstall(desired, generation, seed);
+            CreateAndInstall(desired, generation, seed, carried);
         }
         else
         {
             // Inside the gate (a deferred check): create once this thread has left it.
-            _scope.AfterExit(() => CreateAndInstall(desired, generation, seed));
+            _scope.AfterExit(() => CreateAndInstall(desired, generation, seed, carried));
         }
     }
 
@@ -2422,13 +2460,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _holders > 0 || _transactionCount > 0 || (_everAttached && _registration.Factory is LocalLiveSource<TRow, TKey>);
 
     /// <summary>Creates the source outside the gate, then installs it inside, unless a newer switch overtook it.</summary>
-    private void CreateAndInstall(LiveSourceRef desired, long generation, LiveSeed<TRow>? seed)
+    private void CreateAndInstall(LiveSourceRef desired, long generation, LiveSeed<TRow>? seed, Dictionary<TKey, TRow>? carried)
     {
         Attachment? next = null;
         Exception? attachError = null;
         try
         {
-            next = Attach(desired, seed);
+            next = Attach(desired, seed, carried);
         }
         catch (Exception ex)
         {
@@ -2446,7 +2484,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             else
             {
-                _creating = null;
+                ClearCreating();
                 release = _attachment;
                 // A reconnect is the same ref. If that fresh source dies before a snapshot, keep the previous rows.
                 // A different ref still installs, so the previous context's rows do not stay on screen.
@@ -2497,14 +2535,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// Creates the source for <paramref name="source"/> and subscribes to it. The table owns it: detaching disposes it.
     /// Sharing between scopes, if any, is the source's own (the Electric client shares one stream per shape).
     /// </summary>
-    private Attachment Attach(LiveSourceRef source, LiveSeed<TRow>? seed)
+    private Attachment Attach(LiveSourceRef source, LiveSeed<TRow>? seed, Dictionary<TKey, TRow>? carried = null)
     {
         var usableSeed = seed is not null && string.Equals(seed.SourceKey, source.Key, StringComparison.Ordinal) ? seed : null;
         var created = _registration.Factory.Create(source, usableSeed);
         Attachment? attachment = null;
         try
         {
-            attachment = new Attachment(this, source, created, usableSeed);
+            attachment = new Attachment(this, source, created, usableSeed, carried);
             attachment.Start();
             return attachment;
         }
@@ -3389,7 +3427,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// The table's link to one source: the source itself (owned, disposed on detach), its rows and its status. Batches
     /// are posted to the scope's gate and folded into <see cref="Rows"/> there.
     /// </summary>
-    private sealed class Attachment(LiveTable<TRow, TKey> table, LiveSourceRef source, LiveSource<TRow, TKey> created, LiveSeed<TRow>? seed) : IDisposable
+    private sealed class Attachment(
+        LiveTable<TRow, TKey> table,
+        LiveSourceRef source,
+        LiveSource<TRow, TKey> created,
+        LiveSeed<TRow>? seed,
+        Dictionary<TKey, TRow>? carried = null) : IDisposable
     {
         private IDisposable? _subscription;
         private int _disposed;
@@ -3399,9 +3442,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public LiveSource<TRow, TKey> Created { get; } = created;
 
         /// <summary>The source's rows (guarded by the scope's gate).</summary>
-        public Dictionary<TKey, TRow> Rows { get; } = seed is null
-            ? new(table._keyComparer)
-            : seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer);
+        public Dictionary<TKey, TRow> Rows { get; } = seed is not null
+            ? seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer)
+            : carried ?? new(table._keyComparer);
 
         public bool IsSynced { get; private set; }
 

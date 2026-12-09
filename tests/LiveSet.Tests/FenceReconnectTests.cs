@@ -65,6 +65,66 @@ public sealed class FenceReconnectTests
     }
 
     [Fact]
+    public async Task TwoFenceWaits_DuringOneReconnect_ShareThatOneSource()
+    {
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        source.Default.Reset([new Todo(1, "a")]);
+        using var createEntered = new ManualResetEventSlim();
+        using var createRelease = new ManualResetEventSlim();
+        var block = false;
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t
+            .Source(_ => new BlockingFactory(source, () =>
+            {
+                if (Volatile.Read(ref block))
+                {
+                    Volatile.Write(ref block, false);
+                    createEntered.Set();
+                    createRelease.Wait(TimeSpan.FromSeconds(10));
+                }
+            }))
+            .OnUpdate(async ctx => await ctx.WaitForTxAsync(99L)));
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+        await WaitUntil(() => ((ILiveStatus)table).IsSynced);
+
+        source.Default.Fail(new InvalidOperationException("down"));
+        await WaitUntil(() => ((ILiveStatus)table).Error is not null);
+        source.Default.Recover();
+
+        Volatile.Write(ref block, true);
+        var first = Task.Run(() => table.Update(1, row => row with { Title = "b" }).IsPersisted);
+        Assert.True(createEntered.Wait(TimeSpan.FromSeconds(10)));
+        var second = Task.Run(() => table.Update(1, row => row with { Title = "c" }).IsPersisted);
+        await Task.Delay(100);
+        Assert.Single(source.Creates); // the second wait joins the reconnect in flight instead of starting another
+
+        createRelease.Set();
+        await WaitUntil(() => source.Creates.Count == 2);
+        source.Default.Upsert([new Todo(1, "c")], 99L);
+        await first.WaitAsync(TimeSpan.FromSeconds(10));
+        await second.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, source.Creates.Count);
+        Assert.Null(((ILiveStatus)table).Error);
+        Assert.Equal("c", cache.Lookup(1).Value.Title);
+    }
+
+    private sealed class BlockingFactory(InMemoryLiveSource<Todo, int> inner, Action beforeCreate) : ILiveSourceFactory<Todo, int>
+    {
+        public bool IsRequestDependent => inner.IsRequestDependent;
+
+        public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
+
+        public LiveSource<Todo, int> Create(LiveSourceRef source, LiveSeed<Todo>? seed)
+        {
+            beforeCreate();
+            return inner.Create(source, seed);
+        }
+    }
+
+    [Fact]
     public void CoreAssembly_DoesNotNameAFetchType()
     {
         var names = typeof(ILiveTable<Todo, int>).Assembly.GetTypes().Select(t => t.Name);

@@ -473,6 +473,80 @@ public sealed class FetchSourceTests
         await WaitUntil(() => cache.Lookup(1).Value.Title == "fresh-from-server");
     }
 
+    [Fact]
+    public async Task Fetch_Reconnect_KeepsTheRowsWhileTheFreshPullRuns_AndWhenItFails()
+    {
+        var calls = 0;
+        Exception? failWith = null;
+        TaskCompletionSource? hold = null;
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch(
+                async (_, _) =>
+                {
+                    var c = Interlocked.Increment(ref calls);
+                    await Task.Yield();
+                    if (Volatile.Read(ref hold) is { } h)
+                    {
+                        await h.Task;
+                    }
+
+                    if (Volatile.Read(ref failWith) is { } e)
+                    {
+                        throw e;
+                    }
+
+                    return [new Todo(1, $"v{c}")];
+                },
+                o => o.KeepStaleOnPollError = false));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+        await WaitUntil(() => table.IsSynced);
+
+        // The source ends on a failed pull; its rows stay.
+        Volatile.Write(ref failWith, new HttpRequestException("ended"));
+        await Assert.ThrowsAsync<HttpRequestException>(() => table.RefreshAsync());
+        await WaitUntil(() => table.Error is not null);
+        Assert.Equal("v1", cache.Lookup(1).Value.Title);
+
+        // The next refresh reconnects. While the fresh source's first pull runs, and after it fails, the rows stay.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref hold, gate);
+        Volatile.Write(ref failWith, new HttpRequestException("still down"));
+        var refresh = table.RefreshAsync();
+        await WaitUntil(() => Volatile.Read(ref calls) == 3);
+        Assert.Equal("v1", cache.Lookup(1).Value.Title);
+
+        gate.SetResult();
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => Within(refresh));
+        Assert.Equal("still down", error.Message);
+        Assert.Equal("v1", cache.Lookup(1).Value.Title);
+        Assert.Equal("still down", table.Error!.Message);
+    }
+
+    [Fact]
+    public async Task Fetch_ANullPull_IsAFailedPull_NotAnEmptyTable()
+    {
+        var returnNull = false;
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch((_, _) =>
+                Task.FromResult<IEnumerable<Todo>>(Volatile.Read(ref returnNull) ? null! : [new Todo(1, "a")])));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+        await WaitUntil(() => table.IsSynced);
+
+        Volatile.Write(ref returnNull, true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Within(table.RefreshAsync()));
+        Assert.Equal("a", cache.Lookup(1).Value.Title);
+    }
+
     private static async Task WaitUntil(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(5);
