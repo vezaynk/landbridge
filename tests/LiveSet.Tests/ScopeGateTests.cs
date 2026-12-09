@@ -31,18 +31,56 @@ public sealed class ScopeGateTests
     }
 
     [Fact]
-    public void Post_OnTheHoldingThread_RunsInline_AfterEarlierQueuedWork()
+    public void Post_OnTheHoldingThread_RunsInline_AfterEarlierDeliveries_ButNotDeferredWork()
     {
         var scope = new LiveScope();
         var log = new List<string>();
         using (scope.Enter())
         {
-            scope.Defer(() => log.Add("queued"));
+            scope.Defer(() => log.Add("deferred"));
+            scope.EnqueueOnly(() => log.Add("earlier delivery"));
             scope.Post(() => log.Add("posted"));
             log.Add("after");
         }
 
-        Assert.Equal(["queued", "posted", "after"], log);
+        // Deferred work never runs in the middle of the section that deferred it, even when a delivery re-enters.
+        Assert.Equal(["earlier delivery", "posted", "after", "deferred"], log);
+    }
+
+    [Fact]
+    public async Task ADeliveryOnAFreeGate_NeverRunsDeferredWork_EvenWhenTheSourcePostsAgainFirst()
+    {
+        // The source posts again before the thread-pool turn for the first batch's deferred work: that work must not run
+        // on the second delivery's stack either. Repeated, since the turn often wins the race. The source is a dedicated
+        // thread: a pool thread could pick up the turn itself once it is free, which is not the source's stack.
+        var poster = -1;
+        var onPoster = 0;
+        var pending = new List<Task>();
+        var source = new Thread(() =>
+        {
+            poster = Environment.CurrentManagedThreadId;
+            for (var i = 0; i < 2000; i++)
+            {
+                var scope = new LiveScope();
+                var deferred = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                scope.Post(() => scope.Defer(() =>
+                {
+                    if (Environment.CurrentManagedThreadId == Volatile.Read(ref poster))
+                    {
+                        Interlocked.Increment(ref onPoster);
+                    }
+
+                    deferred.TrySetResult();
+                }));
+                scope.Post(() => { });
+                pending.Add(deferred.Task);
+            }
+        });
+        source.Start();
+        Assert.True(source.Join(Timeout));
+
+        await Task.WhenAll(pending).WaitAsync(Timeout);
+        Assert.Equal(0, onPoster);
     }
 
     [Fact]
@@ -173,6 +211,11 @@ public sealed class ScopeGateTests
             }
         }));
         await Task.WhenAll(posters.Concat(enterers)).WaitAsync(Timeout);
+
+        // A post left for a thread-pool turn may still be running or queued: entering waits for it and runs the rest.
+        using (scope.Enter())
+        {
+        }
 
         Assert.Equal((Posters + 2) * PerPoster, ran);
         Assert.Equal(1, maxInside);

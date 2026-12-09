@@ -158,8 +158,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
-        _isSynced.Set(_switch == AttachmentSwitch.Idle && attachment is not null && attachment.Collection.IsSynced);
-        _error.Set(_identityError ?? _attachError ?? attachment?.Collection.Error ?? _localError);
+        _isSynced.Set(_switch == AttachmentSwitch.Idle && attachment is not null && attachment.IsSynced);
+        _error.Set(_identityError ?? _attachError ?? attachment?.Error ?? _localError);
     }
 
     /// <summary>Whether <paramref name="attachment"/> reads the source the current user resolves to.</summary>
@@ -179,11 +179,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        t_reportingLocalError = true;
         try
         {
             using (_scope.Enter())
             {
+                // Set inside: entering may first run queued deliveries, and a subscriber fault they raise must be
+                // reported, not mistaken for a fault of this report.
+                t_reportingLocalError = true;
                 SetLocalError(error);
             }
         }
@@ -776,7 +778,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var hold = Hold();
             try
             {
-                return new CompositeDisposable(source().Subscribe(new GuardedObserver<T>(observer, ReportLocalError)), hold);
+                // Inside the gate: the gate is taken before the cache's lock, never after. A first snapshot that reads
+                // another table (a Transform calling Lookup) then re-enters the gate instead of waiting for a holder
+                // that is waiting for this cache.
+                using (_scope.Enter())
+                {
+                    return new CompositeDisposable(source().Subscribe(new GuardedObserver<T>(observer, ReportLocalError)), hold);
+                }
             }
             catch
             {
@@ -1170,10 +1178,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
-    private void OnCollectionStatus(Attachment attachment)
+    private void OnCollectionStatus(Attachment attachment, bool? isSynced, Exception? error, bool errorChanged)
     {
         using (_scope.Enter())
         {
+            // The status the collection had when it posted this, after the rows it posted before it.
+            if (isSynced is { } synced)
+            {
+                attachment.IsSynced = synced;
+            }
+
+            if (errorChanged)
+            {
+                attachment.Error = error;
+            }
+
             if (ReferenceEquals(attachment, _attachment))
             {
                 try
@@ -1209,7 +1228,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             user = _principal;
         }
 
-        if (attachment is null || !attachment.Collection.IsSynced || attachment.Collection.Error is not null)
+        if (attachment is null || !attachment.Collection.IsSynced || attachment.Collection.Error is not null || !attachment.IsSynced)
         {
             return null;
         }
@@ -1370,12 +1389,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+        /// <summary>The collection's status as delivered to this scope, in order with its rows (guarded by the gate).</summary>
+        public bool IsSynced { get; set; }
+
+        /// <inheritdoc cref="IsSynced"/>
+        public Exception? Error { get; set; }
+
         public void Subscribe()
         {
             // The collection delivers under its own lock, possibly to many scopes: post, never wait for this scope.
             _subscriptions.Add(Collection.Connect().Subscribe(changes => table._scope.Post(() => table.OnDelta(this, changes))));
-            _subscriptions.Add(Collection.IsSyncedChanged.Subscribe(_ => table._scope.Post(() => table.OnCollectionStatus(this))));
-            _subscriptions.Add(Collection.ErrorChanged.Subscribe(_ => table._scope.Post(() => table.OnCollectionStatus(this))));
+            // Status is posted after the rows, with its value: the table reads it from here, so it never runs ahead of the
+            // rows (a holder publishing status before it drains the queue would otherwise see synced with stale rows).
+            _subscriptions.Add(Collection.IsSyncedChanged.Subscribe(synced => table._scope.Post(() => table.OnCollectionStatus(this, synced, null, errorChanged: false))));
+            _subscriptions.Add(Collection.ErrorChanged.Subscribe(error => table._scope.Post(() => table.OnCollectionStatus(this, null, error, errorChanged: true))));
         }
 
         public void Dispose()

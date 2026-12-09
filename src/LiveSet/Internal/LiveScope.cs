@@ -10,19 +10,22 @@ namespace LiveSet;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Calls from the scope's own code (<see cref="Enter"/>: lookups, mutations, subscriptions) wait for the gate, and
-/// re-enter it freely on the same thread.
+/// Calls from the scope's own code (<see cref="Enter"/>: lookups, mutations, subscriptions, and the completions of
+/// handlers and identity changes) wait for the gate, and re-enter it freely on the same thread. The gate is always the
+/// first lock taken: a table subscribes to its caches inside it, so a cache never calls an observer that then waits for
+/// the gate while the holder waits for that cache.
 /// </para>
 /// <para>
-/// Background work never waits (<see cref="Post"/>, <see cref="Defer"/>): sync batches from a collection, which may be
-/// shared with other scopes and is delivering under its own lock, and timers. If the gate is free the work runs at
-/// once on the calling thread; if another thread holds it, the work is queued and that thread runs it, in arrival
-/// order, before it leaves the gate; anyone entering next runs what is still queued before its own code. A busy scope
-/// therefore never holds up a shared collection's delivery to other scopes, and posted work is never overtaken.
+/// Deliveries from collections never wait (<see cref="Post"/>): a collection may be shared with other scopes and is
+/// delivering under its own lock. If the gate is free the delivery runs at once on the source's thread, along with
+/// deliveries queued before it; if another thread holds it, the delivery is queued and runs in arrival order when that
+/// thread leaves its outermost section, or on a thread-pool turn. Whoever enters next runs what is still queued before
+/// its own code, so posted work is never overtaken.
 /// </para>
 /// <para>
-/// A delivery that finds the gate free runs only the work queued up to and including itself. Work that it defers runs on
-/// a thread-pool turn after <see cref="Post"/> has returned to the source, so the source's delivery never waits on it.
+/// Deferred work (<see cref="Defer"/>: timers, drains a section schedules for after itself) is kept apart from
+/// deliveries. It runs when the outermost section leaves, or on a thread-pool turn, and never inside a delivery or a
+/// re-entrant <see cref="Post"/>: so never on a source's stack, and never in the middle of the section that deferred it.
 /// </para>
 /// <para>
 /// Work items must not throw. If one does, the scope contains it: the item is dropped, the rest of the queue still runs,
@@ -33,6 +36,7 @@ internal sealed class LiveScope
 {
     private readonly Lock _lock = new();
     private readonly ConcurrentQueue<Action> _queue = new();
+    private readonly ConcurrentQueue<Action> _deferred = new();
     private int _depth;
 
     // Set while a background turn has been scheduled to pick up work a delivery left behind.
@@ -59,17 +63,17 @@ internal sealed class LiveScope
     }
 
     /// <summary>
-    /// Runs background work now if the gate is free or this thread holds it (after any work queued before it), and
-    /// otherwise queues it for the thread holding the gate. Never waits, and never runs work deferred by
-    /// <paramref name="work"/> before returning. <paramref name="work"/> must not throw.
+    /// Runs a delivery now if the gate is free or this thread holds it (after any delivery queued before it), and
+    /// otherwise queues it for the thread holding the gate. Never waits, and never runs deferred work (including what
+    /// <paramref name="work"/> defers) before returning. <paramref name="work"/> must not throw.
     /// </summary>
     public void Post(Action work)
     {
         if (_lock.IsHeldByCurrentThread)
         {
-            // Re-entrant delivery (a source pushing a batch while the scope's own code runs): earlier queued work
-            // first, so deliveries from one collection stay in order.
-            RunQueued();
+            // Re-entrant delivery (a source pushing a batch while the scope's own code runs): earlier deliveries first,
+            // so deliveries from one collection stay in order. Deferred work waits for the section to end.
+            RunDeliveries();
             RunContained(work);
             return;
         }
@@ -84,7 +88,7 @@ internal sealed class LiveScope
     /// </summary>
     public void Defer(Action work)
     {
-        _queue.Enqueue(work);
+        _deferred.Enqueue(work);
         if (!_lock.IsHeldByCurrentThread)
         {
             DrainIfFree();
@@ -92,8 +96,8 @@ internal sealed class LiveScope
     }
 
     /// <summary>
-    /// Queues work without draining, as when it is posted just as the holder leaves (between its last drain and its exit)
-    /// (tests).
+    /// Queues a delivery without draining, as when it is posted just as the holder leaves (between its last drain and its
+    /// exit) (tests).
     /// </summary>
     internal void EnqueueOnly(Action work) => _queue.Enqueue(work);
 
@@ -125,7 +129,7 @@ internal sealed class LiveScope
     // Either the enqueuer finds the gate free after the holder left, or the holder sees the work in its last check.
     private void DrainIfFree()
     {
-        while (!_queue.IsEmpty && _lock.TryEnter())
+        while (HasWork && _lock.TryEnter())
         {
             _depth++;
             try
@@ -141,8 +145,8 @@ internal sealed class LiveScope
     }
 
     /// <summary>
-    /// A delivery from a source that found the gate free: runs what was queued up to and including it, and nothing
-    /// queued after (work it deferred, another thread's post). That runs on a later turn.
+    /// A delivery from a source that found the gate free: runs the deliveries queued up to and including it, and nothing
+    /// else (deferred work, another thread's later post). That runs on a later turn, off the source's stack.
     /// </summary>
     private void Deliver()
     {
@@ -166,7 +170,7 @@ internal sealed class LiveScope
             _lock.Exit();
         }
 
-        if (!_queue.IsEmpty)
+        if (HasWork)
         {
             ScheduleTurn();
         }
@@ -204,7 +208,23 @@ internal sealed class LiveScope
         }
     }
 
+    private bool HasWork => !_queue.IsEmpty || !_deferred.IsEmpty;
+
+    /// <summary>Runs every queued delivery, then deferred work, until both are empty (deferred work may post).</summary>
     private void RunQueued()
+    {
+        do
+        {
+            RunDeliveries();
+            while (_queue.IsEmpty && _deferred.TryDequeue(out var work))
+            {
+                RunContained(work);
+            }
+        }
+        while (HasWork);
+    }
+
+    private void RunDeliveries()
     {
         while (_queue.TryDequeue(out var work))
         {
