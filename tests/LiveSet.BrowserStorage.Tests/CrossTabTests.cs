@@ -324,6 +324,9 @@ public sealed class CrossTabTests
     {
         private readonly Lock _gate = new();
         private readonly List<Task> _deliveries = [];
+
+        // Each listener hears messages in the order they were posted, as with a real storage event or BroadcastChannel.
+        private readonly Dictionary<DotNetObjectReference<StorageWatch>, Task> _lastDelivery = [];
         private readonly Dictionary<string, Dictionary<string, string>> _databases = [];
         private readonly List<(FakeTab Tab, string Kind, string Name, DotNetObjectReference<StorageWatch> Listener)> _listeners = [];
 
@@ -423,7 +426,10 @@ public sealed class CrossTabTests
                 {
                     if (tab != writer && listenerKind == kind && listenerName == name)
                     {
-                        _deliveries.Add(Task.Run(() => listener.Value.OnChanged(names)));
+                        var previous = _lastDelivery.GetValueOrDefault(listener, Task.CompletedTask);
+                        var delivery = previous.ContinueWith(_ => listener.Value.OnChanged(names), TaskScheduler.Default).Unwrap();
+                        _lastDelivery[listener] = delivery;
+                        _deliveries.Add(delivery);
                     }
                 }
             }
