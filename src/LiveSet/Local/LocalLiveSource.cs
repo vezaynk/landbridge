@@ -28,6 +28,8 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly Dictionary<TKey, TRow> _rows = [];
     private Task? _load;
     private Exception? _loadError;
+    private IDisposable? _watch;
+    private bool _disposed;
 
     public LocalLiveSource(Func<TRow, TKey> keySelector, ILocalStore<TRow>? store, IEnumerable<TRow>? initialData)
     {
@@ -176,17 +178,16 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             if (_store is not null)
             {
-                // Until the commit below, _rows still holds the previous state, so reverting saves _rows.Values.
-                var previousRows = _rows.Values;
+                // Until the commit below, _rows still holds the previous state, so reverting writes it back.
                 try
                 {
-                    await _store.SaveAsync(rows.Values, cancellationToken).ConfigureAwait(false);
+                    await StoreAsync(rows, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception saveEx) when (cancellationToken.IsCancellationRequested || saveEx is OperationCanceledException)
                 {
                     try
                     {
-                        await _store.SaveAsync(previousRows, CancellationToken.None).ConfigureAwait(false);
+                        await RestoreAsync(rows).ConfigureAwait(false);
                     }
                     catch (Exception revertEx)
                     {
@@ -204,7 +205,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 {
                     try
                     {
-                        await _store.SaveAsync(previousRows, CancellationToken.None).ConfigureAwait(false);
+                        await RestoreAsync(rows).ConfigureAwait(false);
                     }
                     catch (Exception revertEx)
                     {
@@ -232,8 +233,122 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     /// <summary>Ends the scope's rows: completes subscribers. Called when the table's registration is disposed.</summary>
     public void Dispose()
     {
+        IDisposable? watch;
+        lock (_gate)
+        {
+            _disposed = true;
+            watch = _watch;
+            _watch = null;
+        }
+
+        watch?.Dispose();
         _sync.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _writes.Dispose();
+    }
+
+    // Writes a staged change to the store: only the changed rows if it is incremental, otherwise every row.
+    private ValueTask StoreAsync(RowChanges changes, CancellationToken cancellationToken)
+    {
+        if (_store is IIncrementalLocalStore<TRow, TKey> incremental)
+        {
+            var (upserts, deletes) = changes.Split();
+            return incremental.ApplyAsync(upserts, deletes, cancellationToken);
+        }
+
+        return _store!.SaveAsync(changes.Values, cancellationToken);
+    }
+
+    // Writes the committed state (_rows) of the keys a staged change touched back to the store.
+    private ValueTask RestoreAsync(RowChanges changes)
+    {
+        if (_store is IIncrementalLocalStore<TRow, TKey> incremental)
+        {
+            List<TRow> upserts = [];
+            List<TKey> deletes = [];
+            foreach (var key in changes.Keys)
+            {
+                if (_rows.TryGetValue(key, out var row))
+                {
+                    upserts.Add(row);
+                }
+                else
+                {
+                    deletes.Add(key);
+                }
+            }
+
+            return incremental.ApplyAsync(upserts, deletes, CancellationToken.None);
+        }
+
+        return _store!.SaveAsync(_rows.Values, CancellationToken.None);
+    }
+
+    // The store changed elsewhere (another tab): read the new state under the write lock and publish the difference as
+    // synced data. Optimistic changes pending on the table stay on top of it.
+    private async Task OnStoreChangedAsync(LocalStoreChangeReader<TRow, TKey> read)
+    {
+        try
+        {
+            await _writes.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            await EnsureLoading().ConfigureAwait(false);
+            if (_loadError is not null || Volatile.Read(ref _disposed))
+            {
+                return;
+            }
+
+            var changes = await read(CancellationToken.None).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed))
+            {
+                return;
+            }
+
+            var staged = new RowChanges(_rows);
+            HashSet<TKey>? seen = changes.IsComplete ? [] : null;
+            var comparer = EqualityComparer<TRow>.Default;
+            foreach (var row in changes.Rows)
+            {
+                var key = _keySelector(row);
+                seen?.Add(key);
+                if (!_rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
+                {
+                    staged[key] = row;
+                }
+            }
+
+            foreach (var key in changes.DeletedKeys)
+            {
+                staged.Remove(key);
+            }
+
+            if (seen is not null)
+            {
+                foreach (var key in _rows.Keys)
+                {
+                    if (!seen.Contains(key))
+                    {
+                        staged.Remove(key);
+                    }
+                }
+            }
+
+            if (staged.ToBatch() is { } batch)
+            {
+                staged.CommitTo(_rows);
+                _sync.Push(batch);
+            }
+        }
+        finally
+        {
+            ReleaseWriteLock();
+        }
     }
 
     private void ReleaseWriteLock()
@@ -254,6 +369,12 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     {
         lock (_gate)
         {
+            if (_load is null && !_disposed && _store is IWatchableLocalStore<TRow, TKey> watchable)
+            {
+                // Watch before loading, so a change made while the load reads is not missed (it is read again after).
+                _watch = watchable.Watch(OnStoreChangedAsync);
+            }
+
             return _load ??= LoadAsync();
         }
     }
@@ -319,7 +440,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             try
             {
-                await owner._store.SaveAsync(changes.Values, cancellationToken).ConfigureAwait(false);
+                await owner.StoreAsync(changes, cancellationToken).ConfigureAwait(false);
                 _savedToStore = true;
             }
             catch (Exception ex) when (cancellationToken.IsCancellationRequested || ex is OperationCanceledException)
@@ -352,7 +473,8 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             {
                 if (_undo is not null)
                 {
-                    // Published: put the previous rows back and publish the inverse change.
+                    // Published: put the previous rows back and publish the inverse change. Either way _rows then
+                    // holds the state to restore in the store.
                     var inverse = _undo.ToBatch();
                     _undo.CommitTo(owner._rows);
                     _undo = null;
@@ -366,7 +488,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 {
                     try
                     {
-                        await owner._store.SaveAsync(owner._rows.Values, CancellationToken.None).ConfigureAwait(false);
+                        await owner.RestoreAsync(changes).ConfigureAwait(false);
                     }
                     catch (Exception revertEx)
                     {
@@ -402,6 +524,28 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         private readonly Dictionary<TKey, (bool HasValue, TRow Row)> _changes = [];
 
         public IReadOnlyCollection<TRow> Values => new StagedValues(committed, _changes);
+
+        public IEnumerable<TKey> Keys => _changes.Keys;
+
+        /// <summary>The staged rows and the staged deletes, for an incremental store.</summary>
+        public (List<TRow> Upserts, List<TKey> Deletes) Split()
+        {
+            List<TRow> upserts = [];
+            List<TKey> deletes = [];
+            foreach (var (key, staged) in _changes)
+            {
+                if (staged.HasValue)
+                {
+                    upserts.Add(staged.Row);
+                }
+                else
+                {
+                    deletes.Add(key);
+                }
+            }
+
+            return (upserts, deletes);
+        }
 
         public bool TryGetValue(TKey key, out TRow row)
         {
