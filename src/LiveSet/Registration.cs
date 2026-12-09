@@ -51,6 +51,7 @@ public sealed class LiveSetBuilder
                 .Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
         ];
         configure(builder);
+        builder.RunAfterConfigure();
         if (builder.Options.SourceFactory is null)
         {
             throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} has no source. Call Source(...), or a connector's Shape(...).");
@@ -106,6 +107,8 @@ public sealed class LiveTableBuilder<TRow, TKey>
 
     /// <summary>The options being built.</summary>
     public LiveTableOptions<TRow, TKey> Options { get; }
+
+    private List<Action<LiveTableBuilder<TRow, TKey>>>? _afterConfigure;
 
     /// <summary>
     /// Sets the source factory. It is resolved per scope, and the table owns the sources it creates: each Blazor Server
@@ -184,6 +187,31 @@ public sealed class LiveTableBuilder<TRow, TKey>
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
         Options.FenceTimeout = timeout;
         return this;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="callback"/> after the caller's <c>AddTable</c> configuration returns, so a connector can
+    /// wrap handlers the caller sets later in that same callback.
+    /// </summary>
+    internal LiveTableBuilder<TRow, TKey> AfterConfigure(Action<LiveTableBuilder<TRow, TKey>> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        (_afterConfigure ??= []).Add(callback);
+        return this;
+    }
+
+    /// <summary>Runs <see cref="AfterConfigure"/> callbacks. Called once, after the table configuration callback.</summary>
+    internal void RunAfterConfigure()
+    {
+        if (_afterConfigure is null)
+        {
+            return;
+        }
+
+        foreach (var callback in _afterConfigure)
+        {
+            callback(this);
+        }
     }
 
     /// <summary>Enables prerender seeding (spec §8.3) with this JSON contract for rows.</summary>

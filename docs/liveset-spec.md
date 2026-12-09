@@ -40,6 +40,7 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 | `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB (§9.6) |
+| `LiveSet.Fetch` | `LiveSet` | Pull snapshots from an async delegate, polling, refetch after mutations (§9.7) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
 implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/Package.props`
@@ -175,6 +176,10 @@ Rules:
   glitch-free (§6.4). Connectors guarantee the delivery order.
 - **Timeout.** A fence wait that exceeds `timeout` throws `TimeoutException`. Default 15 s (TanStack's default),
   configurable per table.
+- **A terminated source.** A fence wait on a source that has errored or completed attaches a fresh source once and
+  waits on that. The ref does not change. If the fresh source also fails, the wait fails with that error and the
+  table's `Error` shows it. Rows already delivered stay when that fresh source ends before a snapshot. The wait does
+  not try again. This is how a pull source refetches after a failed load (§9.7); it is the same for every connector.
 - **`InMemoryLiveSync<TRow, TKey>`** ships in the core: tests and samples seed rows, push upserts/deletes, trigger
   resets, flip `IsSynced`, fail the stream, and complete fence tokens deterministically. It also implements
   `ITxFence<long>`. An `InMemoryLiveSource` keyed by an arbitrary value lets tests exercise a shared upstream and
@@ -697,6 +702,16 @@ LiveSet's.
   with a local save. It diffs the rows read against the committed rows (by `Equals`) and publishes the difference as
   synced data. Pending optimistic changes stay on top, and their handlers later apply to the new rows. A complete
   read (`IsComplete`) also deletes rows it doesn't contain.
+
+### 9.7 Pull connector (`LiveSet.Fetch`)
+
+`.Fetch(fetch, configure)` pulls the whole table from an async delegate. Each pull is a reset; the table diffs it.
+Handlers refetch after they return unless the table is built with `refetchAfterMutations: false`, so the optimistic
+row is dropped only once the pulled rows are applied. `RefetchAsync` and `RefreshAsync` wait on `FetchRefresh.Now`:
+the pull that satisfies it starts after the token, and an in-flight pull does not. A failure before the first snapshot
+ends the source (`Error`). After that, `KeepStaleOnPollError` (the default) keeps the rows and the loop, and still
+fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Each
+scope owns its source. Sharing one poll across scopes is not this package.
 
 ## 10. Non-goals for v1
 

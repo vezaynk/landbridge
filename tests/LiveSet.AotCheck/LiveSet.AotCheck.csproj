@@ -28,6 +28,7 @@
     <ProjectReference Include="..\..\src\LiveSet.ElectricSql\LiveSet.ElectricSql.csproj" />
     <ProjectReference Include="..\..\src\LiveSet.Blazor\LiveSet.Blazor.csproj" />
     <ProjectReference Include="..\..\src\LiveSet.BrowserStorage\LiveSet.BrowserStorage.csproj" />
+    <ProjectReference Include="..\..\src\LiveSet.Fetch\LiveSet.Fetch.csproj" />
     <ProjectReference Include="..\..\src\ElectricSql.AspNetCore\ElectricSql.AspNetCore.csproj" />
   </ItemGroup>
 </Project>
