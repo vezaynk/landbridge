@@ -22,4 +22,7 @@ builder.Services.AddLiveSet()
 - **Stale rows.** After the first snapshot, a failed poll keeps the rows and the loop (`KeepStaleOnPollError`, the
   default) and still fails whoever is awaiting that refetch. A failure before the first snapshot ends the source.
 - **Seeds.** A prerender seed shows immediately and is revalidated in the background (`RevalidateSeed`).
-- **Scope.** Each scope owns its source and its rows. Sharing one poll across scopes is not this package yet.
+- **One poll per partition.** Scopes that resolve the same source key share one pull. The key includes the user, so
+  two circuits of one user share and two users do not. `.Public()` is the opt-out: one pull for every scope. Each
+  table still keeps its own rows. `table.SourceKey` is the key. The pull resolves services from a scope it owns, so
+  it keeps running after the circuit that started it disconnects. Local and IndexedDB tables are not shared.

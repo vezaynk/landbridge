@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Security.Claims;
 using LiveSet;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Fetch;
 
@@ -7,42 +9,85 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     where TRow : notnull
     where TKey : notnull
 {
-    private static readonly LiveSourceRef Ref = new(FetchLiveSetExtensions.DefaultKey);
+    /// <summary>Key prefix for one user's pull. The rest is the user's identifier, not a secret.</summary>
+    internal const string UserKeyPrefix = "fetch:user:";
 
     private readonly IServiceProvider _services;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
+    private readonly FetchShareMode _mode;
 
     public FetchLiveSource(
         IServiceProvider services,
         Func<TRow, TKey> keySelector,
         Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
-        TimeProvider time)
+        TimeProvider time,
+        FetchShareMode mode)
     {
         _services = services;
         _keySelector = keySelector;
         _fetch = fetch;
         _options = options;
         _time = time;
+        _mode = mode;
     }
 
-    public bool IsRequestDependent => false;
+    public bool IsRequestDependent => !_mode.IsPublic;
 
     public LiveSourceRef Resolve(LiveSourceRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return Ref;
+        if (_mode.IsPublic)
+        {
+            return new LiveSourceRef(FetchLiveSetExtensions.DefaultKey);
+        }
+
+        return new LiveSourceRef(UserKeyPrefix + UserToken(request.Context.User));
     }
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
     {
         ArgumentNullException.ThrowIfNull(source);
-        var sync = new FetchLiveSync<TRow, TKey>(_services, _keySelector, _fetch, _options, _time, seed);
-        return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+        // The pull outlives the circuit that started it: a sibling scope, disposed with the shared sync.
+        var owned = _services.GetService<IServiceScopeFactory>()?.CreateScope();
+        try
+        {
+            var provider = owned?.ServiceProvider ?? _services;
+            var sync = new FetchLiveSync<TRow, TKey>(provider, owned, _keySelector, _fetch, _options, _time, seed);
+            owned = null;
+            return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
     }
+
+    /// <summary>A stable user id for the source key. Unauthenticated scopes share one key.</summary>
+    internal static string UserToken(ClaimsPrincipal user)
+    {
+        if (user.Identity?.IsAuthenticated != true)
+        {
+            return "anonymous";
+        }
+
+        var id = user.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (!string.IsNullOrEmpty(id))
+        {
+            return id;
+        }
+
+        return string.IsNullOrEmpty(user.Identity?.Name) ? "anonymous" : user.Identity.Name;
+    }
+}
+
+/// <summary>Set by <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> before any scope resolves the table.</summary>
+internal sealed class FetchShareMode
+{
+    public bool IsPublic { get; set; }
 }
 
 internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<FetchRefresh>, IObservable<SyncBatch<TRow, TKey>>
@@ -51,6 +96,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 {
     private readonly Lock _gate = new();
     private readonly Lock _delivery = new();
+    private readonly IServiceScope? _scope;
     private readonly IServiceProvider _services;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
@@ -74,6 +120,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     public FetchLiveSync(
         IServiceProvider services,
+        IServiceScope? scope,
         Func<TRow, TKey> keySelector,
         Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
@@ -81,6 +128,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         LiveSeed<TRow>? seed)
     {
         _services = services;
+        _scope = scope;
         _keySelector = keySelector;
         _fetch = fetch;
         _options = options;
@@ -208,6 +256,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             _disposeCts.Dispose();
         }
 
+        _scope?.Dispose();
         return ValueTask.CompletedTask;
     }
 

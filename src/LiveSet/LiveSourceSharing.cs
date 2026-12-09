@@ -1,0 +1,246 @@
+using System.Reactive.Disposables;
+
+namespace LiveSet;
+
+/// <summary>
+/// Shares one upstream source per <see cref="LiveSourceRef.Key"/> across scopes. The table still owns the source it
+/// is handed and still keeps its own rows (spec §4.1).
+/// </summary>
+public static class LiveSourceSharing
+{
+    /// <summary>
+    /// A registry that shares one upstream source per <see cref="LiveSourceRef.Key"/>. Pass one registry to every
+    /// scope's factory (<see cref="LiveSourceShare{TRow, TKey}.Share"/>).
+    /// </summary>
+    public static LiveSourceShare<TRow, TKey> ByKey<TRow, TKey>()
+        where TRow : notnull
+        where TKey : notnull
+        => new();
+}
+
+/// <summary>
+/// Shares one upstream source per <see cref="LiveSourceRef.Key"/> across scopes. The table still owns the
+/// <see cref="LiveSource{TRow, TKey}"/> it is handed and still keeps its own rows (spec §4.1).
+/// </summary>
+/// <typeparam name="TRow">The row type.</typeparam>
+/// <typeparam name="TKey">The row key.</typeparam>
+public sealed class LiveSourceShare<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, SharedEntry> _current = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Wraps <paramref name="inner"/> so <see cref="ILiveSourceFactory{TRow, TKey}.Create"/> reuses the upstream already
+    /// created for that key. The first scope's factory creates it. A later scope gets the current rows from that
+    /// upstream's own replay. The last scope to let go disposes it, and a source that has ended is not reused.
+    /// </summary>
+    public ILiveSourceFactory<TRow, TKey> Share(ILiveSourceFactory<TRow, TKey> inner)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        return new SharedFactory(this, inner);
+    }
+
+    private sealed class SharedFactory(LiveSourceShare<TRow, TKey> owner, ILiveSourceFactory<TRow, TKey> inner) : ILiveSourceFactory<TRow, TKey>
+    {
+        public bool IsRequestDependent => inner.IsRequestDependent;
+
+        public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
+
+        public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
+        {
+            ArgumentNullException.ThrowIfNull(source);
+            lock (owner._gate)
+            {
+                if (owner.TryLease(source.Key) is { } existing)
+                {
+                    return existing;
+                }
+            }
+
+            var created = inner.Create(source, seed);
+            LiveSource<TRow, TKey>? discard = null;
+            LiveSource<TRow, TKey> lease;
+            lock (owner._gate)
+            {
+                if (owner.TryLease(source.Key) is { } existing)
+                {
+                    discard = created;
+                    lease = existing;
+                }
+                else
+                {
+                    var entry = new SharedEntry(owner, source.Key, created);
+                    owner._current[source.Key] = entry;
+                    lease = entry.Lease();
+                }
+            }
+
+            if (discard is not null)
+            {
+                DisposeQuietly(discard);
+            }
+
+            return lease;
+        }
+    }
+
+    /// <summary>A live upstream for <paramref name="key"/>, with its reference count incremented. Caller holds <see cref="_gate"/>.</summary>
+    private LiveSource<TRow, TKey>? TryLease(string key)
+    {
+        if (_current.TryGetValue(key, out var entry) && !entry.Terminated)
+        {
+            return entry.Lease();
+        }
+
+        return null;
+    }
+
+    private sealed class SharedEntry(LiveSourceShare<TRow, TKey> owner, string key, LiveSource<TRow, TKey> upstream)
+    {
+        private int _refs;
+
+        public bool Terminated { get; private set; }
+
+        public LiveSource<TRow, TKey> Upstream { get; } = upstream;
+
+        public LiveSource<TRow, TKey> Lease()
+        {
+            _refs++;
+            return new LiveSource<TRow, TKey>(new LeaseSync(this), fence: Upstream.Fence, createSeed: Upstream.CreateSeed);
+        }
+
+        public void MarkTerminated()
+        {
+            lock (owner._gate)
+            {
+                Terminated = true;
+            }
+        }
+
+        public void Release()
+        {
+            LiveSource<TRow, TKey>? dispose = null;
+            lock (owner._gate)
+            {
+                _refs--;
+                if (_refs > 0)
+                {
+                    return;
+                }
+
+                if (owner._current.TryGetValue(key, out var current) && ReferenceEquals(current, this))
+                {
+                    owner._current.Remove(key);
+                }
+
+                dispose = Upstream;
+            }
+
+            if (dispose is not null)
+            {
+                DisposeQuietly(dispose);
+            }
+        }
+    }
+
+    /// <summary>
+    /// One scope's view of a shared upstream. Subscribing reaches the upstream, so its replay (spec: the first batch of
+    /// every subscription is a reset of the current rows) reaches a scope that joined late. Disposing releases one
+    /// reference and does not dispose the upstream while another scope holds it.
+    /// </summary>
+    private sealed class LeaseSync(SharedEntry entry) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
+    {
+        private int _disposed;
+
+        public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+        public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
+        {
+            ArgumentNullException.ThrowIfNull(observer);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                observer.OnError(new ObjectDisposedException(nameof(LiveSource<TRow, TKey>)));
+                return Disposable.Empty;
+            }
+
+            return entry.Upstream.Sync.Batches.Subscribe(new Guard(entry, observer));
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            entry.Release();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// A subscriber that throws must not stop the upstream's loop, and must not end the source for the other scopes.
+    /// </summary>
+    private sealed class Guard(SharedEntry entry, IObserver<SyncBatch<TRow, TKey>> inner) : IObserver<SyncBatch<TRow, TKey>>
+    {
+        public void OnNext(SyncBatch<TRow, TKey> value)
+        {
+            try
+            {
+                inner.OnNext(value);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    inner.OnError(ex);
+                }
+                catch (Exception)
+                {
+                    // The subscriber already failed; the other scopes still receive the batch.
+                }
+            }
+        }
+
+        public void OnError(Exception error)
+        {
+            entry.MarkTerminated();
+            try
+            {
+                inner.OnError(error);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public void OnCompleted()
+        {
+            entry.MarkTerminated();
+            try
+            {
+                inner.OnCompleted();
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    private static void DisposeQuietly(LiveSource<TRow, TKey> source)
+    {
+        try
+        {
+            var dispose = source.DisposeAsync();
+            if (!dispose.IsCompletedSuccessfully)
+            {
+                dispose.AsTask().GetAwaiter().GetResult();
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+}

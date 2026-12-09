@@ -42,6 +42,12 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
 
     /// <summary>Keys with at least one active transaction; replays the current set on subscribe.</summary>
     IObservable<IReadOnlySet<TKey>> PendingKeys { get; }
+
+    /// <summary>
+    /// The source key the current context resolved (the partition), or <see langword="null"/> before a context has
+    /// resolved one. Two scopes with the same key are the same partition (spec §4.1).
+    /// </summary>
+    string? SourceKey { get; }
 }
 
 /// <summary>A row and whether it currently comes from a pending optimistic transaction.</summary>

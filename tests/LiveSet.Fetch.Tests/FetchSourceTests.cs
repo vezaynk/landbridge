@@ -459,14 +459,17 @@ public sealed class FetchSourceTests
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
         var seeding = (ILiveTableSeeding<Todo>)table;
 
+        // An unauthenticated Fetch table resolves fetch:user:anonymous. The anonymous user emits during TrySeed, so
+        // the key is already known and a matching seed is kept for the first attach.
         Assert.True(seeding.TrySeed(new LiveSeed<Todo>(
-            FetchLiveSetExtensions.DefaultKey,
+            "fetch:user:anonymous",
             "fetch",
             [new LiveSeedRow<Todo>("1", new Todo(1, "from-ssr-seed"))])));
 
         using var cache = table.Connect().AsObservableCache();
 
         Assert.True(table.IsSynced);
+        Assert.Equal("fetch:user:anonymous", table.SourceKey);
         Assert.Equal("from-ssr-seed", cache.Lookup(1).Value.Title);
 
         revalidateGate.SetResult();

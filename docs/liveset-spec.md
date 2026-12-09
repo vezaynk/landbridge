@@ -83,6 +83,9 @@ and produced the same output as the JIT build. Each package's test run repeats t
   - a per-user shape (`owner_id = $1`) → one stream per active user, shared by that user's tabs and circuits.
 
   Users, teams or tenants with no active scope hold no subscription, and the client's idle policy drops the shape.
+  A connector without its own cache uses `LiveSourceSharing.ByKey<TRow, TKey>()`. It shares one upstream per source
+  key, reference-counted, and a scope that connects later gets the current rows. Each table still keeps its own synced
+  copy. The last scope to detach disposes the upstream. Fetch uses it (§9.7). Local and IndexedDB do not.
 - **Lifetime.** A table keeps its source while it is in use: while anything subscribes to one of its observables or a
   transaction is in flight. Observing it again creates a fresh source. The Electric connector's idle policy then
   disconnects a shape no table reads and later evicts it (`ElectricClientOptions.Cache`: 30 s / 10 min).
@@ -197,6 +200,7 @@ Transaction ordering, rollback scope and the handoff follow TanStack DB (`@tanst
 - `bool IsSynced` / `IObservable<bool> IsSyncedChanged`
 - `Exception? Error` / `IObservable<Exception?> ErrorChanged`
 - `int PendingCount` / `IObservable<int> PendingCountChanged`, and `IObservable<IReadOnlySet<TKey>> PendingKeys`
+- `string? SourceKey`, the partition the current context resolved, for seeing why two scopes share or don't
 
 Status changes notify even when no rows change (an empty table becoming synced must clear a loading state). All status
 observables replay their current value on subscribe and emit only on change. A table's status follows its current
@@ -710,8 +714,10 @@ Handlers refetch after they return unless the table is built with `refetchAfterM
 row is dropped only once the pulled rows are applied. `RefetchAsync` and `RefreshAsync` wait on `FetchRefresh.Now`:
 the pull that satisfies it starts after the token, and an in-flight pull does not. A failure before the first snapshot
 ends the source (`Error`). After that, `KeepStaleOnPollError` (the default) keeps the rows and the loop, and still
-fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Each
-scope owns its source. Sharing one poll across scopes is not this package.
+fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Scopes
+that resolve the same key share one pull (`LiveSourceSharing.ByKey<TRow, TKey>()`): one per user, or one for everyone after
+`.Public()`. The pull's services come from a scope it owns, so it outlives the circuit that started it. Each table
+still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
 
 ## 10. Non-goals for v1
 
