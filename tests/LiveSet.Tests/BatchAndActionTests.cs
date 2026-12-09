@@ -1227,6 +1227,7 @@ public sealed class BatchAndActionTests
         Assert.Equal(0, scope.Todos.PendingCount);
         Assert.Equal("recreated", cache.Lookup(1).Value.Title);
         host.Todos.Default.Upsert(new Todo(1, "edited", Value: 8));
+        Settle(scope);
         Assert.Equal("edited", cache.Lookup(1).Value.Title);
     }
 
@@ -1251,7 +1252,19 @@ public sealed class BatchAndActionTests
         await Task.WhenAll(first.IsPersisted, second.IsPersisted);
         Assert.Equal(0, scope.Todos.PendingCount);
         host.Todos.Default.Upsert(new Todo(1, "recreated", Value: 3));
+        Settle(scope);
         Assert.Equal("recreated", cache.Lookup(1).Value.Title);
+    }
+
+    /// <summary>
+    /// Waits for the scope's gate and runs what is queued. An awaited handler can resume while its completion still holds
+    /// the gate on another thread, so a batch pushed right after is queued rather than applied at once.
+    /// </summary>
+    private static void Settle(Scope scope)
+    {
+        using (((LiveTable<Todo, int>)scope.Todos).Scope.Enter())
+        {
+        }
     }
 
     [Fact]
