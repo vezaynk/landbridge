@@ -57,6 +57,46 @@ public sealed class SharingTests
     }
 
     [Fact]
+    public async Task ByKey_ASubscriberThatThrows_GetsOneOnError_AndNothingAfterIt()
+    {
+        var sync = new FanSync();
+        var sharing = LiveSourceSharing.ByKey<string, int>();
+        var factory = sharing.Share(new CountingFactory(() => new LiveSource<string, int>(sync)));
+        var key = new LiveSourceRef("same");
+        var first = factory.Create(key, null);
+        var second = factory.Create(key, null);
+
+        var log = new List<string>();
+        using var left = first.Sync.Batches.Subscribe(new LoggingObserver(log, throwOnNext: true));
+        var seen = 0;
+        using var right = second.Sync.Batches.Subscribe(_ => seen++);
+        sync.Push(new SyncBatch<string, int>(["one"], [], IsReset: true, IsSynced: true));
+        sync.Push(new SyncBatch<string, int>(["two"], [], IsReset: false, IsSynced: true));
+
+        Assert.Equal(["next:one", "error:boom"], log);
+        Assert.Equal(2, seen);
+
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+    }
+
+    private sealed class LoggingObserver(List<string> log, bool throwOnNext) : IObserver<SyncBatch<string, int>>
+    {
+        public void OnNext(SyncBatch<string, int> value)
+        {
+            log.Add("next:" + value.Upserts[0]);
+            if (throwOnNext)
+            {
+                throw new InvalidOperationException("boom");
+            }
+        }
+
+        public void OnError(Exception error) => log.Add("error:" + error.Message);
+
+        public void OnCompleted() => log.Add("completed");
+    }
+
+    [Fact]
     public async Task ByKey_ATerminatedUpstreamIsNotReused()
     {
         var firstSync = new FanSync();

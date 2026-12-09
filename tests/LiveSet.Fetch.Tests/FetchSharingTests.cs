@@ -139,6 +139,36 @@ public sealed class FetchSharingTests
         Assert.Equal("fetch:user:id%3Aada|workspace=globex", b.Table.SourceKey);
     }
 
+    private static readonly AsyncLocal<string?> Cookie = new();
+
+    [Fact]
+    public async Task ASharedPull_DoesNotCarryTheFirstCircuitsExecutionContext()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var provider = Host(time, _ => seen.Enqueue(Cookie.Value ?? "none"), publicData: true);
+
+        Circuit ada;
+        Cookie.Value = "ada-cookie";
+        try
+        {
+            ada = Open(provider, "ada").Watched();
+        }
+        finally
+        {
+            Cookie.Value = null;
+        }
+
+        using (ada)
+        {
+            await WaitUntil(() => ada.Table.IsSynced);
+            time.Advance(TimeSpan.FromSeconds(10));
+            await WaitUntil(() => seen.Count == 2);
+        }
+
+        Assert.Equal(["none", "none"], seen);
+    }
+
     private static readonly LiveContextKey<string> Workspace = new("workspace");
 
     private static ServiceProvider Host(FakeTimeProvider time, Action fetched, bool publicData) =>

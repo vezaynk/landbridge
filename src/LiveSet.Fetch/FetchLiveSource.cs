@@ -309,7 +309,22 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
         if (startLoop)
         {
-            var running = RunLoopAsync(_disposeCts.Token);
+            // The pull serves every scope on its key: it must not carry the first subscriber's execution context
+            // (AsyncLocal values such as IHttpContextAccessor's) into every later poll.
+            var token = _disposeCts.Token;
+            Task running;
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                running = Task.Run(() => RunLoopAsync(token));
+            }
+            else
+            {
+                using (ExecutionContext.SuppressFlow())
+                {
+                    running = Task.Run(() => RunLoopAsync(token));
+                }
+            }
+
             lock (_gate)
             {
                 _loop = running;

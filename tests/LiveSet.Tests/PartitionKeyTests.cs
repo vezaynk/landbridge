@@ -23,6 +23,12 @@ public sealed class PartitionKeyTests
     }
 
     [Fact]
+    public void AnOidcSubject_IsTheStableId()
+    {
+        Assert.Equal("user:id%3Aada", new LiveContext(Authenticated(new Claim("sub", "ada"))).PartitionKey);
+    }
+
+    [Fact]
     public void AnAuthenticatedUserWithNoIdOrName_HasNoPartition()
     {
         Assert.Null(new LiveContext(Authenticated(new Claim("role", "admin"))).PartitionKey);

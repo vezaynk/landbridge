@@ -185,14 +185,27 @@ public sealed class LiveSourceShare<TRow, TKey>
     /// </summary>
     private sealed class Guard(SharedEntry entry, IObserver<SyncBatch<TRow, TKey>> inner) : IObserver<SyncBatch<TRow, TKey>>
     {
+        // Set once this subscriber's sequence has ended (its own failure, or the upstream's): nothing after OnError.
+        private int _stopped;
+
         public void OnNext(SyncBatch<TRow, TKey> value)
         {
+            if (Volatile.Read(ref _stopped) != 0)
+            {
+                return;
+            }
+
             try
             {
                 inner.OnNext(value);
             }
             catch (Exception ex)
             {
+                if (Interlocked.Exchange(ref _stopped, 1) != 0)
+                {
+                    return;
+                }
+
                 try
                 {
                     inner.OnError(ex);
@@ -207,6 +220,11 @@ public sealed class LiveSourceShare<TRow, TKey>
         public void OnError(Exception error)
         {
             entry.MarkTerminated();
+            if (Interlocked.Exchange(ref _stopped, 1) != 0)
+            {
+                return;
+            }
+
             try
             {
                 inner.OnError(error);
@@ -219,6 +237,11 @@ public sealed class LiveSourceShare<TRow, TKey>
         public void OnCompleted()
         {
             entry.MarkTerminated();
+            if (Interlocked.Exchange(ref _stopped, 1) != 0)
+            {
+                return;
+            }
+
             try
             {
                 inner.OnCompleted();

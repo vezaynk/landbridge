@@ -61,9 +61,10 @@ public sealed class LiveContext
     /// <summary>
     /// The partition this context names, for sources that share by it: the user's stable id plus every context value,
     /// so two scopes get the same key exactly when they are the same user in the same context. Unauthenticated users
-    /// are <c>user:anonymous</c>. <see langword="null"/> when that can't be told: an authenticated user with neither a
-    /// <see cref="ClaimTypes.NameIdentifier"/> nor a name, or a value with no stable text form (not a string, number,
-    /// <see cref="Guid"/>, enum, date or other <see cref="IFormattable"/>). A scope with no partition key must not share.
+    /// are <c>user:anonymous</c>. <see langword="null"/> when that can't be told: an authenticated user with no
+    /// <see cref="ClaimTypes.NameIdentifier"/>, <c>sub</c> claim or name, or a value with no stable text form (not a
+    /// string, number, <see cref="Guid"/>, enum, date or other <see cref="IFormattable"/>). A scope with no partition key
+    /// must not share.
     /// </summary>
     public string? PartitionKey
     {
@@ -114,6 +115,12 @@ public sealed class LiveContext
         else
         {
             user = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(user))
+            {
+                // OIDC principals without inbound claim mapping carry the subject as "sub".
+                user = User.FindFirst("sub")?.Value;
+            }
+
             if (string.IsNullOrEmpty(user))
             {
                 user = User.Identity?.Name;
