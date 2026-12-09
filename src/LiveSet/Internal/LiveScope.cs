@@ -20,12 +20,23 @@ namespace LiveSet;
 /// order, before it leaves the gate; anyone entering next runs what is still queued before its own code. A busy scope
 /// therefore never holds up a shared collection's delivery to other scopes, and posted work is never overtaken.
 /// </para>
+/// <para>
+/// A delivery that finds the gate free runs only the work queued up to and including itself. Work that it defers runs on
+/// a thread-pool turn after <see cref="Post"/> has returned to the source, so the source's delivery never waits on it.
+/// </para>
+/// <para>
+/// Work items must not throw. If one does, the scope contains it: the item is dropped, the rest of the queue still runs,
+/// and nothing reaches the thread that posted it (a source delivering to other scopes).
+/// </para>
 /// </remarks>
 internal sealed class LiveScope
 {
     private readonly Lock _lock = new();
     private readonly ConcurrentQueue<Action> _queue = new();
     private int _depth;
+
+    // Set while a background turn has been scheduled to pick up work a delivery left behind.
+    private int _turnScheduled;
 
     /// <summary>Whether the current thread is inside the gate.</summary>
     public bool IsEntered => _lock.IsHeldByCurrentThread;
@@ -41,16 +52,7 @@ internal sealed class LiveScope
         _depth++;
         if (_depth == 1)
         {
-            try
-            {
-                RunQueued();
-            }
-            catch
-            {
-                _depth--;
-                _lock.Exit();
-                throw;
-            }
+            RunQueued();
         }
 
         return new Entered(this);
@@ -58,7 +60,8 @@ internal sealed class LiveScope
 
     /// <summary>
     /// Runs background work now if the gate is free or this thread holds it (after any work queued before it), and
-    /// otherwise queues it for the thread holding the gate. Never waits. <paramref name="work"/> must not throw.
+    /// otherwise queues it for the thread holding the gate. Never waits, and never runs work deferred by
+    /// <paramref name="work"/> before returning. <paramref name="work"/> must not throw.
     /// </summary>
     public void Post(Action work)
     {
@@ -67,12 +70,12 @@ internal sealed class LiveScope
             // Re-entrant delivery (a source pushing a batch while the scope's own code runs): earlier queued work
             // first, so deliveries from one collection stay in order.
             RunQueued();
-            work();
+            RunContained(work);
             return;
         }
 
         _queue.Enqueue(work);
-        DrainIfFree();
+        Deliver();
     }
 
     /// <summary>
@@ -137,11 +140,75 @@ internal sealed class LiveScope
         }
     }
 
+    /// <summary>
+    /// A delivery from a source that found the gate free: runs what was queued up to and including it, and nothing
+    /// queued after (work it deferred, another thread's post). That runs on a later turn.
+    /// </summary>
+    private void Deliver()
+    {
+        if (!_lock.TryEnter())
+        {
+            // The holder runs it before it leaves (or the next thread to find the gate free does).
+            return;
+        }
+
+        _depth++;
+        try
+        {
+            for (var n = _queue.Count; n > 0 && _queue.TryDequeue(out var work); n--)
+            {
+                RunContained(work);
+            }
+        }
+        finally
+        {
+            _depth--;
+            _lock.Exit();
+        }
+
+        if (!_queue.IsEmpty)
+        {
+            ScheduleTurn();
+        }
+    }
+
+    /// <summary>Continues on the thread pool, off the delivering source's stack (and without its execution context).</summary>
+    private void ScheduleTurn()
+    {
+        if (Interlocked.Exchange(ref _turnScheduled, 1) == 1)
+        {
+            // A turn is already on its way and will drain the queue.
+            return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static scope =>
+            {
+                Volatile.Write(ref scope._turnScheduled, 0);
+                scope.DrainIfFree();
+            },
+            this,
+            preferLocal: false);
+    }
+
+    // A work item must not throw. If one does, drop it: never strand the rest of the queue, and never let it reach a
+    // source that is delivering to other scopes.
+    private static void RunContained(Action work)
+    {
+        try
+        {
+            work();
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     private void RunQueued()
     {
         while (_queue.TryDequeue(out var work))
         {
-            work();
+            RunContained(work);
         }
     }
 

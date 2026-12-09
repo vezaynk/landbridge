@@ -92,6 +92,52 @@ public sealed class ScopeGateTests
     }
 
     [Fact]
+    public async Task Post_OnAFreeGate_RunsWhatItDefers_AfterItReturns_OffTheDeliveringThread()
+    {
+        // A source delivering to several scopes posts on its own thread: what the batch defers (an abort drain, a
+        // timer that fired meanwhile) must not run on that stack, under the source's locks.
+        var scope = new LiveScope();
+        var poster = Environment.CurrentManagedThreadId;
+        var deferred = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = false;
+        scope.Post(() => scope.Defer(() => deferred.TrySetResult(Volatile.Read(ref returned) ? -1 : Environment.CurrentManagedThreadId)));
+        Volatile.Write(ref returned, true);
+
+        var ranOn = await deferred.Task.WaitAsync(Timeout);
+        Assert.NotEqual(poster, ranOn);
+        Assert.False(scope.IsEntered);
+    }
+
+    [Fact]
+    public async Task Post_ThatThrows_DoesNotReachThePoster_AndTheRestOfTheQueueStillRuns()
+    {
+        var scope = new LiveScope();
+        var log = new ConcurrentQueue<string>();
+        Assert.Null(Record.Exception(() => scope.Post(() => throw new InvalidOperationException("bad batch"))));
+        scope.Post(() => log.Enqueue("free"));
+
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            using (scope.Enter())
+            {
+                entered.Set();
+                release.Wait(Timeout);
+            }
+        });
+        Assert.True(entered.Wait(Timeout));
+        scope.Post(() => log.Enqueue("a"));
+        scope.Post(() => throw new InvalidOperationException("bad batch"));
+        scope.Post(() => log.Enqueue("b"));
+        release.Set();
+        await holder.WaitAsync(Timeout);
+
+        Assert.Equal(["free", "a", "b"], log);
+        Assert.False(scope.IsEntered);
+    }
+
+    [Fact]
     public async Task Contention_RunsEveryPostedItem_OneAtATime()
     {
         var scope = new LiveScope();
