@@ -1,0 +1,23 @@
+using System.Security.Claims;
+using LiveSet;
+
+namespace LiveSet.Fetch;
+
+/// <summary>
+/// What a <c>.Fetch</c> pull runs as. A pull is shared by every scope in one partition (the same user in the same
+/// <see cref="LiveContext"/>), so it doesn't run in any one circuit's services: use <see cref="User"/> and
+/// <see cref="Context"/> to make the request for that partition, for example to forward the user's identity to an API.
+/// </summary>
+/// <param name="Services">
+/// A service scope owned by the pull, which outlives the circuit that started it. It does not carry that circuit's
+/// authentication state, cookies or HTTP context.
+/// </param>
+/// <param name="Context">
+/// The partition's context. A <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> table gets an anonymous context
+/// with no values, since its one pull is shared by everyone.
+/// </param>
+public sealed record FetchRequest(IServiceProvider Services, LiveContext Context)
+{
+    /// <summary>The partition's user. Anonymous for a public table.</summary>
+    public ClaimsPrincipal User => Context.User;
+}

@@ -6,7 +6,7 @@ Pull LiveSet tables from an async delegate, like TanStack DB's `queryCollectionO
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Todo, Guid>(todo => todo.Id, table => table.Fetch(
-        (services, ct) => services.GetRequiredService<HttpClient>().GetFromJsonAsync<Todo[]>("todos", ct)!,
+        (request, ct) => request.Services.GetRequiredService<HttpClient>().GetFromJsonAsync<Todo[]>("todos", ct)!,
         o => o.PollEvery(TimeSpan.FromSeconds(30))));
 ```
 
@@ -22,7 +22,12 @@ builder.Services.AddLiveSet()
 - **Stale rows.** After the first snapshot, a failed poll keeps the rows and the loop (`KeepStaleOnPollError`, the
   default) and still fails whoever is awaiting that refetch. A failure before the first snapshot ends the source.
 - **Seeds.** A prerender seed shows immediately and is revalidated in the background (`RevalidateSeed`).
-- **One poll per partition.** Scopes that resolve the same source key share one pull. The key includes the user, so
-  two circuits of one user share and two users do not. `.Public()` is the opt-out: one pull for every scope. Each
-  table still keeps its own rows. `table.SourceKey` is the key. The pull resolves services from a scope it owns, so
-  it keeps running after the circuit that started it disconnects. Local and IndexedDB tables are not shared.
+- **One poll per partition.** Scopes in the same partition share one pull. The partition is
+  `LiveContext.PartitionKey`: the user's stable id plus every `WithContext` value, so two circuits of one user in one
+  workspace share, and two users (or two workspaces) do not. An authenticated user with no `NameIdentifier` or name
+  claim shares with nobody. `.Public()` is one pull for every scope. `table.SourceKey` is the key. Each table still
+  keeps its own rows.
+- **The pull runs as its partition, not as a circuit.** It resolves services from a scope it owns, so it keeps running
+  after the circuit that started it disconnects. That scope has none of the circuit's authentication state or cookies,
+  so the delegate makes the request as `request.User` (and reads `request.Context` for other context values). A public
+  pull sees an anonymous user.

@@ -21,7 +21,7 @@ public sealed class FetchSharingTests
         using var firstCache = first.Table.Connect().AsObservableCache();
         await WaitUntil(() => first.Table.IsSynced);
         Assert.Equal(1, Volatile.Read(ref calls));
-        Assert.Equal("fetch:user:ada", first.Table.SourceKey);
+        Assert.Equal("fetch:user:id%3Aada", first.Table.SourceKey);
 
         using var second = Open(provider, "ada");
         using var secondCache = second.Table.Connect().AsObservableCache();
@@ -52,8 +52,8 @@ public sealed class FetchSharingTests
         using var graceCache = grace.Table.Connect().AsObservableCache();
         await WaitUntil(() => ada.Table.IsSynced && grace.Table.IsSynced);
         Assert.Equal(2, Volatile.Read(ref calls));
-        Assert.Equal("fetch:user:ada", ada.Table.SourceKey);
-        Assert.Equal("fetch:user:grace", grace.Table.SourceKey);
+        Assert.Equal("fetch:user:id%3Aada", ada.Table.SourceKey);
+        Assert.Equal("fetch:user:id%3Agrace", grace.Table.SourceKey);
         Assert.Equal("one", adaCache.Lookup(1).Value.Title);
         Assert.Equal("one", graceCache.Lookup(1).Value.Title);
     }
@@ -76,7 +76,79 @@ public sealed class FetchSharingTests
         Assert.Equal("one", adaCache.Lookup(1).Value.Title);
     }
 
-    private static ServiceProvider Host(FakeTimeProvider time, Action fetched, bool publicData)
+    [Fact]
+    public async Task ThePull_RunsAsThePartitionsUser_AndAPublicPullAsNobody()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var seen = new System.Collections.Concurrent.ConcurrentBag<string>();
+        await using (var provider = Host(time, request => seen.Add(UserOf(request)), publicData: false))
+        {
+            using var ada = Open(provider, "ada").Watched();
+            using var grace = Open(provider, "grace").Watched();
+            await WaitUntil(() => ada.Table.IsSynced && grace.Table.IsSynced);
+        }
+
+        Assert.Equal(["ada", "grace"], seen.Order());
+
+        seen.Clear();
+        await using (var provider = Host(time, request => seen.Add(UserOf(request)), publicData: true))
+        {
+            using var ada = Open(provider, "ada").Watched();
+            await WaitUntil(() => ada.Table.IsSynced);
+        }
+
+        Assert.Equal(["anonymous"], seen);
+
+        static string UserOf(FetchRequest request) =>
+            request.User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "anonymous";
+    }
+
+    [Fact]
+    public async Task AnAuthenticatedUserWithNoStableId_SharesWithNobody()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var calls = 0;
+        await using var provider = Host(time, () => Interlocked.Increment(ref calls), publicData: false);
+        using var first = Open(provider, userId: null).Watched();
+        using var second = Open(provider, userId: null).Watched();
+        using var anonymous = OpenAnonymous(provider).Watched();
+        await WaitUntil(() => first.Table.IsSynced && second.Table.IsSynced && anonymous.Table.IsSynced);
+        Assert.Equal(3, Volatile.Read(ref calls));
+        Assert.StartsWith("fetch:private:", first.Table.SourceKey);
+        Assert.StartsWith("fetch:private:", second.Table.SourceKey);
+        Assert.NotEqual(first.Table.SourceKey, second.Table.SourceKey);
+        Assert.Equal("fetch:user:anonymous", anonymous.Table.SourceKey);
+    }
+
+    [Fact]
+    public async Task AContextValue_SplitsTheUsersPartition()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var workspaces = new System.Collections.Concurrent.ConcurrentBag<string>();
+        await using var provider = Host(
+            time,
+            request => workspaces.Add(request.Context.Get(Workspace) ?? "none"),
+            publicData: false,
+            withWorkspace: true);
+        using var a1 = Open(provider, "ada", "acme").Watched();
+        using var a2 = Open(provider, "ada", "acme").Watched();
+        using var b = Open(provider, "ada", "globex").Watched();
+        await WaitUntil(() => a1.Table.IsSynced && a2.Table.IsSynced && b.Table.IsSynced);
+        Assert.Equal(["acme", "globex"], workspaces.Order());
+        Assert.Equal(a1.Table.SourceKey, a2.Table.SourceKey);
+        Assert.Equal("fetch:user:id%3Aada|workspace=globex", b.Table.SourceKey);
+    }
+
+    private static readonly LiveContextKey<string> Workspace = new("workspace");
+
+    private static ServiceProvider Host(FakeTimeProvider time, Action fetched, bool publicData) =>
+        Host(time, _ => fetched(), publicData);
+
+    private static ServiceProvider Host(
+        FakeTimeProvider time,
+        Action<FetchRequest> fetched,
+        bool publicData,
+        bool withWorkspace = false)
     {
         var services = new ServiceCollection();
         services.AddSingleton<TimeProvider>(time);
@@ -84,9 +156,9 @@ public sealed class FetchSharingTests
             .AddTable<Todo, int>(row => row.Id, table =>
             {
                 table.Fetch(
-                    (_, _) =>
+                    (request, _) =>
                     {
-                        fetched();
+                        fetched(request);
                         return Task.FromResult<IEnumerable<Todo>>([new Todo(1, "one")]);
                     },
                     options => options.PollEvery(TimeSpan.FromSeconds(10)));
@@ -95,17 +167,31 @@ public sealed class FetchSharingTests
                     table.Public();
                 }
             });
-        _ = tables;
+        if (withWorkspace)
+        {
+            tables.WithContext(
+                Workspace,
+                sp => System.Reactive.Linq.Observable.Return(sp.GetRequiredService<CircuitUser>().Workspace));
+        }
+
         services.AddScoped<CircuitUser>();
         services.AddScoped<ILiveUser>(sp => sp.GetRequiredService<CircuitUser>());
         return services.BuildServiceProvider();
     }
 
-    private static Circuit Open(ServiceProvider provider, string userId)
+    private static Circuit Open(ServiceProvider provider, string? userId, string workspace = "default")
     {
         var scope = provider.CreateScope();
-        scope.ServiceProvider.GetRequiredService<CircuitUser>().Principal = new ClaimsPrincipal(
-            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, userId)], authenticationType: "test"));
+        var user = scope.ServiceProvider.GetRequiredService<CircuitUser>();
+        Claim[] claims = userId is null ? [new Claim("role", "member")] : [new Claim(ClaimTypes.NameIdentifier, userId)];
+        user.Principal = new ClaimsPrincipal(new ClaimsIdentity(claims, authenticationType: "test"));
+        user.Workspace = workspace;
+        return new Circuit(scope, scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>());
+    }
+
+    private static Circuit OpenAnonymous(ServiceProvider provider)
+    {
+        var scope = provider.CreateScope();
         return new Circuit(scope, scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>());
     }
 
@@ -125,12 +211,27 @@ public sealed class FetchSharingTests
 
         public ILiveTable<Todo, int> Table { get; } = table;
 
-        public void Dispose() => Scope.Dispose();
+        /// <summary>Subscribes, so the table starts its source.</summary>
+        public Circuit Watched()
+        {
+            _watch = Table.Connect().Subscribe();
+            return this;
+        }
+
+        private IDisposable? _watch;
+
+        public void Dispose()
+        {
+            _watch?.Dispose();
+            Scope.Dispose();
+        }
     }
 
     private sealed class CircuitUser : ILiveUser
     {
         public ClaimsPrincipal Principal { get; set; } = new(new ClaimsIdentity());
+
+        public string Workspace { get; set; } = "default";
 
         public IObservable<ClaimsPrincipal> User => System.Reactive.Linq.Observable.Return(Principal);
     }

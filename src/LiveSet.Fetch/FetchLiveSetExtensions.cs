@@ -17,12 +17,14 @@ public static class FetchLiveSetExtensions
 
     /// <summary>
     /// Pulls snapshots from <paramref name="fetch"/> (for example <c>HttpClient.GetFromJsonAsync</c>). Each pull is the
-    /// whole table; the table diffs it. Scopes that resolve the same source key share one pull. By default the key
-    /// includes the user; <see cref="Public{TRow, TKey}"/> is one key for everyone. <paramref name="fetch"/> receives a
-    /// scope owned by that shared pull, not the circuit that happened to start it.
+    /// whole table; the table diffs it. Scopes in the same partition (<see cref="LiveContext.PartitionKey"/>: the same
+    /// user in the same context) share one pull; <see cref="Public{TRow, TKey}"/> is one pull for everyone.
     /// </summary>
     /// <param name="builder">The table.</param>
-    /// <param name="fetch">Loads the current rows.</param>
+    /// <param name="fetch">
+    /// Loads the current rows for the <see cref="FetchRequest"/>'s partition. Its services belong to the shared pull,
+    /// not to the circuit that started it, so make the request as <see cref="FetchRequest.User"/>.
+    /// </param>
     /// <param name="configure">Polling, stale-on-error and seed revalidation. Optional.</param>
     /// <param name="refetchAfterMutations">
     /// When <see langword="true"/> (default), each insert, update, delete and batch handler refetches after it returns,
@@ -31,7 +33,7 @@ public static class FetchLiveSetExtensions
     /// </param>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
-        Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         Action<LiveFetchOptions>? configure = null,
         bool refetchAfterMutations = true)
         where TRow : notnull
@@ -61,8 +63,8 @@ public static class FetchLiveSetExtensions
     }
 
     /// <summary>
-    /// One poll for every scope, not one per user. The table's source key is <see cref="DefaultKey"/>. Call it after
-    /// <see cref="Fetch{TRow, TKey}"/>.
+    /// One poll for every scope, not one per partition. The pull sees an anonymous user. The table's source key is
+    /// <see cref="DefaultKey"/>. Call it after <see cref="Fetch{TRow, TKey}"/>.
     /// </summary>
     /// <exception cref="InvalidOperationException">The table is not a <see cref="Fetch{TRow, TKey}"/> table.</exception>
     public static LiveTableBuilder<TRow, TKey> Public<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder)

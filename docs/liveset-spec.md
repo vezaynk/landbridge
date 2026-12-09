@@ -715,9 +715,12 @@ row is dropped only once the pulled rows are applied. `RefetchAsync` and `Refres
 the pull that satisfies it starts after the token, and an in-flight pull does not. A failure before the first snapshot
 ends the source (`Error`). After that, `KeepStaleOnPollError` (the default) keeps the rows and the loop, and still
 fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Scopes
-that resolve the same key share one pull (`LiveSourceSharing.ByKey<TRow, TKey>()`): one per user, or one for everyone after
-`.Public()`. The pull's services come from a scope it owns, so it outlives the circuit that started it. Each table
-still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
+in the same partition share one pull (`LiveSourceSharing.ByKey<TRow, TKey>()`). The partition is
+`LiveContext.PartitionKey`: the user's stable id plus every context value, or none when the user has no stable id or a
+value has no stable text, and then the scope does not share. `.Public()` is one pull for everyone. The pull's services
+come from a scope it owns, so it outlives the circuit that started it; the delegate gets a `FetchRequest` carrying the
+partition's `LiveContext` and makes the request as that user (a public pull gets an anonymous one). Each table still
+keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
 
 ## 10. Non-goals for v1
 

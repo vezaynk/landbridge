@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Claims;
 using LiveSet;
 using Microsoft.Extensions.DependencyInjection;
@@ -9,12 +10,20 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     where TRow : notnull
     where TKey : notnull
 {
-    /// <summary>Key prefix for one user's pull. The rest is the user's identifier, not a secret.</summary>
-    internal const string UserKeyPrefix = "fetch:user:";
+    /// <summary>Key prefix for one partition's pull. The rest is <see cref="LiveContext.PartitionKey"/>.</summary>
+    internal const string PartitionKeyPrefix = "fetch:";
+
+    /// <summary>Key prefix for a scope that has no partition key: it gets a pull of its own.</summary>
+    internal const string PrivateKeyPrefix = "fetch:private:";
+
+    /// <summary>What a <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> pull sees: no user, no context values.</summary>
+    private static readonly LiveContext PublicContext = new(new ClaimsPrincipal(new ClaimsIdentity()));
+
+    private static readonly ConditionalWeakTable<LiveContext, string> PrivateKeys = new();
 
     private readonly IServiceProvider _services;
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
+    private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
     private readonly FetchShareMode _mode;
@@ -22,7 +31,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     public FetchLiveSource(
         IServiceProvider services,
         Func<TRow, TKey> keySelector,
-        Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
         FetchShareMode mode)
@@ -42,10 +51,16 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         ArgumentNullException.ThrowIfNull(request);
         if (_mode.IsPublic)
         {
-            return new LiveSourceRef(FetchLiveSetExtensions.DefaultKey);
+            return new LiveSourceRef(FetchLiveSetExtensions.DefaultKey, PublicContext);
         }
 
-        return new LiveSourceRef(UserKeyPrefix + UserToken(request.Context.User));
+        // Scopes share a pull only when they are the same partition: the same user in the same context. A scope
+        // whose partition can't be told (an authenticated user with no stable id) shares with nobody.
+        var context = request.Context;
+        var key = context.PartitionKey is { } partition
+            ? PartitionKeyPrefix + partition
+            : PrivateKeys.GetValue(context, _ => PrivateKeyPrefix + Guid.NewGuid().ToString("N"));
+        return new LiveSourceRef(key, context);
     }
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
@@ -56,7 +71,9 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         try
         {
             var provider = owned?.ServiceProvider ?? _services;
-            var sync = new FetchLiveSync<TRow, TKey>(provider, owned, _keySelector, _fetch, _options, _time, seed);
+            var context = source.State as LiveContext ?? PublicContext;
+            var request = new FetchRequest(provider, context);
+            var sync = new FetchLiveSync<TRow, TKey>(request, owned, _keySelector, _fetch, _options, _time, seed);
             owned = null;
             return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
         }
@@ -64,23 +81,6 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         {
             owned?.Dispose();
         }
-    }
-
-    /// <summary>A stable user id for the source key. Unauthenticated scopes share one key.</summary>
-    internal static string UserToken(ClaimsPrincipal user)
-    {
-        if (user.Identity?.IsAuthenticated != true)
-        {
-            return "anonymous";
-        }
-
-        var id = user.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-        if (!string.IsNullOrEmpty(id))
-        {
-            return id;
-        }
-
-        return string.IsNullOrEmpty(user.Identity?.Name) ? "anonymous" : user.Identity.Name;
     }
 }
 
@@ -97,9 +97,9 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private readonly Lock _gate = new();
     private readonly Lock _delivery = new();
     private readonly IServiceScope? _scope;
-    private readonly IServiceProvider _services;
+    private readonly FetchRequest _request;
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
+    private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
     private readonly CancellationTokenSource _disposeCts = new();
@@ -119,15 +119,15 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private Task? _loop;
 
     public FetchLiveSync(
-        IServiceProvider services,
+        FetchRequest request,
         IServiceScope? scope,
         Func<TRow, TKey> keySelector,
-        Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
         LiveSeed<TRow>? seed)
     {
-        _services = services;
+        _request = request;
         _scope = scope;
         _keySelector = keySelector;
         _fetch = fetch;
@@ -399,7 +399,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     private async Task<IReadOnlyList<TRow>> InvokeFetchAsync(CancellationToken cancellationToken)
     {
-        var result = await _fetch(_services, cancellationToken).ConfigureAwait(false);
+        var result = await _fetch(_request, cancellationToken).ConfigureAwait(false);
         return result switch
         {
             // GetFromJsonAsync returns null for an empty body or JSON null. That is a failed pull, not an empty table.
