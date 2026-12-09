@@ -246,6 +246,10 @@ public enum ShapeDefinitionMismatch
   the scope's context; the proxy still reads the HTTP `ClaimsPrincipal`. On Blazor Server the circuit evaluates
   LiveSet's factory and syncs directly; on WASM the tab evaluates it (sending its parameters, which the proxy checks,
   §6.2), and the proxy evaluates its own factory again with the cookie's principal to build the upstream request.
+  This holds only for shapes that are a function of the principal. A LiveSet shape that reads a `WithContext` value
+  (liveset-spec §4.4: a workspace, a tenant, a locale) has no counterpart here, since the proxy's factory receives only
+  the `ClaimsPrincipal`: the browser's `where` / params differ from the proxy's, `Reject` mode answers 403, and the
+  prerender handle is not recognized. Such a shape stays on Blazor Server (or carries the value as a claim).
 - **Resume across prerender** (liveset-spec §8.3). Prerender syncs through `IElectricClient` with
   `factory(context)`; the seed carries Electric's handle and offset. The WASM stream resumes with that handle through the
   proxy, which builds the upstream query from its `factory(user)` with the shared builder (§5): same `table`, `where`,

@@ -259,7 +259,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             // Claim the newest epoch before leaving the lock. A change that arrives during delivery takes a newer
             // epoch and publishes that one; this delivery then stops instead of handing out the snapshot it passed.
             epoch = _claimed = _epoch;
-            snapshot = _latest = Build();
+            snapshot = _latest = Build(epoch);
             observers = [.. _observers];
         }
 
@@ -278,11 +278,11 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     }
 
     /// <summary>Called under <see cref="_gate"/>.</summary>
-    private LiveContext Build()
+    private LiveContext Build(long epoch)
     {
         if (_bindings.Count == 0)
         {
-            return new LiveContext(_principal);
+            return new LiveContext(_principal) { Sequence = epoch };
         }
 
         var values = new Dictionary<string, object>(_bindings.Count, StringComparer.Ordinal);
@@ -291,7 +291,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             values[_bindings[i].Name] = _values[i]!;
         }
 
-        return new LiveContext(_principal, values);
+        return new LiveContext(_principal, values) { Sequence = epoch };
     }
 
     private void OnInputError(Exception error)

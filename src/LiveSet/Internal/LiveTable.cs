@@ -91,6 +91,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private LiveSeed<TRow>? _pendingSeed;
     private bool _everAttached;
     private Exception? _contextError;
+
+    // The newest context applied, and whether the context stream has faulted (it never recovers).
+    private long _contextSequence;
+    private bool _contextFaulted;
     private Exception? _attachError;
     private Exception? _localError;
 
@@ -912,6 +916,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            _contextFaulted = true;
             var previous = _resolved;
             _resolved = null;
             _contextError = error;
@@ -957,6 +962,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            if (_contextFaulted || (context.Sequence != 0 && context.Sequence < _contextSequence))
+            {
+                // Overtaken by a newer context (its inputs notify concurrently), or after the stream failed closed.
+                return;
+            }
+
+            _contextSequence = Math.Max(_contextSequence, context.Sequence);
             var previous = _resolved;
             var switching = previous is not null && !previous.Equals(resolved);
             if (switching && resolved is not null)
