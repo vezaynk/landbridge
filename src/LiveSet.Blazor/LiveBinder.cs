@@ -255,6 +255,39 @@ public sealed class LiveBinder : IDisposable
     }
 
     /// <summary>
+    /// Creates, once per call site, paced optimistic mutations (TanStack DB's <c>usePacedMutations</c>) that are
+    /// disposed with the component, which persists anything still pending. Each <see cref="LivePacedMutations{TInput}.Mutate"/>
+    /// applies its changes at once; <paramref name="strategy"/> paces the persist. Later calls and persists use the
+    /// latest render's <paramref name="onMutate"/> and <paramref name="persist"/>; a different strategy disposes the
+    /// instance (persisting what's pending) and starts a new one.
+    /// </summary>
+    public LivePacedMutations<TInput> UsePacedMutations<TInput>(
+        ILiveTransactions transactions,
+        Action<TInput, ILiveTransactionBuilder> onMutate,
+        Func<LivePacedContext, Task> persist,
+        LivePacingStrategy strategy,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0)
+    {
+        ArgumentNullException.ThrowIfNull(transactions);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var slot = SlotKey(key, callerFile, callerLine);
+        if (_vars.TryGetValue(slot, out var existing) && existing is LivePacedMutations<TInput> typed && typed.Uses(strategy))
+        {
+            // One instance per call site, following the latest render's callbacks (like React's usePacedMutations),
+            // so a lambda that closes over a parameter persists the current value. A different strategy starts over.
+            typed.UpdateCallbacks(onMutate, persist);
+            return typed;
+        }
+
+        existing?.Dispose();
+        var created = transactions.CreatePacedMutations(onMutate, persist, strategy);
+        _vars[slot] = created;
+        return created;
+    }
+
+    /// <summary>
     /// Observes <paramref name="transaction"/>'s <see cref="LiveTransaction.IsPersisted"/> without <c>async void</c>:
     /// clears <see cref="MutationError"/> now, and if persistence faults, sets <see cref="MutationError"/>, invokes
     /// <paramref name="onError"/> (if provided), and triggers a component re-render.
