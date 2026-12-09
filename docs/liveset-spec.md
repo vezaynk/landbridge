@@ -340,7 +340,7 @@ LiveRow<TRow> UseLiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
 ReactiveVar<T> UseReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
 LiveValue<T> UseLiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
 void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
-void ObserveStatus(params ILiveStatus[] tables);
+void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ```
 
 - The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
