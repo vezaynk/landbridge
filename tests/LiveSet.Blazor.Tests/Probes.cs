@@ -46,7 +46,7 @@ public sealed class QueryProbe<TView> : LiveComponentBase
     public LiveValue<T> Value<T>(Func<IObservable<T>> value, T initial, object? dependencies = null) =>
         UseLiveValue(value, initial, dependencies, key: "value");
 
-    public void Status(params ILiveStatus[] tables) => ObserveStatus(tables);
+    public void Status(params ReadOnlySpan<ILiveStatus> tables) => ObserveStatus(tables);
 
     protected override void BuildRenderTree(RenderTreeBuilder builder)
     {

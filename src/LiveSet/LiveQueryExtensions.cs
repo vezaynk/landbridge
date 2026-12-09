@@ -97,6 +97,21 @@ public static class LiveQueryExtensions
     }
 
     /// <summary>
+    /// Wraps a raw DynamicData or ReactiveUI change-set pipeline back into a <see cref="LiveStream{T, TKey}"/> backed by
+    /// <paramref name="sources"/>, preserving <c>UseLiveQuery</c>'s automatic loading/error tracking and <c>limit</c>.
+    /// </summary>
+    public static LiveStream<T, TKey> ToLiveStream<T, TKey>(
+        this IObservable<IChangeSet<T, TKey>> source,
+        params IReadOnlyList<ILiveStatus> sources)
+        where T : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(sources);
+        return new LiveStream<T, TKey>(source, sources);
+    }
+
+    /// <summary>
     /// Observes a single row by <paramref name="key"/>: replays its current state immediately on subscribe
     /// (<see cref="Optional{T}.None"/> when absent) and emits whenever the row is inserted, updated or deleted.
     /// </summary>
@@ -111,7 +126,7 @@ public static class LiveQueryExtensions
         var rowComparer = comparer ?? EqualityComparer<TRow>.Default;
         return Observable.Create<Optional<TRow>>(observer =>
         {
-            var gate = new object();
+            var gate = new Lock();
             var emittedInitial = false;
             var stopped = false;
             var current = Optional<TRow>.None;
@@ -795,7 +810,7 @@ public static class LiveQueryExtensions
 
         return Observable.Create<IChangeSet<TResult, TLeftKey>>(observer =>
         {
-            var gate = new object();
+            var gate = new Lock();
             var lefts = new Dictionary<TLeftKey, (TLeft Row, bool HasFk, TRightKey Fk)>(leftKeyComparer);
             var childrenByParent = new Dictionary<TRightKey, HashSet<TLeftKey>>(rightKeyComparer);
             var rights = new Dictionary<TRightKey, TRight>(rightKeyComparer);

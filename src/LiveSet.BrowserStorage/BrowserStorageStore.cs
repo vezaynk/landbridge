@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -180,7 +181,7 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
     {
         ArgumentNullException.ThrowIfNull(rows);
         HashSet<string> names = new(StringComparer.Ordinal);
-        using var buffer = new MemoryStream();
+        var buffer = new ArrayBufferWriter<byte>(256);
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
@@ -211,7 +212,7 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
             writer.WriteEndObject();
         }
 
-        var json = Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+        var json = Encoding.UTF8.GetString(buffer.WrittenSpan);
         await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, _key, json).ConfigureAwait(false);
     }
 

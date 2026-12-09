@@ -10,7 +10,7 @@ namespace LiveSet.ElectricSql;
 /// <para>Each subscription to <see cref="Batches"/> looks the shape up in the client's cache, so after an idle eviction a
 /// new subscription observes the re-created shape. The first state of every subscription becomes a reset batch built
 /// from the shape's rows; after that, a state whose version follows the last one is applied as a delta collapsed per
-/// Electric key, and any other version (or a rotated shape) becomes a reset again (design note §1).</para>
+/// Electric key, and any other version (or a rotated shape) becomes a reset again (spec §9.1).</para>
 /// <para>Batches are delivered synchronously inside the shape's notification, with no scheduler in between. The shape
 /// notifies observers before it resolves txid waits, so a fence wait completes only after the batch carrying its txid
 /// has been delivered (fence ordering, spec §5).</para>
@@ -25,7 +25,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     private readonly ShapeDefinition<TRow> _shape;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly TimeProvider _time;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly List<Subscription> _subscriptions = [];
     private ShapeSeed<TRow>? _seed;
     private Shape<TRow>? _current;
@@ -216,7 +216,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         }
 
         // Collapse per Electric key: the first entry's PreviousRow is the row before this version; state.Value is the
-        // row after it (design note §1.3).
+        // row after it (spec §9.1).
         var touched = new Dictionary<string, TRow?>(StringComparer.Ordinal);
         foreach (var change in state.Changes)
         {
@@ -288,11 +288,11 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer) => owner.Subscribe(observer);
     }
 
-    /// <summary>One subscription to the shape: tracks the last version it delivered (design note §1.2).</summary>
+    /// <summary>One subscription to the shape: tracks the last version it delivered (spec §9.1).</summary>
     private sealed class Subscription(ElectricLiveSync<TRow, TKey> owner, IObserver<SyncBatch<TRow, TKey>> observer)
         : IObserver<ShapeState<TRow>>, IDisposable
     {
-        private readonly object _gate = new();
+        private readonly Lock _gate = new();
         private IDisposable? _upstream;
         private long _last = -1;
         private bool _stopped;

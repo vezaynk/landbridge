@@ -653,7 +653,7 @@ public sealed class ShapeProxyTests
     public async Task Query_string_secret_and_where_values_are_never_logged_above_debug()
     {
         // The default: the secret goes upstream in the query string. Every category is captured, including
-        // System.Net.Http.HttpClient.ElectricSql (on .NET 8 it would log the full URI at Information).
+        // System.Net.Http.HttpClient.ElectricSql (.NET 10 redacts query strings by default).
         await using var fixture = await ProxyFixture.StartAsync(PerUser);
         using var browser = fixture.Browser("alice");
 

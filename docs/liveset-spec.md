@@ -1,8 +1,6 @@
 # LiveSet: Architecture & Implementation Specification
 
-Status: draft v4. v4 replaces v3's in-memory partition router with a pool of collections keyed by shape: the unit of
-sharing is the upstream shape, and the same shape definition drives Blazor Server and WebAssembly. Settled items are
-listed in §13.
+Status: v1. Settled items are listed in §13.
 
 ## 1. Vision
 
@@ -29,26 +27,26 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
    WebAssembly and Auto render mode (§9.3).
 6. **No phantom renders.** A component re-renders only when its final projected output changes, or when a table status
    it observes (`IsSynced`, `Error`, `PendingCount`) changes.
-7. **AOT and trimming clean.** Target `net8.0` and `net10.0`, mark packages `IsAotCompatible`. No reflection, no
+7. **AOT and trimming clean.** Target `net10.0`, mark packages `IsAotCompatible`. No reflection, no
    expression-tree compilation; serialization through source-generated `JsonSerializerContext`.
 
 ## 3. Packages
 
 | Package | Depends on | Contents |
 | --- | --- | --- |
-| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 6.1.0, DynamicData 9.5's own floor) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
-| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (8.0 / 10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
+| `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveCollection`, collection pool, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
+| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
-| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (8.0 / 10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
+| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
-implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/ElectricSql.Package.props`
-(generalized to a shared package props file) for multi-targeting, package validation, SourceLink and the MIT license.
+implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/Package.props`
+for `net10.0` targeting, package validation, SourceLink and the MIT license.
 The repo does not use Central Package Management; versions are set per project as today.
 
 AOT check (done): a Native AOT publish using `SourceCache`, `RightJoin`, `Filter(IObservable<Func<T,bool>>)`,
 `IgnoreUpdateWhen` and `SortAndBind` with DynamicData 9.5.0 produced no trim or AOT warnings, with per-member warnings
-enabled, on both `net8.0` and `net10.0` and with both System.Reactive 6.1.0 and 7.0.0. The `net10.0` native binary ran
+enabled, on `net10.0` and with both System.Reactive 6.1.0 and 7.0.0. The `net10.0` native binary ran
 and produced the same output as the JIT build. Each package's test run repeats this with the real code (§12.6).
 
 ## 4. Architecture
@@ -382,8 +380,8 @@ void ObserveStatus(params ILiveStatus[] tables);
 
 ### 8.3 Prerender seeding
 
-`LiveSet.Blazor` persists table snapshots across prerendering with `PersistentComponentState` (.NET 8) /
-`[PersistentState]` (.NET 10), serialized through a `JsonTypeInfo<TRow>` the app supplies.
+`LiveSet.Blazor` persists table snapshots across prerendering with `PersistentComponentState`,
+serialized through a `JsonTypeInfo<TRow>` the app supplies.
 
 - The snapshot holds the table's visible synced rows, the source key, and an opaque connector resume token (for
   Electric: shape handle and offset).
@@ -420,18 +418,16 @@ row, previous row), `IsReset`, `IsUpToDate` and `Version`. The connector subscri
   collection applies it with `EditDiff`. O(N) work happens only there;
 - maps `IsUpToDate` to `IsSynced` and the shape's error to `OnError`.
 
-Confirmed in `docs/liveset-design-note.md` §1.
-
 ### 9.2 Fence
 
 `ITxFence<ulong>` delegates to `shape.WaitForTxIdAsync(txid, ct)` with the timeout applied. The fence-ordering rule in
 §5 holds because the shape notifies observers before it resolves txid waits, and waiter continuations run
-asynchronously (design note §2.1). The connector must therefore apply each batch to its collection synchronously
+asynchronously. The connector must therefore apply each batch to its collection synchronously
 inside `OnNext`, with no `ObserveOn`, scheduler or queue in between; a test pins this down (§12.5).
 
 Txid waits must also resolve from snapshot visibility, not only from change messages: snapshot rows carry no txids, so
 a write committed before a shape's snapshot (cold shape, 409 rotation, re-created shape) would otherwise time out and
-report a false failure. Requires the `ElectricSql` change in §9.5 (design note §2.2).
+report a false failure. Requires the `ElectricSql` change in §9.5.
 
 Limitation (documented): a txid resolves only if the write touched a row in the shape. Writes that move a row out of
 the shape's `where`, or touch only other tables, never resolve and roll back on timeout; handlers for such writes
@@ -458,8 +454,7 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
     teams stays on one stream (verified: a team change arrives as one `update`). Each user's shape is unique, so
     teammates don't share it. Use `= ANY($n)` with an array-literal parameter for variable-length lists, so the
     `where` text is identical for every user; `ElectricSql` provides `PgArray.Literal(IEnumerable<string?>)` to
-    quote elements correctly. Electric 1.8.1 also accepts `IN ($1, $2)`, `IN ('a','b')` and `ANY($1::text[])`
-    (design note §3).
+    quote elements correctly. Electric 1.8.1 also accepts `IN ($1, $2)`, `IN ('a','b')` and `ANY($1::text[])`.
   - *Shared team view:* register the table at team or workspace scope (`team_id = $1`) when sharing one shape across
     teammates matters more than a unified cross-team list. A user in several teams then uses one table registration
     per scope (for example the selected workspace), never one table merging several shapes.
@@ -588,8 +583,8 @@ LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
 
 ## 12. Verification
 
-1. **Design note** (`docs/liveset-design-note.md`, done 2026-12-05): delta extraction, fence ordering, `where` forms
-   and transport, verified against the current `ElectricSql` and a live Electric 1.8.1. Its findings are folded into
+1. **Electric protocol verification** (verified against `ElectricSql` and live Electric 1.8.1): delta extraction, fence ordering, `where` forms
+   and transport, folded into
    §5, §9.1–§9.3 and §9.5.
 2. **Unit tests (`LiveSet.Tests`).**
    - `InMemoryLiveSync` → table → `Filter(ReactiveVar)` + `RightJoinMany`/`TransformMany` (parent late, rename, delete, several children) + sort.
@@ -638,8 +633,8 @@ LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
 
 - **Name.** `LiveSet`, `LiveSet.Blazor` and `LiveSet.ElectricSql` have no packages on nuget.org (checked 2026-12-05);
   nothing in search uses the name. Reserving the `LiveSet` ID prefix on nuget.org at first publish is recommended.
-- **System.Reactive floor.** 6.1.0, which is DynamicData 9.5.0's own minimum, so a lower floor isn't possible anyway.
-  Verified on 6.1.0 and 7.0.0 (§3).
+- **System.Reactive floor.** 7.0.0 (unbundles legacy Windows desktop framework references for clean Native AOT and self-contained builds; compatible with DynamicData 9.5.0's >= 6.1.0 floor).
+  Verified on 7.0.0 (§3).
 - **Comparers.** Per table for the table (§7.1) and per query for projected views (§8.1).
 - **Visibility model (v4).** Shape-keyed collection pool instead of an in-memory partition router; `VisibleWhen` as the
   fallback; one shape per table per scope.

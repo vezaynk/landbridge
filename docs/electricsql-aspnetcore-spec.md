@@ -24,7 +24,7 @@ reach a browser. Today the sample's proxy has two defects:
 3. The proxy adds the secret from the server's `ElectricClientOptions`.
 4. Correct HTTP behavior: header filtering, private caching with `Vary`, ETag revalidation, streaming of long-poll
    and SSE responses, cancellation on disconnect, sensible error mapping, redacted logging.
-5. AOT- and trim-clean; `net8.0` and `net10.0`.
+5. AOT- and trim-clean; `net10.0`.
 
 **Non-goals.**
 
@@ -41,7 +41,7 @@ reach a browser. Today the sample's proxy has two defects:
 | --- | --- | --- |
 | `ElectricSql.AspNetCore` | `ElectricSql` (exact version), `FrameworkReference Microsoft.AspNetCore.App` | `MapElectricShapes`, `ElectricShapeAllowList`, options, request pipeline |
 
-- `net8.0;net10.0`, `IsAotCompatible=true`, imports `src/Package.props`. No reflection: the endpoint is a plain
+- `net10.0`, `IsAotCompatible=true`, imports `src/Package.props`. No reflection: the endpoint is a plain
   `RequestDelegate` (no minimal-API parameter binding), error bodies are written with `Utf8JsonWriter`, logging uses
   `[LoggerMessage]`.
 - `ElectricSql` stays WebAssembly-compatible and gains no ASP.NET Core reference. It adds

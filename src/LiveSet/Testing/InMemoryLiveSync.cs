@@ -15,11 +15,11 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     // Serializes deliveries (batches, a new subscriber's initial reset, errors, completion) so each observer sees them in
     // order and never concurrently. Unsubscribing takes only _gate.
-    private readonly object _deliveryGate = new();
+    private readonly Lock _deliveryGate = new();
     private readonly Func<TRow, TKey> _keySelector;
     private readonly TimeProvider _time;
     private readonly Dictionary<TKey, TRow> _rows = [];
@@ -84,21 +84,23 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     }
 
     /// <summary>Inserts or replaces rows (keeps the current synced flag). Completes <paramref name="txTokens"/> after delivery.</summary>
-    public void Upsert(IEnumerable<TRow> rows, params long[] txTokens) =>
+    public void Upsert(IEnumerable<TRow> rows, params ReadOnlySpan<long> txTokens) =>
         Push(new SyncBatch<TRow, TKey>([.. rows], [], IsReset: false, IsSynced: IsSynced), txTokens);
 
     /// <summary>Inserts or replaces rows.</summary>
-    public void Upsert(params TRow[] rows) => Upsert((IEnumerable<TRow>)rows);
+    public void Upsert(params ReadOnlySpan<TRow> rows) =>
+        Push(new SyncBatch<TRow, TKey>([.. rows], [], IsReset: false, IsSynced: IsSynced));
 
     /// <summary>Deletes keys (keeps the current synced flag). Completes <paramref name="txTokens"/> after delivery.</summary>
-    public void Delete(IEnumerable<TKey> keys, params long[] txTokens) =>
+    public void Delete(IEnumerable<TKey> keys, params ReadOnlySpan<long> txTokens) =>
         Push(new SyncBatch<TRow, TKey>([], [.. keys], IsReset: false, IsSynced: IsSynced), txTokens);
 
     /// <summary>Deletes keys.</summary>
-    public void Delete(params TKey[] keys) => Delete((IEnumerable<TKey>)keys);
+    public void Delete(params ReadOnlySpan<TKey> keys) =>
+        Push(new SyncBatch<TRow, TKey>([], [.. keys], IsReset: false, IsSynced: IsSynced));
 
     /// <summary>Replaces all rows.</summary>
-    public void Reset(IEnumerable<TRow> rows, bool isSynced = true, params long[] txTokens) =>
+    public void Reset(IEnumerable<TRow> rows, bool isSynced = true, params ReadOnlySpan<long> txTokens) =>
         Push(new SyncBatch<TRow, TKey>([.. rows], [], IsReset: true, IsSynced: isSynced), txTokens);
 
     /// <summary>Changes only the synced flag (an empty batch).</summary>
@@ -109,7 +111,7 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     /// Applies <paramref name="batch"/> to the source's rows, delivers it synchronously to every subscriber, then
     /// completes fence waits for <paramref name="txTokens"/>.
     /// </summary>
-    public void Push(SyncBatch<TRow, TKey> batch, params long[] txTokens)
+    public void Push(SyncBatch<TRow, TKey> batch, params ReadOnlySpan<long> txTokens)
     {
         ArgumentNullException.ThrowIfNull(batch);
         lock (_deliveryGate)
@@ -146,7 +148,7 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     }
 
     /// <summary>Marks tokens as applied without a batch and completes their waits.</summary>
-    public void CompleteTx(params long[] txTokens)
+    public void CompleteTx(params ReadOnlySpan<long> txTokens)
     {
         List<TaskCompletionSource> ready = [];
         lock (_gate)
