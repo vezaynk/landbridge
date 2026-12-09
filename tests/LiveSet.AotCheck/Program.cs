@@ -27,6 +27,7 @@ services.AddLiveSet()
     .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
+    .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
     .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
@@ -160,7 +161,10 @@ internal sealed record Draft(int Id, string Text);
 
 internal sealed record Note(int Id, string Text);
 
+internal sealed record Memo(int Id, string Text);
+
 [JsonSerializable(typeof(Note))]
+[JsonSerializable(typeof(Memo))]
 internal sealed partial class AotJson : JsonSerializerContext;
 
 /// <summary>A stand-in for the browser's localStorage.</summary>
