@@ -512,6 +512,37 @@ public sealed class ReviewFindingsTests
         Assert.Null(table.Error);
     }
 
+    // Cursor (PR #429, LiveTable.cs:948): the context stream's inputs notify concurrently, so an older context could be
+    // applied after a newer one, or after the stream had already failed closed.
+    [Fact]
+    public void AnOlderContext_IsIgnored_AndNoContextAppliesAfterTheStreamFaulted()
+    {
+        var context = new DirectContext();
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!);
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["bob"].Reset([new Todo(2, "bob")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            context,
+            scope.ServiceProvider,
+            TimeProvider.System);
+        context.Emit(new LiveContext(TestIdentity.Principal("bob")) { Sequence = 2 });
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([2], rows.Items.Keys);
+
+        // A slower input's snapshot, taken before bob's, lands late.
+        context.Emit(new LiveContext(TestIdentity.Principal("alice")) { Sequence = 1 });
+        Assert.Equal([2], rows.Items.Keys);
+        Assert.Equal(0, rig.RefCount("alice"));
+
+        context.Fail(new InvalidOperationException("context down"));
+        Assert.Empty(rows.Items);
+        context.Emit(new LiveContext(TestIdentity.Principal("bob")) { Sequence = 3 });
+        Assert.Empty(rows.Items);
+        Assert.Equal("context down", table.Error!.Message);
+    }
+
     private static LiveContext ContextFor(LiveContextKey<string> workspace, string user, string value) =>
         new(TestIdentity.Principal(user), new Dictionary<string, object> { [workspace.Name] = value });
 

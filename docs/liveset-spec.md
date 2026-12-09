@@ -473,7 +473,10 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
 - **WebAssembly.** The tab evaluates the same factory and syncs through the app's auth proxy, which must enforce (or
   overwrite) the same restriction server-side; the browser is not trusted. Including the user's parameters in the
   shape keeps the client-side cache key distinct per identity, so a user switch never reuses the previous user's
-  cached shape.
+  cached shape. The `ElectricSql.AspNetCore` proxy's factory sees only the request's `ClaimsPrincipal`, so a shape that
+  reads a `WithContext` value (a workspace, a tenant) is not yet a WASM shape through that proxy: the browser's
+  `where` / params would not match the proxy's, which `Reject` mode answers with a 403 and which breaks prerender
+  resume. Keep such shapes on Blazor Server, or put the value in the user's claims.
 - **One shape per table per scope** (§4.1). Two patterns:
   - *Combined view:* one shape with a compound `where` (`owner_id = $1 OR team_id = ANY($2)`), so a row moving between
     teams stays on one stream (verified: a team change arrives as one `update`). Each user's shape is unique, so

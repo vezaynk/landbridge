@@ -51,6 +51,12 @@ public sealed class LiveContext
     public ClaimsPrincipal User { get; }
 
     /// <summary>
+    /// Position in the scope's context stream (0 for a context built elsewhere). A table drops a notification older
+    /// than the context it already applied, since the stream's inputs can notify concurrently.
+    /// </summary>
+    internal long Sequence { get; init; }
+
+    /// <summary>
     /// The value stored for <paramref name="key"/>, or <see langword="default"/> when the key is absent.
     /// </summary>
     /// <exception cref="InvalidOperationException">A value is present but is not <typeparamref name="T"/>.</exception>
