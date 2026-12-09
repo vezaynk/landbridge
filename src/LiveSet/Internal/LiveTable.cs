@@ -160,6 +160,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// Status follows the attached source; not synced while switching or without a current source. Errors, in order:
     /// identity resolution, attaching, the source's own, then this table's local failures.
     /// </summary>
+    /// <summary>Publishes status where a throwing status subscriber must not abort the caller's state change.</summary>
+    private void PublishStatusContained()
+    {
+        try
+        {
+            PublishStatus();
+        }
+        catch (Exception ex)
+        {
+            _localError = ex;
+        }
+    }
+
     private void PublishStatus()
     {
         if (_life == TableLife.TornDown)
@@ -775,7 +788,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         _scope.Defer(() =>
         {
             _attachmentCheckQueued = false;
-            ReconcileAttachment(createInline: false);
+            try
+            {
+                ReconcileAttachment(createInline: false);
+            }
+            catch (Exception ex)
+            {
+                ReportLocalError(ex);
+            }
         });
     }
 
@@ -1036,7 +1056,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     // The switch swung back to the attached source before its create finished: overtake it.
                     _attachGeneration++;
                     _creating = null;
-                    PublishStatus();
+                    PublishStatusContained();
                 }
 
                 if (_deferredRecompute)
@@ -1059,14 +1079,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _attachError = null;
                 _deferredRecompute = false;
                 RecomputeAll();
-                PublishStatus();
+                PublishStatusContained();
             }
             else
             {
                 desired = wanted;
                 generation = ++_attachGeneration;
                 _creating = desired;
-                PublishStatus();
+                PublishStatusContained();
                 if (!_everAttached)
                 {
                     _everAttached = true;
@@ -1078,8 +1098,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         if (desired is null)
         {
-            DisposeQuietly(detached);
-            TryTearDown();
+            // Unsubscribing can block too: never while holding the gate (on a deferred check, after this thread leaves).
+            _scope.AfterExit(() =>
+            {
+                DisposeQuietly(detached);
+                TryTearDown();
+            });
             return;
         }
 
@@ -1130,7 +1154,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
                 _deferredRecompute = false;
                 RecomputeAll();
-                PublishStatus();
+                PublishStatusContained();
             }
         }
 
