@@ -11,7 +11,7 @@ public sealed class VisibilityTests
     {
         var handled = 0;
         using var host = Host.Create(t => t
-            .VisibleWhen((user, row) => !row.Secret || user.HasClaim("admin", "1"))
+            .VisibleWhen((context, row) => !row.Secret || context.User.HasClaim("admin", "1"))
             .OnInsert(_ => { handled++; return Task.CompletedTask; })
             .OnUpdate(_ => { handled++; return Task.CompletedTask; })
             .OnDelete(_ => { handled++; return Task.CompletedTask; }),
@@ -93,7 +93,7 @@ public sealed class IdentityTests
 
         scope.Identity.Set(TestIdentity.Principal("bob"));
 
-        await Assert.ThrowsAsync<LiveIdentityChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
         Assert.Equal(LiveTransactionState.Failed, tx.State);
         Assert.Equal([1, 3], rows.Items.Keys.Order());
         Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
@@ -116,6 +116,83 @@ public sealed class IdentityTests
         gate.SetResult();
         await Task.Delay(20);
         Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
+    }
+
+    [Fact]
+    public async Task WorkspaceChange_SwitchesWithoutEmptyFlash_AndFailsPending()
+    {
+        var gate = new TaskCompletionSource();
+        using var workspace = new ReactiveVar<string>("alpha");
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        using var host = Host.Create(
+            t => t.OnUpdate(_ => gate.Task),
+            manualIdentity: true,
+            keyForRequest: request => request.Context.Get(workspaceKey) ?? "none",
+            contexts: set => set.WithContext(workspaceKey, workspace));
+        using var scope = host.CreateScope();
+        host.Todos["alpha"].Reset([new Todo(1, "Shared"), new Todo(2, "Alpha only")]);
+        host.Todos["beta"].Reset([new Todo(1, "Shared"), new Todo(3, "Beta only")]);
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        var synced = new List<bool>();
+        using var status = scope.Todos.IsSyncedChanged.Subscribe(synced.Add);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items => Assert.NotEmpty(items));
+        var tx = scope.Todos.Update(1, t => t with { Title = "Optimistic" });
+        rows.Clear();
+
+        workspace.Value = "beta";
+
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        Assert.Equal(LiveTransactionState.Failed, tx.State);
+        Assert.Equal([1, 3], rows.Items.Keys.Order());
+        Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
+        Assert.Equal(2, rows.ChangeSets.Count);
+        Assert.Equal(1, rows.ChangeSets[0].Updates);
+        Assert.Equal(1, rows.ChangeSets[1].Removes);
+        Assert.Equal(1, rows.ChangeSets[1].Adds);
+        Assert.Equal(0, rows.ChangeSets[1].Updates);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal([true, false, true], synced);
+        Assert.Equal(0, host.RefCount("alpha"));
+        Assert.Equal(1, host.RefCount("beta"));
+
+        gate.SetResult();
+        await Task.Delay(20);
+        Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
+    }
+}
+
+public sealed class ContextVisibilityTests
+{
+    [Fact]
+    public void VisibleWhen_ReadingAContextValue_RefiltersWithoutANewSource_AndKeepsThePendingTransaction()
+    {
+        var gate = new TaskCompletionSource();
+        using var audience = new ReactiveVar<string>("hide");
+        var audienceKey = new LiveContextKey<string>("audience");
+        using var host = Host.Create(
+            t => t.OnUpdate(_ => gate.Task)
+                .VisibleWhen((context, row) => !row.Secret || context.Get(audienceKey) == "show"),
+            manualIdentity: true,
+            contexts: set => set.WithContext(audienceKey, audience));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "Public"), new Todo(2, "Hidden", Secret: true)]);
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        Assert.Equal([1], rows.Items.Keys);
+        var tx = scope.Todos.Update(1, t => t with { Done = true });
+        var creates = host.Todos.Creates.Count;
+        rows.Clear();
+
+        audience.Value = "show";
+
+        Assert.Equal([1, 2], rows.Items.Keys.Order());
+        Assert.True(rows.Items[1].Done);
+        Assert.Single(rows.ChangeSets);
+        Assert.Equal(1, rows.ChangeSets[0].Adds);
+        Assert.Equal(0, rows.ChangeSets[0].Removes);
+        Assert.Equal(creates, host.Todos.Creates.Count);
+        Assert.Equal(LiveTransactionState.Persisting, tx.State);
+        Assert.Equal(1, scope.Todos.PendingCount);
     }
 }
 
@@ -260,7 +337,8 @@ public sealed class RegistrationTests
         services.AddLiveSet();
         services.AddLiveSet();
         Assert.Single(services, d => d.ServiceType == typeof(LiveScope));
-        Assert.Single(services, d => d.ServiceType == typeof(ILiveIdentity));
+        Assert.Single(services, d => d.ServiceType == typeof(ILiveContext));
+        Assert.Single(services, d => d.ServiceType == typeof(ILiveUser));
         Assert.Single(services, d => d.ServiceType == typeof(TimeProvider));
         var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
         var builder = services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.InMemory(source));

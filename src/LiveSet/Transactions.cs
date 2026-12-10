@@ -14,7 +14,7 @@ public enum LiveTransactionState
     /// <summary>Persisted and handed off to synced data.</summary>
     Completed,
 
-    /// <summary>The handler threw, the fence timed out, or the identity changed. Rolled back.</summary>
+    /// <summary>The handler threw, the fence timed out, or the context changed. Rolled back.</summary>
     Failed,
 }
 
@@ -42,7 +42,7 @@ public sealed class LiveTransaction
     /// <summary>Current state.</summary>
     public LiveTransactionState State => (LiveTransactionState)Volatile.Read(ref _state);
 
-    /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveIdentityChangedException"/>.</summary>
+    /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>.</summary>
     public Task IsPersisted => _persisted.Task;
 
     internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
@@ -132,23 +132,23 @@ public sealed class MutationContext<TRow, TKey>
             : throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
 }
 
-/// <summary>Thrown into pending transactions when the table switches to another identity's source (spec §4.4).</summary>
-public sealed class LiveIdentityChangedException : Exception
+/// <summary>Thrown into pending transactions when the table switches to another context's source (spec §4.4).</summary>
+public sealed class LiveContextChangedException : Exception
 {
     /// <summary>Creates the exception.</summary>
-    public LiveIdentityChangedException()
-        : base("The user changed while the transaction was pending; it was rolled back.")
+    public LiveContextChangedException()
+        : base("The context changed while the transaction was pending; it was rolled back.")
     {
     }
 
     /// <summary>Creates the exception with a message.</summary>
-    public LiveIdentityChangedException(string message)
+    public LiveContextChangedException(string message)
         : base(message)
     {
     }
 
     /// <summary>Creates the exception with a message and inner exception.</summary>
-    public LiveIdentityChangedException(string message, Exception innerException)
+    public LiveContextChangedException(string message, Exception innerException)
         : base(message, innerException)
     {
     }

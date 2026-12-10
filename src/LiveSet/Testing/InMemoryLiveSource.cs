@@ -1,11 +1,10 @@
 using System.Collections.Concurrent;
-using System.Security.Claims;
 
 namespace LiveSet.Testing;
 
 /// <summary>
 /// An <see cref="ILiveSourceFactory{TRow, TKey}"/> over <see cref="InMemoryLiveSync{TRow, TKey}"/>s keyed by an arbitrary
-/// string, so tests can exercise shared upstreams and identity switches without a real backend (spec §5). The sync for a key
+/// string, so tests can exercise shared upstreams and context switches without a real backend (spec §5). The sync for a key
 /// persists across creates and is shared by every table on the key; tests prepare data through
 /// <see cref="this[string]"/> before or after a table connects.
 /// </summary>
@@ -17,25 +16,25 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
     public const string DefaultKey = "default";
 
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<ClaimsPrincipal, string>? _keyForUser;
+    private readonly Func<LiveSourceRequest, string>? _keyForRequest;
     private readonly TimeProvider? _time;
     private readonly ConcurrentDictionary<string, InMemoryLiveSync<TRow, TKey>> _syncs = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<(string Key, LiveSeed<TRow>? Seed)> _creates = new();
 
     /// <summary>
-    /// Creates the factory. With <paramref name="keyForUser"/> the source is user-dependent and each user reads the key
-    /// it returns; without it every scope reads <see cref="DefaultKey"/>.
+    /// Creates the factory. With <paramref name="keyForRequest"/> the source is request-dependent and each request reads
+    /// the key it returns (the user name, a context value, or both); without it every scope reads <see cref="DefaultKey"/>.
     /// </summary>
-    public InMemoryLiveSource(Func<TRow, TKey> keySelector, Func<ClaimsPrincipal, string>? keyForUser = null, TimeProvider? timeProvider = null)
+    public InMemoryLiveSource(Func<TRow, TKey> keySelector, Func<LiveSourceRequest, string>? keyForRequest = null, TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(keySelector);
         _keySelector = keySelector;
-        _keyForUser = keyForUser;
+        _keyForRequest = keyForRequest;
         _time = timeProvider;
     }
 
     /// <inheritdoc />
-    public bool IsUserDependent => _keyForUser is not null;
+    public bool IsRequestDependent => _keyForRequest is not null;
 
     /// <summary>The sync for <paramref name="key"/>, created on first access.</summary>
     public InMemoryLiveSync<TRow, TKey> this[string key] => _syncs.GetOrAdd(key, _ => new InMemoryLiveSync<TRow, TKey>(_keySelector, _time));
@@ -47,10 +46,10 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
     public IReadOnlyList<(string Key, LiveSeed<TRow>? Seed)> Creates => [.. _creates];
 
     /// <inheritdoc />
-    public LiveSourceRef Resolve(ClaimsPrincipal user)
+    public LiveSourceRef Resolve(LiveSourceRequest request)
     {
-        ArgumentNullException.ThrowIfNull(user);
-        return new LiveSourceRef(_keyForUser?.Invoke(user) ?? DefaultKey);
+        ArgumentNullException.ThrowIfNull(request);
+        return new LiveSourceRef(_keyForRequest?.Invoke(request) ?? DefaultKey);
     }
 
     /// <inheritdoc />

@@ -132,7 +132,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         {
             _host = Host.Create(
                 t => t
-                    .VisibleWhen((user, row) => !row.Secret || user.HasClaim("admin", "1"))
+                    .VisibleWhen((context, row) => !row.Secret || context.User.HasClaim("admin", "1"))
                     .FenceTimeout(FenceTimeout)
                     .OnInsert(Handle)
                     .OnUpdate(Handle)
@@ -330,7 +330,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 Count("identity-failed");
                 Assert.Equal(LiveTransactionState.Failed, tx.Transaction!.State);
-                Assert.IsType<LiveIdentityChangedException>(tx.Transaction.IsPersisted.Exception?.InnerException);
+                Assert.IsType<LiveContextChangedException>(tx.Transaction.IsPersisted.Exception?.InnerException);
             }
         }
 

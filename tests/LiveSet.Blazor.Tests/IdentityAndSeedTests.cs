@@ -13,7 +13,7 @@ namespace LiveSet.Blazor.Tests;
 /// <summary>Spec §4.4 identity, against a fake <see cref="AuthenticationStateProvider"/>.</summary>
 public sealed class IdentityTests
 {
-    private static List<string?> Names(ILiveIdentity identity, out IDisposable subscription)
+    private static List<string?> Names(ILiveUser identity, out IDisposable subscription)
     {
         var names = new List<string?>();
         subscription = identity.User.Subscribe(u =>
@@ -30,7 +30,7 @@ public sealed class IdentityTests
     public void DoesNotTouchTheProvider_UntilSubscribed_ThenReplaysAndFollowsChanges()
     {
         var provider = new ManualAuthStateProvider(Task.FromResult(ManualAuthStateProvider.State("alice")));
-        using var identity = new AuthenticationStateLiveIdentity(provider);
+        using var identity = new AuthenticationStateLiveUser(provider);
         Assert.Equal(0, provider.GetCalls);
 
         var names = Names(identity, out var sub);
@@ -53,7 +53,7 @@ public sealed class IdentityTests
     {
         var initial = new TaskCompletionSource<AuthenticationState>();
         var provider = new ManualAuthStateProvider(initial.Task);
-        using var identity = new AuthenticationStateLiveIdentity(provider);
+        using var identity = new AuthenticationStateLiveUser(provider);
 
         var names = Names(identity, out var sub);
         Assert.Empty(names); // nothing until resolved
@@ -69,7 +69,7 @@ public sealed class IdentityTests
     public void FailedState_IsSkipped()
     {
         var provider = new ManualAuthStateProvider(Task.FromException<AuthenticationState>(new InvalidOperationException("no state yet")));
-        using var identity = new AuthenticationStateLiveIdentity(provider);
+        using var identity = new AuthenticationStateLiveUser(provider);
         var names = Names(identity, out var sub);
         Assert.Empty(names);
 
@@ -81,7 +81,7 @@ public sealed class IdentityTests
     [Fact]
     public void NoProvider_IsAnonymous()
     {
-        using var identity = new AuthenticationStateLiveIdentity(null);
+        using var identity = new AuthenticationStateLiveUser(null);
         var names = Names(identity, out var sub);
         Assert.Equal([null], names);
         sub.Dispose();
@@ -91,19 +91,19 @@ public sealed class IdentityTests
     public void AddBlazor_ReplacesTheDefaultIdentity_WithAScopedAuthBackedOne()
     {
         var services = new ServiceCollection();
-        services.AddScoped<ILiveIdentity>(_ => new FixedLiveIdentity()); // what AddLiveSet() registers
+        services.AddScoped<ILiveUser>(_ => new AuthenticationStateLiveUser(null)); // stand-in AddBlazor must replace
         services.AddScoped<AuthenticationStateProvider>(_ => new ManualAuthStateProvider(Task.FromResult(ManualAuthStateProvider.State("erin"))));
         var builder = new LiveSetBuilder(services);
         builder.AddBlazor().AddBlazor(); // idempotent
 
-        Assert.Single(services, d => d.ServiceType == typeof(ILiveIdentity));
+        Assert.Single(services, d => d.ServiceType == typeof(ILiveUser));
         using var root = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         using var scope1 = root.CreateScope();
         using var scope2 = root.CreateScope();
-        var identity = scope1.ServiceProvider.GetRequiredService<ILiveIdentity>();
-        Assert.IsType<AuthenticationStateLiveIdentity>(identity);
-        Assert.Same(identity, scope1.ServiceProvider.GetRequiredService<ILiveIdentity>());
-        Assert.NotSame(identity, scope2.ServiceProvider.GetRequiredService<ILiveIdentity>());
+        var identity = scope1.ServiceProvider.GetRequiredService<ILiveUser>();
+        Assert.IsType<AuthenticationStateLiveUser>(identity);
+        Assert.Same(identity, scope1.ServiceProvider.GetRequiredService<ILiveUser>());
+        Assert.NotSame(identity, scope2.ServiceProvider.GetRequiredService<ILiveUser>());
 
         var names = Names(identity, out var sub);
         Assert.Equal(["erin"], names);
@@ -116,9 +116,9 @@ public sealed class IdentityTests
         await using var ctx = new BunitContext();
         var auth = ctx.AddAuthorization();
         auth.SetAuthorized("frank");
-        ctx.Services.AddScoped<ILiveIdentity>(sp => new AuthenticationStateLiveIdentity(sp.GetService<AuthenticationStateProvider>()));
+        ctx.Services.AddScoped<ILiveUser>(sp => new AuthenticationStateLiveUser(sp.GetService<AuthenticationStateProvider>()));
 
-        var identity = ctx.Services.GetRequiredService<ILiveIdentity>();
+        var identity = ctx.Services.GetRequiredService<ILiveUser>();
         var names = Names(identity, out var sub);
         Assert.Equal(["frank"], names);
 
@@ -127,7 +127,7 @@ public sealed class IdentityTests
         sub.Dispose();
     }
 
-    // Cursor (PR #394, AuthenticationStateLiveIdentity.cs:140): mutating claims on the cached ClaimsPrincipal instance
+    // Cursor (PR #394, AuthenticationStateLiveUser.cs:140): mutating claims on the cached ClaimsPrincipal instance
     // and raising AuthenticationStateChanged was ignored by ReferenceEquals(user, _current).
     [Fact]
     public void MutatedCachedPrincipalInstance_IsDeliveredOnAuthenticationStateChanged()
@@ -136,7 +136,7 @@ public sealed class IdentityTests
         var principal = new ClaimsPrincipal(identityClaim);
         var state = Task.FromResult(new AuthenticationState(principal));
         var provider = new ManualAuthStateProvider(state);
-        using var identity = new AuthenticationStateLiveIdentity(provider);
+        using var identity = new AuthenticationStateLiveUser(provider);
 
         var teams = new List<string?>();
         using var sub = identity.User.Subscribe(u => teams.Add(u.FindFirst("team")?.Value));

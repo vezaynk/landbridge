@@ -7,14 +7,15 @@ Blazor integration for LiveSet (spec: `docs/liveset-spec.md` §8). Blazor Server
 ```csharp
 builder.Services.AddCascadingAuthenticationState();        // or any AuthenticationStateProvider
 builder.Services.AddLiveSet()
-    .AddBlazor()                                           // auth-backed ILiveIdentity + LiveSeedState (scoped)
+    .AddBlazor()                                           // auth-backed ILiveUser + LiveSeedState (scoped)
     .AddTable<Todo, Guid>(t => t.Id, t => t
         .Shape(...)                                        // a connector's source
         .Persist(AppJson.Default.Todo));                   // optional: prerender seeding
 ```
 
-`AddBlazor()` replaces the core's anonymous identity with `AuthenticationStateLiveIdentity`, which consumes
-`AuthenticationStateProvider` as a stream and never blocks DI resolution.
+`AddBlazor()` replaces the core's anonymous user with `AuthenticationStateLiveUser`, which exposes
+`IObservable<ClaimsPrincipal> User` from `AuthenticationStateProvider` and never blocks DI resolution. It is not
+`ILiveContext`; the core composes that user with any `WithContext` values.
 
 ## Hooks
 

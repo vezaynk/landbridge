@@ -7,7 +7,7 @@ using DynamicData.Kernel;
 namespace LiveSet;
 
 /// <summary>
-/// The scoped table (spec §4.2, §6): the rows of the source the current user resolves to, restricted by
+/// The scoped table (spec §4.2, §6): the rows of the source the current context resolves to, restricted by
 /// <c>VisibleWhen</c>, with this scope's optimistic overlay on top.
 /// </summary>
 /// <remarks>
@@ -28,7 +28,7 @@ namespace LiveSet;
 /// Failure isolation: a source may deliver to many scopes (the Electric client shares one stream per shape), so nothing
 /// this table runs (its subscribers, update lambdas, <c>VisibleWhen</c>, the comparer) may throw back into the source's
 /// delivery. Subscriber and predicate
-/// failures surface as this table's <see cref="Error"/>; a throwing update lambda fails its own transaction. Identity
+/// failures surface as this table's <see cref="Error"/>; a throwing update lambda fails its own transaction. Context
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
@@ -37,6 +37,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     where TKey : notnull
 {
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
+    private static readonly LiveContext AnonymousContext = new(Anonymous);
     private static long s_sequence;
 
     [ThreadStatic]
@@ -45,7 +46,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly LiveScope _scope;
     private readonly LiveTableRegistration<TRow, TKey> _registration;
     private readonly LiveTableOptions<TRow, TKey> _options;
-    private readonly ILiveIdentity _identity;
+    private readonly ILiveContext _liveContext;
     private readonly IServiceProvider _services;
     private readonly TimeProvider _time;
     private readonly EqualityComparer<TKey> _keyComparer = EqualityComparer<TKey>.Default;
@@ -57,7 +58,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly StatusValue<IReadOnlySet<TKey>> _pendingKeys = new(new HashSet<TKey>(), SetComparer.Instance);
     private readonly Dictionary<TKey, List<TxEntry>> _transactions = [];
     private readonly CancellationTokenSource _cts = new();
-    private readonly SingleAssignmentDisposable _identitySubscription = new();
+    private readonly SingleAssignmentDisposable _contextSubscription = new();
 
     private int _transactionCount;
     private int _holders;
@@ -70,7 +71,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private LiveSourceRef? _creating;
 
     // A delta arrived while the attached source wasn't the resolved source's (a switch in progress): its rows were
-    // stored but not published, because visibility already follows the new principal. The install publishes them.
+    // stored but not published, because visibility already follows the new context. The install publishes them.
     private bool _deferredRecompute;
     private bool _attachmentCheckQueued;
 
@@ -84,21 +85,25 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private int _recomputeDepth;
     private bool _recomputeDirty;
     private List<(TxEntry Entry, Exception Error)>? _failed;
-    private ClaimsPrincipal? _principal;
+    private LiveContext? _context;
     private LiveSourceRef? _resolved;
     private Attachment? _attachment;
     private LiveSeed<TRow>? _pendingSeed;
     private bool _everAttached;
-    private Exception? _identityError;
+    private Exception? _contextError;
+
+    // The newest context applied, and whether the context stream has faulted (it never recovers).
+    private long _contextSequence;
+    private bool _contextFaulted;
     private Exception? _attachError;
     private Exception? _localError;
 
-    public LiveTable(LiveTableRegistration<TRow, TKey> registration, ILiveIdentity identity, IServiceProvider services, TimeProvider time, LiveScope? scope = null)
+    public LiveTable(LiveTableRegistration<TRow, TKey> registration, ILiveContext context, IServiceProvider services, TimeProvider time, LiveScope? scope = null)
     {
         _scope = scope ?? new LiveScope();
         _registration = registration;
         _options = registration.Options;
-        _identity = identity;
+        _liveContext = context;
         _services = services;
         _time = time;
         var keySelector = _options.KeySelector;
@@ -158,7 +163,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     /// <summary>
     /// Status follows the attached source; not synced while switching or without a current source. Errors, in order:
-    /// identity resolution, attaching, the source's own, then this table's local failures.
+    /// context resolution, attaching, the source's own, then this table's local failures.
     /// </summary>
     /// <summary>Publishes status where a throwing status subscriber must not abort the caller's state change.</summary>
     private void PublishStatusContained()
@@ -182,10 +187,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
         _isSynced.Set(_creating is null && attachment is not null && attachment.IsSynced);
-        _error.Set(_identityError ?? _attachError ?? attachment?.Error ?? _localError);
+        _error.Set(_contextError ?? _attachError ?? attachment?.Error ?? _localError);
     }
 
-    /// <summary>Whether <paramref name="attachment"/> reads the source the current user resolves to.</summary>
+    /// <summary>Whether <paramref name="attachment"/> reads the source the current context resolves to.</summary>
     private bool IsCurrent(Attachment? attachment) => attachment is not null && _resolved is not null && _resolved.Equals(attachment.Source);
 
     private void SetLocalError(Exception error)
@@ -278,16 +283,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             if (attachment is not null && !IsCurrent(attachment))
             {
                 // The user changed and the switch hasn't finished (another thread): never apply a mutation against the
-                // previous identity's rows as the new one (spec §4.4).
-                throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is switching to another user's source; retry.");
+                // previous context's rows as the new one (spec §4.4).
+                throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is switching to another context's source; retry.");
             }
 
             if (attachment is null)
             {
                 throw kind == MutationKind.Insert
                     ? new InvalidOperationException(
-                        $"The LiveSet table for {typeof(TRow).Name} has no source (the user is not known yet, or attaching failed: see Error).",
-                        _identityError ?? _attachError)
+                        $"The LiveSet table for {typeof(TRow).Name} has no source (the context is not known yet, or attaching failed: see Error).",
+                        _contextError ?? _attachError)
                     : new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{key}'.");
             }
 
@@ -297,7 +302,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 case MutationKind.Insert:
                     if (!IsVisible(row!))
                     {
-                        throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{key}' would not be visible to the current user.");
+                        throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{key}' would not be visible to the current context.");
                     }
 
                     break;
@@ -336,7 +341,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 transaction, key,
                 original.HasValue ? original.Value.Value : default,
                 modified.HasValue ? modified.Value : default,
-                _services, _principal ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
+                _services, _context?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
                 Change = change,
             };
@@ -410,7 +415,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             else if (!IsQueuedFailure(entry))
             {
                 // Not tracked any more (the table was disposed): nothing shows it, so it can complete now. One already
-                // dropped by an identity switch or a rollback stays failed.
+                // dropped by a context switch or a rollback stays failed.
                 entry.Transaction.TryComplete();
             }
         }
@@ -430,7 +435,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             else if (!IsQueuedFailure(entry))
             {
                 // No longer tracked (the table was disposed, or already failed): nothing is shown for it, but IsPersisted
-                // must still resolve. One queued by a rollback or an identity switch keeps that error.
+                // must still resolve. One queued by a rollback or a context switch keeps that error.
                 entry.Transaction.TryFail(error);
             }
         }
@@ -482,7 +487,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Drops every transaction on an identity switch. The overlay is removed against the still-attached source (its
+    /// Drops every transaction on a context switch. The overlay is removed against the still-attached source (its
     /// synced rows stay until the switch replaces them) and only then are the tasks failed, before any attach: a handler
     /// that finishes during the switch finds its transaction already failed. Call under the scope's gate.
     /// </summary>
@@ -494,7 +499,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         PublishPending();
         foreach (var entry in all)
         {
-            (_failed ??= []).Add((entry, new LiveIdentityChangedException()));
+            (_failed ??= []).Add((entry, new LiveContextChangedException()));
         }
 
         // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
@@ -630,7 +635,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     private bool IsVisible(TRow row) =>
-        _options.VisibleWhen is not { } predicate || (_principal is { } user && predicate(user, row));
+        _options.VisibleWhen is not { } predicate || (_context is { } context && predicate(context, row));
 
     /// <summary>Recomputes keys and publishes rows that differ (row comparer) in one edit per cache.</summary>
     /// <remarks>
@@ -866,14 +871,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private void Initialize()
     {
         var factory = _registration.Factory;
-        if (!factory.IsUserDependent && _options.VisibleWhen is null)
+        if (!factory.IsRequestDependent && _options.VisibleWhen is null)
         {
-            // A fixed source with no visibility rule doesn't need to wait for the user.
+            // A fixed source with no visibility rule doesn't need to wait for the context.
             LiveSourceRef? source = null;
             Exception? failure = null;
             try
             {
-                source = factory.Resolve(Anonymous);
+                source = factory.Resolve(new LiveSourceRequest(AnonymousContext));
             }
             catch (Exception ex)
             {
@@ -883,23 +888,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             using (_scope.Enter())
             {
                 _resolved ??= source;
-                _identityError ??= failure;
+                _contextError ??= failure;
                 PublishStatus();
             }
         }
 
-        // OnUser never throws, so a misbehaving identity stream can't take this table (or its other observers) down.
-        _identitySubscription.Disposable = _identity.User.Subscribe(OnUser, OnIdentityError);
+        // OnContext never throws, so a misbehaving context stream can't take this table (or its other observers) down.
+        _contextSubscription.Disposable = _liveContext.Context.Subscribe(OnContext, OnContextError);
     }
 
     /// <summary>
-    /// The identity stream faulted: no later sign-out or switch will arrive, so fail closed like a principal that can't be
-    /// resolved. The rows are detached, pending transactions fail, and the fault is the table's <see cref="Error"/>. A
-    /// fixed source with no visibility rule never depends on the user (see <see cref="Initialize"/>), so it carries on.
+    /// The context stream faulted: no later change will arrive, so fail closed like a context that can't be resolved.
+    /// The rows are detached, pending transactions fail, and the fault is the table's <see cref="Error"/>. A fixed source
+    /// with no visibility rule never depends on the context (see <see cref="Initialize"/>), so it carries on.
     /// </summary>
-    private void OnIdentityError(Exception error)
+    private void OnContextError(Exception error)
     {
-        if (!_registration.Factory.IsUserDependent && _options.VisibleWhen is null)
+        if (!_registration.Factory.IsRequestDependent && _options.VisibleWhen is null)
         {
             return;
         }
@@ -911,9 +916,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            _contextFaulted = true;
             var previous = _resolved;
             _resolved = null;
-            _identityError = error;
+            _contextError = error;
             _attachError = null;
             if (previous is not null)
             {
@@ -936,13 +942,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         UpdateAttachment();
     }
 
-    private void OnUser(ClaimsPrincipal user)
+    private void OnContext(LiveContext context)
     {
         LiveSourceRef? resolved = null;
         Exception? failure = null;
         try
         {
-            resolved = _registration.Factory.Resolve(user);
+            resolved = _registration.Factory.Resolve(new LiveSourceRequest(context));
         }
         catch (Exception ex)
         {
@@ -956,13 +962,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            if (_contextFaulted || (context.Sequence != 0 && context.Sequence < _contextSequence))
+            {
+                // Overtaken by a newer context (its inputs notify concurrently), or after the stream failed closed.
+                return;
+            }
+
+            _contextSequence = Math.Max(_contextSequence, context.Sequence);
             var previous = _resolved;
             var switching = previous is not null && !previous.Equals(resolved);
             if (switching && resolved is not null)
             {
-                // Different source: no optimistic change survives into another identity's view (spec §4.4). Dropped while
-                // the previous principal still applies, so its visible rows stay up until the switch below reconciles
-                // them to the new source in one diff.
+                // Different source: no optimistic change survives into another context's view (spec §4.4). Dropped while
+                // the previous context still applies, so its visible rows stay up until the switch below reconciles
+                // them to the new source in one diff. An equal ref (a token refresh, a value only VisibleWhen reads)
+                // keeps pending transactions.
                 FailAllTransactions();
             }
 
@@ -971,9 +985,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _attachError = null;
             }
 
-            _principal = user;
+            _context = context;
             _resolved = resolved;
-            _identityError = failure;
+            _contextError = failure;
             if (resolved is null)
             {
                 // Resolving failed (fail closed): drop pending transactions and empty the view immediately, even if an
@@ -995,8 +1009,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
             else if (IsCurrent(_attachment) && (_deferredRecompute || _options.VisibleWhen is not null))
             {
-                // Already attached to this user's source (a token refresh, or a switch that swung back before an
-                // in-flight Create finished): reconcile visibility and any deferred changes now.
+                // Already attached to this context's source (a token refresh, a VisibleWhen-only value, or a switch
+                // that swung back before an in-flight Create finished): reconcile visibility and any deferred changes.
                 _deferredRecompute = false;
                 RecomputeAll();
             }
@@ -1247,7 +1261,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 if (!IsCurrent(attachment))
                 {
-                    // Outgoing attachment: the principal (and so VisibleWhen) is already the next user's, while these
+                    // Outgoing attachment: the context (and so VisibleWhen) is already the next one's, while these
                     // rows are still the previous source's. Publishing them would flash the next user's view of the
                     // wrong rows (or none); the switch publishes one diff when it installs the new source (spec §4.4).
                     _deferredRecompute = true;
@@ -1325,11 +1339,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         using var hold = Hold();
         Attachment? attachment;
-        ClaimsPrincipal? user;
+        LiveContext? context;
         using (_scope.Enter())
         {
             attachment = IsCurrent(_attachment) ? _attachment : null;
-            user = _principal;
+            context = _context;
         }
 
         if (attachment is null || !attachment.IsSynced || attachment.Error is not null)
@@ -1345,13 +1359,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         if (_options.VisibleWhen is { } predicate)
         {
-            if (user is null)
+            if (context is null)
             {
                 return null;
             }
 
             // Only visible rows, and no resume token: the seed would otherwise carry hidden rows (spec §8.3).
-            return new LiveSeed<TRow>(attachment.Source.Key, null, [.. seed.Rows.Where(r => predicate(user, r.Row))]);
+            return new LiveSeed<TRow>(attachment.Source.Key, null, [.. seed.Rows.Where(r => predicate(context, r.Row))]);
         }
 
         return seed with { SourceKey = attachment.Source.Key };
@@ -1386,8 +1400,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             if (_resolved is not { } resolved)
             {
-                // The user isn't known yet: keep the seed for the first attach (used only if the keys match), but don't
-                // claim it was used. The caller may offer it again once the principal resolves.
+                // The context isn't known yet: keep the seed for the first attach (used only if the keys match), but don't
+                // claim it was used. The caller may offer it again once the context resolves.
                 _pendingSeed = seed;
                 return false;
             }
@@ -1421,7 +1435,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             FlushFailures();
         }
 
-        _identitySubscription.Dispose();
+        _contextSubscription.Dispose();
         try
         {
             _cts.Cancel();
