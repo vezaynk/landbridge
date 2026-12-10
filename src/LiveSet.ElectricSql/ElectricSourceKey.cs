@@ -282,7 +282,8 @@ public static class ElectricSourceKey
         {
             if (rented is not null)
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                // Query values can be sensitive: don't leave them in the shared pool.
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
             }
         }
     }

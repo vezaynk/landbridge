@@ -340,7 +340,7 @@ LiveRow<TRow> UseLiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
 ReactiveVar<T> UseReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
 LiveValue<T> UseLiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
 void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
-void ObserveStatus(params ILiveStatus[] tables);
+void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ```
 
 - The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
@@ -366,6 +366,17 @@ void ObserveStatus(params ILiveStatus[] tables);
 
 ### 8.2 Threading and rendering
 
+- **One thread per scope.** A scope's tables share one serial gate, so a scope runs one thing at a time and its tables
+  need no locks of their own or ordering between them. The scope's own calls wait for the gate and re-enter it freely:
+  lookups, mutations, subscriptions, and also handler completions and identity changes, which arrive on background
+  threads. Only a collection's sync batches never wait. A batch, delivered to every scope reading the collection, runs at
+  once if the gate is free, and otherwise queues; it then runs in arrival order when the holder leaves its outermost
+  section, or on a thread-pool turn. A circuit busy with its own work therefore never holds up a shared collection's
+  delivery to other circuits. Entering the gate first runs whatever was posted before, so posted work is never
+  overtaken. Work a section defers (timers) runs after that section, never inside it and never on a source's thread.
+  The gate is the first lock taken: a table subscribes to its caches inside it, so a callback that reads another
+  table (a `Transform` calling `Lookup`) re-enters the gate instead of deadlocking with a delivery. A table's status
+  arrives in order with its rows, so it is never synced before the rows that made it synced.
 - **Snapshot swap.** The pipeline maintains its list off the render thread; `Items` is an immutable snapshot replaced on
   the renderer's dispatcher, so `@foreach (var item in query.Items)` never observes a mutation.
 - **Synchronous fast path.** A change raised on the dispatcher during an event handler or an initial render (an
