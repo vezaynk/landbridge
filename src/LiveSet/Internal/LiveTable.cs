@@ -1333,9 +1333,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return true;
         }
 
+        // An earlier entry still pending keeps the key hidden. Its echo is not the end of its transaction: the handler
+        // can still publish the row (an insert's own landing) after the removal.
         for (var k = 0; k < index; k++)
         {
-            if (!list[k].IsCompletedOverlay && !list[k].EchoObserved)
+            if (!list[k].IsCompletedOverlay)
             {
                 return true;
             }
@@ -3013,9 +3015,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     private void TryRetireSettledEpochEchoesUnderGate(Attachment? attachment, TKey key)
     {
-        if (attachment is null ||
-            !attachment.Rows.TryGetValue(key, out var synced) ||
-            !_transactions.TryGetValue(key, out var list))
+        if (!_transactions.TryGetValue(key, out var list))
+        {
+            return;
+        }
+
+        // A property's echo holds only while synced still shows it: recomputed from the current synced row each time,
+        // and gone when the key is. Otherwise a later server value, or a row that came back after a removal, would be
+        // replayed from the update's pre-image.
+        ClearPropEchoes(list);
+        if (attachment is null || !attachment.Rows.TryGetValue(key, out var synced))
         {
             return;
         }
@@ -3146,6 +3155,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private static void ClearPropEchoes(List<TxEntry> list)
+    {
+        foreach (var entry in list)
+        {
+            if (entry.EpochOwnPropDiffs is { } props)
+            {
+                foreach (var d in props)
+                {
+                    d.PropEchoObserved = false;
                 }
             }
         }

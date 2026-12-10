@@ -1260,9 +1260,12 @@ public sealed class BatchAndActionTests
     /// Waits for the scope's gate and runs what is queued. An awaited handler can resume while its completion still holds
     /// the gate on another thread, so a batch pushed right after is queued rather than applied at once.
     /// </summary>
-    private static void Settle(Scope scope)
+    private static void Settle(Scope scope) => Settle(scope.Todos);
+
+    /// <inheritdoc cref="Settle(Scope)"/>
+    private static void Settle(ILiveTable<Todo, int> table)
     {
-        using (((LiveTable<Todo, int>)scope.Todos).Scope.Enter())
+        using (((LiveTable<Todo, int>)table).Scope.Enter())
         {
         }
     }
@@ -1916,6 +1919,55 @@ public sealed class BatchAndActionTests
             Assert.Equal(("recreated", 9), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
         }
 
+        // 12b. Echoed Insert + Update ({local, 11} in synced), then a Delete that completes at once, then the upstream removal:
+        //      the echo is not the end of those transactions. The tombstone keeps hiding the key while either is still
+        //      pending, including across the insert handler's own publish of {local, 1}.
+        {
+            var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
+            source.Default.Reset([]);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(
+                    r => r.Id,
+                    b => b
+                        .InMemory(source)
+                        .OnInsert(async ctx =>
+                        {
+                            await insertGate.Task;
+                            source.Default.Upsert([ctx.Modified!]);
+                        })
+                        .OnUpdate(_ => updateGate.Task)
+                        .OnDelete(_ => Task.CompletedTask));
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var cache = table.Connect().AsObservableCache();
+
+            var txIns = table.Insert(new Todo(1, "local", Value: 1));
+            var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
+            source.Default.Upsert([new Todo(1, "local", Value: 11)]);
+            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            await table.Delete(1).IsPersisted;
+            Assert.False(cache.Lookup(1).HasValue);
+            source.Default.Delete([1]);
+            Assert.False(cache.Lookup(1).HasValue);
+
+            insertGate.TrySetResult();
+            await txIns.IsPersisted;
+            Settle(table);
+            Assert.Equal(1, table.PendingCount);
+            Assert.False(cache.Lookup(1).HasValue); // the update is still pending: still hidden
+
+            updateGate.TrySetResult();
+            await txUpd.IsPersisted;
+            Settle(table);
+            Assert.Equal(0, table.PendingCount);
+        }
+
         // 13. Insert inside WaitForTxAsync(1301L), Delete already completed, then upsert {server, 1} with token 1301L ->
         //     row stays hidden across fence satisfaction and Insert completion.
         {
@@ -2329,6 +2381,15 @@ public sealed class BatchAndActionTests
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1901L));
             await txIns.IsPersisted;
             Assert.Equal(1, table.PendingCount);
+            Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+
+            // (c) The echo of Value holds only while synced still shows it: a later server value is the lambda's input
+            //     again, and so is a row that came back after the key was removed.
+            Settle(table);
+            source.Default.Upsert([new Todo(1, "server", Value: 5)]);
+            Assert.Equal(("n15", 15), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            source.Default.Delete([1]);
+            source.Default.Upsert([new Todo(1, "other", Value: 1)]);
             Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
 
             source.Default.CompleteTx(1902L);

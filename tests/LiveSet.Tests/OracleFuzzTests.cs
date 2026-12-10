@@ -709,7 +709,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
             for (var k = 0; k < index; k++)
             {
-                if (!list[k].IsCompletedOverlay && !list[k].EchoObserved)
+                if (!list[k].IsCompletedOverlay)
                 {
                     return true;
                 }
@@ -777,12 +777,19 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         private void TryRetireSettledEpochEchoes(int key)
         {
+            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+
+            // A property echo holds only while synced still shows it (recomputed each time, gone with the key).
+            foreach (var d in list.SelectMany(t => t.EpochOwnDiffs ?? []))
+            {
+                d.PropEchoObserved = false;
+            }
+
             if (!_host.Todos[_user].Rows.TryGetValue(key, out var synced))
             {
                 return;
             }
 
-            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
             var startIndex = 0;
             for (var i = list.Count - 1; i >= 0; i--)
             {
