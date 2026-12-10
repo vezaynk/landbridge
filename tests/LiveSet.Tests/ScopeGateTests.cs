@@ -11,6 +11,54 @@ public sealed class ScopeGateTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Fact]
+    public void AfterExit_RunsOnThisThreadOnceItLeavesTheOutermostSection_OutsideTheGate()
+    {
+        var scope = new LiveScope();
+        var log = new List<string>();
+        using (scope.Enter())
+        {
+            using (scope.Enter())
+            {
+                scope.AfterExit(() => log.Add($"after:{scope.IsEntered}"));
+            }
+
+            log.Add("inner left");
+        }
+
+        log.Add("outer left");
+        scope.AfterExit(() => log.Add("outside: at once"));
+        Assert.Equal(["inner left", "after:False", "outer left", "outside: at once"], log);
+    }
+
+    [Fact]
+    public async Task AfterExit_FromAFreeGatePost_RunsAfterItReturns_OutsideTheGate()
+    {
+        // A switch decided from a delivery creates its source here: never on the source's own stack.
+        var scope = new LiveScope();
+        var poster = Environment.CurrentManagedThreadId;
+        var ran = new TaskCompletionSource<(int Thread, bool Entered)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scope.Post(() => scope.AfterExit(() => ran.TrySetResult((Environment.CurrentManagedThreadId, scope.IsEntered))));
+
+        var (thread, entered) = await ran.Task.WaitAsync(Timeout);
+        Assert.NotEqual(poster, thread);
+        Assert.False(entered);
+    }
+
+    [Fact]
+    public void AfterExit_AThrowingItem_DoesNotDropTheOnesAfterIt()
+    {
+        var scope = new LiveScope();
+        var log = new List<string>();
+        using (scope.Enter())
+        {
+            scope.AfterExit(() => throw new InvalidOperationException("factory failed"));
+            scope.AfterExit(() => log.Add("next table's create"));
+        }
+
+        Assert.Equal(["next table's create"], log);
+    }
+
+    [Fact]
     public void Enter_IsReentrant_AndDeferRunsAfterTheOutermostSection()
     {
         var scope = new LiveScope();

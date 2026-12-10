@@ -373,6 +373,14 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   thread. The gate is the first lock taken: a table subscribes to its caches inside it, so a callback that reads
   another table (a `Transform` calling `Lookup`) re-enters the gate instead of deadlocking with a delivery. A table's
   status arrives in order with its rows, so it is never synced before the rows that made it synced.
+  Switching a table's source (identity change, first subscriber, release) is decided and installed inside the gate, but
+  the factory's `Create`, which may block, runs outside it on the thread that asked for the switch (or, for a switch
+  decided inside a gate section, right after that thread leaves it). One exception: a new holder that subscribes from
+  inside a gate section (a subscriber that starts reading another table from its callback, say) needs the rows at once,
+  so that `Create` runs inline, still inside the caller's section. A switch decided from a source's delivery, and a
+  detached source's disposal, run on a thread-pool turn after the delivery returns, never on the source's stack. Each
+  switch takes a generation: a create overtaken by a newer switch is disposed instead of installed, and the attached
+  rows stay until the newest create lands.
 - **Snapshot swap.** The pipeline maintains its list off the render thread; `Items` is an immutable snapshot replaced on
   the renderer's dispatcher, so `@foreach (var item in query.Items)` never observes a mutation.
 - **Synchronous fast path.** A change raised on the dispatcher during an event handler or an initial render (an

@@ -20,9 +20,9 @@ namespace LiveSet;
 /// <para>
 /// Threading: the table's state is guarded by its scope's gate (<see cref="LiveScope"/>), shared by every table of the
 /// scope, so a scope runs one thing at a time. The source's batches are posted to the gate and never wait for it.
-/// The gate is not held while creating or subscribing to a source. Source switches are
-/// <c>Idle</c>, <c>Running</c>, or <c>Again</c>: a switch requested while another runs is picked up by the running
-/// one, which also finishes disposal.
+/// Switching sources is decided and installed inside the gate, but the source is created outside it (a factory may
+/// block): each switch takes a generation, and a create that a newer switch overtook is disposed instead of installed,
+/// leaving the previous source in place until the newest create lands.
 /// </para>
 /// <para>
 /// Failure isolation: a source may deliver to many scopes (the Electric client shares one stream per shape), so nothing
@@ -63,27 +63,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private int _holders;
     private bool _initialized;
     private TableLife _life;
-    private AttachmentSwitch _switch;
+
+    // The newest switch's generation, and the source its create is for (null: no create in flight). A create whose
+    // generation is no longer the newest is disposed when it finishes.
+    private long _attachGeneration;
+    private LiveSourceRef? _creating;
 
     // A delta arrived while the attached source wasn't the resolved source's (a switch in progress): its rows were
     // stored but not published, because visibility already follows the new principal. The install publishes them.
     private bool _deferredRecompute;
     private bool _attachmentCheckQueued;
 
-    /// <summary>A disposed table can still be mid-switch, so lifetime and the switch are separate.</summary>
+    /// <summary>A disposed table can still have a create in flight, so lifetime and the switch are separate.</summary>
     private enum TableLife
     {
         Live,
         Disposed,
         TornDown,
-    }
-
-    /// <summary>Coalesced attachment switch. <see cref="Again"/> means another pass was requested while one was running.</summary>
-    private enum AttachmentSwitch
-    {
-        Idle,
-        Running,
-        Again,
     }
     private int _recomputeDepth;
     private bool _recomputeDirty;
@@ -164,6 +160,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// Status follows the attached source; not synced while switching or without a current source. Errors, in order:
     /// identity resolution, attaching, the source's own, then this table's local failures.
     /// </summary>
+    /// <summary>Publishes status where a throwing status subscriber must not abort the caller's state change.</summary>
+    private void PublishStatusContained()
+    {
+        try
+        {
+            PublishStatus();
+        }
+        catch (Exception ex)
+        {
+            _localError = ex;
+        }
+    }
+
     private void PublishStatus()
     {
         if (_life == TableLife.TornDown)
@@ -172,7 +181,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
-        _isSynced.Set(_switch == AttachmentSwitch.Idle && attachment is not null && attachment.IsSynced);
+        _isSynced.Set(_creating is null && attachment is not null && attachment.IsSynced);
         _error.Set(_identityError ?? _attachError ?? attachment?.Error ?? _localError);
     }
 
@@ -764,7 +773,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         return keys;
     }
 
-    /// <summary>Re-evaluates the attachment later, off the current (possibly source-delivery) call stack.</summary>
+    /// <summary>
+    /// Re-evaluates the attachment once the current gate section ends (the caller is inside it, possibly on a source's
+    /// delivery). Coalesced: one check per section.
+    /// </summary>
     private void QueueAttachmentCheck()
     {
         if (_attachmentCheckQueued)
@@ -773,15 +785,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         _attachmentCheckQueued = true;
-        ThreadPool.QueueUserWorkItem(static table =>
+        _scope.Defer(() =>
         {
-            using (table._scope.Enter())
+            _attachmentCheckQueued = false;
+            try
             {
-                table._attachmentCheckQueued = false;
+                ReconcileAttachment(createInline: false);
             }
-
-            table.UpdateAttachment();
-        }, this, preferLocal: false);
+            catch (Exception ex)
+            {
+                ReportLocalError(ex);
+            }
+        });
     }
 
     // ---- identity and attachment --------------------------------------------------------------------------------
@@ -835,7 +850,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 Initialize();
             }
 
-            UpdateAttachment();
+            // The holder reads the rows right away (a lookup, a mutation's staging), so attach now even inside a gate
+            // section: only then does the create run under the gate.
+            UpdateAttachment(needNow: true);
         }
         catch
         {
@@ -991,134 +1008,170 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Attaches to the source the table should read now, or detaches. Never called under the scope's gate and never
-    /// throws: an attach failure detaches the previous source (fail closed) and surfaces as <see cref="Error"/>.
+    /// Attaches to the source the table should read now, or detaches. Never throws: an attach failure detaches the
+    /// previous source (fail closed) and surfaces as <see cref="Error"/>. Inside a gate section (a subscriber releasing
+    /// the table from a callback, say) it runs once the section ends, unless <paramref name="needNow"/>: a new holder
+    /// that reads the rows at once.
     /// </summary>
-    private void UpdateAttachment()
+    private void UpdateAttachment(bool needNow = false)
     {
-        while (true)
+        if (_scope.IsEntered && !needNow)
         {
-            LiveSourceRef? desired;
-            Attachment? previous;
-            LiveSeed<TRow>? seed = null;
             using (_scope.Enter())
             {
-                if (_switch != AttachmentSwitch.Idle)
+                QueueAttachmentCheck();
+            }
+
+            return;
+        }
+
+        ReconcileAttachment(createInline: true);
+    }
+
+    /// <summary>
+    /// Decides inside the gate what the table should read, and installs it there: nothing to do, a detach, or a switch
+    /// that creates the new source outside the gate (a factory may block): now, or, when called inside the gate, on
+    /// this thread right after it leaves. A newer switch overtakes an older one; the older create is then disposed.
+    /// </summary>
+    private void ReconcileAttachment(bool createInline)
+    {
+        LiveSourceRef? desired = null;
+        long generation = 0;
+        LiveSeed<TRow>? seed = null;
+        Attachment? detached = null;
+        using (_scope.Enter())
+        {
+            LiveSourceRef? wanted = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+            var current = _attachment;
+            if (wanted is not null && wanted.Equals(_creating))
+            {
+                // Already being created; that create installs it.
+                return;
+            }
+
+            if (Equals(wanted, current?.Source))
+            {
+                if (_creating is not null)
                 {
-                    _switch = AttachmentSwitch.Again;
-                    return;
+                    // The switch swung back to the attached source before its create finished: overtake it.
+                    _attachGeneration++;
+                    _creating = null;
+                    PublishStatusContained();
                 }
 
-                desired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
-                previous = _attachment;
-                if (Equals(desired, previous?.Source))
+                if (_deferredRecompute)
                 {
-                    if (_deferredRecompute)
-                    {
-                        // The switch ended back on the attached source: publish what arrived meanwhile.
-                        _deferredRecompute = false;
-                        RecomputeAll();
-                    }
-
-                    break;
+                    // Back on the attached source: publish what arrived meanwhile.
+                    _deferredRecompute = false;
+                    RecomputeAll();
                 }
 
-                _switch = AttachmentSwitch.Running;
-                PublishStatus();
-                if (desired is not null && !_everAttached)
+                return;
+            }
+
+            if (wanted is null)
+            {
+                // Released, disposed, or failed closed: detach now and overtake any create in flight.
+                _attachGeneration++;
+                _creating = null;
+                detached = current;
+                _attachment = null;
+                _attachError = null;
+                _deferredRecompute = false;
+                RecomputeAll();
+                PublishStatusContained();
+            }
+            else
+            {
+                desired = wanted;
+                generation = ++_attachGeneration;
+                _creating = desired;
+                PublishStatusContained();
+                if (!_everAttached)
                 {
                     _everAttached = true;
                     seed = _pendingSeed is { } s && string.Equals(s.SourceKey, desired.Key, StringComparison.Ordinal) ? s : null;
                     _pendingSeed = null;
                 }
             }
+        }
 
-            Attachment? next = null;
-            Exception? attachError = null;
-            if (desired is not null)
+        if (desired is null)
+        {
+            // Unsubscribing can block too: never while holding the gate (on a deferred check, after this thread leaves).
+            _scope.AfterExit(() =>
             {
-                try
-                {
-                    next = Attach(desired, seed);
-                }
-                catch (Exception ex)
-                {
-                    attachError = ex;
-                }
+                DisposeQuietly(detached);
+                TryTearDown();
+            });
+            return;
+        }
+
+        if (createInline)
+        {
+            CreateAndInstall(desired, generation, seed);
+        }
+        else
+        {
+            // Inside the gate (a deferred check): create once this thread has left it.
+            _scope.AfterExit(() => CreateAndInstall(desired, generation, seed));
+        }
+    }
+
+    /// <summary>Creates the source outside the gate, then installs it inside, unless a newer switch overtook it.</summary>
+    private void CreateAndInstall(LiveSourceRef desired, long generation, LiveSeed<TRow>? seed)
+    {
+        Attachment? next = null;
+        Exception? attachError = null;
+        try
+        {
+            next = Attach(desired, seed);
+        }
+        catch (Exception ex)
+        {
+            attachError = ex;
+        }
+
+        Attachment? release;
+        using (_scope.Enter())
+        {
+            if (generation != _attachGeneration)
+            {
+                // Overtaken (another user, a release, a disposal): never install or fail closed for it. Whatever is
+                // attached stays until the newest switch lands.
+                release = next;
             }
-
-            Attachment? extraDispose = null;
-            var stale = false;
-            using (_scope.Enter())
+            else
             {
-                var nowDesired = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
-                if (desired is not null && nowDesired is not null && !Equals(desired, nowDesired))
+                _creating = null;
+                release = _attachment;
+                _attachment = next;
+                _attachError = attachError;
+                if (next is not null)
                 {
-                    // Another user became current while attaching (whether Attach returned a source or threw):
-                    // never install or fail-close for an abandoned principal. Keep the previous attachment until the
-                    // loop attaches whoever is wanted now (no empty flash).
-                    stale = true;
-                    _switch = AttachmentSwitch.Again;
+                    _localError = null;
                 }
-                else if (desired is not null && nowDesired is null)
-                {
-                    // Disposed, released by its last holder, or failed closed (_resolved == null) while attaching:
-                    // detach previous and discard next without surfacing the abandoned attach's error.
-                    extraDispose = next;
-                    _attachment = null;
-                    _attachError = null;
-                    _deferredRecompute = false;
-                    RecomputeAll();
-                    PublishStatus();
-                }
-                else
-                {
-                    _attachment = next;
-                    _attachError = attachError;
-                    if (next is not null)
-                    {
-                        _localError = null;
-                    }
 
-                    _deferredRecompute = false;
-                    RecomputeAll();
-                    PublishStatus();
-                }
-            }
-
-            try
-            {
-                extraDispose?.Dispose();
-            }
-            catch (Exception)
-            {
-                // Releasing an overtaken candidate must not skip releasing previous.
-            }
-
-            try
-            {
-                (stale ? next : previous)?.Dispose();
-            }
-            catch (Exception)
-            {
-                // Releasing the previous source must not leave the table mid-switch.
-            }
-
-            using (_scope.Enter())
-            {
-                var again = _switch == AttachmentSwitch.Again;
-                _switch = AttachmentSwitch.Idle;
-
-                // A status change of the new source may have landed while the switch was still running.
-                PublishStatus();
-                if (!again)
-                {
-                    break;
-                }
+                _deferredRecompute = false;
+                RecomputeAll();
+                PublishStatusContained();
             }
         }
 
+        DisposeQuietly(release);
         TryTearDown();
+    }
+
+    // Releasing a source must not leave the switch half done.
+    private static void DisposeQuietly(Attachment? attachment)
+    {
+        try
+        {
+            attachment?.Dispose();
+        }
+        catch (Exception)
+        {
+        }
     }
 
     /// <summary>
@@ -1378,7 +1431,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             // A handler's cancellation callback threw; disposal goes on.
         }
 
-        // Detaches, unless another thread is mid-switch: that thread then detaches and finishes the teardown.
+        // Detaches now; a create still in flight is overtaken and disposes its source when it finishes.
         UpdateAttachment();
 
         // _cts is not disposed: in-flight handlers may still read or register on its (cancelled) token.
@@ -1389,7 +1442,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         using (_scope.Enter())
         {
-            if (_life != TableLife.Disposed || _switch != AttachmentSwitch.Idle || _attachment is not null)
+            if (_life != TableLife.Disposed || _creating is not null || _attachment is not null)
             {
                 return;
             }
