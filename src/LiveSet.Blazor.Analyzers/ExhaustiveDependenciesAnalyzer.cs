@@ -1756,13 +1756,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         Enqueue(mDef);
                     }
                 }
-                else if (mDef.MethodKind == MethodKind.Constructor)
-                {
-                    // A non-virtual helper is not a seed, whatever its accessibility: a hook only runs during render, so
-                    // it runs for this runtime type only if a constructor or an override the runtime calls reaches it.
-                    Enqueue(mDef);
-                }
+                // A non-virtual helper is not a seed, whatever its accessibility: a hook only runs during render, so it
+                // runs for this runtime type only if a constructor it chains through or an override the runtime calls
+                // reaches it. Constructors are seeded below, along the runtime type's own chain.
             }
+        }
+
+        foreach (var ctor in ConstructorChainOf(runtimeType.OriginalDefinition, known, rootInvocation, context))
+        {
+            Enqueue(ctor);
         }
 
         if (visited.Contains(targetMethodDef))
@@ -1789,6 +1791,59 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         return visited.Contains(targetMethodDef);
+    }
+
+    /// <summary>
+    /// The constructors an instance of <paramref name="runtimeType"/> runs: its own instance constructors, then each one's
+    /// <c>: this(…)</c> / <c>: base(…)</c> target (an implicit or initializer-less constructor chains to the base type's
+    /// parameterless one), up to the hook host. A base constructor no chain reaches never runs for this type.
+    /// </summary>
+    private static List<IMethodSymbol> ConstructorChainOf(
+        INamedTypeSymbol runtimeType,
+        KnownSymbols known,
+        IInvocationOperation rootInvocation,
+        OperationAnalysisContext context)
+    {
+        var result = new List<IMethodSymbol>();
+        var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var pending = new Stack<IMethodSymbol>();
+        foreach (var ctor in runtimeType.InstanceConstructors)
+        {
+            pending.Push(ctor.OriginalDefinition);
+        }
+
+        while (pending.Count > 0)
+        {
+            var ctor = pending.Pop();
+            if (!seen.Add(ctor) || ctor.ContainingType is not { } type || known.IsHookHost(type))
+            {
+                continue;
+            }
+
+            result.Add(ctor);
+            if (ChainedConstructor(ctor, rootInvocation, context) is { } next)
+            {
+                pending.Push(next.OriginalDefinition);
+            }
+        }
+
+        return result;
+    }
+
+    private static IMethodSymbol? ChainedConstructor(IMethodSymbol ctor, IInvocationOperation rootInvocation, OperationAnalysisContext context)
+    {
+        foreach (var syntaxRef in ctor.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax(context.CancellationToken) is ConstructorDeclarationSyntax { Initializer: { } initializer })
+            {
+                var model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
+                return model.GetSymbolInfo(initializer, context.CancellationToken).Symbol as IMethodSymbol;
+            }
+        }
+
+        // No initializer (or an implicit constructor): the base type's parameterless constructor.
+        return ctor.ContainingType.BaseType?.InstanceConstructors.FirstOrDefault(static c =>
+            c.Parameters.All(static p => p.IsOptional || p.IsParams));
     }
 
     private static IMethodSymbol FindMostDerivedMethodOnRuntimeType(
@@ -2065,6 +2120,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             if (model.GetOperation(syntax, context.CancellationToken) is IMethodBodyBaseOperation methodBody)
             {
+                if (methodBody is IConstructorBodyOperation { Initializer: { } ctorInitializer })
+                {
+                    // `: base(RenderCore())` runs before the body.
+                    yield return ctorInitializer;
+                }
+
                 var body = methodBody.BlockBody ?? methodBody.ExpressionBody;
                 if (body is not null)
                 {
@@ -4842,6 +4903,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         };
     }
 
+    /// <summary>
+    /// Applies one header element in order. Only a constant initializer or assignment leaves a known value; anything else
+    /// that writes a local (a non-constant assignment, <c>i = ProjectId</c>) forgets it, and an element this does not
+    /// understand (a call that may write through <c>ref</c>) forgets every local.
+    /// </summary>
     private static void CollectForInitializers(IOperation before, Dictionary<ILocalSymbol, object?> initial)
     {
         switch (before)
@@ -4856,13 +4922,27 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         {
                             initial[declarator.Symbol] = constant.Value;
                         }
+                        else
+                        {
+                            initial.Remove(declarator.Symbol);
+                        }
                     }
                 }
 
                 break;
-            case IExpressionStatementOperation { Operation: ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } assignment }
-                when assignment.Value.ConstantValue is { HasValue: true } constant:
-                initial[target.Local] = constant.Value;
+            case IExpressionStatementOperation { Operation: ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } assignment }:
+                if (assignment.Value.ConstantValue is { HasValue: true } assigned)
+                {
+                    initial[target.Local] = assigned.Value;
+                }
+                else
+                {
+                    initial.Remove(target.Local);
+                }
+
+                break;
+            default:
+                initial.Clear();
                 break;
         }
     }
@@ -4900,20 +4980,30 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
+    /// <summary>A write every path to a read passes through, so earlier writes it replaces are dead at the read.</summary>
+    private sealed class KillingWrite(ExpressionStatementSyntax statement, bool inSetParameters)
+    {
+        public ExpressionStatementSyntax Statement { get; } = statement;
+
+        public bool InSetParameters { get; } = inSetParameters;
+    }
+
     /// <summary>
-    /// The nearest statement <c>member = …;</c> that precedes <paramref name="reference"/> in a block enclosing it, within
-    /// the same function. Every path to the reference passes through it, unless the function jumps (<c>goto</c>, labels),
-    /// so then there is none.
+    /// The nearest statement <c>member = …;</c> that precedes <paramref name="reference"/> in a block enclosing it (or in
+    /// a plain block nested in one, which always runs), within the same function. Every path to the reference passes
+    /// through it, unless the function jumps (<c>goto</c>, labels), so then there is none. A nearest write whose value
+    /// may still hold the earlier one (it reads the member, or a local, field or property that may hold it) is not a kill,
+    /// and stops the search.
     /// </summary>
-    private static ExpressionStatementSyntax? FindKillingWriteBefore(
+    private static KillingWrite? FindKillingWriteBefore(
         SyntaxNode reference,
         ISymbol member,
         IInvocationOperation rootInvocation,
         LifecycleContext lifecycle,
+        KnownSymbols known,
         OperationAnalysisContext context)
     {
-        var function = reference.AncestorsAndSelf().FirstOrDefault(static n =>
-            n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax);
+        var function = reference.AncestorsAndSelf().FirstOrDefault(IsFunctionSyntax);
         if (function is null ||
             function.DescendantNodes().Any(static n => n is LabeledStatementSyntax or GotoStatementSyntax))
         {
@@ -4922,6 +5012,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         var model = lifecycle.GetSemanticModel(context.Compilation, reference.SyntaxTree);
         var canonical = CanonicalizeMemberSymbol(member);
+        HashSet<ISymbol>? carriers = null;
         for (var node = reference; node is not null && node != function; node = node.Parent)
         {
             if (node is not StatementSyntax statement || statement.Parent is not BlockSyntax block)
@@ -4932,25 +5023,118 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             var index = block.Statements.IndexOf(statement);
             for (var i = index - 1; i >= 0; i--)
             {
-                if (block.Statements[i] is ExpressionStatementSyntax
-                    {
-                        Expression: AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } assignment,
-                    } write &&
-                    IsThisMemberAccess(assignment.Left) &&
-                    model.GetSymbolInfo(assignment.Left, context.CancellationToken).Symbol is { } target &&
-                    SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(target), canonical))
+                switch (FindWriteBackward(block.Statements[i]))
                 {
-                    // `_src = _src.Where(…)` carries the earlier value forward, so it does not kill it.
-                    var readsItself = assignment.Right.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(id =>
-                        id.Identifier.ValueText == member.Name &&
-                        model.GetSymbolInfo(id, context.CancellationToken).Symbol is { } read &&
-                        SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(read), canonical));
-                    return readsItself ? null : write;
+                    case { } write when write.Right is null:
+                        return null;
+                    case { } write:
+                        var inSetParameters = model.GetDeclaredSymbol(function, context.CancellationToken) is IMethodSymbol method &&
+                                              known.IsComponentSetParametersMethod(method.OriginalDefinition);
+                        return new KillingWrite(write.Statement, inSetParameters);
                 }
             }
         }
 
         return null;
+
+        // The last write to the member in a statement that always completes before the next one: an expression
+        // statement, or a plain block's statements, last first. Right is null when that write is not a kill.
+        (ExpressionStatementSyntax Statement, ExpressionSyntax? Right)? FindWriteBackward(StatementSyntax candidate)
+        {
+            if (candidate is BlockSyntax nested)
+            {
+                for (var k = nested.Statements.Count - 1; k >= 0; k--)
+                {
+                    if (FindWriteBackward(nested.Statements[k]) is { } found)
+                    {
+                        return found;
+                    }
+                }
+
+                return null;
+            }
+
+            if (candidate is not ExpressionStatementSyntax
+                {
+                    Expression: AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } assignment,
+                } write ||
+                !IsThisMemberAccess(assignment.Left) ||
+                model.GetSymbolInfo(assignment.Left, context.CancellationToken).Symbol is not { } target ||
+                !SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(target), canonical))
+            {
+                return null;
+            }
+
+            carriers ??= CarriersOf(canonical, function, rootInvocation, lifecycle, context);
+            var carriesEarlierValue = assignment.Right.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(id =>
+                model.GetSymbolInfo(id, context.CancellationToken).Symbol is { } read &&
+                carriers.Contains(read is ILocalSymbol ? read : CanonicalizeMemberSymbol(read)));
+            return (write, carriesEarlierValue ? null : assignment.Right);
+        }
+    }
+
+    private static bool IsFunctionSyntax(SyntaxNode n) =>
+        n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax;
+
+    /// <summary>
+    /// The member and every local, field or property that may hold its value: anything assigned (or initialized) from
+    /// an expression that reads one of them, anywhere in the member's type or the reading function. Over-approximate on
+    /// purpose: a write whose value reads a carrier is never treated as replacing the member's earlier value.
+    /// </summary>
+    private static HashSet<ISymbol> CarriersOf(
+        ISymbol canonicalMember,
+        SyntaxNode function,
+        IInvocationOperation rootInvocation,
+        LifecycleContext lifecycle,
+        OperationAnalysisContext context)
+    {
+        var carriers = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { canonicalMember };
+        var roots = new List<SyntaxNode> { function };
+        foreach (var syntaxRef in canonicalMember.ContainingType.DeclaringSyntaxReferences)
+        {
+            roots.Add(syntaxRef.GetSyntax(context.CancellationToken));
+        }
+
+        var flows = new List<(ISymbol Target, SyntaxNode Value, SemanticModel Model)>();
+        foreach (var root in roots)
+        {
+            var model = lifecycle.GetSemanticModel(context.Compilation, root.SyntaxTree);
+            foreach (var node in root.DescendantNodesAndSelf())
+            {
+                switch (node)
+                {
+                    case AssignmentExpressionSyntax assignment
+                        when model.GetSymbolInfo(assignment.Left, context.CancellationToken).Symbol is { } target:
+                        flows.Add((Carrier(target), assignment.Right, model));
+                        break;
+                    case VariableDeclaratorSyntax { Initializer.Value: { } value }
+                        when model.GetDeclaredSymbol(node, context.CancellationToken) is { } declared:
+                        flows.Add((Carrier(declared), value, model));
+                        break;
+                }
+            }
+        }
+
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var (target, value, model) in flows)
+            {
+                if (!carriers.Contains(target) &&
+                    value.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(id =>
+                        model.GetSymbolInfo(id, context.CancellationToken).Symbol is { } read && carriers.Contains(Carrier(read))))
+                {
+                    carriers.Add(target);
+                    changed = true;
+                }
+            }
+        }
+        while (changed);
+
+        return carriers;
+
+        static ISymbol Carrier(ISymbol symbol) => symbol is ILocalSymbol ? symbol : CanonicalizeMemberSymbol(symbol);
     }
 
     private static bool IsThisMemberAccess(ExpressionSyntax target) => target switch
@@ -4961,20 +5145,42 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     };
 
     /// <summary>
-    /// Whether a write's value lies in the killing write's function, before it, and not in a nested lambda or local
-    /// function (which could run later).
+    /// Whether a write's value is dead at a read behind <paramref name="kill"/>: it lies in the kill's function before it
+    /// (not in a nested lambda or local function, which could run later), or, when the kill is in the
+    /// <c>SetParametersAsync</c> override, in a constructor body or a field or property initializer, which always finish
+    /// before it runs.
     /// </summary>
-    private static bool IsDeadBeforeKill(SyntaxNode value, ExpressionStatementSyntax kill)
+    private static bool IsDeadBeforeKill(SyntaxNode value, KillingWrite kill)
     {
-        if (value.SyntaxTree != kill.SyntaxTree || value.SpanStart >= kill.SpanStart)
+        var valueFunction = value.Ancestors().FirstOrDefault(IsFunctionSyntax);
+        if (kill.InSetParameters)
+        {
+            if (valueFunction is ConstructorDeclarationSyntax ctor && !ctor.Modifiers.Any(SyntaxKind.StaticKeyword))
+            {
+                return true;
+            }
+
+            if (valueFunction is null &&
+                value.Ancestors().OfType<EqualsValueClauseSyntax>().FirstOrDefault() is { Parent: VariableDeclaratorSyntax { Parent.Parent: FieldDeclarationSyntax field } }
+                && !field.Modifiers.Any(SyntaxKind.StaticKeyword))
+            {
+                return true;
+            }
+
+            if (valueFunction is null &&
+                value.Ancestors().OfType<EqualsValueClauseSyntax>().FirstOrDefault() is { Parent: PropertyDeclarationSyntax property }
+                && !property.Modifiers.Any(SyntaxKind.StaticKeyword))
+            {
+                return true;
+            }
+        }
+
+        if (value.SyntaxTree != kill.Statement.SyntaxTree || value.SpanStart >= kill.Statement.SpanStart)
         {
             return false;
         }
 
-        static SyntaxNode? FunctionOf(SyntaxNode n) => n.Ancestors().FirstOrDefault(static a =>
-            a is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax);
-
-        return FunctionOf(value) is { } function && function == FunctionOf(kill);
+        return valueFunction is { } function && function == kill.Statement.Ancestors().FirstOrDefault(IsFunctionSyntax);
     }
 
     private static bool AddsAnElement(IOperation entry) => entry switch
@@ -7872,7 +8078,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         // A read inside the method body sees only the writes that reach it: one that an earlier unconditional write in an
         // enclosing block overwrites (a pre-apply write, before `_copy = _src` re-reads `_src`) is dead there.
         if (referenceSite is not null &&
-            FindKillingWriteBefore(referenceSite.Syntax, member, rootInvocation, lifecycle, context) is { } kill)
+            FindKillingWriteBefore(referenceSite.Syntax, member, rootInvocation, lifecycle, known, context) is { } kill)
         {
             assignedExpressions.RemoveAll(entry => IsDeadBeforeKill(entry.Expression.Syntax, kill));
         }
