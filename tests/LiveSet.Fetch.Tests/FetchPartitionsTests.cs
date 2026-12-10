@@ -19,6 +19,29 @@ public sealed class FetchPartitionsTests
     private static string RoleOf(FetchPartitions.Registration registration) => registration.Context.User.FindFirst("role")!.Value;
 
     [Fact]
+    public void AnotherTablesClock_DoesNotStampThisTablesContexts()
+    {
+        // Two Fetch tables in one scope resolve the same LiveContext, each on its own partitions.
+        var mine = new FetchPartitions(_time);
+        var busier = new FetchPartitions(_time);
+        for (var i = 0; i < 5; i++)
+        {
+            busier.Offer(Key, Context("other"));
+        }
+
+        var editor = Context("editor");
+        mine.Offer(Key, editor);
+        var first = mine.Open(Key, editor);
+        busier.Offer(Key, editor); // the busier table stamps the same context, far ahead of this table's clock
+
+        // A reconnect reopens from the stored context without resolving again; then this table resolves anew.
+        var reopened = mine.Open(Key, editor);
+        mine.Close(Key, first);
+        mine.Offer(Key, Context("member"));
+        Assert.Equal("member", RoleOf(reopened));
+    }
+
+    [Fact]
     public void ADiscardedCreate_DoesNotUnregisterThePullThatWon()
     {
         var partitions = new FetchPartitions(_time);

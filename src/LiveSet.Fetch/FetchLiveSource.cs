@@ -120,7 +120,9 @@ internal sealed class FetchPartitions(TimeProvider time)
     /// <summary>How long a resolve that no pull has picked up is kept for a create about to open one.</summary>
     internal static readonly TimeSpan Grace = TimeSpan.FromMinutes(1);
 
-    private static readonly ConditionalWeakTable<LiveContext, StrongBox<long>> Stamps = new();
+    // This instance's stamp per context, on this instance's clock (each table's partitions keep their own: a context is
+    // shared by every Fetch table in its scope, and another table's clock means nothing here).
+    private readonly ConditionalWeakTable<LiveContext, StrongBox<long>> _stamps = new();
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
@@ -144,7 +146,7 @@ internal sealed class FetchPartitions(TimeProvider time)
         lock (_gate)
         {
             var stamp = ++_clock;
-            Stamps.AddOrUpdate(context, new StrongBox<long>(stamp));
+            _stamps.AddOrUpdate(context, new StrongBox<long>(stamp));
             Sweep();
             if (!_entries.TryGetValue(key, out var entry))
             {
@@ -167,7 +169,7 @@ internal sealed class FetchPartitions(TimeProvider time)
     {
         lock (_gate)
         {
-            var stamp = Stamps.TryGetValue(context, out var box) ? box.Value : 0;
+            var stamp = _stamps.TryGetValue(context, out var box) ? box.Value : 0;
             if (!_entries.TryGetValue(key, out var entry))
             {
                 _entries[key] = entry = new Entry(context, stamp);
