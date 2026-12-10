@@ -210,6 +210,51 @@ public sealed class CrossTabTests
     }
 
     [Fact]
+    public async Task IndexedDB_CancellingAWriteInFlight_WaitsForIt_SoItCanBeUndoneAfterIt()
+    {
+        var browser = new FakeBrowser();
+        var store = new IndexedDbStore<Note, int>(new FakeTab(browser), "notes", TestJson.Default.Note, n => n.Id);
+        await store.LoadAsync(CancellationToken.None);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        browser.HoldApply = hold.Task;
+
+        using var cancel = new CancellationTokenSource();
+        var apply = store.ApplyAsync([new Note(5, "five")], [], cancel.Token).AsTask();
+        await Task.Delay(20);
+        await cancel.CancelAsync();
+        await Task.Delay(20);
+
+        // Abandoning the call would let an undo race the write it undoes; the store waits for the page instead.
+        Assert.False(apply.IsCompleted);
+        hold.SetResult();
+        await apply;
+        Assert.True(browser.Database("notes").ContainsKey("5"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AListenerThatFailsToInstall_ReleasesItsDotNetReference(bool indexedDb)
+    {
+        var browser = new FakeBrowser { FailListen = true };
+        using var tab = Tab.Open(browser, t =>
+        {
+            if (indexedDb)
+            {
+                t.IndexedDB("notes", TestJson.Default.Note);
+            }
+            else
+            {
+                t.LocalStorage("notes", TestJson.Default.Note);
+            }
+        });
+        await tab.Loaded();
+
+        var reference = Assert.Single(browser.ListenerReferences);
+        Assert.Throws<ObjectDisposedException>(() => reference.Value);
+    }
+
+    [Fact]
     public async Task LocalStorage_FailedReload_KeepsTheUnreadableRowsItPreserves()
     {
         var browser = new FakeBrowser();
@@ -365,6 +410,15 @@ public sealed class CrossTabTests
 
         public bool FailNextGetItem { get; set; }
 
+        /// <summary>When set, <c>idbApply</c> waits for it before writing (a slow IndexedDB transaction).</summary>
+        public Task? HoldApply { get; set; }
+
+        /// <summary>The <c>watchStorage</c>/<c>idbWatch</c> listener references passed in, kept even when installing fails.</summary>
+        public List<DotNetObjectReference<StorageWatch>> ListenerReferences { get; } = [];
+
+        /// <summary>When set, installing a listener throws (no BroadcastChannel, a closed circuit).</summary>
+        public bool FailListen { get; set; }
+
         /// <summary>Listener installs wait for this (a slow module import or JS call).</summary>
         public Task ListenerInstall { get; set; } = Task.CompletedTask;
 
@@ -481,7 +535,20 @@ public sealed class CrossTabTests
         public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
             InvokeAsync<TValue>(identifier, CancellationToken.None, args);
 
-        public async ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        // Like JSRuntime: a cancelled token fails the call before it starts, and cancelling later fails the .NET task
+        // while the page goes on running the call.
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<TValue>(cancellationToken);
+            }
+
+            var call = RunAsync<TValue>(identifier, args);
+            return cancellationToken.CanBeCanceled ? new ValueTask<TValue>(call.WaitAsync(cancellationToken)) : new ValueTask<TValue>(call);
+        }
+
+        private async Task<TValue> RunAsync<TValue>(string identifier, object?[]? args)
         {
             await Task.Yield();
             args ??= [];
@@ -512,10 +579,22 @@ public sealed class CrossTabTests
                     break;
                 case "watchStorage":
                     await browser.ListenerInstall;
+                    browser.ListenerReferences.Add((DotNetObjectReference<StorageWatch>)args[1]!);
+                    if (browser.FailListen)
+                    {
+                        throw new JSException("BroadcastChannel is not defined");
+                    }
+
                     result = browser.Listen(this, "storage", (string)args[0]!, (DotNetObjectReference<StorageWatch>)args[1]!);
                     break;
                 case "idbWatch":
                     await browser.ListenerInstall;
+                    browser.ListenerReferences.Add((DotNetObjectReference<StorageWatch>)args[1]!);
+                    if (browser.FailListen)
+                    {
+                        throw new JSException("BroadcastChannel is not defined");
+                    }
+
                     result = browser.Listen(this, "idb", (string)args[0]!, (DotNetObjectReference<StorageWatch>)args[1]!);
                     break;
                 case "idbReadAll":
@@ -533,6 +612,11 @@ public sealed class CrossTabTests
 
                 case "idbApply":
                 {
+                    if (browser.HoldApply is { } hold)
+                    {
+                        await hold;
+                    }
+
                     if (browser.FailWrites)
                     {
                         throw new JSException("QuotaExceededError");

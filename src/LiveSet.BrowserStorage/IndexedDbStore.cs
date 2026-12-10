@@ -93,7 +93,11 @@ public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TK
 
         var deleted = deletes.Select(_codec.Name).ToArray();
         var module = await BrowserStorageModule.ImportAsync(_js).ConfigureAwait(false);
-        await module.InvokeVoidAsync("idbApply", cancellationToken, _database, Encoding.UTF8.GetString(buffer.WrittenSpan), deleted)
+
+        // Cancelled before the transaction starts: nothing is written. Once started, wait for it: abandoning the call
+        // would leave it running in the page, where an undo could commit before it.
+        cancellationToken.ThrowIfCancellationRequested();
+        await module.InvokeVoidAsync("idbApply", CancellationToken.None, _database, Encoding.UTF8.GetString(buffer.WrittenSpan), deleted)
             .ConfigureAwait(false);
 
         foreach (var name in deleted)
