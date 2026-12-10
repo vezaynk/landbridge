@@ -187,6 +187,29 @@ public sealed class CrossTabTests
     }
 
     [Fact]
+    public async Task IndexedDB_AWriteThatInsertsAndDeletesAKey_LeavesARecordItCantRead_Alone()
+    {
+        var browser = new FakeBrowser();
+        browser.Database("notes")["1"] = """{"Id":1,"Text":"one"}""";
+        browser.Database("notes")["5"] = """{"Id":5,"Text":{"rich":true}}"""; // another tab's shape; this tab skips it
+        using var a = Tab.Open(browser, t => t.IndexedDB("notes", TestJson.Default.Note));
+        await a.Loaded();
+        Assert.Equal([1], a.Cache.Keys);
+
+        // One write: insert 5 and delete it again (a net no-op for key 5), and update 1.
+        var transactions = a.Services.GetRequiredService<ILiveTransactions>();
+        await transactions.Execute(b =>
+        {
+            b.Insert(a.Table, new Note(5, "five"));
+            b.Delete(a.Table, 5);
+            b.Update(a.Table, 1, n => n with { Text = "ONE" });
+        }).IsPersisted;
+
+        Assert.Equal("""{"Id":5,"Text":{"rich":true}}""", browser.Database("notes")["5"]);
+        Assert.Contains("ONE", browser.Database("notes")["1"], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task LocalStorage_FailedReload_KeepsTheUnreadableRowsItPreserves()
     {
         var browser = new FakeBrowser();
@@ -241,6 +264,8 @@ public sealed class CrossTabTests
         public ILiveTable<Note, int> Table { get; }
 
         public IObservableCache<Note, int> Cache { get; }
+
+        public IServiceProvider Services => _scope.ServiceProvider;
 
         public static Tab Open(FakeBrowser browser, Action<LiveTableBuilder<Note, int>> configure)
         {

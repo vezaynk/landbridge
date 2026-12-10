@@ -99,7 +99,12 @@ export async function idbApply(name, putsJson, deletes, replace) {
     store.put(puts[key], key);
   }
   await completion(transaction);
-  channel(name).postMessage({ tabId, keys: replace ? null : [...Object.keys(puts), ...deletes] });
+  // The write has landed: a failed notification (no BroadcastChannel, a closed channel) must not fail it.
+  try {
+    channel(name).postMessage({ tabId, keys: replace ? null : [...Object.keys(puts), ...deletes] });
+  } catch (error) {
+    console.warn('LiveSet: could not notify other tabs of an IndexedDB write.', error);
+  }
 }
 
 export function idbWatch(name, listener) {
