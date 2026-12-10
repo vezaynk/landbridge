@@ -218,6 +218,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private long? _lastStart;
     private bool _disposed;
 
+    // Cancelled by Dispose, so a runner waiting out the gap rechecks it (disposal persists without waiting).
+    private readonly CancellationTokenSource _disposeCts = new();
+
     internal LivePacedMutations(
         ILiveTransactions transactions,
         Action<TInput, ILiveTransactionBuilder> onMutate,
@@ -239,8 +242,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     /// fails when the strategy persists it (together with any calls merged into it). A call the strategy drops returns
     /// a failed transaction (<see cref="LivePacedCallDroppedException"/>) without applying anything. Validation errors
     /// (a missing key, for example) throw, as with <see cref="ILiveTransactions.Execute"/>. Calls apply one at a time
-    /// in the order they're made: a call from another thread waits while an earlier call's <c>onMutate</c> runs
-    /// (<c>onMutate</c> itself may call <see cref="Mutate"/>).
+    /// in the order they're made: a call from another thread waits while an earlier call's <c>onMutate</c> runs.
+    /// <c>onMutate</c> itself may call <see cref="Mutate"/>: a call's changes apply when its <c>onMutate</c> returns, so
+    /// a call made from inside it applies first, and is ahead of it in the overlay and in the merged persist.
     /// </summary>
     public LiveTransaction Mutate(TInput input)
     {
@@ -249,7 +253,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            var openedTimer = _timer is null;
+            var openedWindow = !_windowOpen;
+            var hadPending = _pending is not null;
             var group = Admit(out var enqueue);
+            var generation = _timerGeneration;
             if (group is null)
             {
                 var dropped = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
@@ -279,6 +287,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 if (!joined)
                 {
                     group.Unreserve();
+                    Retract(group, openedTimer, openedWindow, hadPending, generation);
                 }
 
                 if (start)
@@ -289,6 +298,42 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         }
 
         return transaction;
+    }
+
+    // Inside the gate. A call that failed to stage applied nothing: undo what admitting it opened, so the next call is the
+    // one that starts the burst, the window or the queue's slot. Only if nothing else touched that state since (a nested
+    // call that did join keeps it open).
+    private void Retract(Group group, bool openedTimer, bool openedWindow, bool hadPending, long generation)
+    {
+        if (!group.IsEmpty)
+        {
+            return;
+        }
+
+        // An empty group is not a waiting item: it never holds a maxSize slot or moves the gap.
+        _ready.Remove(group);
+        if (ReferenceEquals(_waiting, group))
+        {
+            _waiting = null;
+        }
+
+        if (!hadPending && ReferenceEquals(_pending, group))
+        {
+            _pending = null;
+        }
+
+        if (generation != _timerGeneration)
+        {
+            return;
+        }
+
+        if (_strategy.Kind == LivePacingStrategy.PacingKind.Throttle ? openedWindow : openedTimer)
+        {
+            _timer?.Dispose();
+            _timer = null;
+            _timerGeneration++;
+            _windowOpen = false;
+        }
     }
 
     // Mutate runs inside the gate (and possibly inside an outer call's onMutate): start the runner after the outermost
@@ -329,6 +374,8 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             start = pending is not null && !pending.IsEmpty && Enqueue(pending, trailing: true);
         }
 
+        // Outside the gate: a runner waiting out the gap wakes and persists what is queued at once.
+        _disposeCts.Cancel();
         if (start)
         {
             _ = RunAsync();
@@ -404,6 +451,12 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             }
 
             default: // Throttle
+                if (!_windowOpen && _pending is null && _waiting is { } queued)
+                {
+                    // The window closed, but the trailing run it queued hasn't started: calls keep joining it until it does.
+                    return queued;
+                }
+
                 if (!_windowOpen)
                 {
                     _windowOpen = true;
@@ -564,6 +617,12 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                         _waiting = null;
                     }
 
+                    if (group.IsEmpty)
+                    {
+                        // Every call in it failed to stage: nothing to persist, and no gap to start.
+                        continue;
+                    }
+
                     _lastStart = _time.GetTimestamp();
                     persist = _persist;
                     group.Close();
@@ -573,7 +632,15 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             if (due > TimeSpan.Zero)
             {
                 // The waiting groups stay in _ready meanwhile: still joinable, and counted by the queue's maxSize.
-                await Task.Delay(due, _time).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(due, _time, _disposeCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Disposed: Gap() is zero now.
+                }
+
                 continue;
             }
 

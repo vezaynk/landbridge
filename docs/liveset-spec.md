@@ -291,12 +291,14 @@ persistence is paced. The returned transaction completes or fails when its persi
 
 `persist` receives a `LivePacedContext` with every merged call's `LiveTransactionContext` (`MutationsFor(table)` concatenates
 them in call order; several may change the same key, so persist the intent, usually the latest value). Merged calls
-complete or fail, and roll back, together. Calls apply, sequence and merge in the order they are made. Persists never
+complete or fail, and roll back, together. Calls apply, sequence and merge in the order they are made; a call's changes
+apply when its `onMutate` returns, so a call made from inside `onMutate` applies (and merges) before the call around it.
+A call that fails to stage applies nothing and opens nothing: no burst, window or queue slot. Persists never
 overlap: a call made while one is in flight joins the next run, which starts after it settles, and a run keeps taking
 calls until its persist starts (debounce restarts its quiet period). Throttle and queue start persists at least `wait`
 apart; debounce starts as soon as the previous persist settled. A dropped call returns a failed transaction (`LivePacedCallDroppedException`)
 without applying anything; a validation error throws, as with `Execute`. Disposing persists what is pending and rejects
-new calls; timers run on the scope's `TimeProvider`.
+new calls, and a run waiting out the gap starts at once; timers run on the scope's `TimeProvider`.
 
 ## 7. Query extensions (`LiveSet`)
 
