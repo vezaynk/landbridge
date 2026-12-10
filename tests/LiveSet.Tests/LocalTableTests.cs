@@ -172,6 +172,48 @@ public sealed class LocalTableTests
     }
 
     [Fact]
+    public async Task IncrementalStore_AKeyInsertedAndRemovedInOneWrite_IsNeverDeleted_NorOnTheAbortedWritesUndo()
+    {
+        // The key's storage name may hold a record this scope doesn't own (one it couldn't read, another tab's row).
+        // A write that inserts and removes it again never stored it, so neither the write nor its undo deletes it.
+        using var cancel = new CancellationTokenSource();
+        var store = new RecordingIncrementalStore([new Todo(1, "one")], onApply: cancel.Cancel);
+        var source = new LocalLiveSource<Todo, int>(t => t.Id, store, null);
+        var key = source.Resolve(new LiveSourceRequest(new LiveContext(new System.Security.Claims.ClaimsPrincipal())));
+        await using var created = source.Create(key, seed: null);
+        using var sub = created.Sync.Batches.Subscribe(_ => { });
+
+        TableMutation<Todo, int>[] mutations =
+        [
+            new(LiveMutationKind.Insert, 5, default, new Todo(5, "five"), null),
+            new(LiveMutationKind.Delete, 5, new Todo(5, "five"), default, null),
+            new(LiveMutationKind.Update, 1, new Todo(1, "one"), new Todo(1, "ONE"), t => t with { Title = "ONE" }),
+        ];
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => source.ApplyBatchAsync(mutations, cancel.Token));
+
+        Assert.Equal(2, store.Applies.Count); // the write, then its undo (the token was cancelled meanwhile)
+        Assert.All(store.Applies, apply => Assert.DoesNotContain(5, apply.Deletes));
+        Assert.Equal([new Todo(1, "one")], store.Applies[1].Upserts);
+        source.Dispose();
+    }
+
+    private sealed class RecordingIncrementalStore(IReadOnlyList<Todo> rows, Action onApply) : IIncrementalLocalStore<Todo, int>
+    {
+        public List<(Todo[] Upserts, int[] Deletes)> Applies { get; } = [];
+
+        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken) => ValueTask.FromResult(rows);
+
+        public ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public ValueTask ApplyAsync(IReadOnlyCollection<Todo> upserts, IReadOnlyCollection<int> deletes, CancellationToken cancellationToken)
+        {
+            Applies.Add(([.. upserts], [.. deletes]));
+            onApply();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
     public async Task Local_DisposingOneCollectionsSource_DoesNotEndTheNext()
     {
         // Cursor on #399: the next source can be created before the previous one is disposed; that

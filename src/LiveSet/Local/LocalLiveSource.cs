@@ -258,25 +258,12 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         return _store!.SaveAsync(changes.Values, cancellationToken);
     }
 
-    // Writes the committed state (_rows) of the keys a staged change touched back to the store.
+    // Writes the committed state (_rows) of the keys a staged change wrote back to the store.
     private ValueTask RestoreAsync(RowChanges changes)
     {
         if (_store is IIncrementalLocalStore<TRow, TKey> incremental)
         {
-            List<TRow> upserts = [];
-            List<TKey> deletes = [];
-            foreach (var key in changes.Keys)
-            {
-                if (_rows.TryGetValue(key, out var row))
-                {
-                    upserts.Add(row);
-                }
-                else
-                {
-                    deletes.Add(key);
-                }
-            }
-
+            var (upserts, deletes) = changes.Inverse();
             return incremental.ApplyAsync(upserts, deletes, CancellationToken.None);
         }
 
@@ -525,9 +512,11 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
         public IReadOnlyCollection<TRow> Values => new StagedValues(committed, _changes);
 
-        public IEnumerable<TKey> Keys => _changes.Keys;
-
-        /// <summary>The staged rows and the staged deletes, for an incremental store.</summary>
+        /// <summary>
+        /// The staged rows and the staged deletes, for an incremental store. A delete only of a row the committed rows
+        /// hold (as <see cref="ToBatch"/>): a key this write inserted and removed again was never stored by it, and its
+        /// storage name may hold a record this tab doesn't own (one it couldn't read, or another tab's newer row).
+        /// </summary>
         public (List<TRow> Upserts, List<TKey> Deletes) Split()
         {
             List<TRow> upserts = [];
@@ -538,7 +527,30 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 {
                     upserts.Add(staged.Row);
                 }
-                else
+                else if (committed.ContainsKey(key))
+                {
+                    deletes.Add(key);
+                }
+            }
+
+            return (upserts, deletes);
+        }
+
+        /// <summary>
+        /// What undoes <see cref="Split"/> in the store while the committed rows still hold the previous state: the
+        /// previous row of every key it wrote, and a delete only of a key it inserted.
+        /// </summary>
+        public (List<TRow> Upserts, List<TKey> Deletes) Inverse()
+        {
+            List<TRow> upserts = [];
+            List<TKey> deletes = [];
+            foreach (var (key, staged) in _changes)
+            {
+                if (committed.TryGetValue(key, out var previous))
+                {
+                    upserts.Add(previous);
+                }
+                else if (staged.HasValue)
                 {
                     deletes.Add(key);
                 }

@@ -678,9 +678,11 @@ LiveSet's.
   `storage` event: the key is read again and the difference applied as synced rows, so the next save includes them.
   Two tabs saving at nearly the same moment still race (the later save wins, and both tabs then show it).
 - **`.IndexedDB(database, typeInfo)`** (`LiveSet.BrowserStorage`, TanStack DB's `indexedDBCollectionOptions`): one
-  IndexedDB database per table, one record per row (a plain object, keyed by the row key's name). It implements
+  IndexedDB database per table, one record per row (the row's JSON text, keyed by the row key's name). It implements
   `IIncrementalLocalStore`, so each mutation writes only its rows, in one IndexedDB transaction, and an aborted write is
-  undone the same way. After a write it posts the changed names on a `BroadcastChannel`; other tabs read only those
+  undone the same way. A write deletes only records of rows this tab holds, so a record it couldn't read, or another
+  tab's row it hasn't applied yet, is never removed by it. After a write it posts the changed names on a
+  `BroadcastChannel` (a failed post is logged, and doesn't fail the write that already landed); other tabs read only those
   records. Unreadable records are skipped and left in place. The JS ships as a static web asset
   (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`). Without it (prerendering, tests) `localStorage` and
   `sessionStorage` tables work without cross-tab sync; IndexedDB tables fail to load, since their reads and writes go
