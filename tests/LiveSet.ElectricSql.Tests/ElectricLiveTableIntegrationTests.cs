@@ -100,6 +100,68 @@ public sealed class ElectricLiveTableIntegrationTests
     }
 
     [Fact]
+    public async Task RelativeUpdate_OverElectricShape_DoesNotDoubleApply_OnExactOrServerNormalizedEcho()
+    {
+        await using var electric = await PerUserElectric.StartAsync();
+        var id = electric.Add("shared", "v");
+        var key = electric.KeyOf(id);
+        await using var client = electric.CreateClient();
+
+        var waitingInFence = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextTxId = 500UL;
+        await using var sp = BuildServices(
+            client,
+            t => t
+                .Shape(Runners)
+                .OnUpdate(ctx =>
+                {
+                    var wait = ctx.WaitForTxAsync(nextTxId);
+                    waitingInFence.TrySetResult();
+                    return wait;
+                }));
+
+        await using var scope = sp.CreateAsyncScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
+        var observed = new List<(string Label, string Status)>();
+        using var sub = table.Connect().Subscribe(cs =>
+        {
+            foreach (var c in cs)
+            {
+                if (c.Reason is ChangeReason.Add or ChangeReason.Update)
+                {
+                    observed.Add((c.Current.Label, c.Current.Status));
+                }
+            }
+        });
+
+        await TestExtensions.WaitUntilAsync(() => observed.Count == 1 && table.IsSynced);
+        Assert.Equal([("v", "idle")], observed);
+
+        // 1. Exact post-image echo from Electric shape stream: "v" -> "v!" (never "v!!").
+        var tx1 = table.Update(id, r => r with { Label = r.Label + "!" });
+        await waitingInFence.Task;
+        Assert.Equal([("v", "idle"), ("v!", "idle")], observed);
+
+        electric.Push("shared", Msg.UpdateLabel(key, id, "v!", 500UL));
+        await tx1.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([("v", "idle"), ("v!", "idle")], observed);
+
+        // 2. Server-normalized echo carrying txid 501UL (server also updates Status to "busy", so row != ExpectedPostImage):
+        // ElectricLiveSync's ITxFenceDeliveryProbe retires the update during batch delivery without replaying '+ "!"'.
+        waitingInFence = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        nextTxId = 501UL;
+        var tx2 = table.Update(id, r => r with { Label = r.Label + "!" });
+        await waitingInFence.Task;
+        Assert.Equal([("v", "idle"), ("v!", "idle"), ("v!!", "idle")], observed);
+
+        electric.Push(
+            "shared",
+            $$$"""{"key":"{{{key}}}","headers":{"operation":"update","txids":[501]},"value":{"id":"{{{id}}}","label":"v!!","status":"busy"}}""");
+        await tx2.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([("v", "idle"), ("v!", "idle"), ("v!!", "idle"), ("v!!", "busy")], observed);
+    }
+
+    [Fact]
     public async Task TwoUsers_NeverObserveEachOthersRows_ThroughConnectLookupMutationsOrSeeds()
     {
         await using var electric = await PerUserElectric.StartAsync();

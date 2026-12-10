@@ -23,6 +23,10 @@ public sealed class LiveTransaction
 {
     private readonly TaskCompletionSource _persisted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _state;
+    private int _abortPropagated;
+    private Exception? _abortError;
+    private CancellationTokenSource? _abortCts;
+    private Action<Exception, object?>? _onAborted;
 
     internal LiveTransaction(long sequence, DateTimeOffset createdAt)
     {
@@ -47,11 +51,72 @@ public sealed class LiveTransaction
 
     internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
 
+    internal bool IsMultiTable { get; set; }
+
+    internal Exception? AbortError => Volatile.Read(ref _abortError);
+
+    internal void ConfigureCoordinator(CancellationTokenSource abortCts, Action<Exception, object?>? onAborted = null)
+    {
+        _abortCts = abortCts;
+        _onAborted = onAborted;
+    }
+
+    internal void CancelPersistence()
+    {
+        if (_abortCts is { } cts)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+    }
+
+    internal void BeginAbort(Exception error)
+    {
+        Interlocked.CompareExchange(ref _abortError, error, null);
+        TryFinish(LiveTransactionState.Failed);
+        CancelPersistence();
+    }
+
+    internal void NotifyAborted(Exception error, object? initiatingParticipant)
+    {
+        BeginAbort(error);
+        var effective = Volatile.Read(ref _abortError) ?? error;
+        if (Interlocked.Exchange(ref _abortPropagated, 1) == 0)
+        {
+            _onAborted?.Invoke(effective, initiatingParticipant);
+        }
+
+        if (_persisted.TrySetException(effective))
+        {
+            _ = _persisted.Task.Exception;
+        }
+    }
+
     /// <summary>Moves to <see cref="LiveTransactionState.Completed"/> unless already completed or failed.</summary>
     internal bool TryComplete() => TryFinish(LiveTransactionState.Completed) && _persisted.TrySetResult();
 
     /// <summary>Moves to <see cref="LiveTransactionState.Failed"/> unless already completed or failed.</summary>
-    internal bool TryFail(Exception error) => TryFinish(LiveTransactionState.Failed) && _persisted.TrySetException(error);
+    internal bool TryFail(Exception error)
+    {
+        Interlocked.CompareExchange(ref _abortError, error, null);
+        var transitioned = TryFinish(LiveTransactionState.Failed);
+        var effective = Volatile.Read(ref _abortError) ?? error;
+        if ((transitioned || State == LiveTransactionState.Failed) && _persisted.TrySetException(effective))
+        {
+            _ = _persisted.Task.Exception;
+            return true;
+        }
+
+        return false;
+    }
 
     private bool TryFinish(LiveTransactionState final)
     {
@@ -112,6 +177,10 @@ public sealed class MutationContext<TRow, TKey>
     /// </summary>
     internal Func<TRow, TRow>? Change { get; init; }
 
+    internal Action? BeforeLocalPublish { get; init; }
+
+    internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
+
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
 
@@ -122,14 +191,24 @@ public sealed class MutationContext<TRow, TKey>
     public CancellationToken CancellationToken { get; }
 
     /// <summary>
-    /// Waits until the write identified by <paramref name="token"/> has been synced into the table, with the
+    /// Waits until the write identified by <paramref name="token"/> has been synced into the collection, with the
     /// table's fence timeout. Throws <see cref="InvalidOperationException"/> if the source has no fence for
     /// <typeparamref name="TTxToken"/>.
     /// </summary>
-    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
-        _fence is ITxFence<TTxToken> fence
-            ? fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken)
-            : throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
+    {
+        if (_fence is not ITxFence<TTxToken> fence)
+        {
+            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+        }
+
+        if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
+        {
+            RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
+        }
+
+        return fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken);
+    }
 }
 
 /// <summary>Thrown into pending transactions when the table switches to another context's source (spec §4.4).</summary>
