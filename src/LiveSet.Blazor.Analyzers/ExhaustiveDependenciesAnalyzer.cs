@@ -1756,8 +1756,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         Enqueue(mDef);
                     }
                 }
-                else if (mDef.MethodKind == MethodKind.Constructor || mDef.DeclaredAccessibility != Accessibility.Private)
+                else if (mDef.MethodKind == MethodKind.Constructor)
                 {
+                    // A non-virtual helper is not a seed, whatever its accessibility: a hook only runs during render, so
+                    // it runs for this runtime type only if a constructor or an override the runtime calls reaches it.
                     Enqueue(mDef);
                 }
             }
@@ -3483,8 +3485,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     return;
                 }
 
-                var alwaysEnters = forLoop.Condition is null || forLoop.Condition.ConstantValue is { HasValue: true, Value: true };
-                var postForPaths = alwaysEnters ? new List<SetParamsTracePath>() : CloneSetParamsPaths(frame.OpenPaths);
+                // An infinite loop leaves only through break. A loop whose first test holds still leaves when its test
+                // turns false, but never skips the body (no zero-iteration path).
+                var neverExits = forLoop.Condition is null || forLoop.Condition.ConstantValue is { HasValue: true, Value: true };
+                var entersAtLeastOnce = neverExits || ForLoopFirstTestHolds(forLoop);
+                var postForPaths = entersAtLeastOnce ? new List<SetParamsTracePath>() : CloneSetParamsPaths(frame.OpenPaths);
                 TraceSetParametersOperation(
                     forLoop.Body,
                     frame,
@@ -3528,7 +3533,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     postForPaths.AddRange(fBreak);
                 }
 
-                if (!alwaysEnters)
+                if (!neverExits)
                 {
                     postForPaths.AddRange(frame.OpenPaths);
                 }
@@ -4800,6 +4805,187 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
+    /// <summary>
+    /// Whether a <c>for</c> loop's first test is provably true: a loop variable that the header initializes to a
+    /// constant, compared with a constant (<c>for (var i = 0; i &lt; n; i++)</c> with <c>const int n = 1</c>). The first
+    /// test runs right after the header, so only the initializer matters.
+    /// </summary>
+    private static bool ForLoopFirstTestHolds(IForLoopOperation forLoop)
+    {
+        if (forLoop.Condition is not IBinaryOperation comparison)
+        {
+            return false;
+        }
+
+        var initial = new Dictionary<ILocalSymbol, object?>(SymbolEqualityComparer.Default);
+        foreach (var before in forLoop.Before)
+        {
+            CollectForInitializers(before, initial);
+        }
+
+        if (!TryForOperand(comparison.LeftOperand, initial, out var left)
+            || !TryForOperand(comparison.RightOperand, initial, out var right))
+        {
+            return false;
+        }
+
+        var order = left.CompareTo(right);
+        return comparison.OperatorKind switch
+        {
+            BinaryOperatorKind.LessThan => order < 0,
+            BinaryOperatorKind.LessThanOrEqual => order <= 0,
+            BinaryOperatorKind.GreaterThan => order > 0,
+            BinaryOperatorKind.GreaterThanOrEqual => order >= 0,
+            BinaryOperatorKind.NotEquals => order != 0,
+            BinaryOperatorKind.Equals => order == 0,
+            _ => false,
+        };
+    }
+
+    private static void CollectForInitializers(IOperation before, Dictionary<ILocalSymbol, object?> initial)
+    {
+        switch (before)
+        {
+            case IVariableDeclarationGroupOperation group:
+                foreach (var declaration in group.Declarations)
+                {
+                    foreach (var declarator in declaration.Declarators)
+                    {
+                        var value = declarator.Initializer?.Value ?? declaration.Initializer?.Value;
+                        if (value?.ConstantValue is { HasValue: true } constant)
+                        {
+                            initial[declarator.Symbol] = constant.Value;
+                        }
+                    }
+                }
+
+                break;
+            case IExpressionStatementOperation { Operation: ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } assignment }
+                when assignment.Value.ConstantValue is { HasValue: true } constant:
+                initial[target.Local] = constant.Value;
+                break;
+        }
+    }
+
+    /// <summary>A comparison operand's value before the first iteration: a constant, or a header-initialized local.</summary>
+    private static bool TryForOperand(IOperation operand, Dictionary<ILocalSymbol, object?> initial, out decimal value)
+    {
+        value = 0;
+        while (operand is IConversionOperation { IsImplicit: true } conversion)
+        {
+            operand = conversion.Operand;
+        }
+
+        object? raw;
+        if (operand.ConstantValue is { HasValue: true } constant)
+        {
+            raw = constant.Value;
+        }
+        else if (operand is ILocalReferenceOperation local && initial.TryGetValue(local.Local, out var start))
+        {
+            raw = start;
+        }
+        else
+        {
+            return false;
+        }
+
+        switch (raw)
+        {
+            case sbyte or byte or short or ushort or int or uint or long or ulong or char:
+                value = Convert.ToDecimal(raw, System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// The nearest statement <c>member = …;</c> that precedes <paramref name="reference"/> in a block enclosing it, within
+    /// the same function. Every path to the reference passes through it, unless the function jumps (<c>goto</c>, labels),
+    /// so then there is none.
+    /// </summary>
+    private static ExpressionStatementSyntax? FindKillingWriteBefore(
+        SyntaxNode reference,
+        ISymbol member,
+        IInvocationOperation rootInvocation,
+        LifecycleContext lifecycle,
+        OperationAnalysisContext context)
+    {
+        var function = reference.AncestorsAndSelf().FirstOrDefault(static n =>
+            n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax);
+        if (function is null ||
+            function.DescendantNodes().Any(static n => n is LabeledStatementSyntax or GotoStatementSyntax))
+        {
+            return null;
+        }
+
+        var model = lifecycle.GetSemanticModel(context.Compilation, reference.SyntaxTree);
+        var canonical = CanonicalizeMemberSymbol(member);
+        for (var node = reference; node is not null && node != function; node = node.Parent)
+        {
+            if (node is not StatementSyntax statement || statement.Parent is not BlockSyntax block)
+            {
+                continue;
+            }
+
+            var index = block.Statements.IndexOf(statement);
+            for (var i = index - 1; i >= 0; i--)
+            {
+                if (block.Statements[i] is ExpressionStatementSyntax
+                    {
+                        Expression: AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } assignment,
+                    } write &&
+                    IsThisMemberAccess(assignment.Left) &&
+                    model.GetSymbolInfo(assignment.Left, context.CancellationToken).Symbol is { } target &&
+                    SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(target), canonical))
+                {
+                    // `_src = _src.Where(…)` carries the earlier value forward, so it does not kill it.
+                    var readsItself = assignment.Right.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(id =>
+                        id.Identifier.ValueText == member.Name &&
+                        model.GetSymbolInfo(id, context.CancellationToken).Symbol is { } read &&
+                        SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(read), canonical));
+                    return readsItself ? null : write;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsThisMemberAccess(ExpressionSyntax target) => target switch
+    {
+        IdentifierNameSyntax => true,
+        MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax } => true,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Whether a write's value lies in the killing write's function, before it, and not in a nested lambda or local
+    /// function (which could run later).
+    /// </summary>
+    private static bool IsDeadBeforeKill(SyntaxNode value, ExpressionStatementSyntax kill)
+    {
+        if (value.SyntaxTree != kill.SyntaxTree || value.SpanStart >= kill.SpanStart)
+        {
+            return false;
+        }
+
+        static SyntaxNode? FunctionOf(SyntaxNode n) => n.Ancestors().FirstOrDefault(static a =>
+            a is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax);
+
+        return FunctionOf(value) is { } function && function == FunctionOf(kill);
+    }
+
+    private static bool AddsAnElement(IOperation entry) => entry switch
+    {
+        IInvocationOperation => true,
+        IDynamicInvocationOperation => true,
+        ISimpleAssignmentOperation { Target: IPropertyReferenceOperation { Property.IsIndexer: true } } => true,
+        ISimpleAssignmentOperation { Target: IArrayElementReferenceOperation or IImplicitIndexerReferenceOperation } => true,
+        _ => false,
+    };
+
     private static bool IsProvablyNonEmptyForEachCollection(
         IOperation? collectionOperation,
         IInvocationOperation rootInvocation,
@@ -4863,7 +5049,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (unwrapped is IObjectCreationOperation objCreation)
         {
-            if (objCreation.Initializer is { Initializers.Length: > 0 })
+            // Only an entry that adds an element: a collection initializer's Add, or an indexer assignment. A property
+            // assignment (`{ Capacity = 1 }`) adds nothing.
+            if (objCreation.Initializer is { } initializer && initializer.Initializers.Any(AddsAnElement))
             {
                 return true;
             }
@@ -7679,6 +7867,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     }
                 }
             }
+        }
+
+        // A read inside the method body sees only the writes that reach it: one that an earlier unconditional write in an
+        // enclosing block overwrites (a pre-apply write, before `_copy = _src` re-reads `_src`) is dead there.
+        if (referenceSite is not null &&
+            FindKillingWriteBefore(referenceSite.Syntax, member, rootInvocation, lifecycle, context) is { } kill)
+        {
+            assignedExpressions.RemoveAll(entry => IsDeadBeforeKill(entry.Expression.Syntax, kill));
         }
 
         foreach (var entry in assignedExpressions)

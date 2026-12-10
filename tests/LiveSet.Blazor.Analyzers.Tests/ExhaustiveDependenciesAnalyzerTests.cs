@@ -2755,6 +2755,163 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task ANonPrivateHelper_RunsOnlyWhereACallerRunsIt()
+    {
+        // A derived type that never calls the protected helper must not make its hook look executed for that type.
+        const string source = CommonPreamble + """
+
+            public class BaseC : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _s;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                protected void RenderCore() => _ = UseLiveQuery(() => _s!, dependencies: ProjectId);
+
+                protected override void BuildRenderTree(RenderTreeBuilder b) => RenderCore();
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    _s = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+            }
+
+            public sealed class DerivedC : BaseC
+            {
+                protected override void BuildRenderTree(RenderTreeBuilder b) { }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    StateHasChanged();
+                    return Task.CompletedTask;
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    [Fact]
+    public async Task AnObjectInitializer_IsANonEmptyForEach_OnlyWhenItAddsAnElement()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _capacityOnly;
+                private LiveStream<Todo, int>? _added;
+                private LiveStream<Todo, int>? _indexed;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    foreach (var n in new List<int> { Capacity = 1 })
+                        _capacityOnly = Todos.Where(t => t.ProjectId == ProjectId);
+                    foreach (var n in new List<int> { 1 })
+                        _added = Todos.Where(t => t.ProjectId == ProjectId);
+                    foreach (var n in new Dictionary<int, int> { [1] = 1 })
+                        _indexed = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _capacityOnly!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _added!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _indexed!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(["_capacityOnly"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
+    [Fact]
+    public async Task ACopyOfAnOverwrittenField_TakesTheLiveWrite_NotTheDeadStaleOne()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                private LiveStream<Todo, int>? _chained;
+                private LiveStream<Todo, int>? _chainedCopy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    _chained = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    _copy = _src;
+                    _chained = _chained.Where(t => t.Done);
+                    _chainedCopy = _chained;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _src!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _chainedCopy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        // `_chained` re-reads itself, so its pre-apply stream reaches `_chainedCopy` and stays stale.
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(["_chainedCopy"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
+    [Fact]
+    public async Task AForLoopWhoseFirstTestHolds_EntersAtLeastOnce()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _constBound;
+                private LiveStream<Todo, int>? _literalBound;
+                private LiveStream<Todo, int>? _zeroBound;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    const int n = 1;
+                    for (var i = 0; i < n; i++)
+                        _constBound = Todos.Where(t => t.ProjectId == ProjectId);
+                    for (int i = 0; i < 1; i++)
+                        _literalBound = Todos.Where(t => t.ProjectId == ProjectId);
+                    for (var i = 0; i < 0; i++)
+                        _zeroBound = Todos.Where(t => t.ProjectId == ProjectId);
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _constBound!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _literalBound!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _zeroBound!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(["_zeroBound"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
