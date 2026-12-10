@@ -260,6 +260,80 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => paced.Mutate("y"));
     }
 
+    // onMutate sets the title; a title ending in "!" also disposes the pacer before returning.
+    private LivePacedMutations<string> CreateDisposing(LivePacingStrategy strategy, Func<LivePacedContext, Task>? persist = null)
+    {
+        LivePacedMutations<string>? paced = null;
+        paced = Transactions.CreatePacedMutations<string>(
+            (title, b) =>
+            {
+                b.Update(Todos, 1, t => t with { Title = title });
+                if (title.EndsWith('!'))
+                {
+                    paced!.Dispose();
+                }
+            },
+            persist ?? (ctx =>
+            {
+                _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Modified!.Title)]);
+                _host.Todos.Default.Upsert(ctx.MutationsFor(Todos)[^1].Modified!);
+                return Task.CompletedTask;
+            }),
+            strategy);
+        return paced;
+    }
+
+    [Theory]
+    [InlineData("debounce")]
+    [InlineData("debounce-leading")]
+    [InlineData("throttle")]
+    [InlineData("throttle-leading-only")]
+    [InlineData("queue")]
+    public async Task OnMutate_DisposingThePacer_PersistsThatCallAtOnce(string kind)
+    {
+        var paced = CreateDisposing(kind == "debounce" ? LivePacingStrategy.Debounce(TimeSpan.FromMinutes(1)) : Strategy(kind));
+
+        var call = paced.Mutate("x!");
+
+        // The clock does not move: disposal persists without waiting out a quiet period or window.
+        await AsyncAssert.Within(call.IsPersisted);
+        Assert.Equal([["x!"]], _persisted);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle && paced.QueuedCount == 0));
+    }
+
+    [Fact]
+    public async Task OnMutate_DisposingThePacer_WhileTheTrailingRunWaits_PersistsItAndTheCall()
+    {
+        var inFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = true;
+        var paced = CreateDisposing(LivePacingStrategy.Debounce(Wait), async ctx =>
+        {
+            _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Modified!.Title)]);
+            if (first)
+            {
+                first = false;
+                await inFlight.Task;
+            }
+
+            _host.Todos.Default.Upsert(ctx.MutationsFor(Todos)[^1].Modified!);
+        });
+
+        var t1 = paced.Mutate("x");
+        _host.Time.Advance(Wait); // "x" persists, held open
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+        var t2 = paced.Mutate("xy");
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.QueuedCount == 1)); // "xy" waits behind "x"
+
+        var t3 = paced.Mutate("z!"); // joins "xy"'s run, and disposes
+        Assert.Equal(1, paced.QueuedCount);
+
+        inFlight.SetResult();
+        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted, t3.IsPersisted));
+        Assert.Equal([["x"], ["xy", "z!"]], _persisted);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle && paced.QueuedCount == 0));
+    }
+
     [Fact]
     public async Task ValidationError_Throws_AndDoesNotHoldBackTheMergedRun()
     {
