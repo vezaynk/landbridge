@@ -190,11 +190,14 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         });
 
     // The group's rows, or nothing while no row has the value. The group can disappear (its last row left) and come
-    // back as a new instance, so follow it by value rather than holding on to one.
-    private static IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups, TValue value) =>
-        ObservableCacheEx.Switch(groups.Watch(new Slot(value)).Select(change => change.Reason == ChangeReason.Remove
-            ? Observable.Empty<IChangeSet<TRow, TKey>>()
-            : change.Current.Cache.Connect()));
+    // back as a new instance, so follow it by value rather than holding on to one. A null value (a reactive value that
+    // is unset) matches nothing, and the query stays subscribed for the next value.
+    private static IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups, TValue? value) =>
+        value is null
+            ? Observable.Never<IChangeSet<TRow, TKey>>()
+            : ObservableCacheEx.Switch(groups.Watch(Slot.Of(value)).Select(change => change.Reason == ChangeReason.Remove
+                ? Observable.Empty<IChangeSet<TRow, TKey>>()
+                : change.Current.Cache.Connect()));
 
     private Built Acquire()
     {
@@ -217,13 +220,13 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     {
         try
         {
-            return _selector(row) is { } value ? new Slot(value) : default;
+            return _selector(row) is { } value ? Slot.Of(value) : Slot.None;
         }
 #pragma warning disable CA1031 // Reported to the queries by Built.Track.
         catch (Exception)
 #pragma warning restore CA1031
         {
-            return default;
+            return Slot.None;
         }
     }
 
@@ -242,8 +245,16 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         drop?.Dispose();
     }
 
-    /// <summary>A group key: an indexed value, or (default) no value, which no lookup matches.</summary>
-    private readonly record struct Slot(TValue? Value);
+    /// <summary>
+    /// A group key: an indexed value, or <see cref="None"/> (no value, or a selector that threw), which no lookup can
+    /// produce and so no lookup matches.
+    /// </summary>
+    private readonly record struct Slot(bool HasValue, TValue? Value)
+    {
+        public static Slot None => default;
+
+        public static Slot Of(TValue value) => new(true, value);
+    }
 
     /// <summary>The groups, and the rows whose selector currently throws.</summary>
     private sealed class Built : IDisposable

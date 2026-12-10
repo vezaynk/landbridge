@@ -27,6 +27,38 @@ public sealed class IndexTests
     }
 
     [Fact]
+    public void ANullLookupValue_MatchesNothing_NotTheRowsThatHaveNoValue_AndFollowsTheNextValue()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a"), new Todo(2, null!), new Todo(3, "c")]);
+        using var title = new ReactiveVar<string>("a");
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByTitle.Is(title)));
+        Assert.Equal([1], recorder.Items.Keys);
+
+        title.Value = null!;
+        Assert.Empty(recorder.Items);
+        Assert.Null(recorder.Error);
+
+        title.Value = "c";
+        Assert.Equal([3], recorder.Items.Keys);
+        Assert.DoesNotContain(recorder.ChangeSets.SelectMany(c => c), c => c.Key == 2);
+    }
+
+    [Fact]
+    public void ANullLookupValue_NeverShowsARowWhoseSelectorThrows()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "a"), new Todo(2, null!), new Todo(3, "boom")]);
+        using var title = new ReactiveVar<string>(null!);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByTitleOrThrow.Is(title)));
+
+        Assert.IsType<FormatException>(recorder.Error); // the throwing row fails the index's queries
+        Assert.DoesNotContain(recorder.ChangeSets.SelectMany(c => c), c => c.Key is 2 or 3);
+    }
+
+    [Fact]
     public void ThrowingSelector_FailsTheIndexQueries_NotTheTable_AndClearsWhenTheRowChanges()
     {
         using var host = Host.Create();
