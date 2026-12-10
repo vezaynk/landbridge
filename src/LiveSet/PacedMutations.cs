@@ -323,8 +323,17 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 }
                 else
                 {
-                    // Staged: only now does the call open, extend or queue its run.
-                    if (commit?.Invoke(group) == true)
+                    // Staged: only now does the call open, extend or queue its run. If its onMutate disposed the
+                    // pacer, Dispose already flushed what was pending: hand this run to the runner too (it persists at
+                    // once, Gap() is zero) rather than arming a timer or taking a queued run back.
+                    if (_disposed)
+                    {
+                        if (commit is not null && !group.Handed && Enqueue(group, trailing: false))
+                        {
+                            StartRunnerAfterThisSection();
+                        }
+                    }
+                    else if (commit?.Invoke(group) == true)
                     {
                         StartRunnerAfterThisSection();
                     }
@@ -486,6 +495,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     return (waiting, group =>
                     {
                         _ready.Remove(group);
+                        group.Handed = false;
                         _waiting = null;
                         _pending = group;
                         RestartTimer(OnDebounceElapsed);
@@ -629,6 +639,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     // Inside the scope's gate. Hands a group to the serial runner; returns whether the caller must start the runner.
     private bool Enqueue(Group group, bool trailing)
     {
+        group.Handed = true;
         _ready.AddLast(group);
         if (trailing)
         {
@@ -736,6 +747,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reserved;
         private bool _closed;
+
+        /// <summary>Given to the runner (in <c>_ready</c> or already taken from it). Read and written inside the gate.</summary>
+        public bool Handed { get; set; }
 
         /// <summary>No call has joined or is still staging (every admitted call failed to stage).</summary>
         public bool IsEmpty
