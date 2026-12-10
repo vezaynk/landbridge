@@ -15,12 +15,38 @@ public abstract class LiveQuery<TView>
     {
     }
 
+    private IReadOnlyList<TView> _items = Array.Empty<TView>();
+    private bool _itemsStale;
+
     /// <summary>
     /// The current rows: an immutable snapshot, replaced (never mutated) on the renderer's dispatcher, so
     /// <c>@foreach (var item in query.Items)</c> is safe while background changes arrive. Ordered by the query's
     /// <c>order</c> comparer; without one the order is unspecified but stable for unchanged rows.
     /// </summary>
-    public IReadOnlyList<TView> Items { get; private protected set; } = Array.Empty<TView>();
+    /// <remarks>
+    /// The snapshot is built on first read after a change (O(rows)), not on every change, so several changes before a
+    /// render cost one build, as in TanStack DB's <c>useLiveQuery</c>. Repeated reads return the same instance until the
+    /// dispatcher applies the next change.
+    /// </remarks>
+    public IReadOnlyList<TView> Items
+    {
+        get
+        {
+            if (_itemsStale)
+            {
+                _items = Materialize();
+                _itemsStale = false;
+            }
+
+            return _items;
+        }
+
+        private protected set
+        {
+            _items = value;
+            _itemsStale = false;
+        }
+    }
 
     /// <summary>The number of rows in <see cref="Items"/>.</summary>
     public int Count => Items.Count;
@@ -43,6 +69,12 @@ public abstract class LiveQuery<TView>
     /// <c>OnInitializedAsync</c> to prerender (and seed, spec §8.3) synced content.
     /// </summary>
     public abstract Task WaitForLoadAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Marks <see cref="Items"/> for a rebuild on its next read. Called on the dispatcher.</summary>
+    private protected void InvalidateItems() => _itemsStale = true;
+
+    /// <summary>Builds the snapshot for <see cref="Items"/>.</summary>
+    private protected virtual IReadOnlyList<TView> Materialize() => _items;
 }
 
 /// <summary>The value of an <see cref="IObservable{T}"/>, kept up to date on the component's renderer (spec §8.1).</summary>
@@ -97,6 +129,8 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
     public override Task WaitForLoadAsync(CancellationToken cancellationToken = default) =>
         _binding.WaitForLoadAsync(cancellationToken);
 
+    private protected override IReadOnlyList<TView> Materialize() => _binding.Materialize();
+
     private sealed class Binding(
         LiveQueryBinding<TView, TKey> owner,
         Func<IObservable<DynamicData.IChangeSet<TView, TKey>>> pipeline,
@@ -120,6 +154,9 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         private Exception?[] _tableErrors = [];
         private TView[]? _lastLimitedSlice;
         private IReadOnlyList<TView>? _pendingItems;
+
+        // Unlimited queries: the rows changed since the last snapshot. The snapshot is built lazily by Materialize.
+        private bool _rowsDirty;
         private Exception? _pipelineError;
         private bool _loadedLatched;
 
@@ -191,10 +228,12 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
             IReadOnlyList<TView>? items;
             Exception? error;
             bool loading;
+            bool rowsDirty;
             lock (Gate)
             {
                 items = _pendingItems;
                 _pendingItems = null;
+                rowsDirty = _rowsDirty;
                 error = _pipelineError ?? FirstError(_tableErrors);
                 loading = !_loadedLatched;
             }
@@ -203,6 +242,11 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
             if (items is not null)
             {
                 owner.Items = items;
+                changed = true;
+            }
+            else if (rowsDirty)
+            {
+                owner.InvalidateItems();
                 changed = true;
             }
 
@@ -227,6 +271,29 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         }
 
         protected override void OnDisposed() => _loaded.TrySetResult();
+
+        /// <summary>Builds the unlimited snapshot from the current rows (O(rows)); called on the first read after a change.</summary>
+        public System.Collections.ObjectModel.ReadOnlyCollection<TView> Materialize()
+        {
+            lock (Gate)
+            {
+                _rowsDirty = false;
+                if (order is null)
+                {
+                    return Array.AsReadOnly(_rows.Values.ToArray());
+                }
+
+                var sorted = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_sorted);
+                var items = new TView[sorted.Length];
+                var target = items.AsSpan(); // one covariance check here, none per element
+                for (var i = 0; i < sorted.Length; i++)
+                {
+                    target[i] = sorted[i].View;
+                }
+
+                return Array.AsReadOnly(items);
+            }
+        }
 
         private static Exception? FirstError(Exception?[] errors)
         {
@@ -255,57 +322,9 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                     return;
                 }
 
-                var touched = false;
-                foreach (var change in changes)
-                {
-                    switch (change.Reason)
-                    {
-                        case DynamicData.ChangeReason.Add:
-                        case DynamicData.ChangeReason.Update:
-                        case DynamicData.ChangeReason.Refresh:
-                            if (order is not null && _rows.TryGetValue(change.Key, out var previous))
-                            {
-                                // A new instance at the same sort position replaces the old one in place, so an edit
-                                // doesn't move the row within its ties. The same instance (a Refresh, or a mutated
-                                // object) may have changed its sort key without comparing differently to itself: re-sort.
-                                var at = !IsSameInstance(previous, change.Current) && order.Compare(previous, change.Current) == 0
-                                    ? IndexOfSorted(change.Key, previous)
-                                    : -1;
-                                if (at >= 0)
-                                {
-                                    _sorted[at] = (change.Key, change.Current);
-                                    _rows[change.Key] = change.Current;
-                                    touched = true;
-                                    break;
-                                }
-
-                                RemoveSorted(change.Key, previous);
-                            }
-
-                            _rows[change.Key] = change.Current;
-                            if (order is not null)
-                            {
-                                InsertSorted(change.Key, change.Current);
-                            }
-
-                            touched = true;
-                            break;
-                        case DynamicData.ChangeReason.Remove:
-                            if (_rows.Remove(change.Key, out var removed))
-                            {
-                                if (order is not null)
-                                {
-                                    RemoveSorted(change.Key, removed);
-                                }
-
-                                touched = true;
-                            }
-
-                            break;
-                        default:
-                            break;
-                    }
-                }
+                var touched = order is not null && changes.Count > BatchMergeThreshold
+                    ? ApplyBatchSorted(changes)
+                    : ApplyEach(changes);
 
                 if (!touched)
                 {
@@ -325,13 +344,189 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                 }
                 else
                 {
-                    _pendingItems = order is null
-                        ? Array.AsReadOnly(_rows.Values.ToArray())
-                        : Array.AsReadOnly(_sorted.Select(e => e.View).ToArray());
+                    _rowsDirty = true;
                 }
             }
 
             Publish();
+        }
+
+        // Above this many changes in one change set, an ordered query re-places the moved rows with one merge
+        // (O(rows + k log k)) instead of one O(rows) shift per row (TanStack DB's SortedMap.restoreOrder does the same).
+        private const int BatchMergeThreshold = 16;
+
+        private bool ApplyEach(DynamicData.IChangeSet<TView, TKey> changes)
+        {
+            var touched = false;
+            foreach (var change in changes)
+            {
+                switch (change.Reason)
+                {
+                    case DynamicData.ChangeReason.Add:
+                    case DynamicData.ChangeReason.Update:
+                    case DynamicData.ChangeReason.Refresh:
+                        if (order is not null && _rows.TryGetValue(change.Key, out var previous))
+                        {
+                            // A new instance at the same sort position replaces the old one in place, so an edit
+                            // doesn't move the row within its ties. The same instance (a Refresh, or a mutated
+                            // object) may have changed its sort key without comparing differently to itself: re-sort.
+                            var at = !IsSameInstance(previous, change.Current) && order.Compare(previous, change.Current) == 0
+                                ? IndexOfSorted(change.Key, previous)
+                                : -1;
+                            if (at >= 0)
+                            {
+                                _sorted[at] = (change.Key, change.Current);
+                                _rows[change.Key] = change.Current;
+                                touched = true;
+                                break;
+                            }
+
+                            RemoveSorted(change.Key, previous);
+                        }
+
+                        _rows[change.Key] = change.Current;
+                        if (order is not null)
+                        {
+                            InsertSorted(change.Key, change.Current);
+                        }
+
+                        touched = true;
+                        break;
+                    case DynamicData.ChangeReason.Remove:
+                        if (_rows.Remove(change.Key, out var removed))
+                        {
+                            if (order is not null)
+                            {
+                                RemoveSorted(change.Key, removed);
+                            }
+
+                            touched = true;
+                        }
+
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            return touched;
+        }
+
+        /// <summary>
+        /// Applies a large change set to an ordered query: rows whose sort position can't have changed are replaced in
+        /// place (as in <see cref="ApplyEach"/>, so an edit keeps its place among ties), every other added, moved or
+        /// removed row is taken out, and the remaining moved rows are sorted and merged back in one pass.
+        /// </summary>
+        private bool ApplyBatchSorted(DynamicData.IChangeSet<TView, TKey> changes)
+        {
+            // Moved keys and their tie-break sequence: the order in which each took its current sort position, as
+            // ApplyEach would place them one at a time (each re-placed row goes after the equal rows already there).
+            var moved = new Dictionary<TKey, int>(_keyComparer);
+            var nextSeq = 0;
+            var touched = false;
+            foreach (var change in changes)
+            {
+                switch (change.Reason)
+                {
+                    case DynamicData.ChangeReason.Add:
+                    case DynamicData.ChangeReason.Update:
+                    case DynamicData.ChangeReason.Refresh:
+                        var hasPrevious = _rows.TryGetValue(change.Key, out var previous);
+                        var keepsPlace = hasPrevious
+                            && !IsSameInstance(previous!, change.Current)
+                            && order!.Compare(previous!, change.Current) == 0;
+                        if (moved.ContainsKey(change.Key))
+                        {
+                            // Already re-placed in this change set: an edit that keeps the sort key keeps the staged
+                            // place among ties; anything else (another sort key, or re-added after a remove) goes last.
+                            if (!keepsPlace)
+                            {
+                                moved[change.Key] = nextSeq++;
+                            }
+
+                            _rows[change.Key] = change.Current;
+                            touched = true;
+                            break;
+                        }
+
+                        if (keepsPlace)
+                        {
+                            var at = IndexOfSorted(change.Key, previous!);
+                            if (at >= 0)
+                            {
+                                _sorted[at] = (change.Key, change.Current);
+                                _rows[change.Key] = change.Current;
+                                touched = true;
+                                break;
+                            }
+                        }
+
+                        _rows[change.Key] = change.Current;
+                        moved[change.Key] = nextSeq++;
+                        touched = true;
+                        break;
+                    case DynamicData.ChangeReason.Remove:
+                        if (_rows.Remove(change.Key))
+                        {
+                            moved[change.Key] = nextSeq++;
+                            touched = true;
+                        }
+
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            if (moved.Count == 0)
+            {
+                return touched;
+            }
+
+            // Incoming rows in sort order; ties keep change-set order (stable), after existing equal rows.
+            var incoming = new List<(TKey Key, TView View, int Seq)>(moved.Count);
+            foreach (var (key, seq) in moved)
+            {
+                if (_rows.TryGetValue(key, out var view))
+                {
+                    incoming.Add((key, view, seq));
+                }
+            }
+
+            incoming.Sort((a, b) =>
+            {
+                var c = order!.Compare(a.View, b.View);
+                return c != 0 ? c : a.Seq.CompareTo(b.Seq);
+            });
+
+            var kept = _sorted.FindAll(e => !moved.ContainsKey(e.Key));
+            _sorted.Clear();
+            _sorted.Capacity = Math.Max(_sorted.Capacity, kept.Count + incoming.Count);
+            var from = 0;
+            foreach (var (key, view, _) in incoming)
+            {
+                // Upper bound in the kept rows from the current position: equal kept rows stay first.
+                int lo = from, hi = kept.Count;
+                while (lo < hi)
+                {
+                    var mid = lo + ((hi - lo) / 2);
+                    if (order!.Compare(kept[mid].View, view) <= 0)
+                    {
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        hi = mid;
+                    }
+                }
+
+                _sorted.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(kept)[from..lo]);
+                _sorted.Add((key, view));
+                from = lo;
+            }
+
+            _sorted.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(kept)[from..]);
+            return true;
         }
 
         private TView[] BuildLimitedSlice(int max)

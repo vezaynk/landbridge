@@ -1055,7 +1055,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Attachment? detached = null;
         using (_scope.Enter())
         {
-            LiveSourceRef? wanted = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+            LiveSourceRef? wanted = _life == TableLife.Live && WantsAttachment() ? _resolved : null;
             var current = _attachment;
             if (wanted is not null && wanted.Equals(_creating))
             {
@@ -1131,6 +1131,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _scope.AfterExit(() => CreateAndInstall(desired, generation, seed));
         }
     }
+
+    /// <summary>
+    /// Whether the table should be attached: while observed or while a transaction is pending, and for a local source
+    /// for the rest of the scope once first attached. A local table's rows belong to the scope anyway, and detaching an
+    /// unobserved one after each mutation would copy every row back in on the next (O(rows) per write).
+    /// </summary>
+    private bool WantsAttachment() =>
+        _holders > 0 || _transactionCount > 0 || (_everAttached && _registration.Factory is LocalLiveSource<TRow, TKey>);
 
     /// <summary>Creates the source outside the gate, then installs it inside, unless a newer switch overtook it.</summary>
     private void CreateAndInstall(LiveSourceRef desired, long generation, LiveSeed<TRow>? seed)
