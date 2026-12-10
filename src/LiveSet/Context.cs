@@ -62,7 +62,8 @@ public sealed class LiveContext
     /// The partition this context names, for sources that share by it: the user's stable id plus every context value,
     /// so two scopes get the same key exactly when they are the same user in the same context. Unauthenticated users
     /// are <c>user:anonymous</c>. <see langword="null"/> when that can't be told: an authenticated user with no
-    /// <see cref="ClaimTypes.NameIdentifier"/>, <c>sub</c> claim or name, or a value with no stable text form (not a
+    /// <see cref="ClaimTypes.NameIdentifier"/>, <c>sub</c> claim or name (a name-only user is keyed by name, apart from
+    /// ids), or a value with no stable text form (not a
     /// string, number, <see cref="Guid"/>, enum, date or other <see cref="IFormattable"/>). A scope with no partition key
     /// must not share.
     /// </summary>
@@ -121,17 +122,19 @@ public sealed class LiveContext
                 user = User.FindFirst("sub")?.Value;
             }
 
-            if (string.IsNullOrEmpty(user))
+            if (!string.IsNullOrEmpty(user))
             {
-                user = User.Identity?.Name;
+                user = "id:" + user;
             }
-
-            if (string.IsNullOrEmpty(user))
+            else if (User.Identity?.Name is { Length: > 0 } name)
+            {
+                // A name is not an id: its own prefix, so a display name never shares with a user whose id it equals.
+                user = "name:" + name;
+            }
+            else
             {
                 return null;
             }
-
-            user = "id:" + user;
         }
 
         var key = new StringBuilder("user:").Append(Uri.EscapeDataString(user));

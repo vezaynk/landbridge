@@ -19,7 +19,17 @@ public sealed class PartitionKeyTests
     public void AUser_IsTheirStableId_AndNeverCollidesWithAnonymous()
     {
         Assert.Equal("user:id%3Aada", new LiveContext(Authenticated(new Claim(ClaimTypes.NameIdentifier, "ada"))).PartitionKey);
-        Assert.Equal("user:id%3Aanonymous", new LiveContext(Authenticated(new Claim(ClaimTypes.Name, "anonymous"))).PartitionKey);
+        Assert.Equal("user:name%3Aanonymous", new LiveContext(Authenticated(new Claim(ClaimTypes.Name, "anonymous"))).PartitionKey);
+    }
+
+    [Fact]
+    public void ANameOnlyUser_NeverSharesWithAnotherUsersStableId()
+    {
+        // A display name is not an id: "ada" by name must not share a pull with the user whose id is "ada".
+        var byName = new LiveContext(Authenticated(new Claim(ClaimTypes.Name, "ada"))).PartitionKey;
+        Assert.Equal("user:name%3Aada", byName);
+        Assert.NotEqual(new LiveContext(Authenticated(new Claim(ClaimTypes.NameIdentifier, "ada"))).PartitionKey, byName);
+        Assert.NotEqual(new LiveContext(Authenticated(new Claim("sub", "ada"))).PartitionKey, byName);
     }
 
     [Fact]

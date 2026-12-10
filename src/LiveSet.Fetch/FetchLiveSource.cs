@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
@@ -88,9 +87,9 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             }
             else
             {
-                var partition = _partitions.Open(source.Key, source.State as LiveContext ?? PublicContext);
-                request = () => new FetchRequest(provider, partition.Context);
-                release = () => _partitions.Close(source.Key, partition);
+                var registration = _partitions.Open(source.Key, source.State as LiveContext ?? PublicContext);
+                request = () => new FetchRequest(provider, registration.Context);
+                release = () => _partitions.Close(source.Key, registration);
             }
 
             var sync = new FetchLiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed);
@@ -108,39 +107,162 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 /// The latest context resolved into each partition key of one Fetch table, across scopes. A shared pull reads it for
 /// every poll, so it runs as the partition's current principal rather than the one that happened to start it.
 /// </summary>
-internal sealed class FetchPartitions
+/// <remarks>
+/// Each pull holds its own registration on its key's entry, so a create that loses the share (disposed at once) or a
+/// previous pull still closing never unregisters the live one. Every resolve is stamped in order, and an entry keeps the
+/// newest: a resolve that arrives before the pull opens (a token refresh while the create runs) still reaches it, and
+/// opening never replaces a newer context with the one that started the create. An entry with no pull is dropped,
+/// unless it holds a resolve no pull has seen yet (a create about to open one); such an entry is forgotten after
+/// <see cref="Grace"/>.
+/// </remarks>
+internal sealed class FetchPartitions(TimeProvider time)
 {
-    private readonly ConcurrentDictionary<string, Partition> _partitions = new(StringComparer.Ordinal);
+    /// <summary>How long a resolve that no pull has picked up is kept for a create about to open one.</summary>
+    internal static readonly TimeSpan Grace = TimeSpan.FromMinutes(1);
 
-    /// <summary>Records <paramref name="context"/> as the partition's latest, if a pull for it is running.</summary>
-    public void Offer(string key, LiveContext context)
+    private static readonly ConditionalWeakTable<LiveContext, StrongBox<long>> Stamps = new();
+
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private long _clock;
+
+    /// <summary>Keys tracked (tests).</summary>
+    internal int Count
     {
-        if (_partitions.TryGetValue(key, out var partition))
+        get
         {
-            partition.Context = context;
+            lock (_gate)
+            {
+                return _entries.Count;
+            }
         }
     }
 
-    /// <summary>The partition a new pull reads, starting from the context that resolved to it.</summary>
-    public Partition Open(string key, LiveContext context)
+    /// <summary>Records a resolve of <paramref name="key"/> as <paramref name="context"/>: the newest resolve wins.</summary>
+    public void Offer(string key, LiveContext context)
     {
-        var partition = _partitions.AddOrUpdate(key, _ => new Partition(context), (_, existing) => existing);
-        partition.Context = context;
-        return partition;
+        lock (_gate)
+        {
+            var stamp = ++_clock;
+            Stamps.AddOrUpdate(context, new StrongBox<long>(stamp));
+            Sweep();
+            if (!_entries.TryGetValue(key, out var entry))
+            {
+                _entries[key] = entry = new Entry(context, stamp);
+            }
+            else
+            {
+                entry.Take(context, stamp);
+            }
+
+            if (entry.Pulls == 0)
+            {
+                entry.IdleSince = time.GetTimestamp();
+            }
+        }
     }
 
-    /// <summary>The pull ended: forget the partition unless a newer pull already took it over.</summary>
-    public void Close(string key, Partition partition) =>
-        _partitions.TryRemove(new KeyValuePair<string, Partition>(key, partition));
+    /// <summary>Registers a new pull of <paramref name="key"/>, started for <paramref name="context"/>.</summary>
+    public Registration Open(string key, LiveContext context)
+    {
+        lock (_gate)
+        {
+            var stamp = Stamps.TryGetValue(context, out var box) ? box.Value : 0;
+            if (!_entries.TryGetValue(key, out var entry))
+            {
+                _entries[key] = entry = new Entry(context, stamp);
+            }
+            else
+            {
+                entry.Take(context, stamp);
+            }
 
-    public sealed class Partition(LiveContext context)
+            entry.Pulls++;
+            entry.Seen = Math.Max(entry.Seen, entry.Stamp);
+            return new Registration(entry);
+        }
+    }
+
+    /// <summary>The pull ended. Its registration only: other pulls of the key keep theirs.</summary>
+    public void Close(string key, Registration registration)
+    {
+        lock (_gate)
+        {
+            if (registration.Closed)
+            {
+                return;
+            }
+
+            registration.Closed = true;
+            var entry = registration.Entry;
+            if (--entry.Pulls > 0 || !_entries.TryGetValue(key, out var current) || !ReferenceEquals(current, entry))
+            {
+                return;
+            }
+
+            entry.IdleSince = time.GetTimestamp();
+            if (entry.Stamp <= entry.Seen)
+            {
+                _entries.Remove(key);
+            }
+        }
+    }
+
+    // Under the gate. Forgets entries with no pull whose last resolve is older than the grace period.
+    private void Sweep()
+    {
+        List<string>? stale = null;
+        foreach (var (key, entry) in _entries)
+        {
+            if (entry.Pulls == 0 && time.GetElapsedTime(entry.IdleSince) > Grace)
+            {
+                (stale ??= []).Add(key);
+            }
+        }
+
+        if (stale is not null)
+        {
+            foreach (var key in stale)
+            {
+                _entries.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>One pull's hold on its partition. <see cref="Context"/> is what its next poll runs as.</summary>
+    public sealed class Registration
+    {
+        internal Registration(Entry entry) => Entry = entry;
+
+        internal Entry Entry { get; }
+
+        internal bool Closed { get; set; }
+
+        public LiveContext Context => Entry.Context;
+    }
+
+    internal sealed class Entry(LiveContext context, long stamp)
     {
         private LiveContext _context = context;
 
-        public LiveContext Context
+        public LiveContext Context => Volatile.Read(ref _context);
+
+        public long Stamp { get; private set; } = stamp;
+
+        /// <summary>The newest resolve a pull of this key has opened with. A newer one may be waiting for a pull.</summary>
+        public long Seen { get; set; }
+
+        public int Pulls { get; set; }
+
+        public long IdleSince { get; set; }
+
+        public void Take(LiveContext context, long stamp)
         {
-            get => Volatile.Read(ref _context);
-            set => Volatile.Write(ref _context, value);
+            if (stamp >= Stamp)
+            {
+                Stamp = stamp;
+                Volatile.Write(ref _context, context);
+            }
         }
     }
 }

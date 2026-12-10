@@ -716,7 +716,8 @@ the pull that satisfies it starts after the token, and an in-flight pull does no
 ends the source (`Error`). After that, `KeepStaleOnPollError` (the default) keeps the rows and the loop, and still
 fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Scopes
 in the same partition share one pull (`LiveSourceSharing.ByKey<TRow, TKey>()`). The partition is
-`LiveContext.PartitionKey`: the user's stable id plus every context value, or none when the user has no stable id or a
+`LiveContext.PartitionKey`: the user's stable id (`NameIdentifier`, else `sub`; a user with neither is keyed by name,
+under its own prefix so a name never equals an id) plus every context value, or none when the user has none of these or a
 value has no stable text, and then the scope does not share. `.Public()` is one pull for everyone. The pull's services
 come from a scope it owns, so it outlives the circuit that started it; the delegate gets a `FetchRequest` carrying the
 partition's `LiveContext` and makes the request as that user (a public pull gets an anonymous one). Each poll carries
