@@ -197,6 +197,68 @@ public sealed class LocalTableTests
         source.Dispose();
     }
 
+    [Fact]
+    public async Task IncrementalStore_AWriteCancelledBeforeTheStoreWrote_IsNotUndone()
+    {
+        // Cancelled while the first write waits for the load: the store sees a cancelled token and writes nothing (as
+        // JS interop does), so there is nothing to undo, and undoing would delete record 5, which this scope doesn't own.
+        var store = new CancellableIncrementalStore([new Todo(1, "one")]);
+        var source = new LocalLiveSource<Todo, int>(t => t.Id, store, null);
+        var key = source.Resolve(new LiveSourceRequest(new LiveContext(new System.Security.Claims.ClaimsPrincipal())));
+        await using var created = source.Create(key, seed: null);
+        using var sub = created.Sync.Batches.Subscribe(_ => { });
+
+        using var cancel = new CancellationTokenSource();
+        var insert = source.InsertAsync(new Todo(5, "five"), cancel.Token);
+        await cancel.CancelAsync();
+        store.Load.SetResult();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => insert);
+        Assert.Empty(store.Applies);
+        source.Dispose();
+    }
+
+    [Fact]
+    public async Task IncrementalStore_ATwoPhaseWriteCancelledBeforeTheStoreWrote_IsNotUndone()
+    {
+        var store = new CancellableIncrementalStore([new Todo(1, "one")]);
+        store.Load.SetResult();
+        var source = new LocalLiveSource<Todo, int>(t => t.Id, store, null);
+        var key = source.Resolve(new LiveSourceRequest(new LiveContext(new System.Security.Claims.ClaimsPrincipal())));
+        await using var created = source.Create(key, seed: null);
+        using var sub = created.Sync.Batches.Subscribe(_ => { });
+
+        var batch = await source.PrepareBatchAsync([new(LiveMutationKind.Insert, 5, default, new Todo(5, "five"), null)], null, CancellationToken.None);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => batch.SaveStoreAsync(new CancellationToken(canceled: true)));
+        await batch.RollbackAndReleaseAsync();
+
+        Assert.Empty(store.Applies);
+        source.Dispose();
+    }
+
+    // Like JS interop: a call whose token is already cancelled throws before it starts, and writes nothing.
+    private sealed class CancellableIncrementalStore(IReadOnlyList<Todo> rows) : IIncrementalLocalStore<Todo, int>
+    {
+        public TaskCompletionSource Load { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public List<(Todo[] Upserts, int[] Deletes)> Applies { get; } = [];
+
+        public async ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken)
+        {
+            await Load.Task;
+            return rows;
+        }
+
+        public ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public ValueTask ApplyAsync(IReadOnlyCollection<Todo> upserts, IReadOnlyCollection<int> deletes, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Applies.Add(([.. upserts], [.. deletes]));
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class RecordingIncrementalStore(IReadOnlyList<Todo> rows, Action onApply) : IIncrementalLocalStore<Todo, int>
     {
         public List<(Todo[] Upserts, int[] Deletes)> Applies { get; } = [];

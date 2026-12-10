@@ -215,7 +215,10 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
         }
 
         var json = Encoding.UTF8.GetString(buffer.WrittenSpan);
-        await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, _key, json).ConfigureAwait(false);
+
+        // Cancelled before the write: nothing is written. Once started, wait for it rather than abandon it in the page.
+        cancellationToken.ThrowIfCancellationRequested();
+        await _js.InvokeVoidAsync(_area + ".setItem", CancellationToken.None, _key, json).ConfigureAwait(false);
     }
 
     private async ValueTask SetAsideAsync(string json, Exception error, CancellationToken cancellationToken)

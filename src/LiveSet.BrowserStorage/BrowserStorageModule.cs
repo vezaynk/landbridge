@@ -153,6 +153,18 @@ internal sealed class StorageWatch : IDisposable
         catch (Exception ex)
 #pragma warning restore CA1031
         {
+            // No listener was installed, so nothing in the page holds the reference: release it.
+            DotNetObjectReference<StorageWatch>? self;
+            lock (_gate)
+            {
+                self = _handle is null ? _self : null;
+                if (self is not null)
+                {
+                    _self = null;
+                }
+            }
+
+            self?.Dispose();
             LogWatchFailed(_logger, _target, ex);
         }
         finally

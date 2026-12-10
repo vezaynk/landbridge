@@ -1012,19 +1012,22 @@ public sealed class BatchAndActionTests
     }
 
     [Fact]
-    public async Task AbortedLocalSave_RevertsStoreWhenSaveWritesThenThrowsOperationCanceledException()
+    public async Task AbortedLocalSave_ThatThrowsBeforeWriting_IsNotReverted()
     {
         var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revertCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var projectStore = new GatedWriteThenCancelStore<Project>(
+        var projectStore = new GatedCancelBeforeWriteStore<Project>(
             [new Project(1, "Alpha")],
             saveStarted,
             releaseSave,
             revertCompleted);
 
         // A cross-table default persist across two local tables, aborted (scope disposal) while the second table's
-        // SaveAsync is parked; SaveAsync then writes and throws OperationCanceledException, so the store is reverted.
+        // SaveAsync is parked; SaveAsync then throws OperationCanceledException before writing. A store that throws
+        // wrote nothing (ILocalStore's contract), so there is nothing to revert: reverting would overwrite whatever the
+        // store holds with this scope's rows. (A save that finishes after cancellation is reverted: see the uncancelable
+        // store test.)
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t => t.Local([new Todo(1, "todo")]))
@@ -1056,15 +1059,16 @@ public sealed class BatchAndActionTests
 
         releaseSave.TrySetResult();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tx.IsPersisted);
-        await revertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(2, projectStore.SaveCalls);
+        await Task.Delay(50);
+        Assert.False(revertCompleted.Task.IsCompleted);
+        Assert.Equal(0, projectStore.SaveCalls);
         Assert.Equal("Alpha", Assert.Single(projectStore.LastSaved).Name);
 
-        // Also verify single-table LocalLiveSource.WriteAsync when scope disposal cancels a save that writes then throws.
+        // Also verify single-table LocalLiveSource.WriteAsync when scope disposal cancels a save before it writes.
         var singleSaveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var singleReleaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var singleRevertCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var singleStore = new GatedWriteThenCancelStore<Project>(
+        var singleStore = new GatedCancelBeforeWriteStore<Project>(
             [new Project(1, "Alpha")],
             singleSaveStarted,
             singleReleaseSave,
@@ -1089,8 +1093,9 @@ public sealed class BatchAndActionTests
 
         singleReleaseSave.TrySetResult();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => singleTx.IsPersisted);
-        await singleRevertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(2, singleStore.SaveCalls);
+        await Task.Delay(50);
+        Assert.False(singleRevertCompleted.Task.IsCompleted);
+        Assert.Equal(0, singleStore.SaveCalls);
         Assert.Equal("Alpha", Assert.Single(singleStore.LastSaved).Name);
     }
 
@@ -2675,14 +2680,14 @@ public sealed class BatchAndActionTests
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
-    private sealed class GatedWriteThenCancelStore<TRow> : ILocalStore<TRow>
+    private sealed class GatedCancelBeforeWriteStore<TRow> : ILocalStore<TRow>
         where TRow : notnull
     {
         private readonly TaskCompletionSource _firstSaveStarted;
         private readonly TaskCompletionSource _releaseFirstSave;
         private readonly TaskCompletionSource _secondSaveCompleted;
 
-        public GatedWriteThenCancelStore(
+        public GatedCancelBeforeWriteStore(
             IReadOnlyList<TRow> initial,
             TaskCompletionSource firstSaveStarted,
             TaskCompletionSource releaseFirstSave,
@@ -2706,9 +2711,9 @@ public sealed class BatchAndActionTests
             {
                 _firstSaveStarted.TrySetResult();
                 await _releaseFirstSave.Task;
+                cancellationToken.ThrowIfCancellationRequested(); // before writing anything
                 SaveCalls++;
                 LastSaved = [.. rows];
-                cancellationToken.ThrowIfCancellationRequested();
                 return;
             }
 

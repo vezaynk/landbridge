@@ -14,7 +14,8 @@ public interface ILocalStore<TRow>
 
     /// <summary>
     /// Replaces the stored rows with <paramref name="rows"/>. Called after each mutation, never concurrently. Throwing
-    /// rolls the mutation back.
+    /// rolls the mutation back, and must mean nothing was written: honor <paramref name="cancellationToken"/> only
+    /// before the write starts, and once it has, finish it (a write that lands after cancellation is undone).
     /// </summary>
     ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken);
 }
@@ -32,7 +33,8 @@ public interface IIncrementalLocalStore<TRow, TKey> : ILocalStore<TRow>
 {
     /// <summary>
     /// Stores <paramref name="upserts"/> and removes <paramref name="deletes"/>, atomically. Called after each mutation,
-    /// never concurrently. Throwing rolls the mutation back.
+    /// never concurrently. Throwing rolls the mutation back, and must mean nothing was written: honor
+    /// <paramref name="cancellationToken"/> only before the write starts, and once it has, finish it.
     /// </summary>
     ValueTask ApplyAsync(IReadOnlyCollection<TRow> upserts, IReadOnlyCollection<TKey> deletes, CancellationToken cancellationToken);
 }

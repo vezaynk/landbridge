@@ -178,28 +178,11 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             if (_store is not null)
             {
-                // Until the commit below, _rows still holds the previous state, so reverting writes it back.
-                try
-                {
-                    await StoreAsync(rows, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception saveEx) when (cancellationToken.IsCancellationRequested || saveEx is OperationCanceledException)
-                {
-                    try
-                    {
-                        await RestoreAsync(rows).ConfigureAwait(false);
-                    }
-                    catch (Exception revertEx)
-                    {
-                        _sync.Fail(revertEx);
-                        throw new AggregateException(
-                            "Reverting an aborted local store write failed.",
-                            saveEx,
-                            revertEx);
-                    }
-
-                    throw;
-                }
+                // A store call that throws, cancelled included, wrote nothing (stores write all or nothing, and wait for a
+                // write that has started rather than abandon it), so there is nothing to undo: undoing would delete or
+                // overwrite records this write never touched. A write that landed after cancellation is undone below;
+                // until the commit, _rows still holds the previous state, so reverting writes it back.
+                await StoreAsync(rows, cancellationToken).ConfigureAwait(false);
 
                 if (cancellationToken.IsCancellationRequested)
                 {
@@ -425,16 +408,10 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 return;
             }
 
-            try
-            {
-                await owner.StoreAsync(changes, cancellationToken).ConfigureAwait(false);
-                _savedToStore = true;
-            }
-            catch (Exception ex) when (cancellationToken.IsCancellationRequested || ex is OperationCanceledException)
-            {
-                _savedToStore = true;
-                throw;
-            }
+            // Only a save that returned wrote anything (a store call that throws, cancelled included, wrote nothing), so
+            // only then does a rollback have something to undo.
+            await owner.StoreAsync(changes, cancellationToken).ConfigureAwait(false);
+            _savedToStore = true;
         }
 
         public void PublishAndRelease()

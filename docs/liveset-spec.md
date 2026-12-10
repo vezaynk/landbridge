@@ -680,7 +680,8 @@ LiveSet's.
 - **`.IndexedDB(database, typeInfo)`** (`LiveSet.BrowserStorage`, TanStack DB's `indexedDBCollectionOptions`): one
   IndexedDB database per table, one record per row (the row's JSON text, keyed by the row key's name). It implements
   `IIncrementalLocalStore`, so each mutation writes only its rows, in one IndexedDB transaction, and an aborted write is
-  undone the same way. A write deletes only records of rows this tab holds, so a record it couldn't read, or another
+  undone the same way. A write cancelled before its transaction starts leaves the database as it was (nothing is
+  undone); one already started is waited for, then undone. A store call that throws wrote nothing. A write deletes only records of rows this tab holds, so a record it couldn't read, or another
   tab's row it hasn't applied yet, is never removed by it. After a write it posts the changed names on a
   `BroadcastChannel` (a failed post is logged, and doesn't fail the write that already landed); other tabs read only those
   records. Unreadable records are skipped and left in place. The JS ships as a static web asset
