@@ -218,6 +218,12 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private long? _lastStart;
     private bool _disposed;
 
+    // The calls staging now, innermost last: a call made from inside onMutate is nested in the one on top.
+    private readonly Stack<Frame> _frames = new();
+
+    // Queue calls admitted and still staging: they count against maxSize before they are enqueued.
+    private int _queueStaging;
+
     // Cancelled by Dispose, so a runner waiting out the gap rechecks it (disposal persists without waiting).
     private readonly CancellationTokenSource _disposeCts = new();
 
@@ -241,58 +247,93 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     /// Applies <paramref name="input"/>'s optimistic changes at once and returns its transaction, which completes or
     /// fails when the strategy persists it (together with any calls merged into it). A call the strategy drops returns
     /// a failed transaction (<see cref="LivePacedCallDroppedException"/>) without applying anything. Validation errors
-    /// (a missing key, for example) throw, as with <see cref="ILiveTransactions.Execute"/>. Calls apply one at a time
-    /// in the order they're made: a call from another thread waits while an earlier call's <c>onMutate</c> runs.
-    /// <c>onMutate</c> itself may call <see cref="Mutate"/>: a call's changes apply when its <c>onMutate</c> returns, so
-    /// a call made from inside it applies first, and is ahead of it in the overlay and in the merged persist.
+    /// (a missing key, for example) throw, as with <see cref="ILiveTransactions.Execute"/>, and a call that fails to
+    /// stage changes no pacing state: it neither starts nor extends a burst, window or queue slot. Calls apply one at a
+    /// time in the order they're made: a call from another thread waits while an earlier call's <c>onMutate</c> runs.
     /// </summary>
+    /// <remarks>
+    /// <c>onMutate</c> itself may call <see cref="Mutate"/>. A call's changes apply when its <c>onMutate</c> returns,
+    /// so the nested call applies first. With debounce and throttle it joins the run of the call around it (persisted
+    /// together, the nested call's mutations first); in a queue it is its own item, ahead of the call around it. If
+    /// that <c>onMutate</c> then throws, the nested calls fail and roll back with it.
+    /// </remarks>
     public LiveTransaction Mutate(TInput input)
     {
         LiveTransaction transaction;
-        var start = false;
         using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            var openedTimer = _timer is null;
-            var openedWindow = !_windowOpen;
-            var hadPending = _pending is not null;
-            var group = Admit(out var enqueue);
-            var generation = _timerGeneration;
-            if (group is null)
+            Group group;
+            Func<Group, bool>? commit;
+            if (_strategy.Kind != LivePacingStrategy.PacingKind.Queue && _frames.TryPeek(out var outer))
+            {
+                // Made from inside an onMutate: part of that call's run, which it admits (or withdraws) as a whole.
+                group = outer.Group;
+                commit = null;
+            }
+            else if (Admit() is { } admission)
+            {
+                (group, commit) = admission;
+            }
+            else
             {
                 var dropped = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
                 dropped.TryFail(new LivePacedCallDroppedException());
                 return dropped;
             }
 
-            group.Reserve();
-            if (enqueue)
+            var queued = _strategy.Kind == LivePacingStrategy.PacingKind.Queue;
+            if (queued)
             {
-                start = Enqueue(group, trailing: false);
+                _queueStaging++;
             }
 
-            var joined = false;
+            var frame = new Frame(group);
+            _frames.Push(frame);
+            group.Reserve();
+            LiveTransactionContext? joined = null;
+            Exception? failure = null;
             try
             {
                 transaction = _transactions.Execute(builder => _onMutate(input, builder), context =>
                 {
-                    joined = true;
+                    joined = context;
                     return group.Join(context);
                 });
             }
+            catch (Exception ex)
+            {
+                failure = ex;
+                throw;
+            }
             finally
             {
-                // Execute throws on validation errors and returns without persisting if staging was aborted; either
-                // way the call never joined, so it mustn't hold the group back.
-                if (!joined)
+                _frames.Pop();
+                if (queued)
                 {
-                    group.Unreserve();
-                    Retract(group, openedTimer, openedWindow, hadPending, generation);
+                    _queueStaging--;
                 }
 
-                if (start)
+                if (joined is null)
                 {
-                    StartRunnerAfterThisSection();
+                    // Execute threw (a validation error, a throwing onMutate) or aborted staging: the call applied
+                    // nothing, so it changes no pacing state, and the calls nested in it fail with it.
+                    group.Unreserve();
+                    Withdraw(frame.Nested, failure ?? new InvalidOperationException("The paced call these changes were made from did not stage."));
+                }
+                else
+                {
+                    // Staged: only now does the call open, extend or queue its run.
+                    if (commit?.Invoke(group) == true)
+                    {
+                        StartRunnerAfterThisSection();
+                    }
+
+                    if (_frames.TryPeek(out var parent))
+                    {
+                        parent.Nested.AddRange(frame.Nested);
+                        parent.Nested.Add((group, joined));
+                    }
                 }
             }
         }
@@ -300,39 +341,27 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         return transaction;
     }
 
-    // Inside the gate. A call that failed to stage applied nothing: undo what admitting it opened, so the next call is the
-    // one that starts the burst, the window or the queue's slot. Only if nothing else touched that state since (a nested
-    // call that did join keeps it open).
-    private void Retract(Group group, bool openedTimer, bool openedWindow, bool hadPending, long generation)
+    // Inside the gate. Fails calls nested in an onMutate that threw, and takes back a run that has nothing left.
+    private void Withdraw(List<(Group Group, LiveTransactionContext Context)> nested, Exception error)
     {
-        if (!group.IsEmpty)
+        foreach (var (group, context) in nested)
         {
-            return;
-        }
+            group.Withdraw(context, error);
+            if (!group.IsEmpty)
+            {
+                continue;
+            }
 
-        // An empty group is not a waiting item: it never holds a maxSize slot or moves the gap.
-        _ready.Remove(group);
-        if (ReferenceEquals(_waiting, group))
-        {
-            _waiting = null;
-        }
+            _ready.Remove(group);
+            if (ReferenceEquals(_waiting, group))
+            {
+                _waiting = null;
+            }
 
-        if (!hadPending && ReferenceEquals(_pending, group))
-        {
-            _pending = null;
-        }
-
-        if (generation != _timerGeneration)
-        {
-            return;
-        }
-
-        if (_strategy.Kind == LivePacingStrategy.PacingKind.Throttle ? openedWindow : openedTimer)
-        {
-            _timer?.Dispose();
-            _timer = null;
-            _timerGeneration++;
-            _windowOpen = false;
+            if (ReferenceEquals(_pending, group))
+            {
+                _pending = null;
+            }
         }
     }
 
@@ -406,68 +435,96 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
     internal bool Uses(LivePacingStrategy strategy) => _strategy.SameAs(strategy);
 
-    // Inside the scope's gate. Returns the group the call joins (null: dropped) and whether it goes to the runner now.
-    private Group? Admit(out bool enqueue)
+    // Inside the scope's gate. Returns the group the call joins (null: dropped) and what admitting it does once it has
+    // staged (open or extend the burst or window, queue the run), returning whether the runner must start. Nothing
+    // changes before then, so a call that fails to stage leaves the pacing state as it was.
+    private (Group Group, Func<Group, bool>? Commit)? Admit()
     {
-        enqueue = false;
         switch (_strategy.Kind)
         {
             case LivePacingStrategy.PacingKind.Queue:
-                // Every admitted call whose persist hasn't started is waiting, including one in the gap.
-                if (_strategy.MaxSize is { } max && _ready.Count >= max)
+                // Every admitted call whose persist hasn't started is waiting, including one in the gap or still staging.
+                if (_strategy.MaxSize is { } max && _ready.Count + _queueStaging >= max)
                 {
                     return null;
                 }
 
-                enqueue = true;
-                return new Group(_scope);
+                return (new Group(_scope), group => Enqueue(group, trailing: false));
 
             case LivePacingStrategy.PacingKind.Debounce:
             {
                 var leadingCall = _strategy.Leading && _timer is null && _waiting is null;
                 if (!leadingCall && !_strategy.Trailing)
                 {
+                    // Dropped, but a call all the same: the burst goes on.
                     RestartTimer(OnDebounceElapsed);
                     return null;
                 }
 
-                RestartTimer(OnDebounceElapsed);
                 if (leadingCall)
                 {
-                    enqueue = true;
-                    return new Group(_scope);
+                    return (new Group(_scope), group =>
+                    {
+                        RestartTimer(OnDebounceElapsed);
+                        return Enqueue(group, trailing: false);
+                    });
                 }
 
-                if (_pending is null && _waiting is { } waiting)
+                if (_pending is { } pending)
+                {
+                    return (pending, _ =>
+                    {
+                        RestartTimer(OnDebounceElapsed);
+                        return false;
+                    });
+                }
+
+                if (_waiting is { } waiting)
                 {
                     // The trailing run hasn't started (an earlier persist is still running): the burst goes on, so
                     // take the run back and persist it once this call has been quiet for the wait too.
-                    _ready.Remove(waiting);
-                    _waiting = null;
-                    _pending = waiting;
+                    return (waiting, group =>
+                    {
+                        _ready.Remove(group);
+                        _waiting = null;
+                        _pending = group;
+                        RestartTimer(OnDebounceElapsed);
+                        return false;
+                    });
                 }
 
-                return _pending ??= new Group(_scope);
+                return (new Group(_scope), group =>
+                {
+                    _pending = group;
+                    RestartTimer(OnDebounceElapsed);
+                    return false;
+                });
             }
 
             default: // Throttle
                 if (!_windowOpen && _pending is null && _waiting is { } queued)
                 {
                     // The window closed, but the trailing run it queued hasn't started: calls keep joining it until it does.
-                    return queued;
+                    return (queued, null);
                 }
 
                 if (!_windowOpen)
                 {
-                    _windowOpen = true;
-                    RestartTimer(OnThrottleElapsed);
                     if (_strategy.Leading)
                     {
-                        enqueue = true;
-                        return new Group(_scope);
+                        return (new Group(_scope), group =>
+                        {
+                            OpenWindow();
+                            return Enqueue(group, trailing: false);
+                        });
                     }
 
-                    return _pending ??= new Group(_scope);
+                    return (_pending ?? new Group(_scope), group =>
+                    {
+                        OpenWindow();
+                        _pending = group;
+                        return false;
+                    });
                 }
 
                 if (!_strategy.Trailing)
@@ -476,8 +533,23 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 }
 
                 // Calls keep joining the queued trailing run until its persist starts.
-                return _pending ?? _waiting ?? (_pending = new Group(_scope));
+                if ((_pending ?? _waiting) is { } open)
+                {
+                    return (open, null);
+                }
+
+                return (new Group(_scope), group =>
+                {
+                    _pending = group;
+                    return false;
+                });
         }
+    }
+
+    private void OpenWindow()
+    {
+        _windowOpen = true;
+        RestartTimer(OnThrottleElapsed);
     }
 
     // Inside the scope's gate. The callback is deferred through the gate (never inline in CreateTimer, which a zero wait or
@@ -648,12 +720,19 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         }
     }
 
+    /// <summary>A call staging now, and the calls nested in it that have staged (they fail with it if it throws).</summary>
+    private sealed class Frame(Group group)
+    {
+        public Group Group { get; } = group;
+
+        public List<(Group Group, LiveTransactionContext Context)> Nested { get; } = [];
+    }
+
     /// <summary>The calls persisted together. Each call's transaction awaits the group's outcome as its persist.</summary>
     private sealed class Group(LiveScope scope)
     {
         private readonly LiveScope _scope = scope;
-        private readonly List<LiveTransactionContext> _joined = [];
-        private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly List<(LiveTransactionContext Context, TaskCompletionSource Done)> _joined = [];
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reserved;
         private bool _closed;
@@ -689,14 +768,32 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         public Task Join(LiveTransactionContext context)
         {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using (_scope.Enter())
             {
                 _reserved--;
-                _joined.Add(context);
+                _joined.Add((context, done));
                 CheckReady();
             }
 
-            return _done.Task;
+            return done.Task;
+        }
+
+        /// <summary>Takes a joined call out of the run and fails it (it rolls back); the run persists without it.</summary>
+        public void Withdraw(LiveTransactionContext context, Exception error)
+        {
+            using (_scope.Enter())
+            {
+                var index = _joined.FindIndex(m => ReferenceEquals(m.Context, context));
+                if (index < 0)
+                {
+                    return;
+                }
+
+                var done = _joined[index].Done;
+                _joined.RemoveAt(index);
+                done.TrySetException(error);
+            }
         }
 
         public void Close()
@@ -712,15 +809,16 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             // Every call admitted to the group has joined (or failed to stage) before it persists.
             await _ready.Task.ConfigureAwait(false);
-            LiveTransactionContext[] members;
+            (LiveTransactionContext Context, TaskCompletionSource Done)[] joined;
             using (_scope.Enter())
             {
-                members = [.. _joined.Where(c => c.Transaction.State != LiveTransactionState.Failed)];
+                joined = [.. _joined];
             }
 
+            LiveTransactionContext[] members = [.. joined.Select(m => m.Context).Where(c => c.Transaction.State != LiveTransactionState.Failed)];
             if (members.Length == 0)
             {
-                _done.TrySetResult();
+                Complete(joined, null);
                 return;
             }
 
@@ -728,13 +826,28 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             try
             {
                 await (persist(new LivePacedContext(members, cancel.Token)) ?? Task.CompletedTask).ConfigureAwait(false);
-                _done.TrySetResult();
+                Complete(joined, null);
             }
-#pragma warning disable CA1031 // The failure fails (and rolls back) every merged transaction through Done.
+#pragma warning disable CA1031 // The failure fails (and rolls back) every merged transaction through its Done.
             catch (Exception ex)
 #pragma warning restore CA1031
             {
-                _done.TrySetException(ex);
+                Complete(joined, ex);
+            }
+        }
+
+        private static void Complete((LiveTransactionContext Context, TaskCompletionSource Done)[] joined, Exception? error)
+        {
+            foreach (var (_, done) in joined)
+            {
+                if (error is null)
+                {
+                    done.TrySetResult();
+                }
+                else
+                {
+                    done.TrySetException(error);
+                }
             }
         }
 

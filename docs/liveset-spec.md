@@ -292,8 +292,12 @@ persistence is paced. The returned transaction completes or fails when its persi
 `persist` receives a `LivePacedContext` with every merged call's `LiveTransactionContext` (`MutationsFor(table)` concatenates
 them in call order; several may change the same key, so persist the intent, usually the latest value). Merged calls
 complete or fail, and roll back, together. Calls apply, sequence and merge in the order they are made; a call's changes
-apply when its `onMutate` returns, so a call made from inside `onMutate` applies (and merges) before the call around it.
-A call that fails to stage applies nothing and opens nothing: no burst, window or queue slot. Persists never
+apply when its `onMutate` returns, so a call made from inside `onMutate` applies before the call around it. With debounce
+and throttle it joins that call's run (one persist, its mutations first, on the leading edge if that call leads); in a
+queue it is its own item, queued ahead of that call. A call that fails to stage applies nothing and changes no pacing
+state: it opens no burst, window or queue slot, doesn't restart a quiet period, and doesn't take back a run queued
+behind an in-flight persist. If its `onMutate` made nested calls before throwing, they fail and roll back with it.
+Persists never
 overlap: a call made while one is in flight joins the next run, which starts after it settles, and a run keeps taking
 calls until its persist starts (debounce restarts its quiet period). Throttle and queue start persists at least `wait`
 apart; debounce starts as soon as the previous persist settled. A dropped call returns a failed transaction (`LivePacedCallDroppedException`)

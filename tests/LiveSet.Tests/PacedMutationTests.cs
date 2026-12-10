@@ -482,34 +482,168 @@ public sealed class PacedMutationTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task ANestedCall_FromOnMutate_AppliesFirst_AndPersistsInTheOrderItWasApplied()
+    private static LivePacingStrategy Strategy(string kind) => kind switch
+    {
+        "debounce" => LivePacingStrategy.Debounce(Wait),
+        "debounce-leading" => LivePacingStrategy.Debounce(Wait, leading: true),
+        "debounce-leading-only" => LivePacingStrategy.Debounce(Wait, leading: true, trailing: false),
+        "throttle" => LivePacingStrategy.Throttle(Wait),
+        "throttle-leading-only" => LivePacingStrategy.Throttle(Wait, trailing: false),
+        _ => LivePacingStrategy.Queue(),
+    };
+
+    // onMutate sets the title. "outer" also calls Mutate("inner") from inside it; "outer-throws" does that, then throws;
+    // "bad" throws without admitting anything. Persists record their titles and sync the last one.
+    private LivePacedMutations<string> CreateNesting(LivePacingStrategy strategy, Action<LiveTransaction>? nested = null, Func<LivePacedContext, Task>? persist = null)
     {
         LivePacedMutations<string>? paced = null;
         paced = Transactions.CreatePacedMutations<string>(
             (title, b) =>
             {
-                b.Update(Todos, 1, t => t with { Title = title });
-                if (title == "outer")
+                if (title == "bad")
                 {
-                    paced!.Mutate("inner");
+                    throw new InvalidOperationException("bad input");
+                }
+
+                b.Update(Todos, 1, t => t with { Title = title });
+                if (title is "outer" or "outer-throws")
+                {
+                    var inner = paced!.Mutate("inner");
+                    nested?.Invoke(inner);
+                }
+
+                if (title == "outer-throws")
+                {
+                    throw new InvalidOperationException("outer failed");
                 }
             },
-            ctx =>
+            persist ?? (ctx =>
             {
                 _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Modified!.Title)]);
+                _host.Todos.Default.Upsert(ctx.MutationsFor(Todos)[^1].Modified!);
                 return Task.CompletedTask;
-            },
-            LivePacingStrategy.Debounce(Wait));
-        using var _ = paced;
+            }),
+            strategy);
+        return paced;
+    }
 
-        // "outer"'s changes apply when its onMutate returns, after the nested call has applied: the overlay and the
-        // merged persist agree on that order.
+    [Theory]
+    [InlineData("debounce", false)]
+    [InlineData("debounce-leading", true)]
+    [InlineData("debounce-leading-only", true)]
+    [InlineData("throttle", true)]
+    [InlineData("throttle-leading-only", true)]
+    public async Task ANestedCall_FromOnMutate_JoinsTheRunOfTheCallAroundIt_AndPersistsWithItOnce(string kind, bool leading)
+    {
+        LiveTransaction? inner = null;
+        using var paced = CreateNesting(Strategy(kind), t => inner = t);
+
+        // "outer"'s changes apply when its onMutate returns, after the nested call's: the overlay and the merged persist
+        // agree on that order, and both are one run (the leading one, if the strategy has it).
         var outer = paced.Mutate("outer");
         Assert.Equal("outer", Title);
-        _host.Time.Advance(Wait);
-        await AsyncAssert.Within(outer.IsPersisted);
+        if (!leading)
+        {
+            _host.Time.Advance(Wait);
+        }
+
+        await AsyncAssert.Within(Task.WhenAll(outer.IsPersisted, inner!.IsPersisted));
+        _host.Time.Advance(Wait * 3);
+        await Task.Delay(20);
         Assert.Equal([["inner", "outer"]], _persisted);
+        Assert.Equal("outer", Title);
+    }
+
+    [Fact]
+    public async Task Queue_ANestedCall_IsItsOwnItem_AheadOfTheCallAroundIt()
+    {
+        LiveTransaction? inner = null;
+        using var paced = CreateNesting(LivePacingStrategy.Queue(), t => inner = t);
+
+        var outer = paced.Mutate("outer");
+        await AsyncAssert.Within(Task.WhenAll(outer.IsPersisted, inner!.IsPersisted));
+        Assert.Equal([["inner"], ["outer"]], _persisted);
+        Assert.Equal("outer", Title);
+    }
+
+    [Theory]
+    [InlineData("debounce", false)]
+    [InlineData("debounce-leading", true)]
+    [InlineData("debounce-leading-only", true)]
+    [InlineData("throttle", true)]
+    [InlineData("throttle-leading-only", true)]
+    [InlineData("queue", true)]
+    public async Task AnOnMutateThatThrowsAfterANestedCall_FailsAndRollsBackThatCall_AndOpensNothing(string kind, bool leading)
+    {
+        LiveTransaction? inner = null;
+        using var paced = CreateNesting(Strategy(kind), t => inner = t);
+
+        Assert.Throws<InvalidOperationException>(() => paced.Mutate("outer-throws"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => AsyncAssert.Within(inner!.IsPersisted));
+        await AsyncAssert.Within(WaitUntilAsync(() => Title == "a"));
+        Assert.True(paced.IsIdle);
+        Assert.Equal(0, paced.QueuedCount);
+        _host.Time.Advance(Wait * 3);
+        await Task.Delay(20);
+        Assert.Empty(_persisted);
+
+        // Nothing is left open, so the next call is a leading one again.
+        var next = paced.Mutate("next");
+        if (!leading)
+        {
+            _host.Time.Advance(Wait);
+        }
+
+        await AsyncAssert.Within(next.IsPersisted);
+        Assert.Equal([["next"]], _persisted);
+    }
+
+    [Fact]
+    public async Task AnOnMutateThatThrowsWithoutANestedCall_LeavesTheOtherCallsInTheRunAlone()
+    {
+        using var paced = CreateNesting(LivePacingStrategy.Debounce(Wait));
+
+        var x = paced.Mutate("x");
+        Assert.Throws<InvalidOperationException>(() => paced.Mutate("bad"));
+        _host.Time.Advance(Wait);
+
+        await AsyncAssert.Within(x.IsPersisted);
+        Assert.Equal([["x"]], _persisted);
+    }
+
+    [Fact]
+    public async Task Debounce_ACallThatFailsToStage_DoesNotRestartTheQuietPeriod()
+    {
+        using var paced = CreateNesting(LivePacingStrategy.Debounce(Wait));
+
+        var x = paced.Mutate("x");
+        _host.Time.Advance(TimeSpan.FromMilliseconds(400));
+        Assert.Throws<InvalidOperationException>(() => paced.Mutate("bad"));
+        _host.Time.Advance(TimeSpan.FromMilliseconds(100)); // the original quiet period ends here
+
+        await AsyncAssert.Within(x.IsPersisted);
+        Assert.Equal([["x"]], _persisted);
+    }
+
+    [Fact]
+    public async Task Debounce_ACallThatFailsToStage_LeavesARunQueuedBehindAnInFlightPersist_Queued()
+    {
+        var (persist, release) = HoldFirst();
+        using var paced = CreateNesting(LivePacingStrategy.Debounce(Wait), persist: persist);
+
+        var x = paced.Mutate("x");
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1)); // "x" is persisting, held open
+        var xy = paced.Mutate("xy");
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(WaitUntilAsync(() => paced.QueuedCount == 1)); // "xy" waits for the runner
+
+        Assert.Throws<InvalidOperationException>(() => paced.Mutate("bad"));
+        Assert.Equal(1, paced.QueuedCount);
+
+        release.SetResult(); // no more time passes: the queued run persists once the first settles
+        await AsyncAssert.Within(Task.WhenAll(x.IsPersisted, xy.IsPersisted));
+        Assert.Equal([["x"], ["xy"]], _persisted);
     }
 
     [Fact]
