@@ -719,7 +719,9 @@ in the same partition share one pull (`LiveSourceSharing.ByKey<TRow, TKey>()`). 
 `LiveContext.PartitionKey`: the user's stable id plus every context value, or none when the user has no stable id or a
 value has no stable text, and then the scope does not share. `.Public()` is one pull for everyone. The pull's services
 come from a scope it owns, so it outlives the circuit that started it; the delegate gets a `FetchRequest` carrying the
-partition's `LiveContext` and makes the request as that user (a public pull gets an anonymous one). Each table still
+partition's `LiveContext` and makes the request as that user (a public pull gets an anonymous one). Each poll carries
+the context most recently resolved into the partition, so a token refresh or role change in any of its scopes (which
+keeps the key, and so the pull) reaches the next poll. Each table still
 keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
 
 ## 10. Non-goals for v1

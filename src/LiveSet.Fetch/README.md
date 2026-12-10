@@ -29,5 +29,7 @@ builder.Services.AddLiveSet()
   keeps its own rows.
 - **The pull runs as its partition, not as a circuit.** It resolves services from a scope it owns, so it keeps running
   after the circuit that started it disconnects. That scope has none of the circuit's authentication state or cookies,
-  so the delegate makes the request as `request.User` (and reads `request.Context` for other context values). A public
+  so the delegate makes the request as `request.User` (and reads `request.Context` for other context values). Each
+  poll's `request.User` is the principal most recently resolved into the partition, so a refreshed token or a changed
+  role in any of its circuits reaches the next poll. A public
   pull sees an anonymous user.

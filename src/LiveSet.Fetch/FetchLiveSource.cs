@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
@@ -27,6 +28,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
     private readonly FetchShareMode _mode;
+    private readonly FetchPartitions _partitions;
 
     public FetchLiveSource(
         IServiceProvider services,
@@ -34,8 +36,10 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
-        FetchShareMode mode)
+        FetchShareMode mode,
+        FetchPartitions partitions)
     {
+        _partitions = partitions;
         _services = services;
         _keySelector = keySelector;
         _fetch = fetch;
@@ -60,6 +64,10 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         var key = context.PartitionKey is { } partition
             ? PartitionKeyPrefix + partition
             : PrivateKeys.GetValue(context, _ => PrivateKeyPrefix + Guid.NewGuid().ToString("N"));
+
+        // The shared pull polls as the latest principal resolved into its partition: a token refresh or a role change
+        // keeps the key (and so the pull), but its next poll must carry the new credentials.
+        _partitions.Offer(key, context);
         return new LiveSourceRef(key, context);
     }
 
@@ -71,15 +79,68 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         try
         {
             var provider = owned?.ServiceProvider ?? _services;
-            var context = source.State as LiveContext ?? PublicContext;
-            var request = new FetchRequest(provider, context);
-            var sync = new FetchLiveSync<TRow, TKey>(request, owned, _keySelector, _fetch, _options, _time, seed);
+            Func<FetchRequest> request;
+            Action? release = null;
+            if (_mode.IsPublic)
+            {
+                var fixedRequest = new FetchRequest(provider, PublicContext);
+                request = () => fixedRequest;
+            }
+            else
+            {
+                var partition = _partitions.Open(source.Key, source.State as LiveContext ?? PublicContext);
+                request = () => new FetchRequest(provider, partition.Context);
+                release = () => _partitions.Close(source.Key, partition);
+            }
+
+            var sync = new FetchLiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed);
             owned = null;
             return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
         }
         finally
         {
             owned?.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// The latest context resolved into each partition key of one Fetch table, across scopes. A shared pull reads it for
+/// every poll, so it runs as the partition's current principal rather than the one that happened to start it.
+/// </summary>
+internal sealed class FetchPartitions
+{
+    private readonly ConcurrentDictionary<string, Partition> _partitions = new(StringComparer.Ordinal);
+
+    /// <summary>Records <paramref name="context"/> as the partition's latest, if a pull for it is running.</summary>
+    public void Offer(string key, LiveContext context)
+    {
+        if (_partitions.TryGetValue(key, out var partition))
+        {
+            partition.Context = context;
+        }
+    }
+
+    /// <summary>The partition a new pull reads, starting from the context that resolved to it.</summary>
+    public Partition Open(string key, LiveContext context)
+    {
+        var partition = _partitions.AddOrUpdate(key, _ => new Partition(context), (_, existing) => existing);
+        partition.Context = context;
+        return partition;
+    }
+
+    /// <summary>The pull ended: forget the partition unless a newer pull already took it over.</summary>
+    public void Close(string key, Partition partition) =>
+        _partitions.TryRemove(new KeyValuePair<string, Partition>(key, partition));
+
+    public sealed class Partition(LiveContext context)
+    {
+        private LiveContext _context = context;
+
+        public LiveContext Context
+        {
+            get => Volatile.Read(ref _context);
+            set => Volatile.Write(ref _context, value);
         }
     }
 }
@@ -97,7 +158,8 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private readonly Lock _gate = new();
     private readonly Lock _delivery = new();
     private readonly IServiceScope? _scope;
-    private readonly FetchRequest _request;
+    private readonly Action? _release;
+    private readonly Func<FetchRequest> _request;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
@@ -119,8 +181,9 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private Task? _loop;
 
     public FetchLiveSync(
-        FetchRequest request,
+        Func<FetchRequest> request,
         IServiceScope? scope,
+        Action? release,
         Func<TRow, TKey> keySelector,
         Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
@@ -129,6 +192,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     {
         _request = request;
         _scope = scope;
+        _release = release;
         _keySelector = keySelector;
         _fetch = fetch;
         _options = options;
@@ -257,6 +321,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         }
 
         _scope?.Dispose();
+        _release?.Invoke();
         return ValueTask.CompletedTask;
     }
 
@@ -414,7 +479,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     private async Task<IReadOnlyList<TRow>> InvokeFetchAsync(CancellationToken cancellationToken)
     {
-        var result = await _fetch(_request, cancellationToken).ConfigureAwait(false);
+        var result = await _fetch(_request(), cancellationToken).ConfigureAwait(false);
         return result switch
         {
             // GetFromJsonAsync returns null for an empty body or JSON null. That is a failed pull, not an empty table.

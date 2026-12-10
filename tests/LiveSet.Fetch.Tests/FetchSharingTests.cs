@@ -169,6 +169,27 @@ public sealed class FetchSharingTests
         Assert.Equal(["none", "none"], seen);
     }
 
+    [Fact]
+    public async Task APoll_RunsAsTheLatestPrincipalOfItsPartition_AfterATokenRefresh()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var roles = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var provider = Host(time, request => roles.Enqueue(request.User.FindFirst("role")?.Value ?? "none"), publicData: false);
+        using var first = Open(provider, "ada").Watched();
+        using var second = Open(provider, "ada").Watched(); // shares the pull first started
+        await WaitUntil(() => first.Table.IsSynced && second.Table.IsSynced);
+        Assert.Equal(["none"], roles);
+
+        // The second circuit's token is refreshed: same user, same partition key, so the same pull.
+        second.Scope.ServiceProvider.GetRequiredService<CircuitUser>().Principal = new ClaimsPrincipal(
+            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "ada"), new Claim("role", "editor")], "test"));
+        Assert.Equal(first.Table.SourceKey, second.Table.SourceKey);
+
+        time.Advance(TimeSpan.FromSeconds(10));
+        await WaitUntil(() => roles.Count == 2);
+        Assert.Equal(["none", "editor"], roles);
+    }
+
     private static readonly LiveContextKey<string> Workspace = new("workspace");
 
     private static ServiceProvider Host(FakeTimeProvider time, Action fetched, bool publicData) =>
@@ -257,12 +278,21 @@ public sealed class FetchSharingTests
         }
     }
 
-    private sealed class CircuitUser : ILiveUser
+    private sealed class CircuitUser : ILiveUser, IDisposable
     {
-        public ClaimsPrincipal Principal { get; set; } = new(new ClaimsIdentity());
+        private readonly System.Reactive.Subjects.BehaviorSubject<ClaimsPrincipal> _user = new(new ClaimsPrincipal(new ClaimsIdentity()));
+
+        /// <summary>The circuit's user; setting it later is a sign-in change or a token refresh.</summary>
+        public ClaimsPrincipal Principal
+        {
+            get => _user.Value;
+            set => _user.OnNext(value);
+        }
 
         public string Workspace { get; set; } = "default";
 
-        public IObservable<ClaimsPrincipal> User => System.Reactive.Linq.Observable.Return(Principal);
+        public IObservable<ClaimsPrincipal> User => _user;
+
+        public void Dispose() => _user.Dispose();
     }
 }

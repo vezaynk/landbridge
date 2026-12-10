@@ -47,13 +47,15 @@ public static class FetchLiveSetExtensions
         ShareModes.Remove(builder);
         ShareModes.Add(builder, mode);
         var sharing = LiveSourceSharing.ByKey<TRow, TKey>();
+        var partitions = new FetchPartitions();
         builder.Source(sp => sharing.Share(new FetchLiveSource<TRow, TKey>(
             sp,
             builder.Options.KeySelector,
             fetch,
             options,
             sp.GetRequiredService<TimeProvider>(),
-            mode)));
+            mode,
+            partitions)));
         if (refetchAfterMutations)
         {
             builder.AfterConfigure(WrapHandlers);
