@@ -36,7 +36,7 @@ await using var provider = services.BuildServiceProvider();
 using var scope = provider.CreateScope();
 var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Item, int>>();
 var projectTable = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
-// Resolving the registration builds the Electric factory and its pool key. It does not open a stream.
+// Resolving the registration builds the Electric factory and its source key. It does not open a stream.
 _ = scope.ServiceProvider.GetRequiredService<ILiveTable<ShapeProbe, int>>();
 
 // LiveSet.Blazor resolves under AOT. Prerender seeding (LiveSeedState.Persist) is deliberately not called: it is marked
@@ -101,7 +101,7 @@ if (transaction.State != LiveTransactionState.Completed || todos.PendingCount !=
 var key = ElectricSourceKey.For<ShapeProbe, int>(new ShapeDefinition<ShapeProbe>("shape_probe"));
 if (!key.Key.Contains("shape_probe", StringComparison.Ordinal))
 {
-    throw new InvalidOperationException("Electric pool key omitted the table.");
+    throw new InvalidOperationException("Electric source key omitted the table.");
 }
 
 // ElectricSql.AspNetCore: map the proxy and send it two real requests (no Electric is running at 127.0.0.1:9).

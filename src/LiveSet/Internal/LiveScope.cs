@@ -16,7 +16,7 @@ namespace LiveSet;
 /// the gate while the holder waits for that cache.
 /// </para>
 /// <para>
-/// Deliveries from collections never wait (<see cref="Post"/>): a collection may be shared with other scopes and is
+/// Deliveries from sources never wait (<see cref="Post"/>): a source may be shared with other scopes and is
 /// delivering under its own lock. If the gate is free the delivery runs at once on the source's thread, along with
 /// deliveries queued before it; if another thread holds it, the delivery is queued and runs in arrival order when that
 /// thread leaves its outermost section, or on a thread-pool turn. Whoever enters next runs what is still queued before
@@ -72,7 +72,7 @@ internal sealed class LiveScope
         if (_lock.IsHeldByCurrentThread)
         {
             // Re-entrant delivery (a source pushing a batch while the scope's own code runs): earlier deliveries first,
-            // so deliveries from one collection stay in order. Deferred work waits for the section to end.
+            // so deliveries from one source stay in order. Deferred work waits for the section to end.
             RunDeliveries();
             RunContained(work);
             return;

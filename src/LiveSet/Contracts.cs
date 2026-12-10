@@ -1,7 +1,7 @@
 namespace LiveSet;
 
 /// <summary>
-/// One batch of changes from a sync source, applied to a <c>LiveCollection</c> atomically (spec §5).
+/// One batch of changes from a sync source, applied to a table atomically (spec §5).
 /// A key appears at most once across <see cref="Upserts"/> and <see cref="Deletes"/>.
 /// </summary>
 /// <param name="Upserts">Rows to insert or replace.</param>
@@ -16,7 +16,7 @@ public sealed record SyncBatch<TRow, TKey>(
     where TRow : notnull
     where TKey : notnull;
 
-/// <summary>A sync source for one collection (for Electric, one shape).</summary>
+/// <summary>A sync source for one table (for Electric, one shape).</summary>
 public interface ILiveSync<TRow, TKey> : IAsyncDisposable
     where TRow : notnull
     where TKey : notnull
@@ -28,12 +28,12 @@ public interface ILiveSync<TRow, TKey> : IAsyncDisposable
     IObservable<SyncBatch<TRow, TKey>> Batches { get; }
 }
 
-/// <summary>Waits until a write identified by a source-specific token has been applied to the collection.</summary>
+/// <summary>Waits until a write identified by a source-specific token has been delivered to its subscribers.</summary>
 /// <typeparam name="TTxToken">The token type (Electric: Postgres txid as <see cref="ulong"/>).</typeparam>
 public interface ITxFence<in TTxToken>
 {
     /// <summary>
-    /// Completes after the batch carrying <paramref name="token"/> has been applied to the collection (fence ordering,
+    /// Completes after the batch carrying <paramref name="token"/> has been delivered to its subscribers (fence ordering,
     /// spec §5). Throws <see cref="TimeoutException"/> after <paramref name="timeout"/>.
     /// </summary>
     Task WaitForTxAsync(TTxToken token, TimeSpan timeout, CancellationToken cancellationToken = default);

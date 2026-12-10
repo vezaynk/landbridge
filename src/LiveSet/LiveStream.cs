@@ -26,7 +26,7 @@ public sealed class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
     /// <summary>The underlying change-set observable.</summary>
     public IObservable<IChangeSet<T, TKey>> Changes { get; }
 
-    /// <summary>The tables or collections whose sync status and errors govern this query.</summary>
+    /// <summary>The tables whose sync status and errors govern this query.</summary>
     public IReadOnlyList<ILiveStatus> Sources { get; }
 
     /// <inheritdoc />

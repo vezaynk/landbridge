@@ -249,7 +249,7 @@ public sealed class TransactionTests
         Assert.Equal(new Todo(1, "A"), scope.Todos.Lookup(1).Value);
         Assert.False(scope.Todos.Lookup(2).HasValue);
 
-        // A lookup doesn't pin the collection.
+        // A lookup doesn't keep the source.
         Assert.Equal(0, host.RefCount(Testing.InMemoryLiveSource<Todo, int>.DefaultKey));
     }
 }

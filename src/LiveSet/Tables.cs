@@ -4,7 +4,7 @@ using DynamicData.Kernel;
 namespace LiveSet;
 
 /// <summary>
-/// A scoped table: the current collection, restricted by the optional <c>VisibleWhen</c> predicate, with this scope's
+/// A scoped table: the current source's rows, restricted by the optional <c>VisibleWhen</c> predicate, with this scope's
 /// optimistic overlay on top (spec §4.2, §6).
 /// </summary>
 public interface ILiveTable<TRow, TKey> : ILiveStatus
@@ -40,42 +40,6 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
 public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic)
     where TRow : notnull;
 
-/// <summary>
-/// Read-only, singleton access to a pooled collection (spec §4.2): no overlay, no visibility filter. For trusted server
-/// code only; never render a user's view from it.
-/// </summary>
-public interface ILiveCollection<TRow, TKey> : ILiveStatus
-    where TRow : notnull
-    where TKey : notnull
-{
-    /// <summary>The synced rows. Subscribing holds a reference on the pooled collection until disposed.</summary>
-    IObservable<IChangeSet<TRow, TKey>> Connect();
-
-    /// <summary>The synced row, or none.</summary>
-    Optional<TRow> Lookup(TKey key);
-}
-
-/// <summary>A reference on a pooled collection, held until disposed (spec §4.2).</summary>
-public interface ILiveCollectionLease<TRow, TKey> : ILiveCollection<TRow, TKey>, IDisposable
-    where TRow : notnull
-    where TKey : notnull
-{
-    /// <summary>The source this lease reads.</summary>
-    LiveSourceRef Source { get; }
-}
-
-/// <summary>Singleton access to the collections of a user-dependent table (spec §4.2).</summary>
-public interface ILiveCollectionSource<TRow, TKey>
-    where TRow : notnull
-    where TKey : notnull
-{
-    /// <summary>Leases the collection <paramref name="user"/> would read.</summary>
-    ILiveCollectionLease<TRow, TKey> Acquire(System.Security.Claims.ClaimsPrincipal user);
-
-    /// <summary>Leases the collection for <paramref name="source"/> (connectors add typed overloads).</summary>
-    ILiveCollectionLease<TRow, TKey> Acquire(LiveSourceRef source);
-}
-
 /// <summary>Prerender hand-off for a scoped table (spec §8.3). Implemented by every <see cref="ILiveTable{TRow, TKey}"/>.</summary>
 public interface ILiveTableSeeding<TRow>
     where TRow : notnull
@@ -88,7 +52,7 @@ public interface ILiveTableSeeding<TRow>
 
     /// <summary>
     /// Offers a seed before the table first connects. Used only if <see cref="LiveSeed{TRow}.SourceKey"/> matches the
-    /// source the table resolves and the pool has no collection for it yet; otherwise ignored. Returns whether it was used.
+    /// source the table resolves and the table hasn't connected yet; otherwise ignored. Returns whether it was used.
     /// Before the user is known it returns <see langword="false"/> (it can't tell yet) but keeps the seed: the first
     /// attach still uses it if the keys match, and a later call replaces it.
     /// </summary>

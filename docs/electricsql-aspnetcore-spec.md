@@ -230,7 +230,7 @@ public enum ShapeDefinitionMismatch
   `table` selects the single entry declared on that table and is a 403 (`ambiguous-shape`) if there are several,
   without running any factory.
 - **Why not a name parameter or a per-shape URL.** A name in the definition's `Params` would reach Electric from the
-  server-side client unstripped. A per-shape `ShapeStreamOptions.Url` on the browser only would change LiveSet's pool
+  server-side client unstripped. A per-shape `ShapeStreamOptions.Url` on the browser only would change LiveSet's source
   key (it includes the URL), so the browser's key would no longer match the prerender's and resume (liveset-spec §8.3)
   would fall back to a resync.
 - The WASM client addresses the endpoint through `ElectricClientOptions.BaseUri`/`ShapePath` (the sample sets
@@ -249,7 +249,7 @@ public enum ShapeDefinitionMismatch
   `factory(user)`; the seed carries Electric's handle and offset. The WASM stream resumes with that handle through the
   proxy, which builds the upstream query from `factory(user)` with the shared builder (§5): same `table`, `where`,
   `params`, `columns`, `replica`, `log` and custom params, so Electric recognizes the handle. Only protocol params and
-  the secret differ, and neither is part of shape identity. The browser's definition, and so its LiveSet pool key, is
+  the secret differ, and neither is part of shape identity. The browser's definition, and so its LiveSet source key, is
   the same as the server's, because nothing about the proxy is encoded in it.
 - **Claims.** WASM sees only the claims `AddAuthenticationStateSerialization` serializes (by default name and role).
   A factory reading any other claim produces a different definition on WASM than on the server: `Reject` mode turns

@@ -6,7 +6,7 @@ using DynamicData.Kernel;
 namespace LiveSet;
 
 /// <summary>
-/// Relational and LINQ-style query operators for LiveSet tables, collections, <see cref="LiveStream{T, TKey}"/> and raw
+/// Relational and LINQ-style query operators for LiveSet tables, <see cref="LiveStream{T, TKey}"/> and raw
 /// DynamicData change sets (spec §7).
 /// </summary>
 public static class LiveQueryExtensions
@@ -85,15 +85,6 @@ public static class LiveQueryExtensions
     {
         ArgumentNullException.ThrowIfNull(table);
         return new LiveStream<LiveItem<TRow>, TKey>(table.ConnectWithMetadata(), [table]);
-    }
-
-    /// <summary>Starts a source-tracked query over <paramref name="collection"/>'s synced rows.</summary>
-    public static LiveStream<TRow, TKey> Query<TRow, TKey>(this ILiveCollection<TRow, TKey> collection)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(collection);
-        return new LiveStream<TRow, TKey>(collection.Connect(), [collection]);
     }
 
     /// <summary>
@@ -252,17 +243,7 @@ public static class LiveQueryExtensions
         return table.Connect().Watch(key, comparer);
     }
 
-    /// <summary>Observes <paramref name="key"/> in <paramref name="collection"/> (replays <see cref="Optional{T}.None"/> immediately if absent).</summary>
-    public static IObservable<Optional<TRow>> Watch<TRow, TKey>(
-        this ILiveCollection<TRow, TKey> collection, TKey key, IEqualityComparer<TRow>? comparer = null)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(collection);
-        return collection.Connect().Watch(key, comparer);
-    }
-
-    // ---- LINQ-style Where / Select on change sets, streams, tables & collections --------------------------------
+    // ---- LINQ-style Where / Select on change sets, streams and tables -------------------------------------------
 
     /// <summary>Filters rows by <paramref name="predicate"/> (LINQ alias for <c>Filter</c>).</summary>
     public static IObservable<IChangeSet<T, TKey>> Where<T, TKey>(
@@ -411,20 +392,6 @@ public static class LiveQueryExtensions
         where TKey : notnull
         where TResult : notnull =>
         table.Query().Select(selector);
-
-    /// <summary>Starts a filtered <see cref="LiveStream{T, TKey}"/> over <paramref name="collection"/>.</summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey>(this ILiveCollection<TRow, TKey> collection, Func<TRow, bool> predicate)
-        where TRow : notnull
-        where TKey : notnull =>
-        collection.Query().Where(predicate);
-
-    /// <summary>Projects each row of <paramref name="collection"/> into a <see cref="LiveStream{T, TKey}"/>.</summary>
-    public static LiveStream<TResult, TKey> Select<TRow, TKey, TResult>(
-        this ILiveCollection<TRow, TKey> collection, Func<TRow, TResult> selector)
-        where TRow : notnull
-        where TKey : notnull
-        where TResult : notnull =>
-        collection.Query().Select(selector);
 
     // ---- incremental O(1) many-to-one LeftJoin & InnerJoin ------------------------------------------------------
 

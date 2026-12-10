@@ -10,8 +10,8 @@ using Microsoft.Extensions.DependencyInjection;
 namespace LiveSet.ElectricSql.Tests;
 
 /// <summary>
-/// The connector through LiveSet's pool and tables via DI (spec §12.5): pool sharing, re-acquiring from the cached shape,
-/// identity isolation. Needs the core's <c>AddLiveSet</c>.
+/// The connector through LiveSet's tables via DI (spec §12.5): one Electric stream shared by per-scope tables,
+/// re-acquiring from the cached shape, identity isolation. Needs the core's <c>AddLiveSet</c>.
 /// </summary>
 [Trait("Phase", "Integration")]
 public sealed class ElectricLiveTableIntegrationTests
@@ -24,7 +24,7 @@ public sealed class ElectricLiveTableIntegrationTests
     private static ClaimsPrincipal User(string sub) => new(new ClaimsIdentity([new Claim("sub", sub)], "test"));
 
     [Fact]
-    public async Task ScopesWithEqualShapes_ShareOneCollection_AndOneStream()
+    public async Task PerScopeTables_KeepTheirOwnRows_ButShareOneElectricStream()
     {
         await using var electric = await PerUserElectric.StartAsync();
         var a = electric.Add("shared", "alpha");
@@ -32,22 +32,27 @@ public sealed class ElectricLiveTableIntegrationTests
         await using var sp = BuildServices(client, t => t.Shape(Runners));
 
         await using var scope1 = sp.CreateAsyncScope();
-        await using var scope2 = sp.CreateAsyncScope();
         var t1 = scope1.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
-        var t2 = scope2.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
         using var c1 = t1.Connect().AsObservableCache();
-        using var c2 = t2.Connect().AsObservableCache();
-        await TestExtensions.WaitUntilAsync(() => c1.Count == 1 && c2.Count == 1 && t1.IsSynced && t2.IsSynced);
+        await TestExtensions.WaitUntilAsync(() => c1.Count == 1 && t1.IsSynced);
 
-        var singleton = sp.GetRequiredService<ILiveCollection<FakeRunnerRow, Guid>>();
-        Assert.True(singleton.Lookup(a).HasValue);
-        Assert.Same(c1.Lookup(a).Value, c2.Lookup(a).Value); // rows are shared by reference
+        // A late table subscribes to the client's cached shape: the full rows, synced, and no new request.
+        await using var scope2 = sp.CreateAsyncScope();
+        var t2 = scope2.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
+        using var c2 = t2.Connect().AsObservableCache();
+        await TestExtensions.WaitUntilAsync(() => c2.Count == 1 && t2.IsSynced);
+
         Assert.Equal(1, electric.InitialRequests);
-        Assert.Equal(1, client.GetShape(Runners).SubscriberCount);
+        Assert.Equal(2, client.GetShape(Runners).SubscriberCount);
+        Assert.Equal(c1.Lookup(a).Value, c2.Lookup(a).Value);
+
+        // A later change on the one stream reaches both.
+        electric.Push("shared", Msg.UpdateLabel(electric.KeyOf(a), a, "alpha!", 500UL));
+        await TestExtensions.WaitUntilAsync(() => c1.Lookup(a).Value.Label == "alpha!" && c2.Lookup(a).Value.Label == "alpha!");
     }
 
     [Fact]
-    public async Task UserDependentShapes_ArePooledPerUser()
+    public async Task UserDependentShapes_ShareOneStreamPerUser()
     {
         await using var electric = await PerUserElectric.StartAsync();
         electric.Add("u1", "mine");
@@ -65,11 +70,8 @@ public sealed class ElectricLiveTableIntegrationTests
 
         Assert.Equal(1, electric.InitialRequestsFor("u1"));
         Assert.Equal(1, electric.InitialRequestsFor("u2"));
-
-        var source = sp.GetRequiredService<ILiveCollectionSource<FakeRunnerRow, Guid>>();
-        using var lease = source.Acquire(OwnedBy(User("u1")));
-        Assert.Equal(tab1.Table.Lookup(c1.Items.Single().Id).Value, lease.Lookup(c1.Items.Single().Id).Value);
-        Assert.Equal(1, electric.InitialRequestsFor("u1"));
+        Assert.Equal("mine", c2.Items.Single().Label);
+        Assert.Equal("theirs", c3.Items.Single().Label);
     }
 
     [Fact]

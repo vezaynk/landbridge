@@ -5,8 +5,8 @@ namespace LiveSet;
 
 /// <summary>
 /// The source behind <see cref="LocalLiveSetExtensions"/>: rows held in memory for one scope, optionally loaded from and
-/// saved to an <see cref="ILocalStore{TRow}"/>. Registered with <see cref="Microsoft.Extensions.DependencyInjection.ServiceLifetime.Scoped"/>
-/// lifetime, so each scope (a WebAssembly app, a Server circuit, a test scope) has its own rows.
+/// saved to an <see cref="ILocalStore{TRow}"/>. Created per scope and never shared,
+/// so each scope (a WebAssembly app, a Server circuit, a test scope) has its own rows.
 /// </summary>
 internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IDisposable
     where TRow : notnull
@@ -42,9 +42,9 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     {
         EnsureLoading();
 
-        // The rows belong to the scope, not to one collection: the pool may stop a collection and build the next one
-        // while the old one is still being torn down, so a collection's source must not end the shared sync. Only
-        // Dispose (end of scope) does.
+        // The rows belong to the scope, not to one connection: the table may drop a source and create the next one while
+        // the old one is still being torn down, so a created source must not end the shared sync. Only Dispose (end of
+        // scope) does.
         return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 
@@ -150,7 +150,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
     }
 
-    /// <summary>The shared sync, without ending it when one collection's source is disposed.</summary>
+    /// <summary>The shared sync, without ending it when one connection's source is disposed.</summary>
     private sealed class ScopeOwnedSync(InMemoryLiveSync<TRow, TKey> inner) : ILiveSync<TRow, TKey>
     {
         public IObservable<SyncBatch<TRow, TKey>> Batches => inner.Batches;

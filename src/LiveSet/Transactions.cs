@@ -122,7 +122,7 @@ public sealed class MutationContext<TRow, TKey>
     public CancellationToken CancellationToken { get; }
 
     /// <summary>
-    /// Waits until the write identified by <paramref name="token"/> has been synced into the collection, with the
+    /// Waits until the write identified by <paramref name="token"/> has been synced into the table, with the
     /// table's fence timeout. Throws <see cref="InvalidOperationException"/> if the source has no fence for
     /// <typeparamref name="TTxToken"/>.
     /// </summary>

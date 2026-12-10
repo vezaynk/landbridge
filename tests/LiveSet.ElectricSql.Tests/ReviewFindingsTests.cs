@@ -7,7 +7,7 @@ namespace LiveSet.ElectricSql.Tests;
 public sealed class ReviewFindingsTests
 {
     // FINDING 8 (security, LiveSourceRef contract "must not contain secrets", spec §8.3): ElectricSourceKey drops header
-    // values but copies fixed query-parameter values and the Url's query string verbatim into the pool key. The key is
+    // values but copies fixed query-parameter values and the Url's query string verbatim into the source key. The key is
     // written into every prerender seed ("source"), which for WebAssembly/Auto is embedded unprotected in the HTML. A
     // fixed shape authenticating with ?token=/api_key=/access_token= (names ElectricSql itself redacts as secrets) or a
     // Url carrying ?secret= ships the credential to the browser.
@@ -30,7 +30,7 @@ public sealed class ReviewFindingsTests
         Assert.DoesNotContain("TOKEN-SECRET", key, StringComparison.Ordinal);
     }
 
-    // Cursor (PR #393, ElectricSourceKey.cs:84): a relative URL's userinfo was copied into the pool key.
+    // Cursor (PR #393, ElectricSourceKey.cs:84): a relative URL's userinfo was copied into the source key.
     [Theory]
     [InlineData("//user:URL-SECRET@electric.example/v1/shape?secret=QUERY-SECRET", "electric.example/v1/shape")]
     [InlineData("//URL-SECRET@electric.example", "electric.example")]

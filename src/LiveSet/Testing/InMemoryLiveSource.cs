@@ -5,8 +5,9 @@ namespace LiveSet.Testing;
 
 /// <summary>
 /// An <see cref="ILiveSourceFactory{TRow, TKey}"/> over <see cref="InMemoryLiveSync{TRow, TKey}"/>s keyed by an arbitrary
-/// string, so tests can exercise the pool and identity switches without a real backend (spec §5). The sync for a key
-/// persists across creates; tests prepare data through <see cref="this[string]"/> before or after the pool connects.
+/// string, so tests can exercise shared upstreams and identity switches without a real backend (spec §5). The sync for a key
+/// persists across creates and is shared by every table on the key; tests prepare data through
+/// <see cref="this[string]"/> before or after a table connects.
 /// </summary>
 public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
     where TRow : notnull
@@ -63,7 +64,7 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
 
     /// <summary>
     /// One create's view of the shared sync: disposing it completes only the observers subscribed through it, so a
-    /// collection being released can't end another collection (for example its replacement) on the same key.
+    /// table being released can't end another table (for example its replacement) on the same key.
     /// </summary>
     private sealed class CreatedSync(InMemoryLiveSync<TRow, TKey> sync) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
     {

@@ -8,9 +8,9 @@ using ElectricSql;
 namespace LiveSet.ElectricSql;
 
 /// <summary>
-/// Pool keys for Electric shapes (spec §4.1, §8.3). A key is a canonical string of everything that makes
-/// <see cref="ShapeStreamOptions"/> value-equal, so equal options share one pooled collection and the key is identical in
-/// every process that builds the same shape (prerender and interactive side).
+/// Source keys for Electric shapes (spec §4.4, §8.3). A key is a canonical string of everything that makes
+/// <see cref="ShapeStreamOptions"/> value-equal, so equal options mean no switch and the key is identical in every
+/// process that builds the same shape (prerender and interactive side).
 /// </summary>
 /// <remarks>
 /// <para>Keys never contain secrets: header values and the values of credential query parameters (<c>secret</c>,
@@ -29,11 +29,12 @@ public static class ElectricSourceKey
     private const string Prefix = "electric:v1:";
 
     /// <summary>
-    /// The pool reference for <paramref name="shape"/> as read by a table of <typeparamref name="TRow"/> keyed by
+    /// The source reference for <paramref name="shape"/> as read by a table of <typeparamref name="TRow"/> keyed by
     /// <typeparamref name="TKey"/>. <see cref="LiveSourceRef.State"/> is the shape definition.
     /// </summary>
     /// <exception cref="ArgumentException">The options carry a dynamic <see cref="RequestValue"/> (spec §9.3: per-scope
-    /// credentials must not come from delegates, and delegates compare by reference, which defeats pooling).</exception>
+    /// credentials must not come from delegates, and delegates compare by reference, so two builds of the same shape
+    /// would not compare equal).</exception>
     public static LiveSourceRef For<TRow, TKey>(ShapeDefinition<TRow> shape)
         where TRow : notnull
         where TKey : notnull =>
@@ -250,7 +251,7 @@ public static class ElectricSourceKey
             {
                 throw new ArgumentException(
                     $"ShapeStreamOptions.{member}['{name}'] is a dynamic RequestValue. User-dependent LiveSet shapes accept only fixed values: " +
-                    "per-scope credentials must not come from delegates (spec §9.3), and delegates compare by reference, which defeats pooling. " +
+                    "per-scope credentials must not come from delegates (spec §9.3), and delegates compare by reference, so two builds of the same shape would not compare equal. " +
                     "Put the user's identity in Where/WhereParams; authenticate the server to Electric with a fixed value or an HttpClient handler.");
             }
         }

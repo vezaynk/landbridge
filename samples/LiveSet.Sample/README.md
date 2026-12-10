@@ -19,8 +19,8 @@ A Blazor Web App (interactive Server and WebAssembly) on LiveSet, LiveSet.Blazor
   protocol parameters pass through. A request whose definition differs from the server's (another user's id, a
   different `where`) gets 403.
 - WebAssembly starts from the prerendered rows and resumes the shapes from the prerender's handle and offset (§8.3).
-- `/todos/auto` uses `InteractiveAuto`: the first visit runs on a Server circuit (sharing the server's pooled
-  collections) while the WebAssembly bundle downloads; later visits run in the browser, resuming from the prerender.
+- `/todos/auto` uses `InteractiveAuto`: the first visit runs on a Server circuit (reading the server's cached
+  projects shape) while the WebAssembly bundle downloads; later visits run in the browser, resuming from the prerender.
   The board shows which renderer is active.
 
 ## Run
