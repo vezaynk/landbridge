@@ -405,6 +405,8 @@ internal interface ILiveTableBatchTarget<TRow, TKey> : ILiveTransactionParticipa
 
     LiveTransaction ExecuteBatch(IReadOnlyList<StagedOp<TRow, TKey>> operations, Func<BatchMutationContext<TRow, TKey>, Task>? persist);
 
+    LiveMutationKind? FindUnpersistable(IReadOnlyList<StagedOp<TRow, TKey>> operations);
+
     IReadOnlyList<TableMutation<TRow, TKey>> StageParticipant(
         LiveTransaction transaction,
         IReadOnlyList<StagedOp<TRow, TKey>> operations,
@@ -450,6 +452,13 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
 
         if (persist is null)
         {
+            // Every participant first: a table that can't persist a mutation at all is reported as such, whatever
+            // order the callback touched the tables in.
+            foreach (var plan in builder.Plans)
+            {
+                plan.EnsureDefaultPersistence();
+            }
+
             foreach (var plan in builder.Plans)
             {
                 if (builder.Plans.Count > 1 && !plan.Participant.SupportsAtomicCrossTableDefaultPersist)
@@ -747,6 +756,9 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
 
         ILiveTransactionParticipant Participant { get; }
 
+        /// <summary>Throws <see cref="LiveMissingHandlerException"/> if a staged mutation has nothing to persist it without a persist callback.</summary>
+        void EnsureDefaultPersistence();
+
         object Stage(LiveTransaction transaction, CancellationToken cancellationToken, out ClaimsPrincipal? user);
     }
 
@@ -759,6 +771,18 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         public int OperationCount => Operations.Count;
 
         public ILiveTransactionParticipant Participant => target;
+
+        public void EnsureDefaultPersistence()
+        {
+            if (target.FindUnpersistable(Operations) is { } kind)
+            {
+                throw new LiveMissingHandlerException(
+                    kind,
+                    $"{LiveTable<TRow, TKey>.Describe(kind)} on ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}> in Execute(...) has nothing to persist it: " +
+                    $"the table has no OnBatch or On{kind} handler and no persist callback was passed. Pass persist to " +
+                    "Execute(...), or configure the table's handlers.");
+            }
+        }
 
         public List<StagedOp<TRow, TKey>> Operations { get; } = [];
 

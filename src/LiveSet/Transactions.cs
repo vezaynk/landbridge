@@ -211,6 +211,46 @@ public sealed class MutationContext<TRow, TKey>
     }
 }
 
+/// <summary>
+/// Thrown synchronously, before any optimistic change, when a mutation has no way to be persisted: a direct
+/// <see cref="ILiveTable{TRow, TKey}.Insert"/>, <see cref="ILiveTable{TRow, TKey}.Update"/> or
+/// <see cref="ILiveTable{TRow, TKey}.Delete"/> on a table without the matching <c>OnInsert</c> / <c>OnUpdate</c> /
+/// <c>OnDelete</c> handler, or a <c>Batch</c> / <see cref="ILiveTransactions.Execute"/> without a <c>persist</c> callback
+/// that stages such a mutation on a table without an <c>OnBatch</c> handler. Mirrors TanStack DB's
+/// <c>MissingInsertHandlerError</c> / <c>MissingUpdateHandlerError</c> / <c>MissingDeleteHandlerError</c>: without it the
+/// change would show optimistically and then silently revert.
+/// </summary>
+public sealed class LiveMissingHandlerException : InvalidOperationException
+{
+    /// <summary>Creates the exception.</summary>
+    public LiveMissingHandlerException()
+        : base("The mutation has no handler to persist it.")
+    {
+    }
+
+    /// <summary>Creates the exception with a message.</summary>
+    public LiveMissingHandlerException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Creates the exception with a message and inner exception.</summary>
+    public LiveMissingHandlerException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+
+    /// <summary>Creates the exception for a mutation of <paramref name="kind"/>.</summary>
+    public LiveMissingHandlerException(LiveMutationKind kind, string message)
+        : base(message)
+    {
+        Kind = kind;
+    }
+
+    /// <summary>The kind of mutation that had no handler, when known.</summary>
+    public LiveMutationKind? Kind { get; }
+}
+
 /// <summary>Thrown into pending transactions when the table switches to another context's source (spec §4.4).</summary>
 public sealed class LiveContextChangedException : Exception
 {
