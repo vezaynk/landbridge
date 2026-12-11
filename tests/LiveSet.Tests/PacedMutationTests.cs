@@ -640,6 +640,46 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal("outer", Title);
     }
 
+    [Fact]
+    public async Task LifoQueue_ANestedCall_StillPersistsBeforeTheCallAroundIt()
+    {
+        LiveTransaction? inner = null;
+        using var paced = CreateNesting(LivePacingStrategy.Queue(order: LiveQueueOrder.Lifo), t => inner = t);
+
+        var outer = paced.Mutate("outer");
+        Assert.Equal("outer", Title);
+        await AsyncAssert.Within(Task.WhenAll(outer.IsPersisted, inner!.IsPersisted));
+        Assert.Equal([["inner"], ["outer"]], _persisted);
+        Assert.Equal("outer", Title);
+    }
+
+    [Fact]
+    public async Task LifoQueue_ANewerUnrelatedCall_IsStillTakenBeforeANestedPair()
+    {
+        var inFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = true;
+        using var paced = CreateNesting(LivePacingStrategy.Queue(order: LiveQueueOrder.Lifo), persist: async ctx =>
+        {
+            _persisted.Add([.. ctx.MutationsFor(Todos).Select(m => m.Modified!.Title)]);
+            if (first)
+            {
+                first = false;
+                await inFlight.Task;
+            }
+
+            _host.Todos.Default.Upsert(ctx.MutationsFor(Todos)[^1].Modified!);
+        });
+
+        var held = paced.Mutate("held");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+        var outer = paced.Mutate("outer"); // queues "inner", then "outer"
+        var newest = paced.Mutate("newest");
+
+        inFlight.SetResult();
+        await AsyncAssert.Within(Task.WhenAll(held.IsPersisted, outer.IsPersisted, newest.IsPersisted));
+        Assert.Equal([["held"], ["newest"], ["inner"], ["outer"]], _persisted);
+    }
+
     [Theory]
     [InlineData("debounce", false)]
     [InlineData("debounce-leading", true)]

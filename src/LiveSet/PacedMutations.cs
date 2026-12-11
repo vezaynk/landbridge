@@ -254,7 +254,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     /// <remarks>
     /// <c>onMutate</c> itself may call <see cref="Mutate"/>. A call's changes apply when its <c>onMutate</c> returns,
     /// so the nested call applies first. With debounce and throttle it joins the run of the call around it (persisted
-    /// together, the nested call's mutations first); in a queue it is its own item, ahead of the call around it. If
+    /// together, the nested call's mutations first); in a queue it is its own item, persisted before the call around it (with LIFO too). If
     /// that <c>onMutate</c> then throws, the nested calls fail and roll back with it.
     /// </remarks>
     public LiveTransaction Mutate(TInput input)
@@ -338,6 +338,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                         StartRunnerAfterThisSection();
                     }
 
+                    if (queued)
+                    {
+                        KeepNestedItemsFirst(group, frame.Nested);
+                    }
+
                     if (_frames.TryPeek(out var parent))
                     {
                         parent.Nested.AddRange(frame.Nested);
@@ -370,6 +375,30 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             if (ReferenceEquals(_pending, group))
             {
                 _pending = null;
+            }
+        }
+    }
+
+    // Inside the gate. A queue item's nested calls applied before it, so they persist before it in either order. FIFO
+    // already has them ahead; LIFO takes the last item, so the call goes just before its earliest nested item that is
+    // still waiting. Unrelated newer items are still taken first.
+    private void KeepNestedItemsFirst(Group group, List<(Group Group, LiveTransactionContext Context)> nested)
+    {
+        if (_strategy.Order != LiveQueueOrder.Lifo || nested.Count == 0 || _ready.Last is not { } last || !ReferenceEquals(last.Value, group))
+        {
+            return;
+        }
+
+        for (var node = _ready.First; node is not null && !ReferenceEquals(node, last); node = node.Next)
+        {
+            foreach (var (inner, _) in nested)
+            {
+                if (ReferenceEquals(node.Value, inner))
+                {
+                    _ready.Remove(last);
+                    _ready.AddBefore(node, last);
+                    return;
+                }
             }
         }
     }
