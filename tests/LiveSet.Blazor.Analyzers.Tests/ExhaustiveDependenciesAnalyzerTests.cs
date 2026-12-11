@@ -3974,6 +3974,10 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
         var invokedBefore = template.Replace("BEFORE_READ", "_ = Later();", StringComparison.Ordinal);
         Assert.Empty(await GetAnalyzerDiagnosticsAsync(invokedBefore));
+
+        // Cursor review 6307401794, finding 3: a method group does not run the method.
+        var methodGroup = template.Replace("BEFORE_READ", "Func<Task> pending = Later;", StringComparison.Ordinal);
+        Assert.Equal(["_copy"], (await GetAnalyzerDiagnosticsAsync(methodGroup)).Select(d => GetHighlightedText(methodGroup, d)).ToArray());
     }
 
     // Cursor review 6307157578, finding 2. Reading a ref-returning property or method by value stores nothing; taking its
@@ -3986,6 +3990,20 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     [InlineData("Slot = Todos.Where(t => t.Done);", false)]
     [InlineData("Get() = Todos.Where(t => t.Done);", false)]
     [InlineData("Snap(ref Slot);", false)]
+    // Cursor review 6307401794, finding 1: a taken ref is a write of `_src` only when its storage is `_src`, and a write
+    // through it keeps the direct-write exceptions.
+    [InlineData("Counter++;", true)]
+    [InlineData("Other = Todos.Where(t => t.Done);", true)]
+    [InlineData("ref var slot = ref Other; slot = Todos.Where(t => t.Done);", true)]
+    [InlineData("Snap(ref Other);", true)]
+    [InlineData("Slot = _src;", true)]
+    [InlineData("Slot = _src.Where(t => t.Done);", true)]
+    [InlineData("(ProjectId > 0 ? ref Slot : ref Other) = Todos.Where(t => t.Done);", false)]
+    // Finding 2: a ref only selected for return is not a write, however it is nested, and an uncalled local function's
+    // body does not run.
+    [InlineData("var fromConditional = Cond();", true)]
+    [InlineData("ref var slot = ref Cond(); slot = Todos.Where(t => t.Done);", false)]
+    [InlineData("ref LiveStream<Todo, int>? LocalCond() => ref (true ? ref _src : ref _src);", true)]
     public async Task ARefReturnReadByValue_IsNotAWrite_ButTakingItsRefIs(string beforeRead, bool reports)
     {
         var source = CommonPreamble + """
@@ -3997,8 +4015,14 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
                 [Parameter] public int ProjectId { get; set; }
 
+                private int _count;
+                private LiveStream<Todo, int>? _other;
+
                 private ref LiveStream<Todo, int>? Slot => ref _src;
                 private ref LiveStream<Todo, int>? Get() => ref _src;
+                private ref int Counter => ref _count;
+                private ref LiveStream<Todo, int>? Other => ref _other;
+                private ref LiveStream<Todo, int>? Cond() => ref (ProjectId > 0 ? ref _src : ref _src);
                 private void Snap(ref LiveStream<Todo, int>? stream) => stream = Todos.Where(t => t.Done);
 
                 public override Task SetParametersAsync(ParameterView parameters)
