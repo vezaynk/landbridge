@@ -507,6 +507,40 @@ public sealed class SeedingTests
         Assert.True(scope.Todos.IsSynced);
     }
 
+    // Cursor (PR #431): a seeded table reports IsSynced only once its own source catches up (§8.3), even when the source
+    // publishes nothing until then (Electric resumes a seeded shape without replaying it).
+    [Fact]
+    public void ASeededTable_OverASourceThatHasNotPublished_IsNotSynced()
+    {
+        var batches = new System.Reactive.Subjects.Subject<SyncBatch<Todo, int>>();
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Source(_ => new SilentFactory(batches)));
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        Assert.True(((ILiveTableSeeding<Todo>)table).TrySeed(new LiveSeed<Todo>("silent", "token", [new LiveSeedRow<Todo>("1", new Todo(1, "Seeded"))])));
+        using var rows = new Recorder<Todo, int>(table.Connect());
+
+        Assert.Equal(new Todo(1, "Seeded"), rows.Items[1]);
+        Assert.False(table.IsSynced);
+
+        batches.OnNext(new SyncBatch<Todo, int>([new Todo(1, "Seeded")], [], IsReset: true, IsSynced: true));
+        Assert.True(table.IsSynced);
+    }
+
+    private sealed class SilentFactory(IObservable<SyncBatch<Todo, int>> batches) : ILiveSourceFactory<Todo, int>, ILiveSync<Todo, int>
+    {
+        public bool IsRequestDependent => false;
+
+        public IObservable<SyncBatch<Todo, int>> Batches => batches;
+
+        public LiveSourceRef Resolve(LiveSourceRequest request) => new("silent");
+
+        public LiveSource<Todo, int> Create(LiveSourceRef source, LiveSeed<Todo>? seed) => new(this);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     [Fact]
     public void TrySeed_MismatchedKey_IsIgnored_AnotherScopesTableDoesNotMatter()
     {

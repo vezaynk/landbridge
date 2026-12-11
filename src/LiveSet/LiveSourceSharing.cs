@@ -12,10 +12,15 @@ public static class LiveSourceSharing
     /// A registry that shares one upstream source per <see cref="LiveSourceRef.Key"/>. Pass one registry to every
     /// scope's factory (<see cref="LiveSourceShare{TRow, TKey}.Share"/>).
     /// </summary>
-    public static LiveSourceShare<TRow, TKey> ByKey<TRow, TKey>()
+    /// <param name="seedIsSynced">
+    /// The connector treats a prerender seed as a synced snapshot (Fetch). A seed is one scope's own state, so the shared
+    /// upstream never publishes it: instead the lease handed to the seeding scope reports synced over the seed's rows,
+    /// which that table already holds, until the upstream publishes its own.
+    /// </param>
+    public static LiveSourceShare<TRow, TKey> ByKey<TRow, TKey>(bool seedIsSynced = false)
         where TRow : notnull
         where TKey : notnull
-        => new();
+        => new(seedIsSynced);
 }
 
 /// <summary>
@@ -30,6 +35,9 @@ public sealed class LiveSourceShare<TRow, TKey>
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<string, SharedEntry> _current = new(StringComparer.Ordinal);
+    private readonly bool _seedIsSynced;
+
+    internal LiveSourceShare(bool seedIsSynced = false) => _seedIsSynced = seedIsSynced;
 
     /// <summary>
     /// Wraps <paramref name="inner"/> so <see cref="ILiveSourceFactory{TRow, TKey}.Create"/> reuses the upstream already
@@ -53,9 +61,10 @@ public sealed class LiveSourceShare<TRow, TKey>
         public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
         {
             ArgumentNullException.ThrowIfNull(source);
+            var seeded = seed is not null && owner._seedIsSynced;
             lock (owner._gate)
             {
-                if (owner.TryLease(source.Key) is { } existing)
+                if (owner.TryLease(source.Key, seeded) is { } existing)
                 {
                     return existing;
                 }
@@ -66,7 +75,7 @@ public sealed class LiveSourceShare<TRow, TKey>
             LiveSource<TRow, TKey> lease;
             lock (owner._gate)
             {
-                if (owner.TryLease(source.Key) is { } existing)
+                if (owner.TryLease(source.Key, seeded) is { } existing)
                 {
                     discard = created;
                     lease = existing;
@@ -75,7 +84,7 @@ public sealed class LiveSourceShare<TRow, TKey>
                 {
                     var entry = new SharedEntry(owner, source.Key, created);
                     owner._current[source.Key] = entry;
-                    lease = entry.Lease();
+                    lease = entry.Lease(seeded);
                 }
             }
 
@@ -89,11 +98,11 @@ public sealed class LiveSourceShare<TRow, TKey>
     }
 
     /// <summary>A live upstream for <paramref name="key"/>, with its reference count incremented. Caller holds <see cref="_gate"/>.</summary>
-    private LiveSource<TRow, TKey>? TryLease(string key)
+    private LiveSource<TRow, TKey>? TryLease(string key, bool seeded)
     {
         if (_current.TryGetValue(key, out var entry) && !entry.Terminated)
         {
-            return entry.Lease();
+            return entry.Lease(seeded);
         }
 
         return null;
@@ -107,10 +116,10 @@ public sealed class LiveSourceShare<TRow, TKey>
 
         public LiveSource<TRow, TKey> Upstream { get; } = upstream;
 
-        public LiveSource<TRow, TKey> Lease()
+        public LiveSource<TRow, TKey> Lease(bool seeded)
         {
             _refs++;
-            return new LiveSource<TRow, TKey>(new LeaseSync(this), fence: Upstream.Fence, createSeed: Upstream.CreateSeed);
+            return new LiveSource<TRow, TKey>(new LeaseSync(this, seeded), fence: Upstream.Fence, createSeed: Upstream.CreateSeed);
         }
 
         public void MarkTerminated()
@@ -152,8 +161,10 @@ public sealed class LiveSourceShare<TRow, TKey>
     /// every subscription is a reset of the current rows) reaches a scope that joined late. Disposing releases one
     /// reference and does not dispose the upstream while another scope holds it.
     /// </summary>
-    private sealed class LeaseSync(SharedEntry entry) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
+    private sealed class LeaseSync(SharedEntry entry, bool seeded) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
     {
+        private static readonly SyncBatch<TRow, TKey> SeedSynced = new([], [], IsReset: false, IsSynced: true);
+
         private int _disposed;
 
         public IObservable<SyncBatch<TRow, TKey>> Batches => this;
@@ -167,7 +178,15 @@ public sealed class LiveSourceShare<TRow, TKey>
                 return Disposable.Empty;
             }
 
-            return entry.Upstream.Sync.Batches.Subscribe(new Guard(entry, observer));
+            var guard = new Guard(entry, observer);
+            if (seeded)
+            {
+                // The seeding scope's table holds the seed's rows already: report them synced. The upstream's own replay,
+                // if it has published, follows and replaces them.
+                guard.OnNext(SeedSynced);
+            }
+
+            return entry.Upstream.Sync.Batches.Subscribe(guard);
         }
 
         public ValueTask DisposeAsync()

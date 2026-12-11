@@ -3469,11 +3469,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             ? seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer)
             : carried ?? new(table._keyComparer);
 
-        /// <summary>
-        /// Caught up. A seeded attachment starts synced: the seed is this scope's own hand-off, and the source need not
-        /// replay it (a shared source must not, since other scopes would take it as theirs).
-        /// </summary>
-        public bool IsSynced { get; private set; } = seed is not null;
+        public bool IsSynced { get; private set; }
 
         /// <summary>A batch was applied. Distinct from <see cref="IsSynced"/>, which a later termination clears.</summary>
         public bool HasDelivered { get; private set; }

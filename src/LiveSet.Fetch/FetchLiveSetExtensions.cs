@@ -46,7 +46,7 @@ public static class FetchLiveSetExtensions
         var mode = new FetchShareMode();
         ShareModes.Remove(builder);
         ShareModes.Add(builder, mode);
-        var sharing = LiveSourceSharing.ByKey<TRow, TKey>();
+        var sharing = LiveSourceSharing.ByKey<TRow, TKey>(seedIsSynced: true);
         FetchPartitions? partitions = null;
         builder.Source(sp =>
         {

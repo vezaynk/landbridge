@@ -330,9 +330,10 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         _fetch = fetch;
         _options = options;
         _time = time;
-        // The seed only times the first pull (RevalidateSeed). Its rows are the seeding scope's own prerender state, often
-        // supplied by the browser: the seeding table starts from them itself, and this sync, which other scopes may
-        // share, publishes only rows it fetched.
+        // The seed's rows are the seeding scope's own prerender state, often supplied by the browser: the seeding table
+        // starts from them (its lease reports them synced), and this sync, which other scopes share, publishes only rows
+        // it fetched. The seed still counts as the snapshot KeepStaleOnPollError keeps, and it times the first pull
+        // (RevalidateSeed) until a scope without it subscribes.
         _seeded = seed is not null;
     }
 
@@ -460,6 +461,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     {
         ArgumentNullException.ThrowIfNull(observer);
         var startLoop = false;
+        TaskCompletionSource<bool>? wakeForJoiner = null;
         lock (_delivery)
         {
             Exception? immediate = null;
@@ -482,6 +484,13 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     {
                         snapshot = _currentRows;
                     }
+                    else if (_seeded && _observers.Count > 1)
+                    {
+                        // Only the seeding scope has rows: one that joined without them must not wait out the seed's
+                        // RevalidateSeed delay (or an unset poll interval) for its first pull.
+                        _pendingMin = Math.Max(_pendingMin, _lastCompleted + 1);
+                        wakeForJoiner = _wake;
+                    }
 
                     if (_loop is null)
                     {
@@ -503,6 +512,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             }
         }
 
+        wakeForJoiner?.TrySetResult(true);
         if (startLoop)
         {
             // The pull serves every scope on its key: it must not carry the first subscriber's execution context
@@ -672,7 +682,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         bool keep;
         lock (_gate)
         {
-            keep = _hasSyncedOnce && _options.KeepStaleOnPollError;
+            keep = (_hasSyncedOnce || _seeded) && _options.KeepStaleOnPollError;
         }
 
         if (keep)
