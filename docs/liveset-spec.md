@@ -721,9 +721,10 @@ under its own prefix so a name never equals an id) plus every context value, or 
 value has no stable text, and then the scope does not share. `.Public()` is one pull for everyone. The pull's services
 come from a scope it owns, so it outlives the circuit that started it; the delegate gets a `FetchRequest` carrying the
 partition's `LiveContext` and makes the request as that user (a public pull gets an anonymous one). Each poll carries
-the context most recently resolved into the partition, so a token refresh or role change in any of its scopes (which
-keeps the key, and so the pull) reaches the next poll. Each table still
-keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
+the context a table most recently accepted into the partition (`ILiveSourceFactory.OnAccepted`; a context a newer one
+overtook never counts), so a token refresh or role change in any of its scopes (which keeps the key, and so the pull)
+reaches the next poll. A prerender seed only hydrates the table it was handed to: the shared pull publishes only rows it
+fetched, so a seed (which the browser supplies) never reaches another scope. Each table still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
 
 ## 10. Non-goals for v1
 

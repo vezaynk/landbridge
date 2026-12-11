@@ -2302,6 +2302,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _context = context;
             _resolved = resolved;
             _contextError = failure;
+            if (resolved is not null)
+            {
+                try
+                {
+                    _registration.Factory.OnAccepted(resolved);
+                }
+                catch (Exception)
+                {
+                    // A factory's bookkeeping must not take the table down (see ILiveSourceFactory.OnAccepted).
+                }
+            }
             if (resolved is null)
             {
                 // Resolving failed (fail closed): drop pending transactions and empty the view immediately, even if an
@@ -3458,7 +3469,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             ? seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer)
             : carried ?? new(table._keyComparer);
 
-        public bool IsSynced { get; private set; }
+        /// <summary>
+        /// Caught up. A seeded attachment starts synced: the seed is this scope's own hand-off, and the source need not
+        /// replay it (a shared source must not, since other scopes would take it as theirs).
+        /// </summary>
+        public bool IsSynced { get; private set; } = seed is not null;
 
         /// <summary>A batch was applied. Distinct from <see cref="IsSynced"/>, which a later termination clears.</summary>
         public bool HasDelivered { get; private set; }

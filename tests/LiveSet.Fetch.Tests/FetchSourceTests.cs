@@ -477,6 +477,44 @@ public sealed class FetchSourceTests
     }
 
     [Fact]
+    public async Task Fetch_PrerenderSeed_IsNotReplayedToAnotherScopeSharingThePull()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch(async (_, _) =>
+            {
+                await gate.Task;
+                return [new Todo(1, "from-server")];
+            }));
+
+        using var root = services.BuildServiceProvider();
+        using var seededScope = root.CreateScope();
+        var seeded = seededScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        // The seed comes from one circuit's persisted component state, which the browser supplies.
+        Assert.True(((ILiveTableSeeding<Todo>)seeded).TrySeed(new LiveSeed<Todo>(
+            "fetch:user:anonymous",
+            "fetch",
+            [new LiveSeedRow<Todo>("1", new Todo(1, "poison"))])));
+        using var seededRows = seeded.Connect().AsObservableCache();
+        Assert.True(seeded.IsSynced);
+        Assert.Equal("poison", seededRows.Lookup(1).Value.Title); // the seeding table starts from its own seed
+
+        using var otherScope = root.CreateScope();
+        var other = otherScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var otherRows = other.Connect().AsObservableCache();
+        Assert.Equal(seeded.SourceKey, other.SourceKey); // one shared pull
+        Assert.False(other.IsSynced);
+        Assert.Equal(0, otherRows.Count);
+        Assert.Null(((ILiveTableSeeding<Todo>)other).CreateSeed());
+
+        gate.SetResult();
+        await WaitUntil(() => other.IsSynced && seededRows.Lookup(1).Value.Title == "from-server");
+        Assert.Equal("from-server", otherRows.Lookup(1).Value.Title);
+    }
+
+    [Fact]
     public async Task Fetch_Reconnect_KeepsTheRowsWhileTheFreshPullRuns_AndWhenItFails()
     {
         var calls = 0;

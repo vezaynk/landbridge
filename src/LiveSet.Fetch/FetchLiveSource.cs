@@ -64,10 +64,19 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             ? PartitionKeyPrefix + partition
             : PrivateKeys.GetValue(context, _ => PrivateKeyPrefix + Guid.NewGuid().ToString("N"));
 
-        // The shared pull polls as the latest principal resolved into its partition: a token refresh or a role change
-        // keeps the key (and so the pull), but its next poll must carry the new credentials.
-        _partitions.Offer(key, context);
         return new LiveSourceRef(key, context);
+    }
+
+    // The shared pull polls as the latest principal accepted into its partition: a token refresh or a role change keeps
+    // the key (and so the pull), but its next poll must carry the new credentials. Only an accepted resolve counts: one a
+    // newer context overtook must not put an older principal (or another user's) back on the pull.
+    public void OnAccepted(LiveSourceRef source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!_mode.IsPublic && source.State is LiveContext context)
+        {
+            _partitions.Offer(source.Key, context);
+        }
     }
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
@@ -321,12 +330,10 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         _fetch = fetch;
         _options = options;
         _time = time;
-        if (seed is not null)
-        {
-            _currentRows = [.. seed.Rows.Select(r => r.Row)];
-            _hasSyncedOnce = true;
-            _seeded = true;
-        }
+        // The seed only times the first pull (RevalidateSeed). Its rows are the seeding scope's own prerender state, often
+        // supplied by the browser: the seeding table starts from them itself, and this sync, which other scopes may
+        // share, publishes only rows it fetched.
+        _seeded = seed is not null;
     }
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;

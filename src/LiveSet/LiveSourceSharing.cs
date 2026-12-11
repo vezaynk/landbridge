@@ -48,6 +48,8 @@ public sealed class LiveSourceShare<TRow, TKey>
 
         public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
 
+        public void OnAccepted(LiveSourceRef source) => inner.OnAccepted(source);
+
         public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
         {
             ArgumentNullException.ThrowIfNull(source);
