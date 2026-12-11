@@ -24,8 +24,11 @@ namespace LiveSet.Blazor.Analyzers;
 /// <c>await</c> in a function that has been entered (not one only declared or referenced as a method group), a delegate
 /// call or an overridable member counts as such a write. A ref only returned, or a ref-returning member read by value, does
 /// not. A write keeps it only when the value stored is provably the member itself or a LiveSet query over it
-/// (<c>m = m</c>, <c>m = m.Where(…)</c>, <c>Slot = Get()</c> where both return <c>ref m</c>, <c>(m, n) = (m, 1)</c>).
-/// A property access enters only the accessor it runs, an event <c>+=</c>/<c>-=</c> only <c>add</c>/<c>remove</c>.</item>
+/// on this instance (<c>m = m</c>, <c>m = (this).m</c>, <c>m = m.Where(…)</c>, <c>Slot = Get()</c> where both return
+/// <c>ref m</c>, <c>(m, n) = (m, 1)</c>); storage and values are resolved on the operation tree, not traced through locals
+/// (<c>var s = m; m = s;</c> counts as a fresh write). A property access enters only the accessor it runs, an event
+/// <c>+=</c>/<c>-=</c> only <c>add</c>/<c>remove</c>; nothing in a body only referenced (a method group) counts as run,
+/// including the calls it makes.</item>
 /// <item>Values it cannot see stored: an indexer, a method result or getter, a computed or overridable property, a component
 /// parameter. These are unknown, so silent.</item>
 /// <item>Iteration counts. A loop body is taken to run at least once (unless its condition is the constant <c>false</c>).</item>
@@ -4650,16 +4653,19 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     /// <list type="bullet">
     /// <item>A write in any form counts when its storage may be the member: an assignment (compound and <c>??=</c> too),
     /// a deconstruction, an increment, an <c>out</c>/<c>ref</c> argument, or taking a <c>ref</c> (a ref local, a ref
-    /// reassignment). The storage is resolved through parentheses, ref conditionals and switches, and the refs a
-    /// ref-returning member returns (an unknown ref-returning body may be the member). A ref only selected for return,
-    /// or a ref-returning member read by value, is not a write. A write whose stored value (paired by position in a
-    /// deconstruction) resolves on every branch to <c>m</c> itself, through the same forms with only known
-    /// ref-returning bodies, or to a LiveSet query over it, does not count, since it builds on the value it replaces.</item>
+    /// reassignment), or a foreach into it. The storage is resolved on the operation tree through value-keeping
+    /// conversions, ref conditionals and switches, and the refs a ref-returning member returns (an unknown ref-returning
+    /// body may be the member; one already being resolved is a cycle and resolves nowhere). A ref only selected for
+    /// return, or a ref-returning member read by value, is not a write. A write whose stored value (paired by position in
+    /// a deconstruction) resolves on every branch to <c>m</c> on this instance (<c>this</c>, <c>base</c> or implicit),
+    /// through the same forms with only known ref-returning bodies, or to a LiveSet query over it, does not count, since
+    /// it builds on the value it replaces. Locals are not traced: a value stored through one counts as fresh.</item>
     /// <item>It counts when it lies in the reading function before the read, or anywhere in a loop around the read, nested
     /// lambdas and local functions included (anywhere in the enclosing member when the read is in a lambda or local
     /// function other than the hook's own arguments, since it may run at any point); and when it lies in code called
     /// there: a method, accessor, indexer, operator, constructor or local function of this compilation, followed through
-    /// its own calls (a method group is followed for its writes, but is not entered; a property or event access enters
+    /// its own calls (a method group is followed for its writes, but is not entered, nor is anything it calls; a
+    /// deconstruction of a tuple runs no code; a property or event access enters
     /// only the accessor it runs: <c>get</c> for a read, <c>set</c> for an assignment, both for a compound one, <c>add</c>
     /// for <c>+=</c>, <c>remove</c> for <c>-=</c>). Code whose body is not known (a
     /// delegate call, an overridable member) counts as a write, as does an <c>await</c> in the own body of a function
@@ -4708,16 +4714,18 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         // A callee is scanned once entered (its awaits count) and once only referenced; an entered scan covers both.
         var entered = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
         var referenced = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        // The ref-returning members being resolved, for cycles.
+        var resolving = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
         return outermost.DescendantNodes()
             .Where(n => !n.Span.Contains(reference.Span) &&
                         (nested || n.Span.End <= reference.SpanStart || loops.Any(loop => loop.Span.Contains(n.Span))))
             .Any(n => MayWrite(n, outermost, inReadingFunction: true));
 
         // `body` is the function being scanned when it has been entered (the reading one, or a callee it invokes); null
-        // for one only referenced (a method group), whose writes may still run later but whose awaits suspend nothing here.
+        // for one only referenced (a method group) or reached from one, whose writes may still run later but whose
+        // awaits suspend nothing here.
         bool MayWrite(SyntaxNode node, SyntaxNode? body, bool inReadingFunction)
         {
-            var model = lifecycle.GetSemanticModel(context.Compilation, node.SyntaxTree);
             switch (node)
             {
                 // An await suspends only the function it is in: one in a nested function counts once that function is
@@ -4727,28 +4735,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 case UsingStatementSyntax { AwaitKeyword.RawKind: (int)SyntaxKind.AwaitKeyword }:
                 case LocalDeclarationStatementSyntax { AwaitKeyword.RawKind: (int)SyntaxKind.AwaitKeyword }:
                     return node.Ancestors().FirstOrDefault(IsFunctionSyntax) == body;
-                // A write whose storage may be the member: the member itself, or a ref that resolves to it.
-                case IdentifierNameSyntax or MemberAccessExpressionSyntax or InvocationExpressionSyntax or ElementAccessExpressionSyntax
-                    when node is not IdentifierNameSyntax { Parent: MemberAccessExpressionSyntax { Name: var memberName } } || memberName != node:
-                    if (!IsWriteTarget((ExpressionSyntax)node) ||
-                        !ResolvesToMember((ExpressionSyntax)node, model, must: false, new HashSet<ISymbol>(SymbolEqualityComparer.Default)))
-                    {
-                        break;
-                    }
-
-                    var assignment = node.Ancestors().OfType<AssignmentExpressionSyntax>().FirstOrDefault();
-                    var stored = StoredValue((ExpressionSyntax)node);
-                    var isStaleWrite = (stored ?? assignment?.Right) is { } written &&
-                                       staleValues.Any(v => written.Span.Contains(v.Span) && written.SyntaxTree == v.SyntaxTree);
-                    var buildsOnItself = stored is not null && BuildsOnMember(stored, model);
-                    var readFirst = inReadingFunction && !nested && loops.Count == 0 && assignment is not null && assignment.Span.Contains(reference.Span);
-                    return !isStaleWrite && !buildsOnItself && !readFirst;
             }
 
-            if (node is not ExpressionSyntax and not CommonForEachStatementSyntax and not UsingStatementSyntax ||
-                model.GetOperation(node, cancellationToken) is not { } operation)
+            if (node is not ExpressionSyntax and not CommonForEachStatementSyntax and not UsingStatementSyntax and not ArgumentSyntax and not VariableDeclaratorSyntax ||
+                lifecycle.GetSemanticModel(context.Compilation, node.SyntaxTree).GetOperation(node, cancellationToken) is not { } operation)
             {
                 return false;
+            }
+
+            if (WritesMember(operation, inReadingFunction))
+            {
+                return true;
             }
 
             foreach (var (callee, invoked) in CalledMembers(operation))
@@ -4763,15 +4760,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     continue;
                 }
 
-                if (callee.ContainingType?.TypeKind == TypeKind.Interface ||
-                    (callee is { IsVirtual: true } or { IsAbstract: true } or { IsOverride: true, IsSealed: false } && callee.ContainingType?.IsSealed != true))
+                if (IsOverridable(callee))
                 {
                     return true;
                 }
 
-                if ((invoked ? entered.Add(callee) : !entered.Contains(callee) && referenced.Add(callee)) &&
+                // A call runs its callee only when the code making it runs: inside a body only referenced, it is a
+                // reference too.
+                var enters = invoked && body is not null;
+                if ((enters ? entered.Add(callee) : !entered.Contains(callee) && referenced.Add(callee)) &&
                     callee.DeclaringSyntaxReferences.Any(r => r.GetSyntax(cancellationToken) is var calleeBody &&
-                                                              calleeBody.DescendantNodesAndSelf().Any(n => MayWrite(n, invoked ? calleeBody : null, inReadingFunction: false))))
+                                                              calleeBody.DescendantNodesAndSelf().Any(n => MayWrite(n, enters ? calleeBody : null, inReadingFunction: false))))
                 {
                     return true;
                 }
@@ -4780,180 +4779,221 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return false;
         }
 
-        // Whether a value is the member itself or a chain of LiveSet query operators on it (`m.Where(…)`), which builds on
-        // the value it reads. Any other call is not understood.
-        bool BuildsOnMember(ExpressionSyntax value, SemanticModel model)
+        // Whether an operation writes storage that may be the member, other than with the value it already holds: an
+        // assignment, deconstruction (elements paired by position), compound assignment, increment, event assignment,
+        // `out`/`ref` argument, ref local or ref reassignment (taking the ref is the write), or foreach target.
+        bool WritesMember(IOperation operation, bool inReadingFunction)
         {
-            while (true)
+            switch (operation)
             {
-                switch (value)
-                {
-                    case ParenthesizedExpressionSyntax parenthesized:
-                        value = parenthesized.Expression;
-                        continue;
-                    case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } suppressed:
-                        value = suppressed.Operand;
-                        continue;
-                    case InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax receiverCall } call
-                        when model.GetSymbolInfo(call, cancellationToken).Symbol is IMethodSymbol { DeclaringSyntaxReferences.IsEmpty: true } method &&
-                             method.ContainingNamespace?.ToDisplayString() is "LiveSet" or "LiveSet.Blazor":
-                        value = receiverCall.Expression;
-                        continue;
-                }
-
-                return ResolvesToMember(value, model, must: true, new HashSet<ISymbol>(SymbolEqualityComparer.Default));
+                case ISimpleAssignmentOperation { IsRef: true } refAssignment:
+                    return MayBeMember(refAssignment.Value);
+                case ISimpleAssignmentOperation assignment:
+                    return Stores(assignment.Target, assignment.Value, operation, inReadingFunction);
+                case IDeconstructionAssignmentOperation deconstruction:
+                    return Pair(deconstruction.Target, deconstruction.Value).Any(p => Stores(p.Target, p.Value, operation, inReadingFunction));
+                case ICompoundAssignmentOperation compound:
+                    return MayBeMember(compound.Target);
+                case ICoalesceAssignmentOperation coalesce:
+                    return MayBeMember(coalesce.Target);
+                case IIncrementOrDecrementOperation increment:
+                    return MayBeMember(increment.Target);
+                case IEventAssignmentOperation eventAssignment:
+                    return MayBeMember(eventAssignment.EventReference);
+                case IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } argument:
+                    return MayBeMember(argument.Value);
+                case IVariableDeclaratorOperation { Symbol.RefKind: RefKind.Ref, Initializer.Value: var taken }:
+                    return MayBeMember(taken);
+                case IForEachLoopOperation { LoopControlVariable: var loopTarget } when loopTarget is not IVariableDeclaratorOperation:
+                    return Pair(loopTarget, null).Any(p => MayBeMember(p.Target));
+                default:
+                    return false;
             }
         }
 
-        // Whether the storage an expression denotes is the member: through parentheses, `!`, ref conditionals and
-        // switches, and the refs a ref-returning member or local function returns. With `must`, on every branch and
-        // only for this instance (an unknown body is not); otherwise on some branch (an unknown body may be).
-        bool ResolvesToMember(ExpressionSyntax expression, SemanticModel model, bool must, HashSet<ISymbol> visiting)
+        // An assignment of `value` (null when it cannot be paired) to `target` replaces the stale value when the target may
+        // be the member, unless the value is one of its stale writes, builds on the member itself, or is read in the
+        // same assignment that the read is part of.
+        bool Stores(IOperation target, IOperation? value, IOperation write, bool inReadingFunction)
         {
-            switch (expression)
+            if (!MayBeMember(target))
             {
-                case ParenthesizedExpressionSyntax parenthesized:
-                    return ResolvesToMember(parenthesized.Expression, model, must, visiting);
-                case RefExpressionSyntax reference:
-                    return ResolvesToMember(reference.Expression, model, must, visiting);
-                case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } suppressed:
-                    return ResolvesToMember(suppressed.Operand, model, must, visiting);
-                case ConditionalExpressionSyntax conditional:
+                return false;
+            }
+
+            var written = value?.Syntax ?? write.Syntax;
+            var isStaleWrite = staleValues.Any(v => written.SyntaxTree == v.SyntaxTree && written.Span.Contains(v.Span));
+            var buildsOnItself = value is not null && BuildsOnMember(value);
+            var readFirst = inReadingFunction && !nested && loops.Count == 0 &&
+                            write.Syntax.SyntaxTree == reference.SyntaxTree && write.Syntax.Span.Contains(reference.Span);
+            return !isStaleWrite && !buildsOnItself && !readFirst;
+        }
+
+        // Whether a value is the member itself or a chain of LiveSet query operators on it (`m.Where(…)`), which builds on
+        // the value it reads. Any other call is not understood.
+        bool BuildsOnMember(IOperation value)
+        {
+            while (Unwrap(value) is IInvocationOperation { TargetMethod: { DeclaringSyntaxReferences.IsEmpty: true } method } query &&
+                   method.ContainingNamespace?.ToDisplayString() is "LiveSet" or "LiveSet.Blazor" &&
+                   (method.IsExtensionMethod ? query.Arguments.FirstOrDefault()?.Value : query.Instance) is { } receiver)
+            {
+                value = receiver;
+            }
+
+            return Resolves(value, must: true);
+        }
+
+        bool MayBeMember(IOperation? storage) => Resolves(storage, must: false);
+
+        // Whether the storage an operation denotes is the member: through conversions, ref conditionals and switches, and
+        // the refs a ref-returning member or local function returns. With `must`, on every branch and only for this
+        // instance (an unknown body or receiver is not); otherwise on some branch (an unknown body may be).
+        bool Resolves(IOperation? operation, bool must)
+        {
+            switch (Unwrap(operation))
+            {
+                case IConditionalOperation { WhenFalse: { } whenFalse } conditional:
                     return must
-                        ? ResolvesToMember(conditional.WhenTrue, model, must, visiting) && ResolvesToMember(conditional.WhenFalse, model, must, visiting)
-                        : ResolvesToMember(conditional.WhenTrue, model, must, visiting) || ResolvesToMember(conditional.WhenFalse, model, must, visiting);
-                case SwitchExpressionSyntax switchExpression:
+                        ? Resolves(conditional.WhenTrue, must) && Resolves(whenFalse, must)
+                        : Resolves(conditional.WhenTrue, must) || Resolves(whenFalse, must);
+                case ISwitchExpressionOperation switchExpression:
                     return must
-                        ? switchExpression.Arms.All(arm => ResolvesToMember(arm.Expression, model, must, visiting))
-                        : switchExpression.Arms.Any(arm => ResolvesToMember(arm.Expression, model, must, visiting));
-                case TupleExpressionSyntax tuple:
-                    return !must && tuple.Arguments.Any(argument => ResolvesToMember(argument.Expression, model, must, visiting));
-                case DeclarationExpressionSyntax:
+                        ? switchExpression.Arms.All(arm => Resolves(arm.Value, must))
+                        : switchExpression.Arms.Any(arm => Resolves(arm.Value, must));
+                case ITupleOperation tuple:
+                    return !must && tuple.Elements.Any(element => Resolves(element, must));
+                case IMemberReferenceOperation reference:
+                    if (must && !IsThisInstance(reference.Instance))
+                    {
+                        return false;
+                    }
+
+                    if (SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(reference.Member), canonical))
+                    {
+                        return true;
+                    }
+
+                    return reference is IPropertyReferenceOperation { Property: { ReturnsByRef: true, GetMethod: { } getter } } &&
+                           ThroughRefReturn(getter, must);
+                case IInvocationOperation { TargetMethod.ReturnsByRef: true } invocation:
+                    return (!must || IsThisInstance(invocation.Instance)) && ThroughRefReturn(invocation.TargetMethod, must);
+                default:
                     return false;
             }
+        }
 
-            if (must && !OnThisInstance(expression))
-            {
-                return false;
-            }
-
-            var symbol = model.GetSymbolInfo(expression, cancellationToken).Symbol;
-            if (symbol is null)
-            {
-                return false;
-            }
-
-            if (SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(symbol), canonical))
-            {
-                return true;
-            }
-
-            var refReturning = symbol switch
-            {
-                IPropertySymbol { ReturnsByRef: true } property => property.GetMethod,
-                IMethodSymbol { ReturnsByRef: true } method => method,
-                _ => null,
-            };
-            if (refReturning is null)
-            {
-                return false;
-            }
-
-            if (refReturning.DeclaringSyntaxReferences.IsEmpty ||
-                refReturning.ContainingType?.TypeKind == TypeKind.Interface ||
-                (refReturning is { IsVirtual: true } or { IsAbstract: true } or { IsOverride: true, IsSealed: false } && refReturning.ContainingType?.IsSealed != true))
+        // Whether the refs a ref-returning member returns resolve to the member. A member on the resolution stack is a
+        // cycle, which resolves nowhere.
+        bool ThroughRefReturn(IMethodSymbol method, bool must)
+        {
+            method = method.OriginalDefinition;
+            if (method.DeclaringSyntaxReferences.IsEmpty || IsOverridable(method))
             {
                 return !must;
             }
 
-            if (!visiting.Add(refReturning.OriginalDefinition))
+            if (!resolving.Add(method))
             {
                 return false;
             }
 
-            bool Returns(ExpressionSyntax returned, SyntaxNode returningBody) =>
-                ResolvesToMember(returned, lifecycle.GetSemanticModel(context.Compilation, returningBody.SyntaxTree), must, visiting);
-
-            var bodies = refReturning.DeclaringSyntaxReferences.Select(r => r.GetSyntax(cancellationToken)).ToList();
-            return must
-                ? bodies.All(b => ReturnedExpressions(b).ToList() is { Count: > 0 } returned && returned.All(e => Returns(e, b)))
-                : bodies.Any(b => ReturnedExpressions(b).Any(e => Returns(e, b)));
-        }
-    }
-
-    /// <summary>Whether an expression names a member of the instance at hand: <c>m</c>, <c>this.m</c>, <c>M()</c>, <c>this.M()</c>.</summary>
-    private static bool OnThisInstance(ExpressionSyntax expression) =>
-        (expression is InvocationExpressionSyntax invocation ? invocation.Expression : expression) is
-            IdentifierNameSyntax or MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax };
-
-    /// <summary>
-    /// The value stored into a write target, pairing a deconstruction's elements by position (<c>(a, b) = (x, y)</c>
-    /// stores <c>x</c> in <c>a</c>); <see langword="null"/> where it is not a simple assignment or cannot be paired.
-    /// </summary>
-    private static ExpressionSyntax? StoredValue(ExpressionSyntax target)
-    {
-        var positions = new List<int>();
-        SyntaxNode current = target;
-        while (true)
-        {
-            switch (current.Parent)
+            try
             {
-                case ArgumentSyntax { Parent: TupleExpressionSyntax tuple } argument:
-                    positions.Add(tuple.Arguments.IndexOf(argument));
-                    current = tuple;
-                    continue;
-                case ParenthesizedExpressionSyntax or RefExpressionSyntax:
-                case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression }:
-                case ConditionalExpressionSyntax conditional when conditional.Condition != current:
-                case SwitchExpressionArmSyntax arm when arm.Expression == current:
-                case SwitchExpressionSyntax switchExpression when switchExpression.GoverningExpression != current:
-                    current = current.Parent;
-                    continue;
-                case AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } assignment when assignment.Left == current:
-                    var value = assignment.Right;
-                    for (var i = positions.Count - 1; i >= 0; i--)
+                var returned = new List<IOperation?>();
+                foreach (var declaration in method.DeclaringSyntaxReferences.Select(r => r.GetSyntax(cancellationToken)))
+                {
+                    var bodyOperation = lifecycle.GetSemanticModel(context.Compilation, declaration.SyntaxTree).GetOperation(declaration, cancellationToken);
+                    if (bodyOperation is null)
                     {
-                        while (value is ParenthesizedExpressionSyntax parenthesized)
-                        {
-                            value = parenthesized.Expression;
-                        }
-
-                        if (value is not TupleExpressionSyntax valueTuple || positions[i] >= valueTuple.Arguments.Count)
-                        {
-                            return null;
-                        }
-
-                        value = valueTuple.Arguments[positions[i]].Expression;
+                        returned.Add(null);
+                        continue;
                     }
 
-                    return value;
-                default:
-                    return null;
+                    CollectReturns(bodyOperation is ILocalFunctionOperation localFunction ? localFunction.Body ?? bodyOperation : bodyOperation, returned);
+                }
+
+                return must
+                    ? returned.Count > 0 && returned.All(r => Resolves(r, must))
+                    : returned.Count == 0 || returned.Any(r => r is null || Resolves(r, must));
+            }
+            finally
+            {
+                resolving.Remove(method);
             }
         }
     }
 
-    /// <summary>The expressions a function's own body returns (its expression body, or its <c>return</c> statements).</summary>
-    private static IEnumerable<ExpressionSyntax> ReturnedExpressions(SyntaxNode function)
+    /// <summary>The values a function body returns, not counting nested lambdas and local functions.</summary>
+    private static void CollectReturns(IOperation operation, List<IOperation?> returned)
     {
-        var expressionBody = function switch
+        foreach (var child in operation.ChildOperations)
         {
-            ArrowExpressionClauseSyntax arrow => arrow,
-            BaseMethodDeclarationSyntax method => method.ExpressionBody,
-            AccessorDeclarationSyntax accessor => accessor.ExpressionBody,
-            LocalFunctionStatementSyntax local => local.ExpressionBody,
-            _ => null,
-        };
-        if (expressionBody is not null)
+            switch (child)
+            {
+                case IReturnOperation { Kind: OperationKind.Return } @return:
+                    returned.Add(@return.ReturnedValue);
+                    break;
+                case IAnonymousFunctionOperation or ILocalFunctionOperation:
+                    break;
+                default:
+                    CollectReturns(child, returned);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The targets of a deconstruction (or a foreach into existing variables), each with the value it receives when the
+    /// value is a tuple literal that pairs with it by position, or <see langword="null"/>.
+    /// </summary>
+    private static IEnumerable<(IOperation Target, IOperation? Value)> Pair(IOperation target, IOperation? value)
+    {
+        if (Unwrap(target) is not ITupleOperation targetTuple)
         {
-            return [expressionBody.Expression];
+            yield return (target, value);
+            yield break;
         }
 
-        return function.DescendantNodes(n => n == function || !IsFunctionSyntax(n))
-            .OfType<ReturnStatementSyntax>()
-            .Select(static r => r.Expression)
-            .OfType<ExpressionSyntax>();
+        var valueTuple = Unwrap(value) as ITupleOperation;
+        for (var i = 0; i < targetTuple.Elements.Length; i++)
+        {
+            var element = valueTuple is not null && i < valueTuple.Elements.Length ? valueTuple.Elements[i] : null;
+            foreach (var pair in Pair(targetTuple.Elements[i], element))
+            {
+                yield return pair;
+            }
+        }
     }
+
+    /// <summary>
+    /// An operation without the conversions that keep its value (identity, reference, nullable, tuple; not a
+    /// user-defined one, which computes a new value) and without parentheses.
+    /// </summary>
+    private static IOperation? Unwrap(IOperation? operation)
+    {
+        while (true)
+        {
+            switch (operation)
+            {
+                case IConversionOperation { OperatorMethod: null } conversion:
+                    operation = conversion.Operand;
+                    continue;
+                case IParenthesizedOperation parenthesized:
+                    operation = parenthesized.Operand;
+                    continue;
+                default:
+                    return operation;
+            }
+        }
+    }
+
+    /// <summary>Whether a receiver is the instance at hand (<c>this</c>, <c>base</c>, or implicit), or absent (a static member).</summary>
+    private static bool IsThisInstance(IOperation? instance) =>
+        Unwrap(instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance };
+
+    private static bool IsOverridable(ISymbol member) =>
+        member.ContainingType?.TypeKind == TypeKind.Interface ||
+        (member is { IsVirtual: true } or { IsAbstract: true } or { IsOverride: true, IsSealed: false } && member.ContainingType?.IsSealed != true);
 
     /// <summary>
     /// Whether reading <paramref name="member"/> yields what was last stored in it: a field, a field-like event, or a
@@ -5055,7 +5095,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 break;
         }
 
-        static bool IsFromSource(ITypeSymbol? type) => type is not null && type.Locations.Any(static l => l.IsInSource);
+        static bool IsFromSource(ITypeSymbol? type) => type is { IsTupleType: false } && type.Locations.Any(static l => l.IsInSource);
     }
 
     /// <summary>
@@ -5093,44 +5133,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static bool IsLoopStatement(SyntaxNode node) =>
         node is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or CommonForEachStatementSyntax;
-
-    /// <summary>
-    /// Whether an expression's storage is written where it stands: assigned, deconstructed into, incremented, passed by
-    /// ref/out, or taken by ref (a ref local, a ref reassignment, a ref conditional written through). A ref only selected
-    /// for return (<c>=&gt; ref m</c>, <c>return ref (c ? ref a : ref b)</c>) is not a write: the caller decides that.
-    /// </summary>
-    private static bool IsWriteTarget(ExpressionSyntax expression)
-    {
-        SyntaxNode current = expression;
-        var takenByRef = false;
-        while (true)
-        {
-            switch (current.Parent)
-            {
-                case RefExpressionSyntax:
-                    takenByRef = true;
-                    break;
-                case ParenthesizedExpressionSyntax or TupleExpressionSyntax or ArgumentSyntax { Parent: TupleExpressionSyntax }:
-                case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression }:
-                case ConditionalExpressionSyntax conditional when conditional.Condition != current:
-                case SwitchExpressionArmSyntax arm when arm.Expression == current:
-                case SwitchExpressionSyntax switchExpression when switchExpression.GoverningExpression != current:
-                    break;
-                default:
-                    return current.Parent switch
-                    {
-                        AssignmentExpressionSyntax assignment => assignment.Left == current || takenByRef,
-                        PrefixUnaryExpressionSyntax prefix => prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression),
-                        PostfixUnaryExpressionSyntax postfix => postfix.IsKind(SyntaxKind.PostIncrementExpression) || postfix.IsKind(SyntaxKind.PostDecrementExpression),
-                        ArgumentSyntax argument => !argument.RefKindKeyword.IsKind(SyntaxKind.None) && !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword),
-                        ArrowExpressionClauseSyntax or ReturnStatementSyntax => false,
-                        _ => takenByRef,
-                    };
-            }
-
-            current = current.Parent;
-        }
-    }
 
     private static bool IsFunctionSyntax(SyntaxNode n) =>
         n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or ArrowExpressionClauseSyntax { Parent: BasePropertyDeclarationSyntax } or

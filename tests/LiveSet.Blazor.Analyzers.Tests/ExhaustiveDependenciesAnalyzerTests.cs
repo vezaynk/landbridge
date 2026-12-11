@@ -3981,11 +3981,20 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
         // Cursor review 6307611831, finding 2: referring to a method first does not stop a later call from entering it.
         var memberTemplate = template
-            .Replace("public override async Task SetParametersAsync", "private async Task Deferred() { await Task.Yield(); }\n\n    public override async Task SetParametersAsync", StringComparison.Ordinal);
+            .Replace(
+                "public override async Task SetParametersAsync",
+                "private async Task Deferred() { await Task.Yield(); }\n    private async Task Child() { await Task.Yield(); }\n    private async Task Parent() { await Child(); }\n\n    public override async Task SetParametersAsync",
+                StringComparison.Ordinal);
         var memberGroup = memberTemplate.Replace("BEFORE_READ", "Func<Task> pending = Deferred;", StringComparison.Ordinal);
         Assert.Equal(["_copy"], (await GetAnalyzerDiagnosticsAsync(memberGroup)).Select(d => GetHighlightedText(memberGroup, d)).ToArray());
         var memberGroupThenCall = memberTemplate.Replace("BEFORE_READ", "Func<Task> pending = Deferred; _ = Deferred();", StringComparison.Ordinal);
         Assert.Empty(await GetAnalyzerDiagnosticsAsync(memberGroupThenCall));
+
+        // Cursor review 6308350458, finding 4: nothing inside a body only referenced runs, its calls included.
+        var nestedGroup = memberTemplate.Replace("BEFORE_READ", "Func<Task> pending = Parent;", StringComparison.Ordinal);
+        Assert.Equal(["_copy"], (await GetAnalyzerDiagnosticsAsync(nestedGroup)).Select(d => GetHighlightedText(nestedGroup, d)).ToArray());
+        var nestedCall = memberTemplate.Replace("BEFORE_READ", "_ = Parent();", StringComparison.Ordinal);
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(nestedCall));
     }
 
     // Cursor review 6307157578, finding 2. Reading a ref-returning property or method by value stores nothing; taking its
@@ -4037,6 +4046,26 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     [InlineData("GetterWritesSrc ??= Todos.Where(t => t.Done);", false)]
     [InlineData("Evt += static () => { };", true)]
     [InlineData("Evt -= static () => { };", false)]
+    // Cursor review 6308350458, finding 1: deconstructing a tuple runs no code of this compilation.
+    [InlineData("(_n, _m) = (1, 2);", true)]
+    [InlineData("(Slot, _n) = (Get(), 1);", true)]
+    [InlineData("(_other, _n) = (Todos.Where(t => t.Done), 1);", true)]
+    [InlineData("(Slot, _n) = (Other, 1);", false)]
+    // Finding 2: a ref-returning member resolved once can be resolved again on another branch; a cycle stays unknown.
+    [InlineData("_src = ProjectId > 0 ? Slot : Slot;", true)]
+    [InlineData("_src = ProjectId > 0 ? Get() : Get();", true)]
+    [InlineData("_src = ProjectId > 0 ? ViaSlot() : Slot;", true)]
+    [InlineData("_src = ProjectId switch { 0 => Get(), _ => Get() };", true)]
+    [InlineData("_src = TwoReturns();", true)]
+    [InlineData("_src = ProjectId > 0 ? Get() : Other;", false)]
+    [InlineData("_src = Recur();", false)]
+    // Finding 3: the receiver is this instance however it is written, and a reference conversion keeps the value.
+    [InlineData("_src = (this)._src;", true)]
+    [InlineData("Slot = (this).Slot;", true)]
+    [InlineData("_src = (this).Get();", true)]
+    [InlineData("_src = this.Get();", true)]
+    [InlineData("_src = (LiveStream<Todo, int>?)_src;", true)]
+    [InlineData("_src = new C()._src;", false)]
     public async Task ARefReturnReadByValue_IsNotAWrite_ButTakingItsRefIs(string beforeRead, bool reports)
     {
         var source = CommonPreamble + """
@@ -4058,7 +4087,14 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 private ref LiveStream<Todo, int>? Cond() => ref (ProjectId > 0 ? ref _src : ref _src);
                 private void Snap(ref LiveStream<Todo, int>? stream) => stream = Todos.Where(t => t.Done);
 
-                private int _n;
+                private int _n, _m;
+                private ref LiveStream<Todo, int>? ViaSlot() => ref Slot;
+                private ref LiveStream<Todo, int>? Recur() => ref Recur();
+                private ref LiveStream<Todo, int>? TwoReturns()
+                {
+                    if (ProjectId > 0) return ref Slot;
+                    return ref Slot;
+                }
                 private LiveStream<Todo, int>? SetterWritesSrc { get => _other; set => _src = value; }
                 private LiveStream<Todo, int>? GetterWritesSrc
                 {
@@ -4066,6 +4102,49 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     set { }
                 }
                 private event Action? Evt { add { } remove { _src = Todos.Where(t => t.Done); } }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    BEFORE_READ
+                    _copy = _src;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """.Replace("BEFORE_READ", beforeRead, StringComparison.Ordinal);
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(reports ? ["_copy"] : Array.Empty<string>(), diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
+    // Cursor review 6308350458, finding 3: `base` is this instance too, so storing the member back through it keeps the
+    // stale stream; a fresh value stored through it replaces it.
+    [Theory]
+    [InlineData("_src = base._src;", true)]
+    [InlineData("_src = base.Get();", true)]
+    [InlineData("base.Get() = _src;", true)]
+    [InlineData("base.Get() = Todos.Where(t => t.Done);", false)]
+    public async Task AWriteThroughBase_ResolvesToThisInstance(string beforeRead, bool reports)
+    {
+        var source = CommonPreamble + """
+
+            public abstract class Holder : LiveComponentBase
+            {
+                protected LiveStream<Todo, int>? _src;
+                protected ref LiveStream<Todo, int>? Get() => ref _src;
+            }
+
+            public sealed class C : Holder
+            {
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
 
                 public override Task SetParametersAsync(ParameterView parameters)
                 {
