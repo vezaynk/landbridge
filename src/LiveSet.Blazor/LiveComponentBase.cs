@@ -132,6 +132,17 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerLineNumber] int callerLine = 0) =>
         Binder.UseLiveValue(value, initial, dependencies, key, callerFile, callerLine);
 
+    /// <inheritdoc cref="LiveBinder.UsePacedMutations{TInput}(ILiveTransactions, Action{TInput, ILiveTransactionBuilder}, Func{LivePacedContext, Task}, LivePacingStrategy, string?, string, int)"/>
+    protected LivePacedMutations<TInput> UsePacedMutations<TInput>(
+        ILiveTransactions transactions,
+        Action<TInput, ILiveTransactionBuilder> onMutate,
+        Func<LivePacedContext, Task> persist,
+        LivePacingStrategy strategy,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0) =>
+        Binder.UsePacedMutations(transactions, onMutate, persist, strategy, key, callerFile, callerLine);
+
     /// <inheritdoc cref="LiveBinder.UseReactiveVar{T}(T, IEqualityComparer{T}?, string?, string, int)"/>
     protected ReactiveVar<T> UseReactiveVar<T>(
         T value,
