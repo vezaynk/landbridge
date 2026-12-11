@@ -2179,7 +2179,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 "_partialStale",
                 "_switchedMissingArm",
                 "_nonExhaustive",
-                "_skippedByGoto",
+                // `_skippedByGoto` is deliberately silent: goto bails the analysis (Scope notes).
             ],
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
@@ -2480,12 +2480,11 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        // `_switchGotoSkipped` and `_skippedViaGotoDefault` are deliberately silent: goto bails the analysis (Scope notes).
         Assert.Equal(
             [
                 "_staleOutBeforeApply",
                 "_refHalfStale",
-                "_switchGotoSkipped",
-                "_skippedViaGotoDefault",
                 "_baseBypassed",
                 "_refViaPartialTryCatch",
             ],
@@ -2742,15 +2741,14 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             }
             """;
 
+        // Deliberately silent (see the Scope notes): the goto components (`_fourHopSkipped`, `_twentyHopSkipped`), since
+        // goto bails the SetParametersAsync analysis; and `_forEachDynamic`, since a loop body is taken to run.
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
         Assert.Equal(
             [
-                "_fourHopSkipped",
-                "_twentyHopSkipped",
                 "_chainedWarn",
                 "_overwrittenOnOneBranchOnly",
                 "_escapedBeforeOverwrite",
-                "_forEachDynamic",
             ],
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
@@ -2796,8 +2794,9 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task AnObjectInitializer_IsANonEmptyForEach_OnlyWhenItAddsAnElement()
+    public async Task AForEachBody_IsTakenToRun_WhateverTheCollection()
     {
+        // Iteration counts are not tracked (Scope notes): even the capacity-only, empty collection is silent.
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -2830,7 +2829,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_capacityOnly"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
@@ -2874,8 +2873,9 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task AForLoopWhoseFirstTestHolds_EntersAtLeastOnce()
+    public async Task AForBody_IsTakenToRun_WhateverItsFirstTest()
     {
+        // Iteration counts are not tracked (Scope notes): `i < 0` is silent too.
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -2909,12 +2909,13 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_zeroBound"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
-    public async Task AWriteThatCarriesTheStaleValue_ThroughAnAliasOrASnapshot_DoesNotKillIt()
+    public async Task AWriteThroughAnAliasOrASnapshot_IsAnOverwrite_SoItsCopyIsSilent()
     {
+        // Values are not tracked (Scope notes): `_a = alias` overwrites `_a`, whatever `alias` holds.
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -2957,13 +2958,13 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_aCopy", "_bCopy", "_cCopy"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
-    public async Task AForHeader_ThatLaterAssignsANonConstant_IsNotProvenToEnter()
+    public async Task AForHeaderThatAssignsANonConstant_StillHasItsBodyTakenToRun()
     {
-        // `-1 < 1u` compares as long and is true (the loop does run), so that one stays quiet.
+        // Iteration counts are not tracked (Scope notes).
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -2993,7 +2994,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_comma"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
@@ -3125,13 +3126,30 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
     }
 
+    // Cursor review 6289611015, finding 1. Declared `DerivedC()`: its implicit `base()` is bound by the compiler (the constructor body operation's initializer),
+    // so the analyzer follows the constructor overload resolution picks, including the two pairs a hand-written ranking
+    // got wrong (`params int[]` over `(int = 0, params int[])`, and `params ReadOnlySpan<int>` over `params int[]`).
+    // Implicit `DerivedC()`: nothing to bind; only an accessible parameterless base constructor is known to win, and
+    // anything else is unknown, so the hook is not taken to run through it (silent, see the Scope notes).
     [Theory]
-    [InlineData("public BaseC(int unused = 0) => RenderCore();\n    public BaseC() {}", false)]
-    [InlineData("private BaseC() {}\n    public BaseC(int unused = 0) => RenderCore();", true)]
-    [InlineData("public BaseC(params int[] xs) => RenderCore();\n    public BaseC() {}", false)]
-    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(int unused = 0) => RenderCore();", true)]
-    [InlineData("public BaseC(int unused = 0) => RenderCore();\n    public BaseC(params int[] xs) {}", true)]
-    public async Task AnImplicitBaseConstructorCall_PicksTheOverloadResolutionWinner(string constructors, bool renders)
+    [InlineData("public BaseC(int unused = 0) => RenderCore();\n    public BaseC() {}", true, false)]
+    [InlineData("public BaseC(int unused = 0) => RenderCore();\n    public BaseC() {}", false, false)]
+    [InlineData("public BaseC(params int[] xs) => RenderCore();\n    public BaseC() {}", true, false)]
+    [InlineData("public BaseC(params int[] xs) => RenderCore();\n    public BaseC() {}", false, false)]
+    [InlineData("public BaseC() => RenderCore();\n    public BaseC(int unused = 0) {}", true, true)]
+    [InlineData("public BaseC() => RenderCore();\n    public BaseC(int unused = 0) {}", false, true)]
+    [InlineData("private BaseC() {}\n    public BaseC(int unused = 0) => RenderCore();", true, true)]
+    [InlineData("private BaseC() {}\n    public BaseC(int unused = 0) => RenderCore();", false, false)]
+    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(int unused = 0) => RenderCore();", true, true)]
+    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(int unused = 0) => RenderCore();", false, false)]
+    [InlineData("public BaseC(params int[] xs) => RenderCore();\n    public BaseC(int unused = 0, params int[] ys) {}", true, true)]
+    [InlineData("public BaseC(params int[] xs) => RenderCore();\n    public BaseC(int unused = 0, params int[] ys) {}", false, false)]
+    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(int unused = 0, params int[] ys) => RenderCore();", true, false)]
+    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(int unused = 0, params int[] ys) => RenderCore();", false, false)]
+    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(params System.ReadOnlySpan<int> xs) => RenderCore();", true, true)]
+    [InlineData("public BaseC(params int[] xs) {}\n    public BaseC(params System.ReadOnlySpan<int> xs) => RenderCore();", false, false)]
+    [InlineData("public BaseC(params System.ReadOnlySpan<int> xs) => RenderCore();\n    public BaseC(params int[] xs) {}", true, true)]
+    public async Task AnImplicitBaseConstructorCall_IsBoundByTheCompiler_OrUnknownAndSilent(string constructors, bool derivedDeclaresConstructor, bool renders)
     {
         var source = CommonPreamble + """
 
@@ -3155,6 +3173,8 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
             public sealed class DerivedC : BaseC
             {
+                DERIVED_CTOR
+
                 protected override void BuildRenderTree(RenderTreeBuilder b) {}
 
                 public override Task SetParametersAsync(ParameterView parameters)
@@ -3163,15 +3183,17 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     return Task.CompletedTask;
                 }
             }
-            """.Replace("CTORS", constructors, StringComparison.Ordinal);
+            """.Replace("CTORS", constructors, StringComparison.Ordinal)
+            .Replace("DERIVED_CTOR", derivedDeclaresConstructor ? "public DerivedC() {}" : "", StringComparison.Ordinal);
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
         Assert.Equal(renders ? ["_s"] : Array.Empty<string>(), diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
     [Fact]
-    public async Task AWriteWhoseValueMayAliasTheStaleStream_ThroughAnyFlow_DoesNotKillIt()
+    public async Task AWriteWhoseValueMayAliasTheStaleStream_IsStillAnOverwrite_SoItsCopyIsSilent()
     {
+        // Values are not tracked (Scope notes): each of these writes counts as an overwrite.
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -3235,7 +3257,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_aCopy", "_bCopy", "_cCopy", "_dCopy", "_eCopy"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
@@ -3283,8 +3305,9 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task AValueFollowedToItsWrite_IsNotFreshIfSomethingInBetweenMayRewriteIt()
+    public async Task AnOverwrite_DropsTheStaleWrite_WhateverItsValueHolds()
     {
+        // Values are not tracked (Scope notes): `_a = _aHold` overwrites `_a`, even after `Snapshot()`.
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -3325,13 +3348,13 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_aCopy", "_bCopy"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
-    public async Task AFreshWriteInAStatementWhoseBodyAlwaysRuns_KillsTheStaleWrite()
+    public async Task AWriteInANestedStatement_DropsTheStaleWrite()
     {
-        // A try block with a catch may stop before the write and still reach the copy, so `_g` stays stale.
+        // Any write that may run before the read counts, so the try-with-catch `_g` is silent too.
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -3392,7 +3415,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source, allowUnsafe: true);
-        Assert.Equal(["_gCopy"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
     }
 
     [Fact]
@@ -3463,8 +3486,9 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task AForHeaderElement_ForgetsOnlyTheLocalsItCanWrite()
+    public async Task AForHeaderElement_DoesNotStopTheBodyBeingTakenToRun()
     {
+        // Iteration counts are not tracked (Scope notes).
         const string source = CommonPreamble + """
 
             public sealed class C : LiveComponentBase
@@ -3504,7 +3528,442 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(["_byRef", "_captured"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Empty(diagnostics);
+    }
+
+    // Cursor review 6289611015, finding 2. An indexer's value is not tracked: `_src = this[0]` is an overwrite of unknown
+    // value, so the pre-apply stream it returns here goes unreported. Likewise a method result: what a called method reads
+    // is unknown, since it may run after any write in its caller. Both deliberately silent (Scope notes).
+    [Fact]
+    public async Task AnIndexerOrMethodResult_IsUnknown_SoItIsSilent()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private LiveStream<Todo, int>? _viaMethod;
+                private LiveStream<Todo, int>? _methodCopy;
+
+                private LiveStream<Todo, int>? this[int i] => _src;
+                private LiveStream<Todo, int>? ViaMethod() => _viaMethod;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    _viaMethod = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _src = this[0];
+                    _copy = _src;
+                    _methodCopy = ViaMethod();
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _methodCopy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // Finding 3. A write in any form overwrites the stale stream: an out argument, a deconstruction, a write through a
+    // ref local, and a write through a ref-returning property.
+    [Fact]
+    public async Task AWriteInAnyForm_DropsTheStaleWrite()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _viaOut, _viaDeconstruction, _viaRefLocal, _viaRefProperty;
+                private LiveStream<Todo, int>? _outCopy, _deconstructionCopy, _refLocalCopy, _refPropertyCopy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private void Snap(out LiveStream<Todo, int>? stream) => stream = Todos.Where(t => t.Done);
+                private ref LiveStream<Todo, int>? Slot => ref _viaRefProperty;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _viaOut = Todos.Where(t => t.ProjectId == ProjectId);
+                    _viaDeconstruction = Todos.Where(t => t.ProjectId == ProjectId);
+                    _viaRefLocal = Todos.Where(t => t.ProjectId == ProjectId);
+                    _viaRefProperty = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    Snap(out _viaOut);
+                    _outCopy = _viaOut;
+                    (_viaDeconstruction, _) = (Todos.Where(t => t.Done), 0);
+                    _deconstructionCopy = _viaDeconstruction;
+                    ref var slot = ref _viaRefLocal;
+                    slot = Todos.Where(t => t.Done);
+                    _refLocalCopy = _viaRefLocal;
+                    Slot = Todos.Where(t => t.Done);
+                    _refPropertyCopy = _viaRefProperty;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _outCopy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _deconstructionCopy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _refLocalCopy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _refPropertyCopy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // Finding 4. A property is overwritten like a field, and a getter over a field is followed to that field; neither
+    // keeps the stale stream alive because something elsewhere once stored it there.
+    [Fact]
+    public async Task APropertyCarrier_IsOverwrittenLikeAField()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _hold;
+                private LiveStream<Todo, int>? _copy;
+                private LiveStream<Todo, int>? _otherCopy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private LiveStream<Todo, int>? Other { get; set; }
+                private LiveStream<Todo, int>? HoldProp { get; set; }
+                private LiveStream<Todo, int>? Hold => _hold;
+                private void SnapshotProp() => HoldProp = Other;
+                private void Snapshot() => _hold = _src;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    Other = Todos.Where(t => t.ProjectId == ProjectId);
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    HoldProp = Todos.Where(t => t.Done);
+                    Other = HoldProp;
+                    _otherCopy = Other;
+                    _hold = Todos.Where(t => t.Done);
+                    _src = Hold;
+                    _copy = _src;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _otherCopy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // Finding 5. A call or an object creation between the fresh write and the read does not bring the stale write back.
+    [Fact]
+    public async Task ACallBetweenTheWriteAndTheRead_DoesNotRestoreTheStaleWrite()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src, _hold, _copy;
+                private LiveStream<Todo, int>? _src2, _hold2, _copy2;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private void Snapshot() => _hold = _src;
+                private void Snapshot2() => _hold2 = _src2;
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    _src2 = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _hold = Todos.Where(t => t.Done);
+                    _ = _hold?.ToString();
+                    _src = _hold;
+                    _copy = _src;
+                    _hold2 = Todos.Where(t => t.Done);
+                    _ = new object();
+                    _src2 = _hold2;
+                    _copy2 = _src2;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _copy2!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // Finding 6. A helper's stale write is overwritten by a later write in SetParametersAsync, whether the helper is
+    // synchronous and called from SetParametersAsync, or async and started by the constructor.
+    [Fact]
+    public async Task AHelpersStaleWrite_IsOverwrittenByALaterWrite()
+    {
+        const string syncHelper = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private void Init() => _src = Todos.Where(t => t.ProjectId == ProjectId);
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    Init();
+                    _src = Todos.Where(t => t.Done);
+                    _copy = _src;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """;
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(syncHelper));
+
+        const string asyncCtorHelper = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public C() => _ = Init();
+
+                private async Task Init()
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    await Task.CompletedTask;
+                }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    _src = Todos.Where(t => t.Done);
+                    _copy = _src;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """;
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(asyncCtorHelper));
+    }
+
+    // Finding 7. A goto in a nested local function does not affect the method, and a goto case after the copy does not
+    // sit between the write and the read: the fresh write still overwrites the stale one. A goto or label in the method's
+    // own body bails the analysis to silence as a whole (Scope notes).
+    [Theory]
+    [InlineData("void Helper() { goto done; done:; }", "")]
+    [InlineData("", "switch (ProjectId) { case 0: goto case 1; case 1: break; }")]
+    [InlineData("void Helper() { goto done; done:; }", "switch (ProjectId) { case 0: goto case 1; case 1: break; }")]
+    public async Task AGotoInANestedFunction_OrInTheMethod_IsSilent(string before, string after)
+    {
+        var source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    BEFORE
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _src = Todos.Where(t => t.Done);
+                    _copy = _src;
+                    AFTER
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """.Replace("BEFORE", before, StringComparison.Ordinal).Replace("AFTER", after, StringComparison.Ordinal);
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // Finding 8. A local function that only reads the loop variable does not stop the body being taken to run (and no
+    // loop is ever taken to run zero times: Scope notes).
+    [Fact]
+    public async Task AForHeaderCall_WithALocalFunctionReadingTheVariable_RunsTheBody()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _touch;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                static void Touch() {}
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    parameters.SetParameterProperties(this);
+                    int i;
+                    void Log() => _ = i;
+                    for (i = 0, Touch(); i < 1; i++)
+                        _touch = Todos.Where(t => t.ProjectId == ProjectId);
+                    Log();
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _touch!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // Finding 9. Every path through a try with a catch stores the fresh stream when both arms write it.
+    [Fact]
+    public async Task WritesOnTheTryAndCatchArms_DropTheStaleWrite()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    try { _src = Todos.Where(t => t.Done); }
+                    catch (InvalidOperationException) { _src = Todos.Where(t => t.Done); }
+                    _copy = _src;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // A member that may not hold what was last stored in it is unknown: a property with computed accessors (its backing
+    // field is overwritten here), and a component parameter (applying the parameters overwrites it). Silent.
+    [Fact]
+    public async Task AComputedPropertyOrAParameter_IsUnknown_SoItIsSilent()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _backing;
+                private LiveStream<Todo, int>? _copy;
+                private LiveStream<Todo, int>? _sourceCopy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public LiveStream<Todo, int>? Source { get; set; }
+
+                private LiveStream<Todo, int>? Computed { get => _backing; set => _backing = value; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    Computed = Todos.Where(t => t.ProjectId == ProjectId);
+                    Source = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _backing = Todos.Where(t => t.Done);
+                    _copy = Computed;
+                    _sourceCopy = Source;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _sourceCopy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    // The stale write still reports when nothing may overwrite it before the read, directly or through a copy, and when
+    // the only later write builds on the stale stream itself.
+    [Fact]
+    public async Task AStaleWriteNothingOverwrites_StillReports()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _direct, _src, _copy, _chained, _chainedCopy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _direct = Todos.Where(t => t.ProjectId == ProjectId);
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    _chained = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    _copy = _src;
+                    _chained = _chained.Where(t => t.Done);
+                    _chainedCopy = _chained;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _direct!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                    _ = UseLiveQuery(() => _chainedCopy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(["_direct", "_copy", "_chainedCopy"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(

@@ -51,6 +51,10 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
   (`ILiveTable`, `ILiveCollection`, `LiveStream`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
   `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when subscribed directly, while
   synchronous snapshot reads on them (`Value`, `IsSynced`, `PendingCount`, `Error`) still warn.
+  Scope: a stream built before `SetParametersAsync` applies the parameters is reported only when nothing may have
+  replaced it before the read. The analyzer does not track values, loop iteration counts or `goto`, and treats
+  indexers, method results and computed properties as unknown, so it stays silent there rather than guess (details in
+  the `ExhaustiveDependenciesAnalyzer` doc comment).
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
   `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every
