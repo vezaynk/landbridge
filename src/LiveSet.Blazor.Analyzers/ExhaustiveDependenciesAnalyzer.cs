@@ -19,9 +19,11 @@ namespace LiveSet.Blazor.Analyzers;
 /// </para>
 /// <list type="bullet">
 /// <item>Values. Any write to the member, in any form (assignment, deconstruction, <c>out</c>/<c>ref</c> argument, a write
-/// through a ref local or a ref-returning member, a setter), that may run before the read replaces the stale value, whatever
-/// it stores: one in the reading function before the read or in a loop around it, or one in code called there. An
-/// <c>await</c>, a delegate call or an overridable member counts as such a write. Only <c>m = m.Where(…)</c> keeps it.</item>
+/// through a ref local or through the ref a ref-returning member returns, a setter), that may run before the read replaces
+/// the stale value, whatever it stores: one in the reading function before the read or in a loop around it, or one in code
+/// called there. An <c>await</c> in a function that has run (not one only declared), a delegate call or an overridable
+/// member counts as such a write. Reading a ref-returning member by value does not. Only <c>m = m.Where(…)</c> keeps
+/// it.</item>
 /// <item>Values it cannot see stored: an indexer, a method result or getter, a computed or overridable property, a component
 /// parameter. These are unknown, so silent.</item>
 /// <item>Iteration counts. A loop body is taken to run at least once (unless its condition is the constant <c>false</c>).</item>
@@ -4646,14 +4648,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     /// tracking:
     /// <list type="bullet">
     /// <item>A write in any form counts: an assignment (compound and <c>??=</c> too), a deconstruction, an increment, an
-    /// <c>out</c>/<c>ref</c> argument, or taking a <c>ref</c> to it (a ref local, a ref-returning member). The one write
-    /// that does not is <c>m = m.Where(…)</c>, which builds on the value it replaces.</item>
+    /// <c>out</c>/<c>ref</c> argument, or taking a <c>ref</c> to it (a ref local or ref reassignment, or taking the ref a
+    /// ref-returning member returns; reading that member by value is not a write). The one write that does not is
+    /// <c>m = m.Where(…)</c>, which builds on the value it replaces.</item>
     /// <item>It counts when it lies in the reading function before the read, or anywhere in a loop around the read, nested
     /// lambdas and local functions included (anywhere in the enclosing member when the read is in a lambda or local
     /// function other than the hook's own arguments, since it may run at any point); and when it lies in code called
     /// there: a method, accessor, indexer, operator, constructor or local function of this compilation, followed through
     /// its own calls. Code whose body is not known (a delegate, an overridable member) counts as a write, as does an
-    /// <c>await</c>, during which other code may run.</item>
+    /// <c>await</c> in the scanned function's own body (not in a nested function that has not been entered), during
+    /// which other code may run.</item>
     /// <item>A <c>goto</c> or a label in the own body (not in a nested function) of a function around the read counts as
     /// a write.</item>
     /// <item>A member that may not hold what was last stored in it counts as written: a component parameter (applying the
@@ -4697,18 +4701,21 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return outermost.DescendantNodes()
             .Where(n => !n.Span.Contains(reference.Span) &&
                         (nested || n.Span.End <= reference.SpanStart || loops.Any(loop => loop.Span.Contains(n.Span))))
-            .Any(n => MayWrite(n, inReadingFunction: true));
+            .Any(n => MayWrite(n, outermost, inReadingFunction: true));
 
-        bool MayWrite(SyntaxNode node, bool inReadingFunction)
+        // `body` is the function being scanned: the reading one, or a callee entered from it.
+        bool MayWrite(SyntaxNode node, SyntaxNode body, bool inReadingFunction)
         {
             var model = lifecycle.GetSemanticModel(context.Compilation, node.SyntaxTree);
             switch (node)
             {
+                // An await suspends only the function it is in: one in a nested function counts once that function is
+                // entered (scanned as a callee where it is invoked), not where it is declared.
                 case AwaitExpressionSyntax:
                 case CommonForEachStatementSyntax { AwaitKeyword.RawKind: (int)SyntaxKind.AwaitKeyword }:
                 case UsingStatementSyntax { AwaitKeyword.RawKind: (int)SyntaxKind.AwaitKeyword }:
                 case LocalDeclarationStatementSyntax { AwaitKeyword.RawKind: (int)SyntaxKind.AwaitKeyword }:
-                    return true;
+                    return node.Ancestors().FirstOrDefault(IsFunctionSyntax) == body;
                 case SimpleNameSyntax name when IsWritePosition(name) &&
                                                 model.GetSymbolInfo(name, cancellationToken).Symbol is { } written &&
                                                 SymbolEqualityComparer.Default.Equals(CanonicalizeMemberSymbol(written), canonical):
@@ -4724,6 +4731,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 model.GetOperation(node, cancellationToken) is not { } operation)
             {
                 return false;
+            }
+
+            // A writable ref return is a write where the caller takes the ref (assigns through it, passes it by ref,
+            // binds a ref local to it); read by value, it stores nothing.
+            if (operation is IPropertyReferenceOperation { Property.ReturnsByRef: true } or IInvocationOperation { TargetMethod.ReturnsByRef: true } &&
+                node is ExpressionSyntax refTaken && IsWriteTarget(refTaken))
+            {
+                return true;
             }
 
             foreach (var callee in CalledMembers(operation))
@@ -4745,7 +4760,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 }
 
                 if (scanned.Add(callee) &&
-                    callee.DeclaringSyntaxReferences.Any(r => r.GetSyntax(cancellationToken).DescendantNodesAndSelf().Any(n => MayWrite(n, inReadingFunction: false))))
+                    callee.DeclaringSyntaxReferences.Any(r => r.GetSyntax(cancellationToken) is var calleeBody &&
+                                                              calleeBody.DescendantNodesAndSelf().Any(n => MayWrite(n, calleeBody, inReadingFunction: false))))
                 {
                     return true;
                 }
@@ -4813,12 +4829,24 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 yield return constructor.OriginalDefinition;
                 break;
             case IPropertyReferenceOperation property:
-                yield return property.Property.GetMethod?.OriginalDefinition;
-                yield return property.Property.SetMethod?.OriginalDefinition;
+                foreach (var accessor in new[] { property.Property.GetMethod, property.Property.SetMethod })
+                {
+                    if (accessor is not null)
+                    {
+                        yield return accessor.OriginalDefinition;
+                    }
+                }
+
                 break;
             case IEventReferenceOperation eventReference:
-                yield return eventReference.Event.AddMethod?.OriginalDefinition;
-                yield return eventReference.Event.RemoveMethod?.OriginalDefinition;
+                foreach (var accessor in new[] { eventReference.Event.AddMethod, eventReference.Event.RemoveMethod })
+                {
+                    if (accessor is not null)
+                    {
+                        yield return accessor.OriginalDefinition;
+                    }
+                }
+
                 break;
             case IMethodReferenceOperation methodReference:
                 yield return methodReference.Method.OriginalDefinition;
@@ -4887,9 +4915,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         node is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or CommonForEachStatementSyntax;
 
     /// <summary>Whether a name is written where it stands: assigned, deconstructed into, incremented, passed by ref/out, or taken by ref.</summary>
-    private static bool IsWritePosition(SimpleNameSyntax name)
+    private static bool IsWritePosition(SimpleNameSyntax name) =>
+        IsWriteTarget(name.Parent is MemberAccessExpressionSyntax { Name: var n } access && n == name ? access : name);
+
+    /// <summary>
+    /// Whether an expression is written where it stands: assigned, deconstructed into, incremented, passed by ref/out, or
+    /// taken by ref (a ref local or a ref reassignment). Returning it by ref is not a write: the caller decides that.
+    /// </summary>
+    private static bool IsWriteTarget(ExpressionSyntax expression)
     {
-        SyntaxNode current = name.Parent is MemberAccessExpressionSyntax { Name: var n } access && n == name ? access : name;
+        SyntaxNode current = expression;
         while (current.Parent is ParenthesizedExpressionSyntax or TupleExpressionSyntax or ArgumentSyntax { Parent: TupleExpressionSyntax })
         {
             current = current.Parent;
@@ -4901,7 +4936,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             PrefixUnaryExpressionSyntax prefix => prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression),
             PostfixUnaryExpressionSyntax postfix => !postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression),
             ArgumentSyntax argument => !argument.RefKindKeyword.IsKind(SyntaxKind.None) && !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword),
-            RefExpressionSyntax => true,
+            RefExpressionSyntax reference => reference.Parent is not (ArrowExpressionClauseSyntax or ReturnStatementSyntax),
             _ => false,
         };
     }

@@ -3928,6 +3928,99 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
     }
 
+    // Cursor review 6307157578, finding 1. An await in a nested function that has not run before the read does not
+    // count as a write; one in the method's own body before the read still does (silent).
+    [Fact]
+    public async Task AnAwaitInANestedFunctionNotYetRun_IsNotAWrite()
+    {
+        const string template = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                public override async Task SetParametersAsync(ParameterView parameters)
+                {
+                    async Task Later()
+                    {
+                        await Task.Yield();
+                    }
+
+                    Func<Task> lambda = async () => await Task.Yield();
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    BEFORE_READ
+                    _copy = _src;
+                    await Later();
+                    await lambda();
+                    await base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """;
+
+        var notRun = template.Replace("BEFORE_READ", "", StringComparison.Ordinal);
+        Assert.Equal(["_copy"], (await GetAnalyzerDiagnosticsAsync(notRun)).Select(d => GetHighlightedText(notRun, d)).ToArray());
+
+        var ownBody = template.Replace("BEFORE_READ", "await Task.Yield();", StringComparison.Ordinal);
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(ownBody));
+
+        var invokedBefore = template.Replace("BEFORE_READ", "_ = Later();", StringComparison.Ordinal);
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(invokedBefore));
+    }
+
+    // Cursor review 6307157578, finding 2. Reading a ref-returning property or method by value stores nothing; taking its
+    // ref and writing through it (or assigning through it) still counts (silent).
+    [Theory]
+    [InlineData("var fromProperty = Slot;", true)]
+    [InlineData("var fromMethod = Get();", true)]
+    [InlineData("ref var slot = ref Slot; slot = Todos.Where(t => t.Done);", false)]
+    [InlineData("ref var slot = ref Get(); slot = Todos.Where(t => t.Done);", false)]
+    [InlineData("Slot = Todos.Where(t => t.Done);", false)]
+    [InlineData("Get() = Todos.Where(t => t.Done);", false)]
+    [InlineData("Snap(ref Slot);", false)]
+    public async Task ARefReturnReadByValue_IsNotAWrite_ButTakingItsRefIs(string beforeRead, bool reports)
+    {
+        var source = CommonPreamble + """
+
+            public sealed class C : LiveComponentBase
+            {
+                private LiveStream<Todo, int>? _src;
+                private LiveStream<Todo, int>? _copy;
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private ref LiveStream<Todo, int>? Slot => ref _src;
+                private ref LiveStream<Todo, int>? Get() => ref _src;
+                private void Snap(ref LiveStream<Todo, int>? stream) => stream = Todos.Where(t => t.Done);
+
+                public override Task SetParametersAsync(ParameterView parameters)
+                {
+                    _src = Todos.Where(t => t.ProjectId == ProjectId);
+                    parameters.SetParameterProperties(this);
+                    BEFORE_READ
+                    _copy = _src;
+                    return base.SetParametersAsync(ParameterView.Empty);
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _copy!, dependencies: ProjectId);
+                }
+            }
+            """.Replace("BEFORE_READ", beforeRead, StringComparison.Ordinal);
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(reports ? ["_copy"] : Array.Empty<string>(), diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     // The stale write still reports when nothing may overwrite it before the read, directly or through a copy, and when
     // the only later write builds on the stale stream itself.
     [Fact]
