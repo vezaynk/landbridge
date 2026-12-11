@@ -39,7 +39,7 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 | `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
 | `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
-| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage` / `sessionStorage` (§9.6) |
+| `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB (§9.6) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
 implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/Package.props`
@@ -674,14 +674,35 @@ LiveSet's.
   name they are stored under, are kept verbatim and not loaded; only the first occurrence of a repeated name counts; a
   value that is unreadable or repeats a name is copied to `"{key}.unreadable"`. Browser storage can't be read while prerendering, so pages using it render without
   prerendering or show a loading state. On Blazor Server the value crosses SignalR, so tables over 32 KB need a larger
-  `MaximumReceiveMessageSize`. Each save overwrites the key; changes from other tabs are not observed and are
-  overwritten (cross-tab sync through the `storage` event is a later opt-in).
+  `MaximumReceiveMessageSize`. Each save rewrites the key. For `localStorage`, other tabs' writes arrive through the
+  `storage` event: the key is read again and the difference applied as synced rows, so the next save includes them.
+  Two tabs saving at nearly the same moment still race (the later save wins, and both tabs then show it).
+- **`.IndexedDB(database, typeInfo)`** (`LiveSet.BrowserStorage`, TanStack DB's `indexedDBCollectionOptions`): one
+  IndexedDB database per table, one record per row (the row's JSON text, keyed by the row key's name). It implements
+  `IIncrementalLocalStore`, so each mutation writes only its rows, in one IndexedDB transaction, and an aborted write is
+  undone the same way. A write cancelled before its transaction starts leaves the database as it was (nothing is
+  undone); one already started is waited for, then undone. A store call that throws wrote nothing. A write deletes only records of rows this tab holds, so a record it couldn't read, or another
+  tab's row it hasn't applied yet, is never removed by it. After a write it posts the changed names on a
+  `BroadcastChannel` (a failed post is logged, and doesn't fail the write that already landed); other tabs read only those
+  records. Unreadable records are skipped and left in place. The JS ships as a static web asset
+  (`_content/LiveSet.BrowserStorage/liveset-browser-storage.js`). Without it (prerendering, tests) `localStorage` and
+  `sessionStorage` tables work without cross-tab sync; IndexedDB tables fail to load, since their reads and writes go
+  through it. Each IndexedDB record holds the row's JSON text as written, so numbers beyond 2^53 survive a reload.
+  A watched store reads only once its listener is installed (or failed to install), so a write from another tab is
+  either in the first read or reported after it.
+- **Store extension points.** `IIncrementalLocalStore<TRow, TKey>.ApplyAsync(upserts, deletes)` replaces
+  `SaveAsync` (and the full-save revert) for stores that can write rows individually.
+  `IWatchableLocalStore<TRow, TKey>.Watch(changed)` reports changes made elsewhere. It starts before the load. The
+  local source runs the returned `LocalStoreChangeReader` under its write lock, so a remote change never interleaves
+  with a local save. It diffs the rows read against the committed rows (by `Equals`) and publishes the difference as
+  synced data. Pending optimistic changes stay on top, and their handlers later apply to the new rows. A complete
+  read (`IsComplete`) also deletes rows it doesn't contain.
 
 ## 10. Non-goals for v1
 
 - Manual and multi-mutation transactions, including multi-table transactions (v1.1; §6.3 keeps the rollback rule ready).
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
-- Local persistence beyond browser storage (IndexedDB, SQLite WASM); cross-tab sync of browser-storage tables.
+- SQLite WASM local persistence, and pending mutations that survive a reload (a durable outbox).
 - Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
   `IRuntimeVisibility` hook remain available).
 - Merging several sources into one table (§4.1).

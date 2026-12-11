@@ -9,7 +9,11 @@ namespace LiveSet.BrowserStorage.Tests;
 
 public sealed record Note(int Id, string Text);
 
+public sealed record Big(long Id, decimal Amount);
+
 [JsonSerializable(typeof(Note))]
+[JsonSerializable(typeof(Big))]
+[JsonSerializable(typeof(string[]))]
 internal sealed partial class TestJson : JsonSerializerContext;
 
 public sealed class BrowserStorageTests
