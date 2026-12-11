@@ -362,6 +362,47 @@ skipped test; unskip it when upgrading DynamicData).
 
 Joins between tables are unaffected by the one-shape-per-table invariant (§4.1): each side is its own table.
 
+### 7.4 Equality indexes
+
+`LiveIndex<TRow, TValue>` declares an equality index on one value of a row, like TanStack DB's `createIndex`. Declare
+it once and query with `Where(index.Is(value))` on a table, with a fixed value or an `IObservable<TValue>` /
+`ReactiveVar<T>`:
+
+```csharp
+static readonly LiveIndex<Todo, Guid> ByProject = new(t => t.ProjectId);
+
+todos.Where(ByProject.Is(projectId));   // LiveStream<Todo, Guid>
+todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
+```
+
+- **What it buys.** A predicate `Where` runs every row change through every live query's filter, and re-filters every
+  row when its parameter changes. An index groups the rows by value once (DynamicData `Group`); each query subscribes
+  to one group, so a row change touches only the groups it leaves and joins, and switching the value swaps one group's
+  rows for another's. With 100k rows, 1,000 values and 200 live per-value queries:
+
+  | | `Where` (JIT / WASM) | Index (JIT / WASM) |
+  | --- | --- | --- |
+  | Build the index (once) | n/a | ~40 ms / ~125 ms |
+  | Create 200 per-value queries | ~670 ms / ~6.4 s | ~4 ms / ~16 ms |
+  | One row update, 200 queries live | ~55–100 µs / ~320 µs | ~4 µs / ~36 µs |
+  | Switch a reactive value | ~3.3 ms / ~16 ms | ~0.01 ms / ~0.1 ms |
+
+  It does not help a query that matches a large share of the table: the change is that large either way.
+- **Lifetime.** Each table builds an index the first time a query on it uses the index, shares it between all such
+  queries, and drops it when the last one unsubscribes. Identity is the `LiveIndex` instance, so share one (a
+  `static readonly` field) rather than creating one per query.
+- **What it indexes.** The table's effective rows (§6): visible rows with this scope's optimistic changes, so the
+  index lives per scope like the table's own rows.
+- **Failures stay with their query.** The shared groups never stop for one row or one query. A row whose value is null
+  joins no group (no lookup matches it, a null lookup value included: that matches nothing, and a reactive lookup
+  stays subscribed for its next value). A selector that throws for a row puts it in no group and fails the queries on
+  that index with the exception, as a throwing `Where` predicate fails its query; the table's own `Error` is not set,
+  and new queries work again once the row changes or leaves. A query whose subscriber throws ends alone.
+- **Toward #409.** `ByProject.Is(x)` is an equality condition on a known value with a parameter, the shape the
+  query-driven sync design needs to send a condition to the source. `Where(t => t.ProjectId == p)` does not pick an
+  index automatically yet; TanStack does this by inspecting its query expressions, which needs the expression-based
+  `Where` in issue #409. Range and ordered indexes are not provided.
+
 ## 8. Blazor (`LiveSet.Blazor`)
 
 ### 8.1 Hooks
