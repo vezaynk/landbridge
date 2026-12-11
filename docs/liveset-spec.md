@@ -294,7 +294,8 @@ them in call order; several may change the same key, so persist the intent, usua
 complete or fail, and roll back, together. Calls apply, sequence and merge in the order they are made; a call's changes
 apply when its `onMutate` returns, so a call made from inside `onMutate` applies before the call around it. With debounce
 and throttle it joins that call's run (one persist, its mutations first, on the leading edge if that call leads); in a
-queue it is its own item, queued ahead of that call. A call that fails to stage applies nothing and changes no pacing
+queue it is its own item, queued ahead of that call and persisted before it in either order (LIFO still takes newer
+unrelated items first). A call that fails to stage applies nothing and changes no pacing
 state: it opens no burst, window or queue slot, doesn't restart a quiet period, and doesn't take back a run queued
 behind an in-flight persist. If its `onMutate` made nested calls before throwing, they fail and roll back with it.
 Persists never
