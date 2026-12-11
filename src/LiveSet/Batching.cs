@@ -95,9 +95,18 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
+    /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
+    internal ILiveTransactionParticipant? Participant { get; init; }
+
     /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
     {
+        var effective = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
+        if (Participant is { } participant)
+        {
+            return participant.WaitForFenceAsync(Transaction, token, effective);
+        }
+
         if (_fence is not ITxFence<TTxToken> fence)
         {
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
@@ -108,7 +117,7 @@ public sealed class BatchMutationContext<TRow, TKey>
             RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
         }
 
-        return fence.WaitForTxAsync(token, _fenceTimeout, cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken);
+        return fence.WaitForTxAsync(token, _fenceTimeout, effective);
     }
 }
 

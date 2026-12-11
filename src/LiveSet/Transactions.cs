@@ -181,6 +181,9 @@ public sealed class MutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
+    /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
+    internal ILiveTransactionParticipant? Participant { get; init; }
+
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
 
@@ -197,6 +200,11 @@ public sealed class MutationContext<TRow, TKey>
     /// </summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
     {
+        if (Participant is { } participant)
+        {
+            return participant.WaitForFenceAsync(Transaction, token, cancellationToken);
+        }
+
         if (_fence is not ITxFence<TTxToken> fence)
         {
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");

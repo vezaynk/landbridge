@@ -5,6 +5,7 @@ using ElectricSql.AspNetCore;
 using LiveSet;
 using LiveSet.Blazor;
 using LiveSet.BrowserStorage;
+using LiveSet.Fetch;
 using LiveSet.ElectricSql;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Builder;
@@ -28,6 +29,7 @@ services.AddLiveSet()
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
+    .AddTable<PullItem, int>(row => row.Id, table => table.Fetch((_, _) => Task.FromResult<IEnumerable<PullItem>>([new PullItem(1, "pulled")])))
     .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
@@ -92,6 +94,20 @@ if (boundTop.Count != 1 || !boundRow.HasValue || boundRow.Value?.Title != "alpha
 var drafts = scope.ServiceProvider.GetRequiredService<ILiveTable<Draft, int>>();
 using var draftCache = drafts.Connect().AsObservableCache();
 await drafts.Insert(new Draft(2, "second")).IsPersisted;
+var pulled = scope.ServiceProvider.GetRequiredService<ILiveTable<PullItem, int>>();
+using (var pullCache = pulled.Connect().AsObservableCache())
+{
+    for (var i = 0; i < 50 && !((ILiveStatus)pulled).IsSynced; i++)
+    {
+        await Task.Delay(10);
+    }
+
+    if (!((ILiveStatus)pulled).IsSynced || pullCache.Lookup(1).Value.Text != "pulled")
+    {
+        throw new InvalidOperationException("Fetch table did not sync.");
+    }
+}
+
 var notes = scope.ServiceProvider.GetRequiredService<ILiveTable<Note, int>>();
 using var noteCache = notes.Connect().AsObservableCache();
 await notes.Batch(b =>
@@ -162,6 +178,8 @@ internal sealed record Draft(int Id, string Text);
 internal sealed record Note(int Id, string Text);
 
 internal sealed record Memo(int Id, string Text);
+
+internal sealed record PullItem(int Id, string Text);
 
 [JsonSerializable(typeof(Note))]
 [JsonSerializable(typeof(Memo))]

@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LiveSet.Blazor" />
+    <InternalsVisibleTo Include="LiveSet.Fetch" />
     <InternalsVisibleTo Include="LiveSet.Tests" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
     <InternalsVisibleTo Include="LiveSet.Blazor.Tests" />
