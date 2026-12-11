@@ -1,0 +1,7 @@
+/* TodoMVC: keep changes to the shared styles minimal. */
+
+/* Prerendered, not yet interactive (see TodoApp.razor). */
+.todoapp[inert] {
+    opacity: 0.85;
+    cursor: progress;
+}
