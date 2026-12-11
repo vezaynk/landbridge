@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using LiveSet;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -9,15 +10,21 @@ namespace LiveSet.Fetch;
 /// </summary>
 public static class FetchLiveSetExtensions
 {
-    /// <summary>The <see cref="LiveSourceRef.Key"/> every <see cref="Fetch{TRow, TKey}"/> table resolves to.</summary>
+    private static readonly ConditionalWeakTable<object, FetchShareMode> ShareModes = new();
+
+    /// <summary>The <see cref="LiveSourceRef.Key"/> a <see cref="Public{TRow, TKey}"/> table resolves to.</summary>
     public const string DefaultKey = "fetch:default";
 
     /// <summary>
     /// Pulls snapshots from <paramref name="fetch"/> (for example <c>HttpClient.GetFromJsonAsync</c>). Each pull is the
-    /// whole table; the table diffs it. <paramref name="fetch"/> receives the table's scope.
+    /// whole table; the table diffs it. Scopes in the same partition (<see cref="LiveContext.PartitionKey"/>: the same
+    /// user in the same context) share one pull; <see cref="Public{TRow, TKey}"/> is one pull for everyone.
     /// </summary>
     /// <param name="builder">The table.</param>
-    /// <param name="fetch">Loads the current rows.</param>
+    /// <param name="fetch">
+    /// Loads the current rows for the <see cref="FetchRequest"/>'s partition. Its services belong to the shared pull,
+    /// not to the circuit that started it, so make the request as <see cref="FetchRequest.User"/>.
+    /// </param>
     /// <param name="configure">Polling, stale-on-error and seed revalidation. Optional.</param>
     /// <param name="refetchAfterMutations">
     /// When <see langword="true"/> (default), each insert, update, delete and batch handler refetches after it returns,
@@ -26,7 +33,7 @@ public static class FetchLiveSetExtensions
     /// </param>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
-        Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         Action<LiveFetchOptions>? configure = null,
         bool refetchAfterMutations = true)
         where TRow : notnull
@@ -36,17 +43,48 @@ public static class FetchLiveSetExtensions
         ArgumentNullException.ThrowIfNull(fetch);
         var options = new LiveFetchOptions();
         configure?.Invoke(options);
-        builder.Source(sp => new FetchLiveSource<TRow, TKey>(
-            sp,
-            builder.Options.KeySelector,
-            fetch,
-            options,
-            sp.GetRequiredService<TimeProvider>()));
+        var mode = new FetchShareMode();
+        ShareModes.Remove(builder);
+        ShareModes.Add(builder, mode);
+        var sharing = LiveSourceSharing.ByKey<TRow, TKey>(seedIsSynced: true);
+        FetchPartitions? partitions = null;
+        builder.Source(sp =>
+        {
+            var time = sp.GetRequiredService<TimeProvider>();
+            var shared = LazyInitializer.EnsureInitialized(ref partitions, () => new FetchPartitions(time));
+            return sharing.Share(new FetchLiveSource<TRow, TKey>(
+                sp,
+                builder.Options.KeySelector,
+                fetch,
+                options,
+                time,
+                mode,
+                shared));
+        });
         if (refetchAfterMutations)
         {
             builder.AfterConfigure(WrapHandlers);
         }
 
+        return builder;
+    }
+
+    /// <summary>
+    /// One poll for every scope, not one per partition. The pull sees an anonymous user. The table's source key is
+    /// <see cref="DefaultKey"/>. Call it after <see cref="Fetch{TRow, TKey}"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The table is not a <see cref="Fetch{TRow, TKey}"/> table.</exception>
+    public static LiveTableBuilder<TRow, TKey> Public<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        if (!ShareModes.TryGetValue(builder, out var mode))
+        {
+            throw new InvalidOperationException("Public() applies to a Fetch table. Call Fetch() first.");
+        }
+
+        mode.IsPublic = true;
         return builder;
     }
 

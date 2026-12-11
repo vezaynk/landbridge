@@ -1,5 +1,8 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Security.Claims;
 using LiveSet;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Fetch;
 
@@ -7,42 +10,278 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     where TRow : notnull
     where TKey : notnull
 {
-    private static readonly LiveSourceRef Ref = new(FetchLiveSetExtensions.DefaultKey);
+    /// <summary>Key prefix for one partition's pull. The rest is <see cref="LiveContext.PartitionKey"/>.</summary>
+    internal const string PartitionKeyPrefix = "fetch:";
+
+    /// <summary>Key prefix for a scope that has no partition key: it gets a pull of its own.</summary>
+    internal const string PrivateKeyPrefix = "fetch:private:";
+
+    /// <summary>What a <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> pull sees: no user, no context values.</summary>
+    private static readonly LiveContext PublicContext = new(new ClaimsPrincipal(new ClaimsIdentity()));
+
+    private static readonly ConditionalWeakTable<LiveContext, string> PrivateKeys = new();
 
     private readonly IServiceProvider _services;
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
+    private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
+    private readonly FetchShareMode _mode;
+    private readonly FetchPartitions _partitions;
 
     public FetchLiveSource(
         IServiceProvider services,
         Func<TRow, TKey> keySelector,
-        Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
-        TimeProvider time)
+        TimeProvider time,
+        FetchShareMode mode,
+        FetchPartitions partitions)
     {
+        _partitions = partitions;
         _services = services;
         _keySelector = keySelector;
         _fetch = fetch;
         _options = options;
         _time = time;
+        _mode = mode;
     }
 
-    public bool IsRequestDependent => false;
+    public bool IsRequestDependent => !_mode.IsPublic;
 
     public LiveSourceRef Resolve(LiveSourceRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return Ref;
+        if (_mode.IsPublic)
+        {
+            return new LiveSourceRef(FetchLiveSetExtensions.DefaultKey, PublicContext);
+        }
+
+        // Scopes share a pull only when they are the same partition: the same user in the same context. A scope
+        // whose partition can't be told (an authenticated user with no stable id) shares with nobody.
+        var context = request.Context;
+        var key = context.PartitionKey is { } partition
+            ? PartitionKeyPrefix + partition
+            : PrivateKeys.GetValue(context, _ => PrivateKeyPrefix + Guid.NewGuid().ToString("N"));
+
+        return new LiveSourceRef(key, context);
+    }
+
+    // The shared pull polls as the latest principal accepted into its partition: a token refresh or a role change keeps
+    // the key (and so the pull), but its next poll must carry the new credentials. Only an accepted resolve counts: one a
+    // newer context overtook must not put an older principal (or another user's) back on the pull.
+    public void OnAccepted(LiveSourceRef source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!_mode.IsPublic && source.State is LiveContext context)
+        {
+            _partitions.Offer(source.Key, context);
+        }
     }
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
     {
         ArgumentNullException.ThrowIfNull(source);
-        var sync = new FetchLiveSync<TRow, TKey>(_services, _keySelector, _fetch, _options, _time, seed);
-        return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+        // The pull outlives the circuit that started it: a sibling scope, disposed with the shared sync.
+        var owned = _services.GetService<IServiceScopeFactory>()?.CreateScope();
+        try
+        {
+            var provider = owned?.ServiceProvider ?? _services;
+            Func<FetchRequest> request;
+            Action? release = null;
+            if (_mode.IsPublic)
+            {
+                var fixedRequest = new FetchRequest(provider, PublicContext);
+                request = () => fixedRequest;
+            }
+            else
+            {
+                var registration = _partitions.Open(source.Key, source.State as LiveContext ?? PublicContext);
+                request = () => new FetchRequest(provider, registration.Context);
+                release = () => _partitions.Close(source.Key, registration);
+            }
+
+            var sync = new FetchLiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed);
+            owned = null;
+            return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
     }
+}
+
+/// <summary>
+/// The latest context resolved into each partition key of one Fetch table, across scopes. A shared pull reads it for
+/// every poll, so it runs as the partition's current principal rather than the one that happened to start it.
+/// </summary>
+/// <remarks>
+/// Each pull holds its own registration on its key's entry, so a create that loses the share (disposed at once) or a
+/// previous pull still closing never unregisters the live one. Every resolve is stamped in order, and an entry keeps the
+/// newest: a resolve that arrives before the pull opens (a token refresh while the create runs) still reaches it, and
+/// opening never replaces a newer context with the one that started the create. An entry with no pull is dropped,
+/// unless it holds a resolve no pull has seen yet (a create about to open one); such an entry is forgotten after
+/// <see cref="Grace"/>.
+/// </remarks>
+internal sealed class FetchPartitions(TimeProvider time)
+{
+    /// <summary>How long a resolve that no pull has picked up is kept for a create about to open one.</summary>
+    internal static readonly TimeSpan Grace = TimeSpan.FromMinutes(1);
+
+    // This instance's stamp per context, on this instance's clock (each table's partitions keep their own: a context is
+    // shared by every Fetch table in its scope, and another table's clock means nothing here).
+    private readonly ConditionalWeakTable<LiveContext, StrongBox<long>> _stamps = new();
+
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private long _clock;
+
+    /// <summary>Keys tracked (tests).</summary>
+    internal int Count
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _entries.Count;
+            }
+        }
+    }
+
+    /// <summary>Records a resolve of <paramref name="key"/> as <paramref name="context"/>: the newest resolve wins.</summary>
+    public void Offer(string key, LiveContext context)
+    {
+        lock (_gate)
+        {
+            var stamp = ++_clock;
+            _stamps.AddOrUpdate(context, new StrongBox<long>(stamp));
+            Sweep();
+            if (!_entries.TryGetValue(key, out var entry))
+            {
+                _entries[key] = entry = new Entry(context, stamp);
+            }
+            else
+            {
+                entry.Take(context, stamp);
+            }
+
+            if (entry.Pulls == 0)
+            {
+                entry.IdleSince = time.GetTimestamp();
+            }
+        }
+    }
+
+    /// <summary>Registers a new pull of <paramref name="key"/>, started for <paramref name="context"/>.</summary>
+    public Registration Open(string key, LiveContext context)
+    {
+        lock (_gate)
+        {
+            var stamp = _stamps.TryGetValue(context, out var box) ? box.Value : 0;
+            if (!_entries.TryGetValue(key, out var entry))
+            {
+                _entries[key] = entry = new Entry(context, stamp);
+            }
+            else
+            {
+                entry.Take(context, stamp);
+            }
+
+            entry.Pulls++;
+            entry.Seen = Math.Max(entry.Seen, entry.Stamp);
+            return new Registration(entry);
+        }
+    }
+
+    /// <summary>The pull ended. Its registration only: other pulls of the key keep theirs.</summary>
+    public void Close(string key, Registration registration)
+    {
+        lock (_gate)
+        {
+            if (registration.Closed)
+            {
+                return;
+            }
+
+            registration.Closed = true;
+            var entry = registration.Entry;
+            if (--entry.Pulls > 0 || !_entries.TryGetValue(key, out var current) || !ReferenceEquals(current, entry))
+            {
+                return;
+            }
+
+            entry.IdleSince = time.GetTimestamp();
+            if (entry.Stamp <= entry.Seen)
+            {
+                _entries.Remove(key);
+            }
+        }
+    }
+
+    // Under the gate. Forgets entries with no pull whose last resolve is older than the grace period.
+    private void Sweep()
+    {
+        List<string>? stale = null;
+        foreach (var (key, entry) in _entries)
+        {
+            if (entry.Pulls == 0 && time.GetElapsedTime(entry.IdleSince) > Grace)
+            {
+                (stale ??= []).Add(key);
+            }
+        }
+
+        if (stale is not null)
+        {
+            foreach (var key in stale)
+            {
+                _entries.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>One pull's hold on its partition. <see cref="Context"/> is what its next poll runs as.</summary>
+    public sealed class Registration
+    {
+        internal Registration(Entry entry) => Entry = entry;
+
+        internal Entry Entry { get; }
+
+        internal bool Closed { get; set; }
+
+        public LiveContext Context => Entry.Context;
+    }
+
+    internal sealed class Entry(LiveContext context, long stamp)
+    {
+        private LiveContext _context = context;
+
+        public LiveContext Context => Volatile.Read(ref _context);
+
+        public long Stamp { get; private set; } = stamp;
+
+        /// <summary>The newest resolve a pull of this key has opened with. A newer one may be waiting for a pull.</summary>
+        public long Seen { get; set; }
+
+        public int Pulls { get; set; }
+
+        public long IdleSince { get; set; }
+
+        public void Take(LiveContext context, long stamp)
+        {
+            if (stamp >= Stamp)
+            {
+                Stamp = stamp;
+                Volatile.Write(ref _context, context);
+            }
+        }
+    }
+}
+
+/// <summary>Set by <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> before any scope resolves the table.</summary>
+internal sealed class FetchShareMode
+{
+    public bool IsPublic { get; set; }
 }
 
 internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<FetchRefresh>, IObservable<SyncBatch<TRow, TKey>>
@@ -51,9 +290,11 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 {
     private readonly Lock _gate = new();
     private readonly Lock _delivery = new();
-    private readonly IServiceProvider _services;
+    private readonly IServiceScope? _scope;
+    private readonly Action? _release;
+    private readonly Func<FetchRequest> _request;
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
+    private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
     private readonly CancellationTokenSource _disposeCts = new();
@@ -69,28 +310,35 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private Exception? _terminated;
     private bool _disposed;
     private bool _loopFinished;
+
+    // A pull is running whose result every current subscriber will get (success or failure). Guarded by _gate.
+    private bool _fetching;
     private bool _ctsDisposed;
     private Task? _loop;
 
     public FetchLiveSync(
-        IServiceProvider services,
+        Func<FetchRequest> request,
+        IServiceScope? scope,
+        Action? release,
         Func<TRow, TKey> keySelector,
-        Func<IServiceProvider, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
         LiveSeed<TRow>? seed)
     {
-        _services = services;
+        _request = request;
+        _scope = scope;
+        _release = release;
         _keySelector = keySelector;
         _fetch = fetch;
         _options = options;
         _time = time;
-        if (seed is not null)
-        {
-            _currentRows = [.. seed.Rows.Select(r => r.Row)];
-            _hasSyncedOnce = true;
-            _seeded = true;
-        }
+        // The seed's rows are the seeding scope's own prerender state, often supplied by the browser: the seeding table
+        // starts from them (its lease reports them synced), and this sync, which other scopes share, publishes only rows
+        // it fetched. Here the seed only times the first pull (RevalidateSeed), until a scope without one subscribes.
+        // Whether a failed pull keeps a lease is decided per lease, by whether it holds a seed (HandleFailure), so a
+        // scope that leased this sync later with its own seed counts too.
+        _seeded = seed is not null;
     }
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;
@@ -208,6 +456,8 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             _disposeCts.Dispose();
         }
 
+        _scope?.Dispose();
+        _release?.Invoke();
         return ValueTask.CompletedTask;
     }
 
@@ -215,6 +465,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     {
         ArgumentNullException.ThrowIfNull(observer);
         var startLoop = false;
+        TaskCompletionSource<bool>? wakeForJoiner = null;
         lock (_delivery)
         {
             Exception? immediate = null;
@@ -237,6 +488,14 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     {
                         snapshot = _currentRows;
                     }
+                    else if (!_fetching && observer is not ILeaseSubscriber { HoldsSeed: true })
+                    {
+                        // Nothing to replay and no pull running that will answer it: a subscriber without its own seed must
+                        // not wait out a seed's RevalidateSeed delay, or an unset poll interval, for a first pull. A start
+                        // after any earlier pull, so that pull's outcome doesn't clear the request.
+                        _pendingMin = Math.Max(_pendingMin, FetchRefresh.NextStart());
+                        wakeForJoiner = _wake;
+                    }
 
                     if (_loop is null)
                     {
@@ -258,9 +517,25 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             }
         }
 
+        wakeForJoiner?.TrySetResult(true);
         if (startLoop)
         {
-            var running = RunLoopAsync(_disposeCts.Token);
+            // The pull serves every scope on its key: it must not carry the first subscriber's execution context
+            // (AsyncLocal values such as IHttpContextAccessor's) into every later poll.
+            var token = _disposeCts.Token;
+            Task running;
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                running = Task.Run(() => RunLoopAsync(token));
+            }
+            else
+            {
+                using (ExecutionContext.SuppressFlow())
+                {
+                    running = Task.Run(() => RunLoopAsync(token));
+                }
+            }
+
             lock (_gate)
             {
                 _loop = running;
@@ -296,6 +571,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     }
 
                     start = FetchRefresh.NextStart();
+                    _fetching = true;
                 }
 
                 IReadOnlyList<TRow>? rows = null;
@@ -350,7 +626,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     private async Task<IReadOnlyList<TRow>> InvokeFetchAsync(CancellationToken cancellationToken)
     {
-        var result = await _fetch(_services, cancellationToken).ConfigureAwait(false);
+        var result = await _fetch(_request(), cancellationToken).ConfigureAwait(false);
         return result switch
         {
             // GetFromJsonAsync returns null for an empty body or JSON null. That is a failed pull, not an empty table.
@@ -371,6 +647,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             IReadOnlyList<TRow> snapshot = rows.Count == 0 ? [] : [.. rows];
             lock (_gate)
             {
+                _fetching = false;
                 if (_disposed || _terminated is not null)
                 {
                     return;
@@ -409,10 +686,42 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     private bool HandleFailure(long start, Exception error)
     {
-        bool keep;
-        lock (_gate)
+        var keep = false;
+        lock (_delivery)
         {
-            keep = _hasSyncedOnce && _options.KeepStaleOnPollError;
+            List<IObserver<SyncBatch<TRow, TKey>>>? unserved = null;
+            lock (_gate)
+            {
+                _fetching = false;
+                if (_options.KeepStaleOnPollError)
+                {
+                    if (_hasSyncedOnce)
+                    {
+                        // Every subscriber has the last snapshot (replayed on subscribe): keep it.
+                        keep = true;
+                    }
+                    else if (_observers.Exists(static o => o is ILeaseSubscriber { HoldsSeed: true }))
+                    {
+                        // No snapshot yet, but a lease holds its own seed: the pull keeps running for it, and only the
+                        // subscribers with nothing to keep fail (their leases, not the shared upstream).
+                        keep = true;
+                        unserved = _observers.FindAll(static o => o is not ILeaseSubscriber { HoldsSeed: true });
+                        _observers.RemoveAll(static o => o is not ILeaseSubscriber { HoldsSeed: true });
+                    }
+                }
+            }
+
+            foreach (var observer in unserved ?? [])
+            {
+                if (observer is ILeaseSubscriber lease)
+                {
+                    lease.FailLease(error);
+                }
+                else
+                {
+                    observer.OnError(error);
+                }
+            }
         }
 
         if (keep)

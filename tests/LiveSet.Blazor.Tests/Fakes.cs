@@ -107,7 +107,7 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
         SourceKey = sourceKey;
     }
 
-    public string SourceKey { get; set; }
+    public string? SourceKey { get; set; }
 
     public SubscriptionCounter RowSubscriptions { get; } = new();
 
@@ -182,7 +182,7 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
     public void SetPending(int count) => _status.SetPending(count);
 
     public LiveSeed<TRow>? CreateSeed() => IsSynced
-        ? new LiveSeed<TRow>(SourceKey, "token-1", [.. _cache.KeyValues.Select(p => new LiveSeedRow<TRow>(p.Key.ToString()!, p.Value))])
+        ? new LiveSeed<TRow>(SourceKey!, "token-1", [.. _cache.KeyValues.Select(p => new LiveSeedRow<TRow>(p.Key.ToString()!, p.Value))])
         : null;
 
     public bool TrySeed(LiveSeed<TRow> seed)

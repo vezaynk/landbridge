@@ -459,18 +459,162 @@ public sealed class FetchSourceTests
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
         var seeding = (ILiveTableSeeding<Todo>)table;
 
+        // An unauthenticated Fetch table resolves fetch:user:anonymous. The anonymous user emits during TrySeed, so
+        // the key is already known and a matching seed is kept for the first attach.
         Assert.True(seeding.TrySeed(new LiveSeed<Todo>(
-            FetchLiveSetExtensions.DefaultKey,
+            "fetch:user:anonymous",
             "fetch",
             [new LiveSeedRow<Todo>("1", new Todo(1, "from-ssr-seed"))])));
 
         using var cache = table.Connect().AsObservableCache();
 
         Assert.True(table.IsSynced);
+        Assert.Equal("fetch:user:anonymous", table.SourceKey);
         Assert.Equal("from-ssr-seed", cache.Lookup(1).Value.Title);
 
         revalidateGate.SetResult();
         await WaitUntil(() => cache.Lookup(1).Value.Title == "fresh-from-server");
+    }
+
+    [Fact]
+    public async Task Fetch_PrerenderSeed_IsNotReplayedToAnotherScopeSharingThePull()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch(async (_, _) =>
+            {
+                await gate.Task;
+                return [new Todo(1, "from-server")];
+            }));
+
+        using var root = services.BuildServiceProvider();
+        using var seededScope = root.CreateScope();
+        var seeded = seededScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        // The seed comes from one circuit's persisted component state, which the browser supplies.
+        Assert.True(((ILiveTableSeeding<Todo>)seeded).TrySeed(new LiveSeed<Todo>(
+            "fetch:user:anonymous",
+            "fetch",
+            [new LiveSeedRow<Todo>("1", new Todo(1, "poison"))])));
+        using var seededRows = seeded.Connect().AsObservableCache();
+        Assert.True(seeded.IsSynced);
+        Assert.Equal("poison", seededRows.Lookup(1).Value.Title); // the seeding table starts from its own seed
+
+        using var otherScope = root.CreateScope();
+        var other = otherScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var otherRows = other.Connect().AsObservableCache();
+        Assert.Equal(seeded.SourceKey, other.SourceKey); // one shared pull
+        Assert.False(other.IsSynced);
+        Assert.Equal(0, otherRows.Count);
+        Assert.Null(((ILiveTableSeeding<Todo>)other).CreateSeed());
+
+        gate.SetResult();
+        await WaitUntil(() => other.IsSynced && seededRows.Lookup(1).Value.Title == "from-server");
+        Assert.Equal("from-server", otherRows.Lookup(1).Value.Title);
+    }
+
+    [Theory]
+    [InlineData(true)] // the seeded scope creates the pull, another joins during its first pull
+    [InlineData(false)] // an unseeded scope creates the pull, a seeded one joins during its first pull
+    public async Task Fetch_PrerenderSeed_AFailedFirstPull_KeepsTheSeededTable_AndFailsOnlyTheTableWithNothing(bool seededFirst)
+    {
+        var calls = 0;
+        var firstCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch(async (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    await firstCall.Task;
+                    throw new HttpRequestException("offline");
+                }
+
+                return [new Todo(1, "from-server")];
+            }));
+
+        using var root = services.BuildServiceProvider();
+        using var seededScope = root.CreateScope();
+        using var otherScope = root.CreateScope();
+        var seeded = seededScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var other = otherScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        Assert.True(((ILiveTableSeeding<Todo>)seeded).TrySeed(new LiveSeed<Todo>(
+            "fetch:user:anonymous",
+            "fetch",
+            [new LiveSeedRow<Todo>("1", new Todo(1, "from-ssr-seed"))])));
+
+        IObservableCache<Todo, int> seededRows, otherRows;
+        if (seededFirst)
+        {
+            seededRows = seeded.Connect().AsObservableCache();
+            otherRows = other.Connect().AsObservableCache();
+        }
+        else
+        {
+            otherRows = other.Connect().AsObservableCache();
+            await WaitUntil(() => Volatile.Read(ref calls) == 1); // the unseeded scope's pull is in flight
+            seededRows = seeded.Connect().AsObservableCache();
+        }
+
+        using (seededRows)
+        using (otherRows)
+        {
+            Assert.True(seeded.IsSynced);
+            firstCall.SetResult(); // the first pull fails
+
+            // The table with nothing learns of it (its WaitForLoadAsync ends); the seeded one keeps its seed, synced.
+            await WaitUntil(() => other.Error is not null);
+            Assert.IsType<HttpRequestException>(other.Error);
+            Assert.False(other.IsSynced);
+            Assert.True(seeded.IsSynced);
+            Assert.Null(seeded.Error);
+            Assert.Equal("from-ssr-seed", seededRows.Lookup(1).Value.Title);
+
+            // The shared pull is still running: a refresh reaches the seeded table.
+            await seeded.RefreshAsync();
+            await WaitUntil(() => seededRows.Lookup(1).Value.Title == "from-server");
+            Assert.Null(seeded.Error);
+        }
+
+        // The failed table observed again gets the pull's rows (no poll interval: the replay serves it).
+        using var again = other.Connect().AsObservableCache();
+        await WaitUntil(() => other.IsSynced);
+        Assert.Equal("from-server", again.Lookup(1).Value.Title);
+        Assert.Null(other.Error);
+    }
+
+    [Fact]
+    public async Task Fetch_PrerenderSeed_WithoutRevalidation_DoesNotHoldBackAScopeWithoutTheSeed()
+    {
+        var calls = 0;
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch(
+                (_, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult<IEnumerable<Todo>>([new Todo(1, "from-server")]);
+                },
+                options => options.RevalidateSeed = false));
+
+        using var root = services.BuildServiceProvider();
+        using var seededScope = root.CreateScope();
+        var seeded = seededScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        Assert.True(((ILiveTableSeeding<Todo>)seeded).TrySeed(new LiveSeed<Todo>(
+            "fetch:user:anonymous",
+            "fetch",
+            [new LiveSeedRow<Todo>("1", new Todo(1, "from-ssr-seed"))])));
+        using var seededRows = seeded.Connect().AsObservableCache();
+        Assert.True(seeded.IsSynced);
+        await Task.Delay(50);
+        Assert.Equal(0, Volatile.Read(ref calls)); // the seeding scope alone doesn't revalidate
+
+        using var otherScope = root.CreateScope();
+        var other = otherScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var otherRows = other.Connect().AsObservableCache();
+        await WaitUntil(() => other.IsSynced);
+        Assert.Equal("from-server", otherRows.Lookup(1).Value.Title);
     }
 
     [Fact]

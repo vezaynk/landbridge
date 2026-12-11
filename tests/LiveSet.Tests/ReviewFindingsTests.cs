@@ -546,6 +546,35 @@ public sealed class ReviewFindingsTests
         Assert.Equal("context down", table.Error!.Message);
     }
 
+    // Cursor (PR #431, FetchLiveSource.cs): a factory recorded per-context state in Resolve, which runs before the table
+    // decides the delivery is current, so an overtaken context still reached the shared pull.
+    [Fact]
+    public void OnlyAnAcceptedResolve_ReachesTheFactory()
+    {
+        var accepted = new List<string>();
+        var context = new DirectContext();
+        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onAccepted: source => accepted.Add(source.Key));
+        rig.Source["alice"].Reset([new Todo(1, "alice")]);
+        rig.Source["bob"].Reset([new Todo(2, "bob")]);
+        using var scope = rig.Root.CreateScope();
+        using var table = new LiveTable<Todo, int>(
+            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
+            context,
+            scope.ServiceProvider,
+            TimeProvider.System);
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        context.Emit(new LiveContext(TestIdentity.Principal("bob")) { Sequence = 2 });
+        context.Emit(new LiveContext(TestIdentity.Principal("alice")) { Sequence = 1 }); // overtaken
+        context.Emit(new LiveContext(TestIdentity.Principal("bob")) { Sequence = 3 }); // a refresh: same ref, accepted again
+        context.Fail(new InvalidOperationException("context down"));
+        context.Emit(new LiveContext(TestIdentity.Principal("alice")) { Sequence = 4 }); // after the stream failed
+        Assert.Equal(["bob", "bob"], accepted);
+
+        table.Dispose();
+        context.Emit(new LiveContext(TestIdentity.Principal("alice")) { Sequence = 5 });
+        Assert.Equal(["bob", "bob"], accepted);
+    }
+
     private static LiveContext ContextFor(LiveContextKey<string> workspace, string user, string value) =>
         new(TestIdentity.Principal(user), new Dictionary<string, object> { [workspace.Name] = value });
 
@@ -1271,10 +1300,11 @@ public sealed class ReviewFindingsTests
             Func<LiveSourceRequest, string>? keyForRequest,
             Action<string>? onCreate = null,
             Action<string>? onDispose = null,
-            Action<LiveTableBuilder<Todo, int>>? configure = null)
+            Action<LiveTableBuilder<Todo, int>>? configure = null,
+            Action<LiveSourceRef>? onAccepted = null)
         {
             var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, keyForRequest);
-            var factory = new HookedFactory(inner, onCreate, onDispose);
+            var factory = new HookedFactory(inner, onCreate, onDispose, onAccepted);
             var services = new ServiceCollection();
             services.AddScoped<TestIdentity>();
             services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t =>
@@ -1326,12 +1356,18 @@ public sealed class ReviewFindingsTests
         }
     }
 
-    private sealed class HookedFactory(InMemoryLiveSource<Todo, int> inner, Action<string>? onCreate, Action<string>? onDispose)
+    private sealed class HookedFactory(
+        InMemoryLiveSource<Todo, int> inner,
+        Action<string>? onCreate,
+        Action<string>? onDispose,
+        Action<LiveSourceRef>? onAccepted = null)
         : ILiveSourceFactory<Todo, int>
     {
         public bool IsRequestDependent => inner.IsRequestDependent;
 
         public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
+
+        public void OnAccepted(LiveSourceRef source) => onAccepted?.Invoke(source);
 
         public LiveSource<Todo, int> Create(LiveSourceRef source, LiveSeed<Todo>? seed)
         {

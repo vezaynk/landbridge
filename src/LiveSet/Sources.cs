@@ -67,6 +67,17 @@ public interface ILiveSourceFactory<TRow, TKey>
     LiveSourceRef Resolve(LiveSourceRequest request);
 
     /// <summary>
+    /// Called when a table accepts <paramref name="source"/>, a result of <see cref="Resolve"/>, as the source for its
+    /// scope's current context. A resolve that a newer context overtook, or that arrives after the context stream
+    /// failed or the table was disposed, is never accepted, so this is where a factory records per-context state (not
+    /// in <see cref="Resolve"/>). Runs inside the table's serial gate: keep it quick and don't call into LiveSet.
+    /// Exceptions are ignored. The default does nothing.
+    /// </summary>
+    void OnAccepted(LiveSourceRef source)
+    {
+    }
+
+    /// <summary>
     /// Creates the source for <paramref name="source"/>. Called by a table each time it connects; the table owns the result and disposes it when it detaches. A factory may
     /// share the work behind equal keys (the Electric client shares one stream per shape). When
     /// <paramref name="seed"/> is given (its <see cref="LiveSeed{TRow}.SourceKey"/> equals <paramref name="source"/>'s key),
