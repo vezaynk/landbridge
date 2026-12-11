@@ -3978,6 +3978,14 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         // Cursor review 6307401794, finding 3: a method group does not run the method.
         var methodGroup = template.Replace("BEFORE_READ", "Func<Task> pending = Later;", StringComparison.Ordinal);
         Assert.Equal(["_copy"], (await GetAnalyzerDiagnosticsAsync(methodGroup)).Select(d => GetHighlightedText(methodGroup, d)).ToArray());
+
+        // Cursor review 6307611831, finding 2: referring to a method first does not stop a later call from entering it.
+        var memberTemplate = template
+            .Replace("public override async Task SetParametersAsync", "private async Task Deferred() { await Task.Yield(); }\n\n    public override async Task SetParametersAsync", StringComparison.Ordinal);
+        var memberGroup = memberTemplate.Replace("BEFORE_READ", "Func<Task> pending = Deferred;", StringComparison.Ordinal);
+        Assert.Equal(["_copy"], (await GetAnalyzerDiagnosticsAsync(memberGroup)).Select(d => GetHighlightedText(memberGroup, d)).ToArray());
+        var memberGroupThenCall = memberTemplate.Replace("BEFORE_READ", "Func<Task> pending = Deferred; _ = Deferred();", StringComparison.Ordinal);
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(memberGroupThenCall));
     }
 
     // Cursor review 6307157578, finding 2. Reading a ref-returning property or method by value stores nothing; taking its
@@ -4004,6 +4012,31 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     [InlineData("var fromConditional = Cond();", true)]
     [InlineData("ref var slot = ref Cond(); slot = Todos.Where(t => t.Done);", false)]
     [InlineData("ref LiveStream<Todo, int>? LocalCond() => ref (true ? ref _src : ref _src);", true)]
+    // Cursor review 6307611831, finding 1: a stored value that resolves to `_src` (through a ref return, a conditional, a
+    // query over it, or a deconstruction) builds on the stale stream, wherever it is stored.
+    [InlineData("Slot = Get();", true)]
+    [InlineData("Slot = Slot;", true)]
+    [InlineData("Slot = Slot.Where(t => t.Done);", true)]
+    [InlineData("Slot = Get().Where(t => t.Done);", true)]
+    [InlineData("_src = Get();", true)]
+    [InlineData("_src = Slot;", true)]
+    [InlineData("_src = Cond();", true)]
+    [InlineData("Get() = Get();", true)]
+    [InlineData("Get() = Slot;", true)]
+    [InlineData("(Slot, _n) = (_src, 1);", true)]
+    [InlineData("(_src, _n) = (_src, 1);", true)]
+    [InlineData("_src = Other;", false)]
+    [InlineData("_src = ProjectId > 0 ? _src : Other;", false)]
+    [InlineData("(_src, _n) = (Todos.Where(t => t.Done), 1);", false)]
+    [InlineData("(_n, _src) = (1, Other);", false)]
+    // Finding 3: only the accessor an operation runs is entered.
+    [InlineData("_ = SetterWritesSrc;", true)]
+    [InlineData("SetterWritesSrc = Todos.Where(t => t.Done);", false)]
+    [InlineData("GetterWritesSrc = Todos.Where(t => t.Done);", true)]
+    [InlineData("_ = GetterWritesSrc;", false)]
+    [InlineData("GetterWritesSrc ??= Todos.Where(t => t.Done);", false)]
+    [InlineData("Evt += static () => { };", true)]
+    [InlineData("Evt -= static () => { };", false)]
     public async Task ARefReturnReadByValue_IsNotAWrite_ButTakingItsRefIs(string beforeRead, bool reports)
     {
         var source = CommonPreamble + """
@@ -4024,6 +4057,15 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 private ref LiveStream<Todo, int>? Other => ref _other;
                 private ref LiveStream<Todo, int>? Cond() => ref (ProjectId > 0 ? ref _src : ref _src);
                 private void Snap(ref LiveStream<Todo, int>? stream) => stream = Todos.Where(t => t.Done);
+
+                private int _n;
+                private LiveStream<Todo, int>? SetterWritesSrc { get => _other; set => _src = value; }
+                private LiveStream<Todo, int>? GetterWritesSrc
+                {
+                    get { _src = Todos.Where(t => t.Done); return _src; }
+                    set { }
+                }
+                private event Action? Evt { add { } remove { _src = Todos.Where(t => t.Done); } }
 
                 public override Task SetParametersAsync(ParameterView parameters)
                 {
