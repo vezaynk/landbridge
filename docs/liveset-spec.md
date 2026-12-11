@@ -724,7 +724,9 @@ partition's `LiveContext` and makes the request as that user (a public pull gets
 the context a table most recently accepted into the partition (`ILiveSourceFactory.OnAccepted`; a context a newer one
 overtook never counts), so a token refresh or role change in any of its scopes (which keeps the key, and so the pull)
 reaches the next poll. A prerender seed only hydrates the table it was handed to: the shared pull publishes only rows it
-fetched, so a seed (which the browser supplies) never reaches another scope. Each table still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
+fetched, so a seed (which the browser supplies) never reaches another scope. If the pull's first fetch fails, a table
+holding its own seed keeps it (with `KeepStaleOnPollError`), and only the tables with nothing get the error; the pull
+keeps running. Each table still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
 
 ## 10. Non-goals for v1
 

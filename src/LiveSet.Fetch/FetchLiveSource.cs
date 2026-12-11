@@ -310,6 +310,9 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private Exception? _terminated;
     private bool _disposed;
     private bool _loopFinished;
+
+    // A pull is running whose result every current subscriber will get (success or failure). Guarded by _gate.
+    private bool _fetching;
     private bool _ctsDisposed;
     private Task? _loop;
 
@@ -332,8 +335,9 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         _time = time;
         // The seed's rows are the seeding scope's own prerender state, often supplied by the browser: the seeding table
         // starts from them (its lease reports them synced), and this sync, which other scopes share, publishes only rows
-        // it fetched. The seed still counts as the snapshot KeepStaleOnPollError keeps, and it times the first pull
-        // (RevalidateSeed) until a scope without it subscribes.
+        // it fetched. Here the seed only times the first pull (RevalidateSeed), until a scope without one subscribes.
+        // Whether a failed pull keeps a lease is decided per lease, by whether it holds a seed (HandleFailure), so a
+        // scope that leased this sync later with its own seed counts too.
         _seeded = seed is not null;
     }
 
@@ -484,11 +488,12 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     {
                         snapshot = _currentRows;
                     }
-                    else if (_seeded && _observers.Count > 1)
+                    else if (!_fetching && observer is not ILeaseSubscriber { HoldsSeed: true })
                     {
-                        // Only the seeding scope has rows: one that joined without them must not wait out the seed's
-                        // RevalidateSeed delay (or an unset poll interval) for its first pull.
-                        _pendingMin = Math.Max(_pendingMin, _lastCompleted + 1);
+                        // Nothing to replay and no pull running that will answer it: a subscriber without its own seed must
+                        // not wait out a seed's RevalidateSeed delay, or an unset poll interval, for a first pull. A start
+                        // after any earlier pull, so that pull's outcome doesn't clear the request.
+                        _pendingMin = Math.Max(_pendingMin, FetchRefresh.NextStart());
                         wakeForJoiner = _wake;
                     }
 
@@ -566,6 +571,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     }
 
                     start = FetchRefresh.NextStart();
+                    _fetching = true;
                 }
 
                 IReadOnlyList<TRow>? rows = null;
@@ -641,6 +647,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             IReadOnlyList<TRow> snapshot = rows.Count == 0 ? [] : [.. rows];
             lock (_gate)
             {
+                _fetching = false;
                 if (_disposed || _terminated is not null)
                 {
                     return;
@@ -679,10 +686,42 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
     private bool HandleFailure(long start, Exception error)
     {
-        bool keep;
-        lock (_gate)
+        var keep = false;
+        lock (_delivery)
         {
-            keep = (_hasSyncedOnce || _seeded) && _options.KeepStaleOnPollError;
+            List<IObserver<SyncBatch<TRow, TKey>>>? unserved = null;
+            lock (_gate)
+            {
+                _fetching = false;
+                if (_options.KeepStaleOnPollError)
+                {
+                    if (_hasSyncedOnce)
+                    {
+                        // Every subscriber has the last snapshot (replayed on subscribe): keep it.
+                        keep = true;
+                    }
+                    else if (_observers.Exists(static o => o is ILeaseSubscriber { HoldsSeed: true }))
+                    {
+                        // No snapshot yet, but a lease holds its own seed: the pull keeps running for it, and only the
+                        // subscribers with nothing to keep fail (their leases, not the shared upstream).
+                        keep = true;
+                        unserved = _observers.FindAll(static o => o is not ILeaseSubscriber { HoldsSeed: true });
+                        _observers.RemoveAll(static o => o is not ILeaseSubscriber { HoldsSeed: true });
+                    }
+                }
+            }
+
+            foreach (var observer in unserved ?? [])
+            {
+                if (observer is ILeaseSubscriber lease)
+                {
+                    lease.FailLease(error);
+                }
+                else
+                {
+                    observer.OnError(error);
+                }
+            }
         }
 
         if (keep)

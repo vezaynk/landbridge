@@ -24,6 +24,19 @@ public static class LiveSourceSharing
 }
 
 /// <summary>
+/// What a shared upstream may know about one lease's subscription: an upstream observer that implements this is a
+/// <see cref="LiveSourceShare{TRow, TKey}"/> lease.
+/// </summary>
+internal interface ILeaseSubscriber
+{
+    /// <summary>The lease's table holds its own prerender seed, which counts as a snapshot for it (seedIsSynced).</summary>
+    bool HoldsSeed { get; }
+
+    /// <summary>Ends this lease's subscription with <paramref name="error"/>, without ending the upstream for the others.</summary>
+    void FailLease(Exception error);
+}
+
+/// <summary>
 /// Shares one upstream source per <see cref="LiveSourceRef.Key"/> across scopes. The table still owns the
 /// <see cref="LiveSource{TRow, TKey}"/> it is handed and still keeps its own rows (spec §4.1).
 /// </summary>
@@ -178,7 +191,7 @@ public sealed class LiveSourceShare<TRow, TKey>
                 return Disposable.Empty;
             }
 
-            var guard = new Guard(entry, observer);
+            var guard = new Guard(entry, observer, seeded);
             if (seeded)
             {
                 // The seeding scope's table holds the seed's rows already: report them synced. The upstream's own replay,
@@ -204,8 +217,27 @@ public sealed class LiveSourceShare<TRow, TKey>
     /// <summary>
     /// A subscriber that throws must not stop the upstream's loop, and must not end the source for the other scopes.
     /// </summary>
-    private sealed class Guard(SharedEntry entry, IObserver<SyncBatch<TRow, TKey>> inner) : IObserver<SyncBatch<TRow, TKey>>
+    private sealed class Guard(SharedEntry entry, IObserver<SyncBatch<TRow, TKey>> inner, bool holdsSeed)
+        : IObserver<SyncBatch<TRow, TKey>>, ILeaseSubscriber
     {
+        public bool HoldsSeed => holdsSeed;
+
+        public void FailLease(Exception error)
+        {
+            if (Interlocked.Exchange(ref _stopped, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                inner.OnError(error);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
         // Set once this subscriber's sequence has ended (its own failure, or the upstream's): nothing after OnError.
         private int _stopped;
 

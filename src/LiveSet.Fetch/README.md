@@ -34,4 +34,4 @@ builder.Services.AddLiveSet()
   poll's `request.User` is the principal a table most recently accepted into the partition, so a refreshed token or a changed
   role in any of its circuits reaches the next poll. A public
   pull sees an anonymous user. A prerender seed hydrates only its own circuit's table; the shared pull publishes only
-  rows it fetched.
+  rows it fetched. If its first fetch fails, a seeded table keeps its seed and only the tables with nothing get the error.
