@@ -4066,16 +4066,55 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     [InlineData("_src = this.Get();", true)]
     [InlineData("_src = (LiveStream<Todo, int>?)_src;", true)]
     [InlineData("_src = new C()._src;", false)]
+    // Cursor review 6308701656, finding 1: a partial member's body is its implementation part.
+    [InlineData("Mutate();", false)]
+    [InlineData("_src = Part();", true)]
+    [InlineData("Part() = Todos.Where(t => t.Done);", false)]
+    [InlineData("PartialSrc = Todos.Where(t => t.Done);", false)]
+    [InlineData("_src = PartialSrc;", false)]
+    // Finding 2: a receiver is this instance when every arm of it is.
+    [InlineData("_src = (ProjectId > 0 ? this : this)._src;", true)]
+    [InlineData("_src = (ProjectId > 0 ? this : this).Get();", true)]
+    [InlineData("_src = (ProjectId switch { 0 => this, _ => this })._src;", true)]
+    [InlineData("(Slot, _n) = ((ProjectId > 0 ? this : this).Get(), 1);", true)]
+    [InlineData("_src = (ProjectId > 0 ? this : new C())._src;", false)]
+    // Finding 3: `??` and `??=` store the member when every side of them is the member.
+    [InlineData("_src ??= _src;", true)]
+    [InlineData("_src = _src ?? _src;", true)]
+    [InlineData("Slot ??= Get();", true)]
+    [InlineData("_src ??= Other;", false)]
+    [InlineData("_src = _src ?? Other;", false)]
+    // Other value-keeping operations: `?.` queries, queries under a conditional, an assignment's value, an `as`
+    // conversion. A by-value result (a getter or method returning the member) is not seen stored, so it stays silent,
+    // like a fresh result (Scope notes).
+    [InlineData("_src = _src?.Where(t => t.Done);", true)]
+    [InlineData("_src = ProjectId > 0 ? _src.Where(t => t.Done) : _src;", true)]
+    [InlineData("_src = (_other = _src);", true)]
+    [InlineData("_src = Current();", false)]
+    [InlineData("_src = CurrentProp;", false)]
+    [InlineData("_src = (object?)_src as LiveStream<Todo, int>;", true)]
+    [InlineData("_src = Fresh();", false)]
+    [InlineData("_src = (_src ??= Other);", false)]
     public async Task ARefReturnReadByValue_IsNotAWrite_ButTakingItsRefIs(string beforeRead, bool reports)
     {
         var source = CommonPreamble + """
 
-            public sealed class C : LiveComponentBase
+            public sealed partial class C : LiveComponentBase
             {
                 private LiveStream<Todo, int>? _src;
                 private LiveStream<Todo, int>? _copy;
                 [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
                 [Parameter] public int ProjectId { get; set; }
+
+                private partial void Mutate();
+                private partial void Mutate() => _src = Todos.Where(t => t.Done);
+                private partial ref LiveStream<Todo, int>? Part();
+                private partial ref LiveStream<Todo, int>? Part() => ref _src;
+                private partial LiveStream<Todo, int>? PartialSrc { get; set; }
+                private partial LiveStream<Todo, int>? PartialSrc { get => _src; set => _src = value; }
+                private LiveStream<Todo, int>? Current() => _src;
+                private LiveStream<Todo, int>? CurrentProp => _src;
+                private LiveStream<Todo, int>? Fresh() => Todos.Where(t => t.Done);
 
                 private int _count;
                 private LiveStream<Todo, int>? _other;

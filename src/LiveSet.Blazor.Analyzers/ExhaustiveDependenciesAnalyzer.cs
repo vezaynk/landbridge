@@ -24,8 +24,9 @@ namespace LiveSet.Blazor.Analyzers;
 /// <c>await</c> in a function that has been entered (not one only declared or referenced as a method group), a delegate
 /// call or an overridable member counts as such a write. A ref only returned, or a ref-returning member read by value, does
 /// not. A write keeps it only when the value stored is provably the member itself or a LiveSet query over it
-/// on this instance (<c>m = m</c>, <c>m = (this).m</c>, <c>m = m.Where(…)</c>, <c>Slot = Get()</c> where both return
-/// <c>ref m</c>, <c>(m, n) = (m, 1)</c>); storage and values are resolved on the operation tree, not traced through locals
+/// on this instance (<c>m = m</c>, <c>m = (c ? this : this).m</c>, <c>m = m.Where(…)</c>, <c>m = m?.Where(…)</c>,
+/// <c>m ??= m</c>, <c>m = m ?? m</c>, <c>Slot = Get()</c> where both return <c>ref m</c>, <c>(m, n) = (m, 1)</c>); storage
+/// and values are resolved on the operation tree, partial members through their implementation, not traced through locals
 /// (<c>var s = m; m = s;</c> counts as a fresh write). A property access enters only the accessor it runs, an event
 /// <c>+=</c>/<c>-=</c> only <c>add</c>/<c>remove</c>; nothing in a body only referenced (a method group) counts as run,
 /// including the calls it makes.</item>
@@ -1788,7 +1789,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 if (member is IFieldSymbol or IPropertySymbol && !member.IsImplicitlyDeclared)
                 {
-                    foreach (var syntaxRef in member.DeclaringSyntaxReferences)
+                    foreach (var syntaxRef in BodyReferences(member))
                     {
                         var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                         if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
@@ -1902,7 +1903,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     /// </summary>
     private static IMethodSymbol? ChainedConstructor(IMethodSymbol ctor, IInvocationOperation rootInvocation, OperationAnalysisContext context)
     {
-        foreach (var syntaxRef in ctor.DeclaringSyntaxReferences)
+        foreach (var syntaxRef in BodyReferences(ctor))
         {
             var syntax = syntaxRef.GetSyntax(context.CancellationToken);
             var model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
@@ -1978,7 +1979,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             foreach (var member in cur.OriginalDefinition.GetMembers("SetParametersAsync"))
             {
                 if (member is IMethodSymbol { IsImplicitlyDeclared: false, IsStatic: false, IsAbstract: false } m &&
-                    !m.DeclaringSyntaxReferences.IsEmpty &&
+                    !BodyReferences(m).IsEmpty &&
                     known.IsComponentSetParametersMethod(m))
                 {
                     return m.OriginalDefinition;
@@ -2177,7 +2178,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         OperationAnalysisContext context,
         Dictionary<SyntaxTree, SemanticModel> models)
     {
-        foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+        foreach (var syntaxRef in BodyReferences(methodDef))
         {
             var syntax = syntaxRef.GetSyntax(context.CancellationToken);
             if (syntax is BaseMethodDeclarationSyntax mDecl && mDecl.Body is null && mDecl.ExpressionBody is null)
@@ -3580,7 +3581,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 var baseDef = call.TargetMethod.OriginalDefinition;
                 if (!baseDef.IsAbstract &&
                     !baseDef.IsImplicitlyDeclared &&
-                    !baseDef.DeclaringSyntaxReferences.IsEmpty &&
+                    !BodyReferences(baseDef).IsEmpty &&
                     !known.IsHookHost(baseDef.ContainingType))
                 {
                     RecordStaleEnteredCallIfAny(call.Syntax, frame.OpenPaths, traceCtx);
@@ -3634,7 +3635,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             var shouldStepIntoCall =
                 call.TargetMethod.MethodKind == MethodKind.LocalFunction ||
                 (!call.TargetMethod.IsStatic && ShouldInspectHelperMethod(call.TargetMethod, call.Instance, scopeMethod: null)) ||
-                (hasOutOrRefArg && !call.TargetMethod.OriginalDefinition.DeclaringSyntaxReferences.IsEmpty);
+                (hasOutOrRefArg && !BodyReferences(call.TargetMethod.OriginalDefinition).IsEmpty);
             if (shouldStepIntoCall)
             {
                 var calleeStopAtAwait = stopAtAwait || !isDirectlyAwaited;
@@ -4330,7 +4331,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var candidates = new List<IMethodSymbol>();
-        if (!def.IsAbstract && !def.IsImplicitlyDeclared && !def.DeclaringSyntaxReferences.IsEmpty)
+        if (!def.IsAbstract && !def.IsImplicitlyDeclared && !BodyReferences(def).IsEmpty)
         {
             candidates.Add(def);
         }
@@ -4343,7 +4344,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 foreach (var ov in known.GetOverridingMethods(def, receiverType))
                 {
                     var ovDef = ov.OriginalDefinition;
-                    if (!ovDef.IsAbstract && !ovDef.IsImplicitlyDeclared && !ovDef.DeclaringSyntaxReferences.IsEmpty &&
+                    if (!ovDef.IsAbstract && !ovDef.IsImplicitlyDeclared && !BodyReferences(ovDef).IsEmpty &&
                         !candidates.Contains(ovDef, SymbolEqualityComparer.Default))
                     {
                         candidates.Add(ovDef);
@@ -4596,7 +4597,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (node is IInvocationOperation call && !call.TargetMethod.IsStatic &&
             UnwrapParentheses(call.Instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
             call.TargetMethod.MethodKind == MethodKind.Ordinary &&
-            !call.TargetMethod.OriginalDefinition.DeclaringSyntaxReferences.IsEmpty)
+            !BodyReferences(call.TargetMethod.OriginalDefinition).IsEmpty)
         {
             // Conservative: an instance helper invoked inside the RHS may read the member before overwriting it.
             return true;
@@ -4657,7 +4658,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     /// conversions, ref conditionals and switches, and the refs a ref-returning member returns (an unknown ref-returning
     /// body may be the member; one already being resolved is a cycle and resolves nowhere). A ref only selected for
     /// return, or a ref-returning member read by value, is not a write. A write whose stored value (paired by position in
-    /// a deconstruction) resolves on every branch to <c>m</c> on this instance (<c>this</c>, <c>base</c> or implicit),
+    /// a deconstruction; for <c>??=</c>, its right side) resolves on every arm of conditionals, switches, <c>??</c>,
+    /// <c>??=</c>, assignment values and <c>?.</c> to <c>m</c> on this instance (a receiver whose every arm is
+    /// <c>this</c>, <c>base</c> or implicit),
     /// through the same forms with only known ref-returning bodies, or to a LiveSet query over it, does not count, since
     /// it builds on the value it replaces. Locals are not traced: a value stored through one counts as fresh.</item>
     /// <item>It counts when it lies in the reading function before the read, or anywhere in a loop around the read, nested
@@ -4755,7 +4758,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     return true;
                 }
 
-                if (callee.DeclaringSyntaxReferences.IsEmpty)
+                if (BodyReferences(callee).IsEmpty)
                 {
                     continue;
                 }
@@ -4769,7 +4772,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 // reference too.
                 var enters = invoked && body is not null;
                 if ((enters ? entered.Add(callee) : !entered.Contains(callee) && referenced.Add(callee)) &&
-                    callee.DeclaringSyntaxReferences.Any(r => r.GetSyntax(cancellationToken) is var calleeBody &&
+                    BodyReferences(callee).Any(r => r.GetSyntax(cancellationToken) is var calleeBody &&
                                                               calleeBody.DescendantNodesAndSelf().Any(n => MayWrite(n, enters ? calleeBody : null, inReadingFunction: false))))
                 {
                     return true;
@@ -4795,7 +4798,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 case ICompoundAssignmentOperation compound:
                     return MayBeMember(compound.Target);
                 case ICoalesceAssignmentOperation coalesce:
-                    return MayBeMember(coalesce.Target);
+                    return Stores(coalesce.Target, coalesce.Value, operation, inReadingFunction);
                 case IIncrementOrDecrementOperation increment:
                     return MayBeMember(increment.Target);
                 case IEventAssignmentOperation eventAssignment:
@@ -4829,39 +4832,57 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return !isStaleWrite && !buildsOnItself && !readFirst;
         }
 
-        // Whether a value is the member itself or a chain of LiveSet query operators on it (`m.Where(…)`), which builds on
-        // the value it reads. Any other call is not understood.
-        bool BuildsOnMember(IOperation value)
-        {
-            while (Unwrap(value) is IInvocationOperation { TargetMethod: { DeclaringSyntaxReferences.IsEmpty: true } method } query &&
-                   method.ContainingNamespace?.ToDisplayString() is "LiveSet" or "LiveSet.Blazor" &&
-                   (method.IsExtensionMethod ? query.Arguments.FirstOrDefault()?.Value : query.Instance) is { } receiver)
-            {
-                value = receiver;
-            }
-
-            return Resolves(value, must: true);
-        }
+        // Whether a value is the member itself, with nothing but value-keeping operations around it: a LiveSet query over
+        // it (`m.Where(…)`, `m?.Where(…)`), which builds on the value it reads, or any of the forms `Resolves` follows.
+        bool BuildsOnMember(IOperation value) => Resolves(value, must: true);
 
         bool MayBeMember(IOperation? storage) => Resolves(storage, must: false);
 
-        // Whether the storage an operation denotes is the member: through conversions, ref conditionals and switches, and
-        // the refs a ref-returning member or local function returns. With `must`, on every branch and only for this
-        // instance (an unknown body or receiver is not); otherwise on some branch (an unknown body may be).
-        bool Resolves(IOperation? operation, bool must)
+        // Whether the storage (may) or value (must) an operation denotes is the member.
+        bool Resolves(IOperation? operation, bool must) => Arms(operation, must, IsMember);
+
+        // Walks the operations that select or keep a value down to its leaves, which `leaf` judges: value-keeping
+        // conversions, ref conditionals and switches, and (for values) `??`, `??=`, an assignment's value, `?.` and a
+        // LiveSet query over its receiver. With `must`, every arm has to pass; otherwise some arm.
+        bool Arms(IOperation? operation, bool must, Func<IOperation, bool, bool> leaf)
         {
+            bool Join(IEnumerable<IOperation?> arms) =>
+                must ? arms.All(arm => Arms(arm, must, leaf)) : arms.Any(arm => Arms(arm, must, leaf));
+
             switch (Unwrap(operation))
             {
+                case null:
+                    return false;
                 case IConditionalOperation { WhenFalse: { } whenFalse } conditional:
-                    return must
-                        ? Resolves(conditional.WhenTrue, must) && Resolves(whenFalse, must)
-                        : Resolves(conditional.WhenTrue, must) || Resolves(whenFalse, must);
+                    return Join([conditional.WhenTrue, whenFalse]);
                 case ISwitchExpressionOperation switchExpression:
-                    return must
-                        ? switchExpression.Arms.All(arm => Resolves(arm.Value, must))
-                        : switchExpression.Arms.Any(arm => Resolves(arm.Value, must));
-                case ITupleOperation tuple:
-                    return !must && tuple.Elements.Any(element => Resolves(element, must));
+                    return Join(switchExpression.Arms.Select(static arm => arm.Value));
+                case ITupleOperation tuple when !must:
+                    return Join(tuple.Elements);
+                case ICoalesceOperation coalesce when must:
+                    return Join([coalesce.Value, coalesce.WhenNull]);
+                case ICoalesceAssignmentOperation coalesceAssignment when must:
+                    return Join([coalesceAssignment.Target, coalesceAssignment.Value]);
+                case ISimpleAssignmentOperation { IsRef: false } assignment when must:
+                    return Arms(assignment.Value, must, leaf);
+                case IConditionalAccessOperation conditionalAccess when must:
+                    return Arms(conditionalAccess.WhenNotNull, must, leaf);
+                case IConditionalAccessInstanceOperation instance when must:
+                    return Arms(ConditionalAccessReceiver(instance), must, leaf);
+                case IInvocationOperation { TargetMethod: { DeclaringSyntaxReferences.IsEmpty: true } method } query
+                    when must && method.ContainingNamespace?.ToDisplayString() is "LiveSet" or "LiveSet.Blazor":
+                    return Arms(method.IsExtensionMethod ? query.Arguments.FirstOrDefault()?.Value : query.Instance, must, leaf);
+                case var unwrapped:
+                    return leaf(unwrapped, must);
+            }
+        }
+
+        // A leaf that is the member: on this instance (under `must`), directly or through the ref a ref-returning member
+        // returns. A by-value result (a getter, an indexer, a method) is a value it cannot see stored (Scope notes).
+        bool IsMember(IOperation operation, bool must)
+        {
+            switch (operation)
+            {
                 case IMemberReferenceOperation reference:
                     if (must && !IsThisInstance(reference.Instance))
                     {
@@ -4874,25 +4895,30 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     }
 
                     return reference is IPropertyReferenceOperation { Property: { ReturnsByRef: true, GetMethod: { } getter } } &&
-                           ThroughRefReturn(getter, must);
+                           ThroughReturns(getter, must);
                 case IInvocationOperation { TargetMethod.ReturnsByRef: true } invocation:
-                    return (!must || IsThisInstance(invocation.Instance)) && ThroughRefReturn(invocation.TargetMethod, must);
+                    return (!must || IsThisInstance(invocation.Instance)) && ThroughReturns(invocation.TargetMethod, must);
                 default:
                     return false;
             }
         }
 
-        // Whether the refs a ref-returning member returns resolve to the member. A member on the resolution stack is a
+        // A receiver that is this instance (`this`, `base`, implicit) on every arm, or absent (a static member).
+        bool IsThisInstance(IOperation? instance) =>
+            instance is null ||
+            Arms(instance, must: true, static (leaf, _) => leaf is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance });
+
+        // Whether the refs a ref-returning member of this compilation returns resolve to the member. A member on the resolution stack is a
         // cycle, which resolves nowhere.
-        bool ThroughRefReturn(IMethodSymbol method, bool must)
+        bool ThroughReturns(IMethodSymbol method, bool must)
         {
-            method = method.OriginalDefinition;
-            if (method.DeclaringSyntaxReferences.IsEmpty || IsOverridable(method))
+            var implementation = (IMethodSymbol)WithBody(method.OriginalDefinition);
+            if (implementation.DeclaringSyntaxReferences.IsEmpty || IsOverridable(implementation))
             {
                 return !must;
             }
 
-            if (!resolving.Add(method))
+            if (!resolving.Add(implementation))
             {
                 return false;
             }
@@ -4900,7 +4926,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             try
             {
                 var returned = new List<IOperation?>();
-                foreach (var declaration in method.DeclaringSyntaxReferences.Select(r => r.GetSyntax(cancellationToken)))
+                foreach (var declaration in implementation.DeclaringSyntaxReferences.Select(r => r.GetSyntax(cancellationToken)))
                 {
                     var bodyOperation = lifecycle.GetSemanticModel(context.Compilation, declaration.SyntaxTree).GetOperation(declaration, cancellationToken);
                     if (bodyOperation is null)
@@ -4918,10 +4944,57 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
             finally
             {
-                resolving.Remove(method);
+                resolving.Remove(implementation);
             }
         }
     }
+
+    /// <summary>The receiver a <c>?.</c> instance stands for: the operand of the conditional access it is under.</summary>
+    private static IOperation? ConditionalAccessReceiver(IConditionalAccessInstanceOperation instance)
+    {
+        IOperation current = instance;
+        while (current.Parent is { } parent)
+        {
+            if (parent is IConditionalAccessOperation conditionalAccess && conditionalAccess.WhenNotNull == current)
+            {
+                return conditionalAccess.Operation;
+            }
+
+            current = parent;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The declaration of a member that has its body: the implementation part of a partial method or of a partial
+    /// property's accessor; the member itself otherwise. Every walk from a member to its body goes through this.
+    /// </summary>
+    private static ISymbol WithBody(ISymbol symbol)
+    {
+        switch (symbol)
+        {
+            case IMethodSymbol { PartialImplementationPart: { } implementation }:
+                return implementation;
+            case IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet, AssociatedSymbol: IPropertySymbol property } accessor
+                when PartialPropertyImplementation(property) is { } implementation:
+                return (accessor.MethodKind == MethodKind.PropertyGet ? implementation.GetMethod : implementation.SetMethod) ?? symbol;
+            case IPropertySymbol property when PartialPropertyImplementation(property) is { } implementation:
+                return implementation;
+            default:
+                return symbol;
+        }
+    }
+
+    /// <summary>The syntax of the declaration of a member that has its body (see <see cref="WithBody"/>).</summary>
+    private static ImmutableArray<SyntaxReference> BodyReferences(ISymbol symbol) => WithBody(symbol).DeclaringSyntaxReferences;
+
+    // Partial properties (C# 13) postdate the Roslyn this analyzer builds against; the compiler running it exposes them.
+    private static readonly System.Reflection.PropertyInfo? PropertyPartialImplementationPart =
+        typeof(IPropertySymbol).GetProperty("PartialImplementationPart");
+
+    private static IPropertySymbol? PartialPropertyImplementation(IPropertySymbol property) =>
+        PropertyPartialImplementationPart?.GetValue(property) as IPropertySymbol;
 
     /// <summary>The values a function body returns, not counting nested lambdas and local functions.</summary>
     private static void CollectReturns(IOperation operation, List<IOperation?> returned)
@@ -4987,10 +5060,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    /// <summary>Whether a receiver is the instance at hand (<c>this</c>, <c>base</c>, or implicit), or absent (a static member).</summary>
-    private static bool IsThisInstance(IOperation? instance) =>
-        Unwrap(instance) is null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance };
-
     private static bool IsOverridable(ISymbol member) =>
         member.ContainingType?.TypeKind == TypeKind.Interface ||
         (member is { IsVirtual: true } or { IsAbstract: true } or { IsOverride: true, IsSealed: false } && member.ContainingType?.IsSealed != true);
@@ -5006,17 +5075,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             case IFieldSymbol:
                 return true;
             case IEventSymbol eventSymbol:
-                return !eventSymbol.DeclaringSyntaxReferences.IsEmpty &&
-                       eventSymbol.DeclaringSyntaxReferences.All(static r => r.GetSyntax() is VariableDeclaratorSyntax);
+                return !BodyReferences(eventSymbol).IsEmpty &&
+                       BodyReferences(eventSymbol).All(static r => r.GetSyntax() is VariableDeclaratorSyntax);
             case IPropertySymbol property:
                 if (property is { IsVirtual: true } or { IsAbstract: true } or { IsOverride: true } ||
-                    property.DeclaringSyntaxReferences.IsEmpty ||
+                    BodyReferences(property).IsEmpty ||
                     property.GetAttributes().Any(static a => IsParameterAttribute(a.AttributeClass)))
                 {
                     return false;
                 }
 
-                return property.DeclaringSyntaxReferences.All(static r =>
+                return BodyReferences(property).All(static r =>
                     r.GetSyntax() is PropertyDeclarationSyntax { ExpressionBody: null, AccessorList.Accessors: var accessors } &&
                     accessors.All(static a => a.Body is null && a.ExpressionBody is null));
             default:
@@ -5431,7 +5500,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         var worstOutcome = TraceOutcome.CompletedSync;
         try
         {
-            foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(methodDef))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
@@ -6675,7 +6744,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return true;
         }
 
-        if (def.IsAbstract || def.IsImplicitlyDeclared || def.DeclaringSyntaxReferences.IsEmpty)
+        if (def.IsAbstract || def.IsImplicitlyDeclared || BodyReferences(def).IsEmpty)
         {
             return false;
         }
@@ -6803,7 +6872,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var returnExprs = new List<IOperation>();
-        foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+        foreach (var syntaxRef in BodyReferences(methodDef))
         {
             var syntax = syntaxRef.GetSyntax(context.CancellationToken);
             if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
@@ -6858,7 +6927,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         var worstOutcome = TraceOutcome.CompletedSync;
         try
         {
-            foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(methodDef))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
@@ -7023,7 +7092,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
 
         var returnExprs = new List<IOperation>();
-        foreach (var syntaxRef in concreteDef.DeclaringSyntaxReferences)
+        foreach (var syntaxRef in BodyReferences(concreteDef))
         {
             var syntax = syntaxRef.GetSyntax(context.CancellationToken);
             if (!models.TryGetValue(syntaxRef.SyntaxTree, out var model))
@@ -7169,7 +7238,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             exactTypeKnown = named.IsSealed || named.IsValueType || known.GetStrictlyDerivedTypes(named).Count == 0;
         }
 
-        if (!exactTypeKnown || concreteType is null || concreteType.DeclaringSyntaxReferences.IsEmpty)
+        if (!exactTypeKnown || concreteType is null || BodyReferences(concreteType).IsEmpty)
         {
             return false;
         }
@@ -7209,7 +7278,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
         }
 
-        if (disposeMethod is null || disposeMethod.IsAbstract || disposeMethod.DeclaringSyntaxReferences.IsEmpty)
+        if (disposeMethod is null || disposeMethod.IsAbstract || BodyReferences(disposeMethod).IsEmpty)
         {
             return false;
         }
@@ -7261,12 +7330,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         LifecycleContext lifecycle,
         CancellationToken cancellationToken)
     {
-        if (local.IsRef || local.DeclaringSyntaxReferences.IsEmpty || lifecycle.StaleParameterSyntaxNodes.Count == 0)
+        if (local.IsRef || BodyReferences(local).IsEmpty || lifecycle.StaleParameterSyntaxNodes.Count == 0)
         {
             return false;
         }
 
-        var declSyntax = local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken);
+        var declSyntax = BodyReferences(local)[0].GetSyntax(cancellationToken);
         if (IsDescendantOf(referenceSite, rootInvocation) &&
             lifecycle.HasGuaranteedSetParamsLocalOverwrite(local))
         {
@@ -7739,7 +7808,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                       IsOperationInsideSetParametersOverrideOutsideHook(referenceSite, rootInvocation, known);
         var assignedExpressions = new List<AssignedValueEntry>();
 
-        foreach (var syntaxRef in member.DeclaringSyntaxReferences)
+        foreach (var syntaxRef in BodyReferences(member))
         {
             var syntax = syntaxRef.GetSyntax(context.CancellationToken);
             var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -7783,7 +7852,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     AreEquivalentMemberSymbols(typeMember, member))
                 {
                     var memberLoc = typeMember.Locations.FirstOrDefault(static l => l.IsInSource);
-                    foreach (var syntaxRef in typeMember.DeclaringSyntaxReferences)
+                    foreach (var syntaxRef in BodyReferences(typeMember))
                     {
                         var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                         var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -7828,7 +7897,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 var filterToRenderLiveWrites = inSetParamsOverride &&
                                                !isReferenceMidSetParams &&
                                                lifecycle.HasGuaranteedSetParamsMemberOverwrite(member);
-                foreach (var syntaxRef in methodDef.DeclaringSyntaxReferences)
+                foreach (var syntaxRef in BodyReferences(methodDef))
                 {
                     var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                     var targetModel = lifecycle.GetSemanticModel(context.Compilation, syntaxRef.SyntaxTree);
@@ -8225,7 +8294,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
-            foreach (var syntaxRef in candidate.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(candidate))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 var model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
@@ -8567,7 +8636,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
 
             if ((deconInfo.Method is null ||
-                 (deconInfo.Method.OriginalDefinition.DeclaringSyntaxReferences.IsEmpty && KnownSymbols.IsTupleConstruction(unwrappedValue.Type))) &&
+                 (BodyReferences(deconInfo.Method.OriginalDefinition).IsEmpty && KnownSymbols.IsTupleConstruction(unwrappedValue.Type))) &&
                 TryProjectTupleElementExpressions(
                     unwrappedValue,
                     targetTuple.Elements.Length,
@@ -8952,14 +9021,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
-            if (candidate.IsImplicitlyDeclared || candidate.DeclaringSyntaxReferences.IsEmpty)
+            if (candidate.IsImplicitlyDeclared || BodyReferences(candidate).IsEmpty)
             {
                 return false;
             }
 
             var candSubst = BuildCallParameterSubstitutions(candidate, arguments, outerSubstitutions);
             var foundBody = false;
-            foreach (var syntaxRef in candidate.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(candidate))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 var model = GetSemanticModelForTree(context.Compilation, rootInvocation.SemanticModel, syntaxRef.SyntaxTree);
@@ -9077,7 +9146,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         List<AssignedValueEntry> results)
     {
         var definition = deconstructMethod.OriginalDefinition;
-        if (definition.DeclaringSyntaxReferences.IsEmpty)
+        if (BodyReferences(definition).IsEmpty)
         {
             results.Add(new AssignedValueEntry(receiverValue, scopeMethod: null, derivedReportLocation, outerSubstitutions, reEvaluatesOnRebuild, setterProperty, staleComponentParameters));
             return;
@@ -9117,7 +9186,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
 
             var subst = substBuilder.Count > 0 ? substBuilder.ToImmutable() : null;
-            foreach (var syntaxRef in candidateMethod.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(candidateMethod))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -9247,7 +9316,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         ILocalSymbol? staleCheckLocal = null)
     {
         var definition = call.TargetMethod.OriginalDefinition;
-        if (definition.DeclaringSyntaxReferences.IsEmpty)
+        if (BodyReferences(definition).IsEmpty)
         {
             return;
         }
@@ -9318,7 +9387,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
             else if (!candidateMethod.IsAbstract)
             {
-                foreach (var syntaxRef in candidateMethod.DeclaringSyntaxReferences)
+                foreach (var syntaxRef in BodyReferences(candidateMethod))
                 {
                     var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                     var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -9651,7 +9720,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         else
         {
             var rootModel = rootInvocation.SemanticModel;
-            foreach (var syntaxRef in definition.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(definition))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -9860,7 +9929,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         var rootModel = rootInvocation.SemanticModel;
         if (!definition.IsAbstract && !definition.IsImplicitlyDeclared)
         {
-            foreach (var syntaxRef in definition.DeclaringSyntaxReferences)
+            foreach (var syntaxRef in BodyReferences(definition))
             {
                 var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                 var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -9902,7 +9971,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     var overrideReportLoc = overrideSymbol.Locations.FirstOrDefault(static l => l.IsInSource) ?? reportLocation;
                     var overrideReportedPaths = new HashSet<CapturePath>(reportedPaths);
 
-                    foreach (var syntaxRef in overrideDef.DeclaringSyntaxReferences)
+                    foreach (var syntaxRef in BodyReferences(overrideDef))
                     {
                         var syntax = syntaxRef.GetSyntax(context.CancellationToken);
                         var targetModel = GetSemanticModelForTree(context.Compilation, rootModel, syntaxRef.SyntaxTree);
@@ -10388,12 +10457,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         CancellationToken cancellationToken)
     {
         matchedProperty = null;
-        if (local.IsRef || local.DeclaringSyntaxReferences.IsEmpty)
+        if (local.IsRef || BodyReferences(local).IsEmpty)
         {
             return false;
         }
 
-        var declSyntax = local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken);
+        var declSyntax = BodyReferences(local)[0].GetSyntax(cancellationToken);
         var model = GetSemanticModelForTree(compilation, hintModel, declSyntax.SyntaxTree);
         SyntaxNode rootSyntax = declSyntax;
         while (rootSyntax.Parent is not null &&
@@ -10609,12 +10678,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         CancellationToken cancellationToken)
     {
         singleExpression = null;
-        if (local.IsRef || local.DeclaringSyntaxReferences.IsEmpty)
+        if (local.IsRef || BodyReferences(local).IsEmpty)
         {
             return false;
         }
 
-        var declSyntax = local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken);
+        var declSyntax = BodyReferences(local)[0].GetSyntax(cancellationToken);
         var model = GetSemanticModelForTree(compilation, hintModel, declSyntax.SyntaxTree);
         SyntaxNode rootSyntax = declSyntax;
         while (rootSyntax.Parent is not null &&
@@ -10990,7 +11059,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         private static void CollectNestedSourceTypes(INamedTypeSymbol type, ImmutableArray<INamedTypeSymbol>.Builder results)
         {
-            if (!type.DeclaringSyntaxReferences.IsEmpty)
+            if (!BodyReferences(type).IsEmpty)
             {
                 results.Add(type.OriginalDefinition);
             }
