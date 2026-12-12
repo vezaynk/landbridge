@@ -342,6 +342,18 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 - The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
   watched `table` / `rowKey`) changes. Reactive filter parameters go through `UseReactiveVar<T>` / `ReactiveVar<T>`, not
   `dependencies`.
+- **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` ships a bundled Roslyn analyzer
+  (`ExhaustiveDependenciesAnalyzer` in `analyzers/dotnet/cs`) that inspects `UseLiveQuery` (`query`/`pipeline`,
+  `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue` (`value`, `initial`) arguments (including `.razor` markup via
+  source-generated `#line` mappings) and warns (`LIVESET001`) when an outer parameter, mutable field/property or local is
+  captured without wrapping it in `UseReactiveVar(...)` at the render site or passing it in `dependencies` (single value,
+  tuple or anonymous object; member-access prefixes such as `Filter` cover `Filter.CategoryId`, stopping at stable
+  reactive/table instances so `dependencies: search` does not silence `search.Value`). `[Inject]` services,
+  `readonly`/`static`/`const` members, comparers, delegates, and reactive objects/streams (`ILiveTable`,
+  `ILiveCollection`, `LiveStream`, `ReactiveVar<T>`, `IObservable<T>`, DynamicData caches/lists, and observable status
+  members such as `IsSyncedChanged` / `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when
+  subscribed directly, whereas synchronous snapshot reads (`Value`, `IsSynced`, `PendingCount`, `Error`) warn unless
+  listed in `dependencies`.
 - `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items`, `int Count`, `bool IsLoading` and `Exception? Error`. When
   `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.
 - Every query overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`

@@ -41,6 +41,20 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 - `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
+- **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
+  `UseLiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue`
+  (`value`, `initial`) and warns
+  when an argument captures an untracked parameter, mutable field/property or local without wrapping it in
+  `UseReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
+  `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence
+  `search.Value`). `[Inject]` services, `readonly`/`const`/`static` members, comparers, callbacks, and reactive streams
+  (`ILiveTable`, `ILiveCollection`, `LiveStream`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
+  `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when subscribed directly, while
+  synchronous snapshot reads on them (`Value`, `IsSynced`, `PendingCount`, `Error`) still warn.
+  Scope: a stream built before `SetParametersAsync` applies the parameters is reported only when nothing may have
+  replaced it before the read. The analyzer does not track values, loop iteration counts or `goto`, and treats
+  indexers, method results and computed properties as unknown, so it stays silent there rather than guess (details in
+  the `ExhaustiveDependenciesAnalyzer` doc comment).
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
   `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every

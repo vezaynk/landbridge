@@ -17,5 +17,40 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\LiveSet.Blazor.Analyzers\LiveSet.Blazor.Analyzers.csproj"
+                      PrivateAssets="all"
+                      ReferenceOutputAssembly="false"
+                      OutputItemType="Analyzer" />
   </ItemGroup>
+
+  <Target Name="_AttachLiveSetAnalyzerMetadata"
+          AfterTargets="GetTargetPathWithTargetPlatformMoniker"
+          DependsOnTargets="ResolveProjectReferences">
+    <ItemGroup>
+      <_LiveSetAnalyzerItem Include="@(Analyzer)" Condition="'%(Analyzer.Filename)' == 'LiveSet.Blazor.Analyzers'" />
+    </ItemGroup>
+    <ItemGroup Condition="'@(_LiveSetAnalyzerItem)' != ''">
+      <TargetPathWithTargetPlatformMoniker Update="@(TargetPathWithTargetPlatformMoniker)">
+        <LiveSetAnalyzerPath>@(_LiveSetAnalyzerItem->'%(FullPath)')</LiveSetAnalyzerPath>
+      </TargetPathWithTargetPlatformMoniker>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_PackLiveSetAnalyzers" BeforeTargets="_GetPackageFiles">
+    <PropertyGroup>
+      <_LiveSetPackAnalyzerTarget Condition="'$(NoBuild)' == 'true'">GetTargetPath</_LiveSetPackAnalyzerTarget>
+      <_LiveSetPackAnalyzerTarget Condition="'$(_LiveSetPackAnalyzerTarget)' == ''">Build</_LiveSetPackAnalyzerTarget>
+    </PropertyGroup>
+    <MSBuild Projects="..\LiveSet.Blazor.Analyzers\LiveSet.Blazor.Analyzers.csproj"
+             Targets="$(_LiveSetPackAnalyzerTarget)"
+             Properties="Configuration=$(Configuration)">
+      <Output TaskParameter="TargetOutputs" ItemName="_LiveSetPackedAnalyzer" />
+    </MSBuild>
+    <ItemGroup>
+      <None Include="@(_LiveSetPackedAnalyzer)"
+            Pack="true"
+            PackagePath="analyzers/dotnet/cs"
+            Visible="false" />
+    </ItemGroup>
+  </Target>
 </Project>
