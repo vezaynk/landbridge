@@ -534,7 +534,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
             case LivePacingStrategy.PacingKind.Debounce:
             {
-                var leadingCall = _strategy.Leading && _timer is null && _waiting is null;
+                var leadingCall = _strategy.Leading && _timer is null && (!_strategy.Trailing || _waiting is null);
                 if (!leadingCall && !_strategy.Trailing)
                 {
                     // Dropped, but a call all the same: the burst goes on.
@@ -584,11 +584,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             }
 
             default: // Throttle
-                if (!_windowOpen && _pending is null && _waiting is { } queued)
+                if (_strategy.Trailing && !_windowOpen && _pending is null && _waiting is { } queued)
                 {
-                    // The window closed, but the run it queued hasn't started yet: trailing calls keep joining it,
-                    // while leading-only (trailing: false) drops rather than queuing a second unmerged run.
-                    return _strategy.Trailing ? (queued, null) : null;
+                    // The window closed, but the run it queued hasn't started yet: trailing calls keep joining it.
+                    return (queued, null);
                 }
 
                 if (!_windowOpen)
@@ -728,7 +727,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     {
         group.Handed = true;
         _ready.AddLast(group);
-        if (trailing || (_strategy.Kind != LivePacingStrategy.PacingKind.Queue && (_persisting || Gap() > TimeSpan.Zero)))
+        if (trailing || (_strategy.Kind != LivePacingStrategy.PacingKind.Queue && _strategy.Trailing && (_persisting || Gap() > TimeSpan.Zero)))
         {
             _waiting = group;
         }

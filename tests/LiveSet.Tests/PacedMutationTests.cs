@@ -944,6 +944,89 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal(LiveTransactionState.Completed, b1.State);
     }
 
+    // Cursor PR #412 review: leading-only Debounce must not drop new bursts after the quiet period elapses
+    // merely because an earlier leading persist is still in flight.
+    [Fact]
+    public async Task Debounce_LeadingOnly_SlowInFlightPersist_DoesNotDropSubsequentLeadingBurstsAfterQuietPeriod()
+    {
+        var firstGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var paced = Create(
+            LivePacingStrategy.Debounce(Wait, leading: true, trailing: false),
+            ctx =>
+            {
+                var titles = ctx.MutationsFor(Todos).Select(m => m.Modified!.Title).ToArray();
+                _persisted.Add(titles);
+                _host.Todos.Default.Upsert(ctx.MutationsFor(Todos)[^1].Modified!);
+                return _persisted.Count == 1 ? firstGate.Task : Task.CompletedTask;
+            });
+
+        var a = paced.Mutate("a");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+
+        _host.Time.Advance(Wait);
+        var b = paced.Mutate("b");
+        _host.Time.Advance(TimeSpan.FromMilliseconds(200));
+        var bDropped = paced.Mutate("b-dropped");
+        Assert.Equal(LiveTransactionState.Failed, bDropped.State);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => bDropped.IsPersisted);
+
+        _host.Time.Advance(Wait);
+        var c = paced.Mutate("c");
+
+        firstGate.SetResult();
+        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, b.IsPersisted, c.IsPersisted));
+        Assert.Equal([["a"], ["b"], ["c"]], _persisted);
+    }
+
+    // Cursor PR #412 review: leading-only Throttle must admit new leading calls once a window elapses
+    // even while an earlier leading persist is still in flight, spacing queued starts by Wait.
+    [Fact]
+    public async Task Throttle_LeadingOnly_SlowInFlightPersist_QueuesSubsequentWindowLeadingCallsSpacedByWait()
+    {
+        var firstGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startTimes = new List<DateTimeOffset>();
+        using var paced = Create(
+            LivePacingStrategy.Throttle(Wait, leading: true, trailing: false),
+            ctx =>
+            {
+                startTimes.Add(_host.Time.GetUtcNow());
+                var titles = ctx.MutationsFor(Todos).Select(m => m.Modified!.Title).ToArray();
+                _persisted.Add(titles);
+                _host.Todos.Default.Upsert(ctx.MutationsFor(Todos)[^1].Modified!);
+                return _persisted.Count == 1 ? firstGate.Task : Task.CompletedTask;
+            });
+
+        var x = paced.Mutate("x");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+
+        _host.Time.Advance(TimeSpan.FromMilliseconds(200));
+        var xDropped = paced.Mutate("x-dropped");
+        Assert.Equal(LiveTransactionState.Failed, xDropped.State);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => xDropped.IsPersisted);
+
+        _host.Time.Advance(TimeSpan.FromMilliseconds(300)); // t = 500ms: window closed
+        var y = paced.Mutate("y");
+        _host.Time.Advance(TimeSpan.FromMilliseconds(200)); // t = 700ms: inside y's window
+        var yDropped = paced.Mutate("y-dropped");
+        Assert.Equal(LiveTransactionState.Failed, yDropped.State);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => yDropped.IsPersisted);
+
+        _host.Time.Advance(TimeSpan.FromMilliseconds(300)); // t = 1000ms: window closed again
+        var z = paced.Mutate("z");
+
+        _host.Time.Advance(TimeSpan.FromMilliseconds(100)); // t = 1100ms
+        firstGate.SetResult();
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 2));
+
+        // z waits out the throttle gap after y starts.
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(Task.WhenAll(x.IsPersisted, y.IsPersisted, z.IsPersisted));
+        Assert.Equal([["x"], ["y"], ["z"]], _persisted);
+        Assert.Equal(3, startTimes.Count);
+        Assert.True(startTimes[1] - startTimes[0] >= Wait);
+        Assert.True(startTimes[2] - startTimes[1] >= Wait);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         while (!condition())
