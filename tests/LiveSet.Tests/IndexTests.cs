@@ -384,4 +384,46 @@ public sealed class IndexTests
 
         await Task.WhenAll(writer, reader).WaitAsync(TimeSpan.FromSeconds(5));
     }
+
+    // Cursor PR #414 review: reactive parameter updates on LiveIndexHost.Lookup must acquire LiveScope
+    // before ObservableCacheEx.Switch's internal lock so cross-table Lookup cannot AB-BA deadlock.
+    [Fact]
+    public async Task ReactiveWhere_ConcurrentTableMutationsAndParameterChanges_DoNotDeadlock()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        host.Projects.Default.Reset([new Project(1, "p1"), new Project(2, "p2")]);
+        using var scope = host.CreateScope();
+        using var pKeep = scope.Projects.Connect().Subscribe(_ => { });
+        using var tKeep = scope.Todos.Connect().Subscribe(_ => { });
+        using var projectVar = new ReactiveVar<int>(1);
+
+        var sub = scope.Todos.Where(ByProject.Is(projectVar)).Subscribe(_ =>
+        {
+            var found = scope.Projects.Lookup(1);
+            Assert.True(found.HasValue);
+        });
+
+        using var start = new ManualResetEventSlim(false);
+        var writer = Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 500; i++)
+            {
+                host.Todos.Default.Upsert(new Todo((i % 4) + 1, "v" + i, ProjectId: (i % 2) + 1));
+            }
+        });
+        var switcher = Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 500; i++)
+            {
+                projectVar.Value = (i % 2) + 1;
+            }
+        });
+
+        start.Set();
+        await Task.WhenAll(writer, switcher).WaitAsync(TimeSpan.FromSeconds(10));
+        sub.Dispose();
+    }
 }

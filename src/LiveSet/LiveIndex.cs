@@ -175,7 +175,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 using (_scope.Enter())
                 {
                     var rows = ObservableCacheEx
-                        .Switch(value.DistinctUntilChanged().Select(v => Group(built.Groups!, v)))
+                        .Switch(ScopedNotifications(value.DistinctUntilChanged()).Select(v => Group(built.Groups!, v)))
                         .TakeUntil(built.Completed);
                     var failures = built.Failure
                         .Where(error => error is not null)
@@ -229,6 +229,30 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 }
             });
         });
+
+    private IObservable<T> ScopedNotifications<T>(IObservable<T> source) =>
+        Observable.Create<T>(observer => source.Subscribe(
+            onNext: item =>
+            {
+                using (_scope.Enter())
+                {
+                    observer.OnNext(item);
+                }
+            },
+            onError: error =>
+            {
+                using (_scope.Enter())
+                {
+                    observer.OnError(error);
+                }
+            },
+            onCompleted: () =>
+            {
+                using (_scope.Enter())
+                {
+                    observer.OnCompleted();
+                }
+            }));
 
     private Built Acquire()
     {
