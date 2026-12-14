@@ -15,7 +15,9 @@ public abstract class LiveQuery<TView>
     {
     }
 
+    private readonly Lock _itemsGate = new();
     private IReadOnlyList<TView> _items = Array.Empty<TView>();
+    private long _itemsVersion;
     private bool _itemsStale;
 
     /// <summary>
@@ -32,19 +34,39 @@ public abstract class LiveQuery<TView>
     {
         get
         {
-            if (_itemsStale)
+            long version;
+            lock (_itemsGate)
             {
-                _items = Materialize();
-                _itemsStale = false;
+                if (!_itemsStale)
+                {
+                    return _items;
+                }
+
+                version = _itemsVersion;
             }
 
-            return _items;
+            var built = Materialize();
+            lock (_itemsGate)
+            {
+                if (_itemsVersion == version)
+                {
+                    _items = built;
+                    _itemsStale = false;
+                    return _items;
+                }
+
+                return _itemsStale ? built : _items;
+            }
         }
 
         private protected set
         {
-            _items = value;
-            _itemsStale = false;
+            lock (_itemsGate)
+            {
+                _itemsVersion++;
+                _items = value;
+                _itemsStale = false;
+            }
         }
     }
 
@@ -71,7 +93,14 @@ public abstract class LiveQuery<TView>
     public abstract Task WaitForLoadAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Marks <see cref="Items"/> for a rebuild on its next read. Called on the dispatcher.</summary>
-    private protected void InvalidateItems() => _itemsStale = true;
+    private protected void InvalidateItems()
+    {
+        lock (_itemsGate)
+        {
+            _itemsVersion++;
+            _itemsStale = true;
+        }
+    }
 
     /// <summary>Builds the snapshot for <see cref="Items"/>.</summary>
     private protected virtual IReadOnlyList<TView> Materialize() => _items;
@@ -234,6 +263,7 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                 items = _pendingItems;
                 _pendingItems = null;
                 rowsDirty = _rowsDirty;
+                _rowsDirty = false;
                 error = _pipelineError ?? FirstError(_tableErrors);
                 loading = !_loadedLatched;
             }

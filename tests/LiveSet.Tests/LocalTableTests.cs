@@ -363,4 +363,25 @@ public sealed class SourceLifetimeTests
         // The local source ended with the scope.
         Assert.Null(table.CurrentAttachment);
     }
+
+    [Fact]
+    public async Task LocalSource_UpdateThatChangesKey_ThrowsWithoutCorruptingRows()
+    {
+        var source = new LocalLiveSource<Todo, int>(t => t.Id, store: null, initialData: [new Todo(1, "a")]);
+        await using var conn = source.Create(new LiveSourceRef(LocalLiveSource<Todo, int>.Key), seed: null);
+        using var sub = conn.Sync.Batches.Subscribe(_ => { });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            source.UpdateAsync(1, r => r with { Id = 2, Title = "mutated" }, CancellationToken.None));
+
+        // Original row under key 1 must remain intact.
+        var title = string.Empty;
+        await source.UpdateAsync(1, r =>
+        {
+            title = r.Title;
+            return r;
+        }, CancellationToken.None);
+        Assert.Equal("a", title);
+        source.Dispose();
+    }
 }

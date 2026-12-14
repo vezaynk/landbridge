@@ -75,7 +75,13 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
             throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{key}' no longer exists.");
         }
 
-        rows[key] = change(current);
+        var updated = change(current);
+        if (!EqualityComparer<TKey>.Default.Equals(_keySelector(updated), key))
+        {
+            throw new InvalidOperationException("An update must not change the row's key.");
+        }
+
+        rows[key] = updated;
     }, cancellationToken);
 
     public Task DeleteAsync(TKey key, CancellationToken cancellationToken) =>
