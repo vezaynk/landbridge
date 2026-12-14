@@ -271,9 +271,12 @@ public sealed class LiveBinder : IDisposable
         [CallerLineNumber] int callerLine = 0)
     {
         ArgumentNullException.ThrowIfNull(transactions);
+        ArgumentNullException.ThrowIfNull(onMutate);
+        ArgumentNullException.ThrowIfNull(persist);
+        ArgumentNullException.ThrowIfNull(strategy);
         ObjectDisposedException.ThrowIf(_disposed, this);
         var slot = SlotKey(key, callerFile, callerLine);
-        if (_vars.TryGetValue(slot, out var existing) && existing is LivePacedMutations<TInput> typed && typed.Uses(strategy))
+        if (_vars.TryGetValue(slot, out var existing) && existing is LivePacedMutations<TInput> typed && typed.Uses(transactions, strategy))
         {
             // One instance per call site, following the latest render's callbacks (like React's usePacedMutations),
             // so a lambda that closes over a parameter persists the current value. A different strategy starts over.

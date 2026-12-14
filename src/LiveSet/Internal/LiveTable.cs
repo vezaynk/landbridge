@@ -466,6 +466,60 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     public void RollBackParticipantUnderGate(LiveTransaction transaction, Exception error) =>
         FailTransactionUnderGate(transaction, error, finishTransaction: false);
 
+    public void ClearIntraGroupSupersedingDeletesUnderGate(HashSet<LiveTransaction> mergedTransactions)
+    {
+        var touchedKeys = new HashSet<TKey>(_keyComparer);
+        foreach (var tx in mergedTransactions)
+        {
+            if (!_byTransaction.TryGetValue(tx, out var entries))
+            {
+                continue;
+            }
+
+            foreach (var entry in entries)
+            {
+                if (entry.Kind != MutationKind.Delete || !entry.SupersedesPendingInsert)
+                {
+                    continue;
+                }
+
+                if (!_transactions.TryGetValue(entry.Key, out var list))
+                {
+                    continue;
+                }
+
+                var hasExternalPendingInsert = false;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    var candidate = list[i];
+                    if (ReferenceEquals(candidate, entry))
+                    {
+                        break;
+                    }
+
+                    if (!candidate.IsCompletedOverlay &&
+                        candidate.Kind == MutationKind.Insert &&
+                        !mergedTransactions.Contains(candidate.Transaction))
+                    {
+                        hasExternalPendingInsert = true;
+                        break;
+                    }
+                }
+
+                if (!hasExternalPendingInsert)
+                {
+                    entry.SupersedesPendingInsert = false;
+                    touchedKeys.Add(entry.Key);
+                }
+            }
+        }
+
+        foreach (var key in touchedKeys)
+        {
+            PruneCompletedOverlays(key);
+        }
+    }
+
     public Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken)
     {
         BatchMutationContext<TRow, TKey>? context;

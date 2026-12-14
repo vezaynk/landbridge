@@ -72,8 +72,15 @@ public sealed class LivePacingStrategy
     /// (the trailing edge). With <paramref name="leading"/>, the first call of a burst persists at once. A call that is
     /// neither leading nor trailing (<paramref name="trailing"/> <see langword="false"/> inside a burst) is dropped.
     /// </summary>
-    public static LivePacingStrategy Debounce(TimeSpan wait, bool leading = false, bool trailing = true) =>
-        new(PacingKind.Debounce, wait, leading, trailing, LiveQueueOrder.Fifo, null);
+    public static LivePacingStrategy Debounce(TimeSpan wait, bool leading = false, bool trailing = true)
+    {
+        if (!leading && !trailing)
+        {
+            throw new ArgumentException("A debounce needs a leading or a trailing edge.", nameof(trailing));
+        }
+
+        return new(PacingKind.Debounce, wait, leading, trailing, LiveQueueOrder.Fifo, null);
+    }
 
     /// <summary>
     /// Persists at most once per <paramref name="wait"/>: with <paramref name="leading"/> the first call of a window
@@ -173,12 +180,13 @@ public sealed class LivePacedContext
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
+        var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
         var waits = new List<Task>(Transactions.Count);
         foreach (var transaction in Transactions)
         {
             if (transaction.MutationsFor(table).Count > 0)
             {
-                waits.Add(transaction.WaitForTxAsync(table, token, cancellationToken));
+                waits.Add(transaction.WaitForTxAsync(table, token, effectiveToken));
             }
         }
 
@@ -215,6 +223,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private long _timerGeneration;
     private bool _windowOpen;
     private bool _running;
+    private bool _persisting;
     private long? _lastStart;
     private bool _disposed;
 
@@ -317,9 +326,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 if (joined is null)
                 {
                     // Execute threw (a validation error, a throwing onMutate) or aborted staging: the call applied
-                    // nothing, so it changes no pacing state, and the calls nested in it fail with it.
-                    group.Unreserve();
+                    // nothing, so it changes no pacing state, and the calls nested in it fail with it. Withdraw nested
+                    // calls before Unreserve() so CheckReady() cannot signal _ready with un-withdrawn entries.
                     Withdraw(frame.Nested, failure ?? new InvalidOperationException("The paced call these changes were made from did not stage."));
+                    group.Unreserve();
                 }
                 else
                 {
@@ -404,8 +414,8 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     }
 
     // Mutate runs inside the gate (and possibly inside an outer call's onMutate): start the runner after the outermost
-    // section, so a persist never starts in the middle of a caller's onMutate.
-    private void StartRunnerAfterThisSection() => _scope.Defer(() => _ = RunAsync());
+    // section AND outside the gate, so a persist never runs while holding LiveScope._lock or mid-onMutate.
+    private void StartRunnerAfterThisSection() => _scope.Defer(() => _scope.AfterExit(() => _ = RunAsync()));
 
     /// <summary>No burst or window is open (tests).</summary>
     internal bool IsIdle
@@ -436,16 +446,17 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             _disposed = true;
             _timer?.Dispose();
             _timer = null;
+            PruneDeadGroupsUnderGate();
             var pending = _pending;
             _pending = null;
-            start = pending is not null && !pending.IsEmpty && Enqueue(pending, trailing: true);
+            start = pending is not null && pending.HasLiveMembers && Enqueue(pending, trailing: true);
         }
 
         // Outside the gate: a runner waiting out the gap wakes and persists what is queued at once.
         _disposeCts.Cancel();
         if (start)
         {
-            _ = RunAsync();
+            _scope.AfterExit(() => _ = RunAsync());
         }
     }
 
@@ -471,13 +482,45 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         }
     }
 
-    internal bool Uses(LivePacingStrategy strategy) => _strategy.SameAs(strategy);
+    internal bool Uses(ILiveTransactions transactions, LivePacingStrategy strategy) =>
+        ReferenceEquals(_transactions, transactions) && _strategy.SameAs(strategy);
+
+    // Inside the scope's gate. Removes groups whose transactions were all aborted (e.g. context switch) so they do not
+    // consume Queue MaxSize, open phantom Throttle windows, or impose phantom Wait gaps on the next context.
+    private void PruneDeadGroupsUnderGate()
+    {
+        if (_pending is not null && !_pending.HasLiveMembers)
+        {
+            _pending.CompleteAborted();
+            _pending = null;
+        }
+
+        var node = _ready.First;
+        while (node is not null)
+        {
+            var next = node.Next;
+            var group = node.Value;
+            if (!group.HasLiveMembers)
+            {
+                _ready.Remove(node);
+                if (ReferenceEquals(_waiting, group))
+                {
+                    _waiting = null;
+                }
+
+                group.CompleteAborted();
+            }
+
+            node = next;
+        }
+    }
 
     // Inside the scope's gate. Returns the group the call joins (null: dropped) and what admitting it does once it has
     // staged (open or extend the burst or window, queue the run), returning whether the runner must start. Nothing
     // changes before then, so a call that fails to stage leaves the pacing state as it was.
     private (Group Group, Func<Group, bool>? Commit)? Admit()
     {
+        PruneDeadGroupsUnderGate();
         switch (_strategy.Kind)
         {
             case LivePacingStrategy.PacingKind.Queue:
@@ -543,8 +586,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             default: // Throttle
                 if (!_windowOpen && _pending is null && _waiting is { } queued)
                 {
-                    // The window closed, but the trailing run it queued hasn't started: calls keep joining it until it does.
-                    return (queued, null);
+                    // The window closed, but the run it queued hasn't started yet: trailing calls keep joining it,
+                    // while leading-only (trailing: false) drops rather than queuing a second unmerged run.
+                    return _strategy.Trailing ? (queued, null) : null;
                 }
 
                 if (!_windowOpen)
@@ -588,12 +632,14 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void OpenWindow()
     {
         _windowOpen = true;
-        RestartTimer(OnThrottleElapsed);
+        RestartTimer(OnThrottleElapsed, _strategy.Wait);
     }
 
     // Inside the scope's gate. The callback is deferred through the gate (never inline in CreateTimer, which a zero wait or
     // a fake clock could do while this call is still inside it), and is ignored if the timer was replaced meanwhile.
-    private void RestartTimer(Action<long> elapsed)
+    private void RestartTimer(Action<long> elapsed) => RestartTimer(elapsed, _strategy.Wait);
+
+    private void RestartTimer(Action<long> elapsed, TimeSpan due)
     {
         _timer?.Dispose();
         var generation = ++_timerGeneration;
@@ -604,7 +650,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 _scope.Defer(() => callback(generation));
             },
             (elapsed, generation),
-            _strategy.Wait,
+            due,
             Timeout.InfiniteTimeSpan);
     }
 
@@ -620,14 +666,15 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
             _timer?.Dispose();
             _timer = null;
+            PruneDeadGroupsUnderGate();
             var pending = _strategy.Trailing ? _pending : null;
             _pending = null;
-            start = pending is not null && !pending.IsEmpty && Enqueue(pending, trailing: true);
+            start = pending is not null && pending.HasLiveMembers && Enqueue(pending, trailing: true);
         }
 
         if (start)
         {
-            _ = RunAsync();
+            _scope.AfterExit(() => _ = RunAsync());
         }
     }
 
@@ -641,27 +688,38 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 return;
             }
 
-            // A group whose only calls failed to stage is not a trailing run: it doesn't open another window.
-            var pending = _pending is { IsEmpty: false } p ? p : null;
+            PruneDeadGroupsUnderGate();
+            // A group whose only calls failed to stage or aborted is not a trailing run: it doesn't open another window.
+            var pending = _pending is { HasLiveMembers: true } p ? p : null;
             _pending = null;
             start = false;
             if (pending is not null && !_disposed)
             {
                 // The trailing run starts the next window.
-                RestartTimer(OnThrottleElapsed);
+                RestartTimer(OnThrottleElapsed, _strategy.Wait);
                 start = Enqueue(pending, trailing: true);
             }
             else
             {
-                _timer?.Dispose();
-                _timer = null;
-                _windowOpen = false;
+                var remaining = Gap();
+                if (!_disposed && remaining > TimeSpan.Zero)
+                {
+                    // A queued run started persisting later than the original window start: keep the window open for its remaining cooldown.
+                    _windowOpen = true;
+                    RestartTimer(OnThrottleElapsed, remaining);
+                }
+                else
+                {
+                    _timer?.Dispose();
+                    _timer = null;
+                    _windowOpen = false;
+                }
             }
         }
 
         if (start)
         {
-            _ = RunAsync();
+            _scope.AfterExit(() => _ = RunAsync());
         }
     }
 
@@ -670,7 +728,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     {
         group.Handed = true;
         _ready.AddLast(group);
-        if (trailing)
+        if (trailing || (_strategy.Kind != LivePacingStrategy.PacingKind.Queue && (_persisting || Gap() > TimeSpan.Zero)))
         {
             _waiting = group;
         }
@@ -706,6 +764,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             TimeSpan due;
             using (_scope.Enter())
             {
+                PruneDeadGroupsUnderGate();
                 if (_ready.Count == 0)
                 {
                     _running = false;
@@ -729,13 +788,21 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                         _waiting = null;
                     }
 
-                    if (group.IsEmpty)
+                    if (!group.HasLiveMembers)
                     {
-                        // Every call in it failed to stage: nothing to persist, and no gap to start.
+                        // Every call in it failed to stage or aborted: nothing to persist, and no gap to start.
+                        group.CompleteAborted();
                         continue;
                     }
 
+                    _persisting = true;
                     _lastStart = _time.GetTimestamp();
+                    if (!_disposed && _strategy.Kind == LivePacingStrategy.PacingKind.Throttle)
+                    {
+                        _windowOpen = true;
+                        RestartTimer(OnThrottleElapsed, _strategy.Wait);
+                    }
+
                     persist = _persist;
                     group.Close();
                 }
@@ -756,7 +823,17 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 continue;
             }
 
-            await group.PersistAsync(persist).ConfigureAwait(false);
+            try
+            {
+                await group.PersistAsync(persist).ConfigureAwait(false);
+            }
+            finally
+            {
+                using (_scope.Enter())
+                {
+                    _persisting = false;
+                }
+            }
         }
     }
 
@@ -792,6 +869,36 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             }
         }
 
+        /// <summary>True while any admitted call is still staging or has a non-Failed joined transaction.</summary>
+        public bool HasLiveMembers
+        {
+            get
+            {
+                using (_scope.Enter())
+                {
+                    return _reserved > 0 || _joined.Exists(static m => m.Context.Transaction.State != LiveTransactionState.Failed);
+                }
+            }
+        }
+
+        /// <summary>Resolves Done tasks for already-aborted transactions so their coordinators release abortCts.</summary>
+        public void CompleteAborted()
+        {
+            (LiveTransactionContext Context, TaskCompletionSource Done)[] stale;
+            using (_scope.Enter())
+            {
+                if (_reserved > 0 || _joined.Count == 0)
+                {
+                    return;
+                }
+
+                stale = [.. _joined];
+                _joined.Clear();
+            }
+
+            Complete(stale, null);
+        }
+
         public void Reserve()
         {
             using (_scope.Enter())
@@ -822,9 +929,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             return done.Task;
         }
 
-        /// <summary>Takes a joined call out of the run and fails it (it rolls back); the run persists without it.</summary>
+        /// <summary>Takes a joined call out of the run and fails it (it rolls back synchronously); the run persists without it.</summary>
         public void Withdraw(LiveTransactionContext context, Exception error)
         {
+            TaskCompletionSource? done = null;
             using (_scope.Enter())
             {
                 var index = _joined.FindIndex(m => ReferenceEquals(m.Context, context));
@@ -833,10 +941,13 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     return;
                 }
 
-                var done = _joined[index].Done;
+                done = _joined[index].Done;
                 _joined.RemoveAt(index);
-                done.TrySetException(error);
             }
+
+            // Roll back all participating tables synchronously before Mutate unwinds to its caller.
+            context.Transaction.NotifyAborted(error, initiatingParticipant: null);
+            done.TrySetException(error);
         }
 
         public void Close()
@@ -869,6 +980,28 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             try
             {
                 await (persist(new LivePacedContext(members, cancel.Token)) ?? Task.CompletedTask).ConfigureAwait(false);
+                if (members.Length > 1)
+                {
+                    var mergedSet = new HashSet<LiveTransaction>(ReferenceEqualityComparer.Instance);
+                    var participants = new HashSet<ILiveTransactionParticipant>(ReferenceEqualityComparer.Instance);
+                    foreach (var member in members)
+                    {
+                        mergedSet.Add(member.Transaction);
+                        foreach (var participant in member.Participants)
+                        {
+                            participants.Add(participant);
+                        }
+                    }
+
+                    using (_scope.Enter())
+                    {
+                        foreach (var participant in participants)
+                        {
+                            participant.ClearIntraGroupSupersedingDeletesUnderGate(mergedSet);
+                        }
+                    }
+                }
+
                 Complete(joined, null);
             }
 #pragma warning disable CA1031 // The failure fails (and rolls back) every merged transaction through its Done.

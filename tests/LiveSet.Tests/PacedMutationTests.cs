@@ -794,6 +794,156 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal([["1"], ["2"]], _persisted);
     }
 
+    // PR #412 review Finding 1: persist must never run while holding LiveScope._lock.
+    [Fact]
+    public async Task PersistCallback_RunsOutsideLiveScopeGate()
+    {
+        var tableScope = ((LiveTable<Todo, int>)_scope.Todos).Scope;
+        var heldInsidePersist = false;
+        using var paced = Create(LivePacingStrategy.Queue(TimeSpan.Zero), _ =>
+        {
+            heldInsidePersist = !Task.Run(() =>
+            {
+                using (tableScope.Enter())
+                {
+                }
+            }).Wait(TimeSpan.FromMilliseconds(200));
+            return Task.CompletedTask;
+        });
+
+        await AsyncAssert.Within(paced.Mutate("a").IsPersisted);
+        Assert.False(heldInsidePersist);
+    }
+
+    // PR #412 review Finding 2: leading Throttle/Debounce queued behind an in-flight persist tracks _waiting,
+    // coalesces follow-ups, and keeps trailing:false cooldown aligned to actual persist start.
+    [Fact]
+    public async Task LeadingThrottle_QueuedBehindInFlightPersist_CoalescesAndDropsWithinActualCooldown()
+    {
+        var (persist, release) = HoldFirst();
+        using var trailingPaced = Create(LivePacingStrategy.Throttle(Wait, leading: true, trailing: true), persist);
+
+        var a = trailingPaced.Mutate("a");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+        _host.Time.Advance(Wait); // first window closes while "a" is still in flight
+        var b = trailingPaced.Mutate("b"); // queued behind "a"
+        var bc = trailingPaced.Mutate("bc"); // must join "b" rather than opening a second queued group
+        Assert.Equal(1, trailingPaced.QueuedCount);
+
+        release.SetResult();
+        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, b.IsPersisted, bc.IsPersisted));
+        Assert.Equal([["a"], ["b", "bc"]], _persisted);
+
+        // Leading-only Throttle(trailing: false): once "b" actually starts persisting at t=800ms, calls at t=1150ms must drop.
+        _persisted.Clear();
+        var (persist2, release2) = HoldFirst();
+        using var leadingOnly = Create(LivePacingStrategy.Throttle(Wait, leading: true, trailing: false), persist2);
+        var x = leadingOnly.Mutate("x");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+        _host.Time.Advance(Wait); // window closes at t=500ms while "x" is still persisting
+        _host.Time.Advance(TimeSpan.FromMilliseconds(100)); // t=600ms
+        var y = leadingOnly.Mutate("y"); // queued behind "x"
+        _host.Time.Advance(TimeSpan.FromMilliseconds(200)); // t=800ms
+        release2.SetResult(); // "x" finishes; "y" starts persisting at t=800ms -> cooldown [800ms, 1300ms)
+        await AsyncAssert.Within(Task.WhenAll(x.IsPersisted, y.IsPersisted));
+        _host.Time.Advance(TimeSpan.FromMilliseconds(350)); // t=1150ms (350ms after "y" started; < 500ms)
+        var dropped = leadingOnly.Mutate("z");
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.IsPersisted);
+    }
+
+    // PR #412 review Finding 3: nested Mutate rolled back synchronously before throwing outer Mutate unwinds.
+    [Fact]
+    public void NestedMutate_RollsBackSynchronouslyWhenOuterOnMutateThrows()
+    {
+        LivePacedMutations<string>? paced = null;
+        paced = _scope.Services.GetRequiredService<ILiveTransactions>().CreatePacedMutations<string>(
+            (input, b) =>
+            {
+                if (input == "outer")
+                {
+                    paced!.Mutate("inner");
+                    throw new InvalidOperationException("outer boom");
+                }
+
+                b.Update(_scope.Todos, 1, t => t with { Title = input });
+            },
+            _ => Task.CompletedTask,
+            LivePacingStrategy.Debounce(Wait));
+
+        using (paced)
+        {
+            Assert.Throws<InvalidOperationException>(() => paced.Mutate("outer"));
+            // Immediately after Mutate throws (no polling/delay), table overlay must already be rolled back.
+            Assert.Equal("a", _scope.Todos.Lookup(1).Value.Title);
+            Assert.Equal(0, _scope.Todos.PendingCount);
+        }
+    }
+
+    // PR #412 review Finding 4: merged Insert(k) + Delete(k) in one debounced burst must not leave a zombie tombstone.
+    [Fact]
+    public async Task MergedInsertThenDelete_InDebouncedBurst_LeavesNoZombieTombstone()
+    {
+        using var paced = _scope.Services.GetRequiredService<ILiveTransactions>().CreatePacedMutations<bool>(
+            (insert, b) =>
+            {
+                if (insert)
+                {
+                    b.Insert(_scope.Todos, new Todo(99, "draft"));
+                }
+                else
+                {
+                    b.Delete(_scope.Todos, 99);
+                }
+            },
+            _ => Task.CompletedTask,
+            LivePacingStrategy.Debounce(Wait));
+
+        var t1 = paced.Mutate(true);
+        var t2 = paced.Mutate(false);
+        _host.Time.Advance(Wait);
+        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted));
+        Assert.Equal(0, _scope.Todos.PendingCount);
+
+        _host.Todos.Default.Upsert(new Todo(99, "from-server"));
+        Assert.True(_scope.Todos.Lookup(99).HasValue);
+        Assert.Equal("from-server", _scope.Todos.Lookup(99).Value.Title);
+    }
+
+    // PR #412 review Finding 5 & 7: Debounce(false, false) rejected; context-aborted queue items don't consume MaxSize.
+    [Fact]
+    public async Task Debounce_RejectsNeitherEdge_AndContextAbortedQueueItemsDoNotBlockMaxSize()
+    {
+        Assert.Throws<ArgumentException>(() => LivePacingStrategy.Debounce(Wait, leading: false, trailing: false));
+
+        var (persist, release) = HoldFirst();
+        using var userHost = Host.Create(userDependent: true, manualIdentity: true);
+        userHost.Todos["alice"].Reset([new Todo(1, "a")]);
+        userHost.Todos["bob"].Reset([new Todo(1, "b")]);
+        using var userScope = userHost.CreateScope();
+        userScope.Identity.Set(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(userScope.Todos.Connect());
+
+        using var paced = userScope.Services.GetRequiredService<ILiveTransactions>().CreatePacedMutations<string>(
+            (title, b) => b.Update(userScope.Todos, 1, t => t with { Title = title }),
+            persist,
+            LivePacingStrategy.Queue(Wait, maxSize: 1));
+
+        var a1 = paced.Mutate("a1");
+        await AsyncAssert.Within(WaitUntilAsync(() => _persisted.Count == 1));
+        var a2 = paced.Mutate("a2"); // fills maxSize=1
+
+        // Switching to bob aborts a1 and a2; bob's call must not be dropped by maxSize.
+        userScope.Identity.Set(TestIdentity.Principal("bob"));
+        release.SetResult();
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => a1.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => a2.IsPersisted);
+
+        var b1 = paced.Mutate("b1");
+        userHost.Time.Advance(Wait);
+        await AsyncAssert.Within(b1.IsPersisted);
+        Assert.Equal(LiveTransactionState.Completed, b1.State);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         while (!condition())

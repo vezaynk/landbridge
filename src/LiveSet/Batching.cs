@@ -204,6 +204,8 @@ public sealed class LiveTransactionContext
             : [];
     }
 
+    internal IEnumerable<ILiveTransactionParticipant> Participants => _mutationsByTable.Keys.OfType<ILiveTransactionParticipant>();
+
     /// <summary>Waits until <paramref name="token"/> has synced into <paramref name="table"/>'s collection.</summary>
     public Task WaitForTxAsync<TRow, TKey, TTxToken>(ILiveTable<TRow, TKey> table, TTxToken token, CancellationToken cancellationToken = default)
         where TRow : notnull
@@ -417,6 +419,8 @@ internal interface ILiveTransactionParticipant
     void RollBackParticipant(LiveTransaction transaction, Exception error);
 
     void RollBackParticipantUnderGate(LiveTransaction transaction, Exception error);
+
+    void ClearIntraGroupSupersedingDeletesUnderGate(HashSet<LiveTransaction> mergedTransactions);
 
     Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
