@@ -53,7 +53,7 @@
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        // autofocus covers the prerendered page; the interactive render (Server or WebAssembly) replaces it, so focus again.
+        // Focus the input once the interactive renderer attaches and clears inert (autofocus does not fire while inert).
         if (firstRender && RendererInfo.IsInteractive)
         {
             await _newTodo.FocusAsync();
@@ -71,7 +71,7 @@
         _newTitle = "";
         if (title.Length > 0)
         {
-            Todos.Insert(new Todo(Guid.NewGuid(), title, false, DateTimeOffset.UtcNow));
+            Todos.Insert(new Todo(Guid.CreateVersion7(), title, false, DateTimeOffset.UtcNow));
         }
     }
 
