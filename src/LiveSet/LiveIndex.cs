@@ -231,28 +231,38 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         });
 
     private IObservable<T> ScopedNotifications<T>(IObservable<T> source) =>
-        Observable.Create<T>(observer => source.Subscribe(
-            onNext: item =>
-            {
-                using (_scope.Enter())
+        Observable.Create<T>(observer =>
+        {
+            var disposed = 0;
+            var sub = source.Subscribe(
+                onNext: item => _scope.Post(() =>
                 {
-                    observer.OnNext(item);
-                }
-            },
-            onError: error =>
-            {
-                using (_scope.Enter())
+                    if (Volatile.Read(ref disposed) == 0)
+                    {
+                        observer.OnNext(item);
+                    }
+                }),
+                onError: error => _scope.Post(() =>
                 {
-                    observer.OnError(error);
-                }
-            },
-            onCompleted: () =>
-            {
-                using (_scope.Enter())
+                    if (Volatile.Read(ref disposed) == 0)
+                    {
+                        observer.OnError(error);
+                    }
+                }),
+                onCompleted: () => _scope.Post(() =>
                 {
-                    observer.OnCompleted();
-                }
-            }));
+                    if (Volatile.Read(ref disposed) == 0)
+                    {
+                        observer.OnCompleted();
+                    }
+                }));
+
+            return Disposable.Create(() =>
+            {
+                Volatile.Write(ref disposed, 1);
+                sub.Dispose();
+            });
+        });
 
     private Built Acquire()
     {

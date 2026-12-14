@@ -426,4 +426,55 @@ public sealed class IndexTests
         await Task.WhenAll(writer, switcher).WaitAsync(TimeSpan.FromSeconds(10));
         sub.Dispose();
     }
+
+    // Cursor PR #414 Round 3: setting a ReactiveVar from a Connect() subscriber (under LiveScope) concurrently
+    // with another thread setting the same ReactiveVar must not AB-BA deadlock between ReactiveVar._gate and LiveScope.
+    [Fact]
+    public async Task ReactiveWhere_ConnectSubscriberMutatingSameReactiveVarConcurrentlyWithSetter_DoesNotDeadlock()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+        using var project = new ReactiveVar<int>(1);
+
+        var nextFromRow = 1;
+        using var connectSub = scope.Todos.Connect().Subscribe(_ =>
+        {
+            var n = Interlocked.Increment(ref nextFromRow);
+            if (n % 20 == 0)
+            {
+                Thread.Sleep(1);
+            }
+
+            project.Value = (n % 2) + 1;
+        });
+
+        var querySub = scope.Todos.Where(ByProject.Is(project)).Subscribe(cs =>
+        {
+            _ = cs;
+            _ = scope.Todos.Lookup(1);
+        });
+
+        using var start = new ManualResetEventSlim(false);
+        var writer = Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 400; i++)
+            {
+                host.Todos.Default.Upsert(new Todo((i % 4) + 1, "v" + i, ProjectId: (i % 2) + 1));
+            }
+        });
+        var setter = Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 400; i++)
+            {
+                project.Value = (i % 2) + 1;
+            }
+        });
+
+        start.Set();
+        await Task.WhenAll(writer, setter).WaitAsync(TimeSpan.FromSeconds(10));
+        querySub.Dispose();
+    }
 }
