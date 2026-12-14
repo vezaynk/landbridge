@@ -212,8 +212,9 @@ public sealed class LiveTableOptions<TRow, TKey>
     public Func<LiveContext, TRow, bool>? VisibleWhen { get; internal set; }
 
     /// <summary>
-    /// Insert handler, or <see langword="null"/>. Without it (or <see cref="OnBatch"/>, or a local source), a direct
-    /// <c>Insert</c> throws <see cref="LiveMissingHandlerException"/>; use a <c>persist</c> callback instead.
+    /// Insert handler, or <see langword="null"/>. Without it (or a self-persisting local source), a direct
+    /// <c>Insert</c> throws <see cref="LiveMissingHandlerException"/>; <see cref="OnBatch"/> satisfies <c>table.Batch(...)</c>
+    /// and <c>ILiveTransactions.Execute(..., persist: null)</c>, or pass an explicit <c>persist</c> callback.
     /// </summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnInsert { get; internal set; }
 

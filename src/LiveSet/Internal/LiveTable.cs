@@ -318,6 +318,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         IReadOnlyList<StagedOp<TRow, TKey>> operations,
         Func<BatchMutationContext<TRow, TKey>, Task>? persist)
     {
+        using (_scope.Enter())
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+        }
+
         var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
         if (operations.Count == 0 && persist is null)
         {
