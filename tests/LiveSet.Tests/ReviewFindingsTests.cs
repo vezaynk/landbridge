@@ -1357,6 +1357,98 @@ public sealed class ReviewFindingsTests
         Assert.Equal(1, tenantDisposed);
     }
 
+    [Fact]
+    public async Task ComposedLiveContext_BlockedCreate_IsOvertakenByWorkspaceChange_AndFailClosesOnInputError()
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+        using var enteredBobAlpha = new ManualResetEventSlim();
+        using var releaseBobAlpha = new ManualResetEventSlim();
+        using var enteredCarolBeta = new ManualResetEventSlim();
+        using var releaseCarolBeta = new ManualResetEventSlim();
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
+        inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
+        inner["carol:beta"].Reset([new Todo(4, "carol-beta")]);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t.Source(_ => new HookedFactory(
+                inner,
+                onCreate: key =>
+                {
+                    if (key == "bob:alpha")
+                    {
+                        enteredBobAlpha.Set();
+                        releaseBobAlpha.Wait(TimeSpan.FromSeconds(10));
+                    }
+                    else if (key == "carol:beta")
+                    {
+                        enteredCarolBeta.Set();
+                        releaseCarolBeta.Wait(TimeSpan.FromSeconds(10));
+                    }
+                },
+                onDispose: null)));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var seenIds = new HashSet<int>();
+        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        {
+            lock (seenIds)
+            {
+                seenIds.UnionWith(items.Keys);
+            }
+        });
+
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+        Assert.Equal([1], rows.Items.Keys);
+
+        // User change blocks in Create("bob:alpha"); workspace change on another thread must overtake it immediately.
+        var userSwitch = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("bob")));
+        Assert.True(enteredBobAlpha.Wait(TimeSpan.FromSeconds(5)));
+
+        workspaceSubject.OnNext("beta");
+        Assert.Equal([3], rows.Items.Keys);
+
+        releaseBobAlpha.Set();
+        await AsyncAssert.Settled(userSwitch);
+        Assert.Equal([3], rows.Items.Keys);
+        lock (seenIds)
+        {
+            Assert.DoesNotContain(2, seenIds);
+        }
+
+        // Next user change blocks in Create("carol:beta"); input error must fail-close immediately while Create is blocked.
+        var blockedSwitch = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("carol")));
+        Assert.True(enteredCarolBeta.Wait(TimeSpan.FromSeconds(5)));
+
+        try
+        {
+            workspaceSubject.OnError(new InvalidOperationException("workspace lost"));
+            Assert.Empty(rows.Items);
+            Assert.IsType<InvalidOperationException>(table.Error);
+        }
+        finally
+        {
+            releaseCarolBeta.Set();
+        }
+
+        await AsyncAssert.Settled(blockedSwitch);
+        Assert.Empty(rows.Items);
+        lock (seenIds)
+        {
+            Assert.DoesNotContain(4, seenIds);
+        }
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;
