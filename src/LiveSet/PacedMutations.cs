@@ -219,6 +219,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private Func<LivePacedContext, Task> _persist;
     private Group? _pending;
     private Group? _waiting;
+    private Group? _armedGroup;
     private ITimer? _timer;
     private long _timerGeneration;
     private bool _windowOpen;
@@ -424,6 +425,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             using (_scope.Enter())
             {
+                PruneDeadGroupsUnderGate();
                 return _timer is null;
             }
         }
@@ -467,6 +469,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             using (_scope.Enter())
             {
+                PruneDeadGroupsUnderGate();
                 return _ready.Count;
             }
         }
@@ -513,6 +516,16 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
             node = next;
         }
+
+        if (_pending is null && _ready.Count == 0 && _armedGroup is { HasLiveMembers: false, FailedByPersist: false })
+        {
+            _armedGroup = null;
+            _timer?.Dispose();
+            _timer = null;
+            _timerGeneration++;
+            _windowOpen = false;
+            _lastStart = null;
+        }
     }
 
     // Inside the scope's gate. Returns the group the call joins (null: dropped) and what admitting it does once it has
@@ -546,6 +559,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 {
                     return (new Group(_scope), group =>
                     {
+                        _armedGroup = group;
                         RestartTimer(OnDebounceElapsed);
                         return Enqueue(group, trailing: false);
                     });
@@ -555,6 +569,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 {
                     return (pending, _ =>
                     {
+                        _armedGroup = pending;
                         RestartTimer(OnDebounceElapsed);
                         return false;
                     });
@@ -570,6 +585,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                         group.Handed = false;
                         _waiting = null;
                         _pending = group;
+                        _armedGroup = group;
                         RestartTimer(OnDebounceElapsed);
                         return false;
                     });
@@ -578,6 +594,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 return (new Group(_scope), group =>
                 {
                     _pending = group;
+                    _armedGroup = group;
                     RestartTimer(OnDebounceElapsed);
                     return false;
                 });
@@ -596,6 +613,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     {
                         return (new Group(_scope), group =>
                         {
+                            _armedGroup = group;
                             OpenWindow();
                             return Enqueue(group, trailing: false);
                         });
@@ -603,6 +621,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
                     return (_pending ?? new Group(_scope), group =>
                     {
+                        _armedGroup = group;
                         OpenWindow();
                         _pending = group;
                         return false;
@@ -695,6 +714,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             if (pending is not null && !_disposed)
             {
                 // The trailing run starts the next window.
+                _armedGroup = pending;
                 RestartTimer(OnThrottleElapsed, _strategy.Wait);
                 start = Enqueue(pending, trailing: true);
             }
@@ -796,6 +816,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
                     _persisting = true;
                     _lastStart = _time.GetTimestamp();
+                    _armedGroup = group;
                     if (!_disposed && _strategy.Kind == LivePacingStrategy.PacingKind.Throttle)
                     {
                         _windowOpen = true;
@@ -852,9 +873,22 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reserved;
         private bool _closed;
+        private bool _failedByPersist;
 
         /// <summary>Given to the runner (in <c>_ready</c> or already taken from it). Read and written inside the gate.</summary>
         public bool Handed { get; set; }
+
+        /// <summary>True when the group's persist callback threw while at least one member transaction was still live.</summary>
+        public bool FailedByPersist
+        {
+            get
+            {
+                using (_scope.Enter())
+                {
+                    return _failedByPersist;
+                }
+            }
+        }
 
         /// <summary>No call has joined or is still staging (every admitted call failed to stage).</summary>
         public bool IsEmpty
@@ -1007,6 +1041,14 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             catch (Exception ex)
 #pragma warning restore CA1031
             {
+                using (_scope.Enter())
+                {
+                    if (_joined.Exists(static m => m.Context.Transaction.State != LiveTransactionState.Failed))
+                    {
+                        _failedByPersist = true;
+                    }
+                }
+
                 Complete(joined, ex);
             }
         }

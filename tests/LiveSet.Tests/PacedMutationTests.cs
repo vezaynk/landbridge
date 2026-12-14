@@ -1027,6 +1027,64 @@ public sealed class PacedMutationTests : IDisposable
         Assert.True(startTimes[2] - startTimes[1] >= Wait);
     }
 
+    // Cursor PR #412 Round 3: switching context while an in-flight leading-only Throttle or Debounce run is active
+    // must disarm the timer/window/gap so the next context's mutation is admitted immediately and persists without
+    // waiting out the aborted context's cooldown.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ContextSwitchDuringInFlightLeadingOnlyRun_DisarmsTimerWindowAndGapForNextContext(bool throttle)
+    {
+        var strategy = throttle
+            ? LivePacingStrategy.Throttle(Wait, leading: true, trailing: false)
+            : LivePacingStrategy.Debounce(Wait, leading: true, trailing: false);
+
+        var aliceGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var persisted = new List<string>();
+        using var userHost = Host.Create(userDependent: true, manualIdentity: true);
+        userHost.Todos["alice"].Reset([new Todo(1, "alice-init")]);
+        userHost.Todos["bob"].Reset([new Todo(1, "bob-init")]);
+        using var userScope = userHost.CreateScope();
+        userScope.Identity.Set(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(userScope.Todos.Connect());
+
+        using var paced = userScope.Services.GetRequiredService<ILiveTransactions>().CreatePacedMutations<string>(
+            (title, b) => b.Update(userScope.Todos, 1, t => t with { Title = title }),
+            ctx =>
+            {
+                var title = ctx.MutationsFor(userScope.Todos)[^1].Modified!.Title;
+                persisted.Add(title);
+                if (title == "a")
+                {
+                    return aliceGate.Task;
+                }
+
+                userHost.Todos["bob"].Upsert(ctx.MutationsFor(userScope.Todos)[^1].Modified!);
+                return Task.CompletedTask;
+            },
+            strategy);
+
+        var a = paced.Mutate("a");
+        await AsyncAssert.Within(WaitUntilAsync(() => persisted.Count == 1));
+        Assert.False(paced.IsIdle);
+
+        // Switching to bob aborts alice's in-flight run; timer/window/gap must disarm for bob.
+        userScope.Identity.Set(TestIdentity.Principal("bob"));
+        Assert.True(paced.IsIdle);
+
+        var z = paced.Mutate("z");
+        Assert.NotEqual(LiveTransactionState.Failed, z.State);
+        Assert.False(paced.IsIdle);
+
+        // Releasing alice's persist lets bob's "z" persist immediately without advancing userHost.Time.
+        aliceGate.SetResult();
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => a.IsPersisted);
+        await AsyncAssert.Within(z.IsPersisted);
+        Assert.Equal(LiveTransactionState.Completed, z.State);
+        Assert.Equal(["a", "z"], persisted);
+        Assert.Equal("z", userScope.Todos.Lookup(1).Value.Title);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         while (!condition())
