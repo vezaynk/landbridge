@@ -344,6 +344,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _services, _context?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
                 Change = change,
+                Context = _context,
             };
         }
 

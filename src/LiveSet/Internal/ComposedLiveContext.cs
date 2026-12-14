@@ -1,4 +1,5 @@
 using System.Reactive.Disposables;
+using System.Runtime.ExceptionServices;
 using System.Security.Claims;
 
 namespace LiveSet;
@@ -19,8 +20,9 @@ internal sealed class AnonymousLiveUser : ILiveUser
 
 /// <summary>
 /// Combines the scope's user stream with every <see cref="LiveContextBinding"/>. Emits nothing until each input has
-/// emitted once, then emits a new <see cref="LiveContext"/> on every input change. Delivery does not hold a lock, so a
-/// second change can reach a table while the first change's source is still being created.
+/// emitted once, then emits a new <see cref="LiveContext"/> on every input change. Delivery does not hold the shared
+/// lock, so a second change can reach a table while the first change's source is still being created; per-observer
+/// slots serialize notifications in monotonic sequence order and isolate observer exceptions.
 /// </summary>
 internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContext>, IDisposable
 {
@@ -31,7 +33,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     private readonly IServiceProvider _services;
     private readonly Lock _gate = new();
     private readonly Lock _start = new();
-    private readonly List<IObserver<LiveContext>> _observers = [];
+    private readonly List<ObserverSlot> _observers = [];
     private readonly object?[] _values;
     private readonly bool[] _valueSeen;
     private ClaimsPrincipal _principal = Anonymous;
@@ -66,27 +68,28 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
         ArgumentNullException.ThrowIfNull(observer);
         EnsureInputs();
 
-        LiveContext? current;
-        Exception? error;
+        ObserverSlot? slot = null;
+        Exception? error = null;
         var disposed = false;
         lock (_gate)
         {
             if (_disposed != 0)
             {
                 disposed = true;
-                current = null;
-                error = null;
             }
             else if (_faulted)
             {
-                current = null;
                 error = _error;
             }
             else
             {
-                _observers.Add(observer);
-                current = _latest;
-                error = null;
+                slot = new ObserverSlot(observer);
+                if (_latest is not null)
+                {
+                    slot.EnqueueNext(_latest);
+                }
+
+                _observers.Add(slot);
             }
         }
 
@@ -102,16 +105,14 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             return Disposable.Empty;
         }
 
-        if (current is not null)
-        {
-            observer.OnNext(current);
-        }
+        slot!.Drain();
 
         return Disposable.Create(() =>
         {
+            slot.Unsubscribe();
             lock (_gate)
             {
-                _observers.Remove(observer);
+                _observers.Remove(slot);
             }
         });
     }
@@ -119,6 +120,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     public void Dispose()
     {
         IDisposable[]? inputs;
+        ObserverSlot[] slots;
         lock (_gate)
         {
             if (_disposed != 0)
@@ -129,7 +131,13 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             _disposed = 1;
             inputs = _inputs;
             _inputs = null;
+            slots = [.. _observers];
             _observers.Clear();
+        }
+
+        foreach (var slot in slots)
+        {
+            slot.Unsubscribe();
         }
 
         if (inputs is null)
@@ -145,16 +153,22 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
     private void EnsureInputs()
     {
-        if (_inputs is not null || _disposed != 0)
-        {
-            return;
-        }
-
-        lock (_start)
+        lock (_gate)
         {
             if (_inputs is not null || _disposed != 0)
             {
                 return;
+            }
+        }
+
+        lock (_start)
+        {
+            lock (_gate)
+            {
+                if (_inputs is not null || _disposed != 0)
+                {
+                    return;
+                }
             }
 
             var subs = new IDisposable[_bindings.Count + 1];
@@ -169,19 +183,47 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
                     subs[index + 1] = observable.Subscribe(value => OnValue(index, binding.Name, value), OnInputError);
                 }
             }
+#pragma warning disable CA1031 // Any failure from an input observable faults the composed context closed.
             catch (Exception ex)
+#pragma warning restore CA1031
             {
                 foreach (var sub in subs)
                 {
                     sub?.Dispose();
                 }
 
+                lock (_gate)
+                {
+                    if (_disposed == 0)
+                    {
+                        _inputs = [];
+                    }
+                }
+
                 OnInputError(ex);
-                _inputs = [];
                 return;
             }
 
-            _inputs = subs;
+            var disposedNow = false;
+            lock (_gate)
+            {
+                if (_disposed != 0)
+                {
+                    disposedNow = true;
+                }
+                else
+                {
+                    _inputs = subs;
+                }
+            }
+
+            if (disposedNow)
+            {
+                foreach (var sub in subs)
+                {
+                    sub?.Dispose();
+                }
+            }
         }
     }
 
@@ -247,8 +289,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     private void Publish()
     {
         LiveContext snapshot;
-        long epoch;
-        IObserver<LiveContext>[] observers;
+        ObserverSlot[] slots;
         lock (_gate)
         {
             if (_disposed != 0 || _faulted || !_ready || _epoch <= _claimed)
@@ -256,25 +297,17 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
                 return;
             }
 
-            // Claim the newest epoch before leaving the lock. A change that arrives during delivery takes a newer
-            // epoch and publishes that one; this delivery then stops instead of handing out the snapshot it passed.
-            epoch = _claimed = _epoch;
+            var epoch = _claimed = _epoch;
             snapshot = _latest = Build(epoch);
-            observers = [.. _observers];
+            slots = [.. _observers];
         }
 
-        foreach (var observer in observers)
+        foreach (var slot in slots)
         {
-            lock (_gate)
-            {
-                if (_disposed != 0 || _faulted || epoch != _epoch)
-                {
-                    return;
-                }
-            }
-
-            observer.OnNext(snapshot);
+            slot.EnqueueNext(snapshot);
         }
+
+        DrainAll(slots);
     }
 
     /// <summary>Called under <see cref="_gate"/>.</summary>
@@ -296,7 +329,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
     private void OnInputError(Exception error)
     {
-        IObserver<LiveContext>[] observers;
+        ObserverSlot[] slots;
         lock (_gate)
         {
             if (_disposed != 0 || _faulted)
@@ -306,13 +339,176 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
             _faulted = true;
             _error = error;
-            observers = [.. _observers];
+            slots = [.. _observers];
             _observers.Clear();
         }
 
-        foreach (var observer in observers)
+        foreach (var slot in slots)
         {
-            observer.OnError(error);
+            slot.EnqueueError(error);
+        }
+
+        DrainAll(slots);
+    }
+
+    private static void DrainAll(ObserverSlot[] slots)
+    {
+        List<Exception>? errors = null;
+        foreach (var slot in slots)
+        {
+            try
+            {
+                slot.Drain();
+            }
+#pragma warning disable CA1031 // Isolate observer exceptions so every table receives revocation / context updates.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                (errors ??= []).Add(ex);
+            }
+        }
+
+        if (errors is [var single])
+        {
+            ExceptionDispatchInfo.Capture(single).Throw();
+        }
+        else if (errors is not null)
+        {
+            throw new AggregateException(errors);
+        }
+    }
+
+    /// <summary>
+    /// Serializes deliveries to a single observer in monotonic <see cref="LiveContext.Sequence"/> order without
+    /// holding <see cref="ComposedLiveContext._gate"/> across callbacks.
+    /// </summary>
+    private sealed class ObserverSlot(IObserver<LiveContext> observer)
+    {
+        private readonly Lock _gate = new();
+        private bool _delivering;
+        private LiveContext? _pendingNext;
+        private Exception? _pendingError;
+        private long _maxQueuedOrDeliveredSequence;
+        private bool _stopped;
+
+        public void EnqueueNext(LiveContext snapshot)
+        {
+            lock (_gate)
+            {
+                if (_stopped || _pendingError is not null || snapshot.Sequence <= _maxQueuedOrDeliveredSequence)
+                {
+                    return;
+                }
+
+                _maxQueuedOrDeliveredSequence = snapshot.Sequence;
+                _pendingNext = snapshot;
+            }
+        }
+
+        public void EnqueueError(Exception error)
+        {
+            lock (_gate)
+            {
+                if (_stopped || _pendingError is not null)
+                {
+                    return;
+                }
+
+                _pendingError = error;
+                _pendingNext = null;
+            }
+        }
+
+        public void Unsubscribe()
+        {
+            lock (_gate)
+            {
+                _stopped = true;
+                _pendingNext = null;
+                _pendingError = null;
+            }
+        }
+
+        public void Drain()
+        {
+            lock (_gate)
+            {
+                if (_delivering || _stopped)
+                {
+                    return;
+                }
+
+                _delivering = true;
+            }
+
+            List<Exception>? errors = null;
+            try
+            {
+                while (true)
+                {
+                    LiveContext? next = null;
+                    Exception? err = null;
+                    lock (_gate)
+                    {
+                        if (_stopped)
+                        {
+                            _delivering = false;
+                            break;
+                        }
+
+                        if (_pendingError is not null)
+                        {
+                            err = _pendingError;
+                            _pendingError = null;
+                            _stopped = true;
+                        }
+                        else if (_pendingNext is not null)
+                        {
+                            next = _pendingNext;
+                            _pendingNext = null;
+                        }
+                        else
+                        {
+                            _delivering = false;
+                            break;
+                        }
+                    }
+
+                    try
+                    {
+                        if (err is not null)
+                        {
+                            observer.OnError(err);
+                        }
+                        else if (next is not null)
+                        {
+                            observer.OnNext(next);
+                        }
+                    }
+#pragma warning disable CA1031 // Finish draining pending terminal notifications before rethrowing.
+                    catch (Exception ex)
+#pragma warning restore CA1031
+                    {
+                        (errors ??= []).Add(ex);
+                    }
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _delivering = false;
+                }
+            }
+
+            if (errors is [var single])
+            {
+                ExceptionDispatchInfo.Capture(single).Throw();
+            }
+            else if (errors is not null)
+            {
+                throw new AggregateException(errors);
+            }
         }
     }
 }

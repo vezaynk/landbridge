@@ -118,6 +118,9 @@ public sealed class MutationContext<TRow, TKey>
     /// <summary>The user the mutation was made as.</summary>
     public ClaimsPrincipal User { get; }
 
+    /// <summary>The context snapshot the mutation was made under, when available.</summary>
+    public LiveContext? Context { get; init; }
+
     /// <summary>Cancelled when the scope is disposed.</summary>
     public CancellationToken CancellationToken { get; }
 

@@ -1245,6 +1245,123 @@ public sealed class ReviewFindingsTests
         Assert.Null(host.Todos.Creates.Single().Seed);
     }
 
+    // PR #429 review: a throwing external subscriber on ILiveContext.Context (or a 1-arg Subscribe whose OnError
+    // rethrows synchronously) must not prevent LiveTable from switching or failing closed.
+    [Fact]
+    public void ComposedLiveContext_ThrowingExternalObserver_StillNotifiesTableOnChangeAndError()
+    {
+        var userSubject = new System.Reactive.Subjects.BehaviorSubject<ClaimsPrincipal>(TestIdentity.Principal("alice"));
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id, request => request.Context.User.Identity!.Name!);
+        source["alice"].Reset([new Todo(1, "alice secret")]);
+        source["bob"].Reset([new Todo(2, "bob row")]);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.InMemory(source));
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+
+        var liveContext = scope.ServiceProvider.GetRequiredService<ILiveContext>();
+        var throwOnNext = false;
+        using var external = liveContext.Context.Subscribe(_ =>
+        {
+            if (throwOnNext)
+            {
+                throw new InvalidOperationException("external observer bug");
+            }
+        });
+
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var rows = new Recorder<Todo, int>(table.Connect());
+        Assert.Equal([1], rows.Items.Keys);
+
+        throwOnNext = true;
+        var nextEx = Record.Exception(() => userSubject.OnNext(TestIdentity.Principal("bob")));
+        Assert.IsType<InvalidOperationException>(nextEx);
+        Assert.Equal([2], rows.Items.Keys);
+        Assert.False(table.Lookup(1).HasValue);
+
+        var authError = new InvalidOperationException("auth died");
+        var errEx = Record.Exception(() => userSubject.OnError(authError));
+        Assert.Same(authError, errEx);
+        Assert.Empty(rows.Items);
+        Assert.Same(authError, table.Error);
+    }
+
+    // PR #429 review: ComposedLiveContext gates until all WithContext contributors emit, faults closed on null,
+    // exposes Context on MutationContext, and disposes upstream subscriptions on scope disposal.
+    [Fact]
+    public async Task ComposedLiveContext_GatesContributors_FaultsOnNull_ExposesMutationContext_AndDisposesInputs()
+    {
+        var tenantKey = new LiveContextKey<string>("tenant");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var tenantSubject = new System.Reactive.Subjects.Subject<string>();
+        var userDisposed = 0;
+        var tenantDisposed = 0;
+        var userObs = Observable.Create<ClaimsPrincipal>(o =>
+        {
+            var sub = userSubject.Subscribe(o);
+            return System.Reactive.Disposables.Disposable.Create(() =>
+            {
+                Interlocked.Increment(ref userDisposed);
+                sub.Dispose();
+            });
+        });
+        var tenantObs = Observable.Create<string>(o =>
+        {
+            var sub = tenantSubject.Subscribe(o);
+            return System.Reactive.Disposables.Disposable.Create(() =>
+            {
+                Interlocked.Increment(ref tenantDisposed);
+                sub.Dispose();
+            });
+        });
+
+        string? seenTenant = null;
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id, request => request.Context.Get(tenantKey)!);
+        source["t1"].Reset([new Todo(1, "t1 row")]);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userObs));
+        services.AddLiveSet()
+            .WithContext(tenantKey, _ => tenantObs)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .InMemory(source)
+                .OnUpdate(ctx =>
+                {
+                    seenTenant = ctx.Context?.Get(tenantKey);
+                    return Task.CompletedTask;
+                }));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using (var scope = provider.CreateScope())
+        {
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var rows = new Recorder<Todo, int>(table.Connect());
+
+            userSubject.OnNext(TestIdentity.Principal("alice"));
+            Assert.Empty(rows.Items); // waiting on tenant contributor
+
+            tenantSubject.OnNext("t1");
+            Assert.Equal([1], rows.Items.Keys);
+
+            await table.Update(1, r => r with { Title = "edited" }).IsPersisted;
+            Assert.Equal("t1", seenTenant);
+
+            tenantSubject.OnNext(null!);
+            Assert.Empty(rows.Items);
+            Assert.NotNull(table.Error);
+        }
+
+        Assert.Equal(1, userDisposed);
+        Assert.Equal(1, tenantDisposed);
+    }
+
+    private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
+    {
+        public IObservable<ClaimsPrincipal> User { get; } = user;
+    }
+
     private sealed class ThrowingComparer(Func<bool> armed) : IEqualityComparer<Todo>
     {
         public bool Equals(Todo? x, Todo? y) => armed() ? throw new InvalidOperationException("comparer bug") : EqualityComparer<Todo>.Default.Equals(x, y);
