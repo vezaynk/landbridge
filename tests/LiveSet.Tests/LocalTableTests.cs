@@ -488,4 +488,56 @@ public sealed class SourceLifetimeTests
         Assert.Equal("a", title);
         source.Dispose();
     }
+
+    [Fact]
+    public async Task LocalSource_OnStoreChanged_UsesConfiguredRowComparer()
+    {
+        var store = new WatchableTodoStore([new Todo(1, "alpha")]);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t
+            .Local(_ => store)
+            .Comparer(new CaseInsensitiveTitleComparer()));
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var batches = 0;
+        using var sub = table.Connect().Subscribe(_ => batches++);
+        Assert.True(table.IsSynced);
+        var before = batches;
+
+        // Equivalent under custom comparer: should not publish a spurious batch.
+        await store.NotifyAsync([new Todo(1, "ALPHA")]);
+        Assert.Equal(before, batches);
+
+        // Distinct under custom comparer: should publish an update.
+        await store.NotifyAsync([new Todo(1, "beta")]);
+        Assert.True(batches > before);
+    }
+
+    private sealed class CaseInsensitiveTitleComparer : IEqualityComparer<Todo>
+    {
+        public bool Equals(Todo? x, Todo? y) =>
+            x is not null && y is not null && x.Id == y.Id && StringComparer.OrdinalIgnoreCase.Equals(x.Title, y.Title);
+
+        public int GetHashCode(Todo obj) => HashCode.Combine(obj.Id, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Title));
+    }
+
+    private sealed class WatchableTodoStore(IReadOnlyList<Todo> initial) : IWatchableLocalStore<Todo, int>
+    {
+        private Func<LocalStoreChangeReader<Todo, int>, Task>? _changed;
+
+        public ValueTask<IReadOnlyList<Todo>> LoadAsync(CancellationToken cancellationToken) => new(initial);
+
+        public ValueTask SaveAsync(IReadOnlyCollection<Todo> rows, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public IDisposable Watch(Func<LocalStoreChangeReader<Todo, int>, Task> changed)
+        {
+            _changed = changed;
+            return System.Reactive.Disposables.Disposable.Empty;
+        }
+
+        public Task NotifyAsync(IReadOnlyList<Todo> rows) =>
+            _changed!(ct => ValueTask.FromResult(new LocalStoreChanges<Todo, int>(rows, isComplete: true)));
+    }
 }

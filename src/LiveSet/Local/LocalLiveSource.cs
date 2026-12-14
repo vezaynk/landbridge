@@ -21,6 +21,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly Func<TRow, TKey> _keySelector;
     private readonly ILocalStore<TRow>? _store;
     private readonly IReadOnlyList<TRow> _initialData;
+    private readonly Func<IEqualityComparer<TRow>>? _rowComparer;
     private readonly InMemoryLiveSync<TRow, TKey> _sync;
 
     // The committed rows: what the store holds and what has been published. Changed only under _writes (and by the load,
@@ -31,11 +32,16 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private IDisposable? _watch;
     private bool _disposed;
 
-    public LocalLiveSource(Func<TRow, TKey> keySelector, ILocalStore<TRow>? store, IEnumerable<TRow>? initialData)
+    public LocalLiveSource(
+        Func<TRow, TKey> keySelector,
+        ILocalStore<TRow>? store,
+        IEnumerable<TRow>? initialData,
+        Func<IEqualityComparer<TRow>>? rowComparer = null)
     {
         _keySelector = keySelector;
         _store = store;
         _initialData = initialData is null ? [] : [.. initialData];
+        _rowComparer = rowComparer;
         _sync = new InMemoryLiveSync<TRow, TKey>(keySelector);
     }
 
@@ -288,7 +294,7 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             var staged = new RowChanges(_rows);
             HashSet<TKey>? seen = changes.IsComplete ? [] : null;
-            var comparer = EqualityComparer<TRow>.Default;
+            var comparer = _rowComparer?.Invoke() ?? EqualityComparer<TRow>.Default;
             foreach (var row in changes.Rows)
             {
                 var key = _keySelector(row);

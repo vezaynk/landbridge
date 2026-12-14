@@ -8,7 +8,7 @@ const tabId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random(
 export function watchStorage(key, listener) {
   const handler = event => {
     if (event.storageArea === localStorage && (event.key === null || event.key === key)) {
-      listener.invokeMethodAsync('OnChanged', null);
+      listener.invokeMethodAsync('OnChanged', null).catch(() => {});
     }
   };
   window.addEventListener('storage', handler);
@@ -72,7 +72,11 @@ export async function idbReadAll(name) {
   const store = (await open(name)).transaction('rows', 'readonly').objectStore('rows');
   const [keys, values] = await Promise.all([result(store.getAllKeys()), result(store.getAll())]);
   const rows = Object.create(null);
-  keys.forEach((key, i) => { rows[key] = values[i]; });
+  keys.forEach((key, i) => {
+    if (typeof key === 'string' && typeof values[i] === 'string') {
+      rows[key] = values[i];
+    }
+  });
   return JSON.stringify(rows);
 }
 
@@ -80,7 +84,11 @@ export async function idbRead(name, keys) {
   const store = (await open(name)).transaction('rows', 'readonly').objectStore('rows');
   const values = await Promise.all(keys.map(key => result(store.get(key))));
   const rows = Object.create(null);
-  keys.forEach((key, i) => { if (values[i] !== undefined) rows[key] = values[i]; });
+  keys.forEach((key, i) => {
+    if (typeof key === 'string' && typeof values[i] === 'string') {
+      rows[key] = values[i];
+    }
+  });
   return JSON.stringify(rows);
 }
 
@@ -111,7 +119,7 @@ export function idbWatch(name, listener) {
   const handler = event => {
     const message = event.data;
     if (message && message.tabId !== tabId) {
-      listener.invokeMethodAsync('OnChanged', message.keys ? JSON.stringify(message.keys) : null);
+      listener.invokeMethodAsync('OnChanged', message.keys ? JSON.stringify(message.keys) : null).catch(() => {});
     }
   };
   const found = channel(name);
