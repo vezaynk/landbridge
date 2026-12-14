@@ -1449,6 +1449,72 @@ public sealed class ReviewFindingsTests
         }
     }
 
+    // Cursor PR #429 Round 3: if a row subscriber emits a newer context synchronously on the same thread during
+    // FailAllTransactions rollback in OnContext, the outer OnContext must not overwrite the newer context/source.
+    [Fact]
+    public async Task OnContext_SameThreadSubscriberEmitsNewerContextDuringRollback_KeepsNewerSource()
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+        var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
+        inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Source(_ => inner)
+                .OnUpdate(_ => persistGate.Task));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var sawOptimistic = false;
+        var switchedDuringRollback = false;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        {
+            if (items.TryGetValue(1, out var row))
+            {
+                if (row.Title == "optimistic")
+                {
+                    sawOptimistic = true;
+                }
+                else if (sawOptimistic && !switchedDuringRollback && row.Title == "alice-alpha")
+                {
+                    switchedDuringRollback = true;
+                    workspaceSubject.OnNext("beta");
+                }
+            }
+        });
+
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+        Assert.Equal([1], rows.Items.Keys);
+        Assert.Equal("alice-alpha", rows.Items[1].Title);
+
+        var pending = table.Update(1, r => r with { Title = "optimistic" });
+        Assert.True(sawOptimistic);
+        Assert.Equal(1, table.PendingCount);
+
+        userSubject.OnNext(TestIdentity.Principal("bob"));
+
+        Assert.True(switchedDuringRollback);
+        await Assert.ThrowsAnyAsync<Exception>(() => pending.IsPersisted);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("bob-beta", rows.Items[3].Title);
+        Assert.False(table.Lookup(2).HasValue);
+        Assert.True(table.Lookup(3).HasValue);
+
+        persistGate.TrySetResult();
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;

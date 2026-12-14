@@ -94,6 +94,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     // The newest context applied, and whether the context stream has faulted (it never recovers).
     private long _contextSequence;
+    private long _contextApplyTicket;
     private bool _contextFaulted;
     private Exception? _attachError;
     private Exception? _localError;
@@ -917,6 +918,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            _contextApplyTicket++;
             _contextFaulted = true;
             var previous = _resolved;
             _resolved = null;
@@ -956,6 +958,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             failure = ex;
         }
 
+        var shouldUpdateAttachment = false;
         using (_scope.Enter())
         {
             if (_life != TableLife.Live)
@@ -970,15 +973,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
 
             _contextSequence = Math.Max(_contextSequence, context.Sequence);
+            var ticket = ++_contextApplyTicket;
             var previous = _resolved;
-            var switching = previous is not null && !previous.Equals(resolved);
-            if (switching && resolved is not null)
+            if (previous is not null && (resolved is null || !previous.Equals(resolved)))
             {
-                // Different source: no optimistic change survives into another context's view (spec §4.4). Dropped while
-                // the previous context still applies, so its visible rows stay up until the switch below reconciles
-                // them to the new source in one diff. An equal ref (a token refresh, a value only VisibleWhen reads)
-                // keeps pending transactions.
+                // Different source or fail-closed: no optimistic change survives into another context's view (spec §4.4).
+                // Dropped while the previous context still applies, so its visible rows stay up until the switch below
+                // reconciles them to the new source in one diff. An equal ref (a token refresh, a value only VisibleWhen
+                // reads) keeps pending transactions.
                 FailAllTransactions();
+                if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
+                {
+                    return;
+                }
             }
 
             if (!Equals(previous, resolved))
@@ -991,13 +998,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _contextError = failure;
             if (resolved is null)
             {
-                // Resolving failed (fail closed): drop pending transactions and empty the view immediately, even if an
-                // earlier switch is still inside Create.
-                if (previous is not null)
-                {
-                    FailAllTransactions();
-                }
-
+                // Resolving failed (fail closed): empty the view immediately, even if an earlier switch is still inside
+                // Create.
                 if (_attachment is not null)
                 {
                     _deferredRecompute = true;
@@ -1016,10 +1018,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 RecomputeAll();
             }
 
+            if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
+            {
+                return;
+            }
+
             PublishStatus();
+            shouldUpdateAttachment = _life == TableLife.Live && !_contextFaulted && ticket == _contextApplyTicket;
         }
 
-        UpdateAttachment();
+        if (shouldUpdateAttachment)
+        {
+            UpdateAttachment();
+        }
     }
 
     /// <summary>
