@@ -34,7 +34,7 @@ namespace LiveSet;
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
-internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, IDisposable
+internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, ILiveScopedTable, IDisposable
     where TRow : notnull
     where TKey : notnull
 {
@@ -146,8 +146,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public IObservable<IReadOnlySet<TKey>> PendingKeys => Held(() => _pendingKeys.Changes);
 
-    /// <summary>The scope's gate (tests).</summary>
-    internal LiveScope Scope => _scope;
+    /// <summary>The scope's gate (tests &amp; indexes).</summary>
+    public LiveScope Scope => _scope;
 
     /// <summary>The source currently attached (tests).</summary>
     internal LiveSourceRef? AttachedSource

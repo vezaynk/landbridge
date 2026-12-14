@@ -2877,6 +2877,7 @@ public sealed class BatchAndActionTests
         source.Default.Upsert([new Todo(1, "server", Value: 11)]);
         insertGate.SetResult();
         await txIns.IsPersisted;
+        Settle(table);
         Assert.Equal(11, cache.Lookup(1).Value.Value);
 
         source.Default.Upsert([new Todo(1, "server", Value: 5)]);

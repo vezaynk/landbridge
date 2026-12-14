@@ -271,4 +271,117 @@ public sealed class IndexTests
             byWhere.ForEach(r => r.Dispose());
         }
     }
+
+    // PR #414 review Finding 3: nullable columns (int?, string?) and Is(null) must work and match nothing.
+    [Fact]
+    public void NullableIndex_SupportsNullableValueTypesAndNullLookup()
+    {
+        var byNullableProject = new LiveIndex<Todo, int?>(t => t.ProjectId == 0 ? null : t.ProjectId);
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "unassigned", ProjectId: 0), new Todo(2, "p1", ProjectId: 1)]);
+        using var scope = host.CreateScope();
+
+        using var nullLookup = new Recorder<Todo, int>(scope.Todos.Where(byNullableProject.Is((int?)null)));
+        Assert.Empty(nullLookup.Items);
+
+        using var reactive = new ReactiveVar<int?>(null);
+        using var matched = new Recorder<Todo, int>(scope.Todos.Where(byNullableProject.Is(reactive)));
+        Assert.Empty(matched.Items);
+
+        reactive.Value = 1;
+        Assert.Equal([2], matched.Items.Keys);
+
+        reactive.Value = null;
+        Assert.Empty(matched.Items);
+    }
+
+    // PR #414 review Finding 2: scope disposal completes indexed queries (unsubscribing external ReactiveVars even on
+    // null lookup) and post-dispose subscriptions throw/fail with ObjectDisposedException instead of hanging.
+    [Fact]
+    public void Disposal_CompletesIndexedQueryAndUnsubscribesReactiveVar_AndPostDisposeFailsWithOde()
+    {
+        var byTitle = new LiveIndex<Todo, string?>(t => t.Title);
+        var reactiveDisposed = 0;
+        var reactiveSubject = new System.Reactive.Subjects.BehaviorSubject<string?>(null);
+        var tracked = System.Reactive.Linq.Observable.Create<string?>(o =>
+        {
+            var sub = reactiveSubject.Subscribe(o);
+            return System.Reactive.Disposables.Disposable.Create(() =>
+            {
+                Interlocked.Increment(ref reactiveDisposed);
+                sub.Dispose();
+            });
+        });
+
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a")]);
+        var scope = host.CreateScope();
+        var completed = false;
+        using var sub = scope.Todos.Where(byTitle.Is(tracked)).Subscribe(_ => { }, _ => { }, () => completed = true);
+
+        scope.Dispose();
+        Assert.True(completed);
+        Assert.Equal(1, reactiveDisposed);
+
+        Exception? postDisposeError = null;
+        var thrown = Record.Exception(() =>
+        {
+            using var late = scope.Todos.Where(byTitle.Is("a")).Subscribe(_ => { }, ex => postDisposeError = ex);
+        });
+        Assert.True(thrown is ObjectDisposedException || postDisposeError is ObjectDisposedException);
+    }
+
+    // PR #414 review Finding 4: subscribing to an already-faulted index must emit OnError without a partial initial OnNext.
+    [Fact]
+    public void AlreadyFaultedIndex_EmitsErrorWithoutPartialInitialSnapshot()
+    {
+        var throwing = new LiveIndex<Todo, int>(t => t.Id == 2 ? throw new InvalidOperationException("bad row") : t.ProjectId);
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "ok", ProjectId: 1), new Todo(2, "bad", ProjectId: 1)]);
+        using var scope = host.CreateScope();
+
+        Exception? firstError = null;
+        using var first = scope.Todos.Where(throwing.Is(1)).Subscribe(_ => { }, ex => firstError = ex);
+        Assert.IsType<InvalidOperationException>(firstError);
+
+        var emissions = 0;
+        Exception? secondError = null;
+        using var second = scope.Todos.Where(throwing.Is(1)).Subscribe(_ => emissions++, ex => secondError = ex);
+        Assert.IsType<InvalidOperationException>(secondError);
+        Assert.Equal(0, emissions);
+    }
+
+    // PR #414 review Finding 1: cross-table Lookup inside an indexed subscriber concurrent with background Upserts must not deadlock.
+    [Fact]
+    public async Task ConcurrentIndexedSubscribeWithCrossTableLookup_DoesNotDeadlock()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1)]);
+        host.Projects.Default.Reset([new Project(1, "p1")]);
+        using var scope = host.CreateScope();
+        using var pKeep = scope.Projects.Connect().Subscribe(_ => { });
+        using var tKeep = scope.Todos.Connect().Subscribe(_ => { });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var writer = Task.Run(() =>
+        {
+            for (var i = 0; i < 400 && !cts.IsCancellationRequested; i++)
+            {
+                host.Todos.Default.Upsert(new Todo(1, "v" + i, ProjectId: (i % 2) + 1));
+            }
+        });
+        var reader = Task.Run(() =>
+        {
+            for (var i = 0; i < 200 && !cts.IsCancellationRequested; i++)
+            {
+                using var sub = scope.Todos.Where(ByProject.Is((i % 2) + 1)).Subscribe(_ =>
+                {
+                    var found = scope.Projects.Lookup(1);
+                    Assert.True(found.HasValue);
+                });
+            }
+        });
+
+        await Task.WhenAll(writer, reader).WaitAsync(TimeSpan.FromSeconds(5));
+    }
 }

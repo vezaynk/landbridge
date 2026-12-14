@@ -1,9 +1,15 @@
+using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Runtime.CompilerServices;
 using DynamicData;
 
 namespace LiveSet;
+
+internal interface ILiveScopedTable
+{
+    LiveScope Scope { get; }
+}
 
 /// <summary>
 /// An equality index over one value of a row, like TanStack DB's <c>createIndex</c> (spec §7.4). Declare it once (a
@@ -20,7 +26,6 @@ namespace LiveSet;
 /// <typeparam name="TValue">The indexed value; compared with <see cref="EqualityComparer{T}.Default"/>.</typeparam>
 public sealed class LiveIndex<TRow, TValue>
     where TRow : notnull
-    where TValue : notnull
 {
     /// <summary>Declares an index on the value <paramref name="selector"/> returns. The selector must be pure.</summary>
     public LiveIndex(Func<TRow, TValue> selector)
@@ -32,18 +37,18 @@ public sealed class LiveIndex<TRow, TValue>
     /// <summary>The indexed value of a row.</summary>
     public Func<TRow, TValue> Selector { get; }
 
-    /// <summary>The condition "the indexed value equals <paramref name="value"/>", for <c>Where</c>.</summary>
-    public LiveIndexMatch<TRow, TValue> Is(TValue value)
-    {
-        ArgumentNullException.ThrowIfNull(value);
-        return new LiveIndexMatch<TRow, TValue>(this, Observable.Return(value));
-    }
+    /// <summary>
+    /// The condition "the indexed value equals <paramref name="value"/>", for <c>Where</c>. A <see langword="null"/>
+    /// lookup value matches nothing (spec §7.4).
+    /// </summary>
+    public LiveIndexMatch<TRow, TValue> Is(TValue? value) =>
+        new(this, Observable.Return(value));
 
     /// <summary>
     /// The condition "the indexed value equals the latest <paramref name="value"/>", for <c>Where</c>. A new value switches
     /// the query to its group in one step: the old group's rows are removed and the new group's added.
     /// </summary>
-    public LiveIndexMatch<TRow, TValue> Is(IObservable<TValue> value)
+    public LiveIndexMatch<TRow, TValue> Is(IObservable<TValue?> value)
     {
         ArgumentNullException.ThrowIfNull(value);
         return new LiveIndexMatch<TRow, TValue>(this, value);
@@ -58,9 +63,8 @@ public sealed class LiveIndex<TRow, TValue>
 /// <typeparam name="TValue">The indexed value type.</typeparam>
 public sealed class LiveIndexMatch<TRow, TValue>
     where TRow : notnull
-    where TValue : notnull
 {
-    internal LiveIndexMatch(LiveIndex<TRow, TValue> index, IObservable<TValue> value)
+    internal LiveIndexMatch(LiveIndex<TRow, TValue> index, IObservable<TValue?> value)
     {
         Index = index;
         Value = value;
@@ -70,7 +74,7 @@ public sealed class LiveIndexMatch<TRow, TValue>
     public LiveIndex<TRow, TValue> Index { get; }
 
     /// <summary>The value to match; the latest one applies.</summary>
-    public IObservable<TValue> Value { get; }
+    public IObservable<TValue?> Value { get; }
 }
 
 /// <summary>Index-backed queries over tables (spec §7.4).</summary>
@@ -81,7 +85,6 @@ public static class LiveIndexExtensions
         this ILiveTable<TRow, TKey> table, LiveIndexMatch<TRow, TValue> match)
         where TRow : notnull
         where TKey : notnull
-        where TValue : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(match);
@@ -98,18 +101,17 @@ public static class LiveIndexExtensions
 internal sealed class LiveIndexHost<TRow, TKey, TValue>
     where TRow : notnull
     where TKey : notnull
-    where TValue : notnull
 {
     private static readonly ConditionalWeakTable<object, Dictionary<object, object>> Hosts = new();
 
-    private readonly Lock _gate = new();
+    private readonly LiveScope _scope;
     private readonly Func<IObservable<IChangeSet<TRow, TKey>>> _connect;
     private readonly Func<TRow, TValue> _selector;
     private Built? _built;
-    private int _references;
 
-    private LiveIndexHost(Func<IObservable<IChangeSet<TRow, TKey>>> connect, Func<TRow, TValue> selector)
+    private LiveIndexHost(LiveScope scope, Func<IObservable<IChangeSet<TRow, TKey>>> connect, Func<TRow, TValue> selector)
     {
+        _scope = scope;
         _connect = connect;
         _selector = selector;
     }
@@ -119,7 +121,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     {
         get
         {
-            lock (_gate)
+            using (_scope.Enter())
             {
                 return _built is not null;
             }
@@ -133,7 +135,8 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         {
             if (!hosts.TryGetValue(index, out var host))
             {
-                host = new LiveIndexHost<TRow, TKey, TValue>(connect, index.Selector);
+                var scope = owner is ILiveScopedTable scoped ? scoped.Scope : new LiveScope();
+                host = new LiveIndexHost<TRow, TKey, TValue>(scope, connect, index.Selector);
                 hosts.Add(index, host);
             }
 
@@ -141,7 +144,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         }
     }
 
-    public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<TValue> value) =>
+    public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<TValue?> value) =>
         Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
             var built = Acquire();
@@ -169,49 +172,128 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
             try
             {
-                var rows = ObservableCacheEx.Switch(value.DistinctUntilChanged().Select(v => Group(built.Groups, v)));
-                var failures = built.Failure
-                    .Where(error => error is not null)
-                    .Take(1)
-                    .SelectMany(error => Observable.Throw<IChangeSet<TRow, TKey>>(error!));
-                subscription.Disposable = rows.Merge(failures).SubscribeSafe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, Fault));
+                using (_scope.Enter())
+                {
+                    var rows = ObservableCacheEx
+                        .Switch(value.DistinctUntilChanged().Select(v => Group(built.Groups!, v)))
+                        .TakeUntil(built.Completed);
+                    var failures = built.Failure
+                        .Where(error => error is not null)
+                        .Take(1)
+                        .SelectMany(error => Observable.Throw<IChangeSet<TRow, TKey>>(error!));
+                    // Subscribe failures before rows so an already-faulted index reports OnError without a partial initial snapshot.
+                    subscription.Disposable = failures.Merge(rows).SubscribeSafe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, Fault));
+                }
             }
             catch
             {
-                Release();
+                Release(built);
                 throw;
             }
 
             return Disposable.Create(() =>
             {
-                subscription.Dispose();
-                Release();
+                using (_scope.Enter())
+                {
+                    subscription.Dispose();
+                    ReleaseUnderGate(built);
+                }
             });
         });
 
     // The group's rows, or nothing while no row has the value. The group can disappear (its last row left) and come
     // back as a new instance, so follow it by value rather than holding on to one. A null value (a reactive value that
-    // is unset) matches nothing, and the query stays subscribed for the next value.
-    private static IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups, TValue? value) =>
+    // is unset) matches nothing, and the query stays subscribed for the next value. Entering _scope around Watch /
+    // Connect / Dispose enforces a single global lock order (LiveScope -> DynamicData group caches).
+    private IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups, TValue? value) =>
         value is null
             ? Observable.Never<IChangeSet<TRow, TKey>>()
-            : ObservableCacheEx.Switch(groups.Watch(Slot.Of(value)).Select(change => change.Reason == ChangeReason.Remove
+            : Scoped(ObservableCacheEx.Switch(groups.Watch(Slot.Of(value)).Select(change => change.Reason == ChangeReason.Remove
                 ? Observable.Empty<IChangeSet<TRow, TKey>>()
-                : change.Current.Cache.Connect()));
+                : Scoped(change.Current.Cache.Connect()))));
+
+    private IObservable<T> Scoped<T>(IObservable<T> source) =>
+        Observable.Create<T>(observer =>
+        {
+            IDisposable sub;
+            using (_scope.Enter())
+            {
+                sub = source.Subscribe(observer);
+            }
+
+            return Disposable.Create(() =>
+            {
+                using (_scope.Enter())
+                {
+                    sub.Dispose();
+                }
+            });
+        });
 
     private Built Acquire()
     {
-        lock (_gate)
+        using (_scope.Enter())
         {
-            if (_built is null)
+            if (_built is null || _built.IsTerminated)
             {
                 var built = new Built();
-                built.Groups = _connect().Do(built.Track(_selector)).Group(row => SlotOf(row)).AsObservableCache();
                 _built = built;
+                built.References = 1;
+                try
+                {
+                    built.Groups = _connect()
+                        .Do(
+                            built.Track(_selector),
+                            ex => OnUpstreamEnded(built, ex),
+                            () => OnUpstreamEnded(built, error: null))
+                        .Group(row => SlotOf(row))
+                        .AsObservableCache();
+                }
+                catch
+                {
+                    if (ReferenceEquals(_built, built))
+                    {
+                        _built = null;
+                    }
+
+                    built.References = 0;
+                    built.Dispose();
+                    throw;
+                }
+
+                return built;
             }
 
-            _references++;
+            _built.References++;
             return _built;
+        }
+    }
+
+    private void OnUpstreamEnded(Built built, Exception? error)
+    {
+        using (_scope.Enter())
+        {
+            if (built.IsTerminated)
+            {
+                return;
+            }
+
+            built.IsTerminated = true;
+            if (ReferenceEquals(_built, built))
+            {
+                _built = null;
+            }
+
+            if (error is not null)
+            {
+                built.Failure.OnNext(error);
+            }
+            else
+            {
+                built.Failure.OnCompleted();
+                built.Completed.OnNext(Unit.Default);
+                built.Completed.OnCompleted();
+            }
         }
     }
 
@@ -230,19 +312,27 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         }
     }
 
-    private void Release()
+    private void Release(Built built)
     {
-        Built? drop = null;
-        lock (_gate)
+        using (_scope.Enter())
         {
-            if (--_references == 0)
-            {
-                drop = _built;
-                _built = null;
-            }
+            ReleaseUnderGate(built);
+        }
+    }
+
+    private void ReleaseUnderGate(Built built)
+    {
+        if (--built.References > 0)
+        {
+            return;
         }
 
-        drop?.Dispose();
+        if (ReferenceEquals(_built, built))
+        {
+            _built = null;
+        }
+
+        built.Dispose();
     }
 
     /// <summary>
@@ -262,10 +352,17 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         private readonly Lock _gate = new();
         private readonly Dictionary<TKey, Exception> _failures = [];
 
-        public IObservableCache<IGroup<TRow, TKey, Slot>, Slot> Groups { get; set; } = null!;
+        public int References { get; set; }
+
+        public bool IsTerminated { get; set; }
+
+        public IObservableCache<IGroup<TRow, TKey, Slot>, Slot>? Groups { get; set; }
 
         /// <summary>The first row failure while any row's selector throws, else null. Replays the current value.</summary>
         public System.Reactive.Subjects.BehaviorSubject<Exception?> Failure { get; } = new(null);
+
+        /// <summary>Signals when the upstream table stream completes (table/scope disposal).</summary>
+        public System.Reactive.Subjects.AsyncSubject<Unit> Completed { get; } = new();
 
         public Action<IChangeSet<TRow, TKey>> Track(Func<TRow, TValue> selector) => changes =>
         {
@@ -299,7 +396,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 first = _failures.Count == 0 ? null : _failures.Values.First();
             }
 
-            if (!ReferenceEquals(first, Failure.Value))
+            if (!IsTerminated && !ReferenceEquals(first, Failure.Value))
             {
                 Failure.OnNext(first);
             }
@@ -307,8 +404,9 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
         public void Dispose()
         {
-            Groups.Dispose();
+            Groups?.Dispose();
             Failure.Dispose();
+            Completed.Dispose();
         }
     }
 }
