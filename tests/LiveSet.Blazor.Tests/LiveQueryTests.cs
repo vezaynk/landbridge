@@ -547,13 +547,18 @@ public sealed class LiveQueryTests : IAsyncDisposable
         var query = binder.UseLiveQuery(() => _table.Connect(), waitFor: [_table]);
         Assert.True(query.IsLoading);
 
+        // Latch IsLoading off first so a subsequent SetSynced(false) genuinely emits through IsSyncedChanged
+        // and runs ApplyPending() without changing IsLoading or Error.
+        _table.SetSynced(true);
+        Assert.False(query.IsLoading);
+
         _table.Upsert(new Row(1, "a"));
         var rendersAfterRows = renders;
-        Assert.True(rendersAfterRows >= 1);
+        Assert.True(rendersAfterRows >= 2);
 
-        // Do not read query.Items (e.g. component rendered a loading spinner).
-        // An unchanged status tick must not re-trigger StateHasChanged from a stuck _rowsDirty flag.
+        // Do not read query.Items; an unchanged status tick must not re-trigger StateHasChanged from a stuck _rowsDirty flag.
         _table.SetSynced(false);
+        Assert.False(query.IsLoading);
         Assert.Equal(rendersAfterRows, renders);
 
         Assert.Equal("a", Assert.Single(query.Items).Title);
