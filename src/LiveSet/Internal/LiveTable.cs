@@ -84,6 +84,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
     private int _recomputeDepth;
     private bool _recomputeDirty;
+    private bool _pendingDirty;
     private List<(TxEntry Entry, Exception Error)>? _failed;
     private LiveContext? _context;
     private LiveSourceRef? _resolved;
@@ -433,6 +434,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             if (RollBack(entry, error))
             {
                 Recompute([entry.Key]);
+                FlushPending();
+                FlushFailures();
             }
             else if (!IsQueuedFailure(entry))
             {
@@ -446,9 +449,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     /// <summary>
-    /// Removes a failed transaction and every other <c>Pending</c> one on its key (one level) and publishes the pending
-    /// state. The task is failed only after the caches show the rollback (<see cref="FlushFailures"/>), so a continuation
-    /// never observes the dropped overlay. Returns whether the transaction was still active.
+    /// Removes a failed transaction and every other <c>Pending</c> one on its key (one level) and marks the pending
+    /// state dirty for publication once the caches show the rollback (<see cref="FlushPending"/>). The task is failed
+    /// only after the caches show the rollback (<see cref="FlushFailures"/>), so a continuation never observes the
+    /// dropped overlay. Returns whether the transaction was still active.
     /// </summary>
     private bool RollBack(TxEntry entry, Exception error)
     {
@@ -464,7 +468,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         if (removed)
         {
-            PublishPending();
+            _pendingDirty = true;
             (_failed ??= []).Add((entry, error));
         }
 
@@ -472,6 +476,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     private bool IsQueuedFailure(TxEntry entry) => _failed?.Exists(f => ReferenceEquals(f.Entry, entry)) == true;
+
+    /// <summary>Publishes deferred pending state changes once the rollback is visible in the caches.</summary>
+    private void FlushPending()
+    {
+        if (!_pendingDirty)
+        {
+            return;
+        }
+
+        _pendingDirty = false;
+        PublishPending();
+    }
 
     /// <summary>Fails the transactions <see cref="RollBack"/> removed. Call after the rollback is visible in the caches.</summary>
     private void FlushFailures()
@@ -688,6 +704,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         finally
         {
             _recomputeDepth--;
+        }
+
+        if (_recomputeDepth == 0)
+        {
+            FlushPending();
         }
     }
 
