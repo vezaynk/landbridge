@@ -19,6 +19,23 @@ internal sealed class AnonymousLiveUser : ILiveUser
 }
 
 /// <summary>
+/// Internal observer wrapper used by <see cref="LiveTable{TRow, TKey}"/>, which orders notifications by
+/// <see cref="LiveContext.Sequence"/> and apply tickets so same-thread context changes take effect before a table
+/// subscriber callback's subsequent mutations run. External <see cref="ILiveContext.Context"/> observers remain
+/// strictly non-reentrant.
+/// </summary>
+internal sealed class ReentrantContextObserver(Action<LiveContext> onNext, Action<Exception> onError) : IObserver<LiveContext>
+{
+    public void OnNext(LiveContext value) => onNext(value);
+
+    public void OnError(Exception error) => onError(error);
+
+    public void OnCompleted()
+    {
+    }
+}
+
+/// <summary>
 /// Combines the scope's user stream with every <see cref="LiveContextBinding"/>. Emits nothing until each input has
 /// emitted once, then emits a new <see cref="LiveContext"/> on every input change. Delivery does not hold the shared
 /// lock; per-observer slots serialize notifications in monotonic sequence order and isolate observer exceptions.
@@ -391,6 +408,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     private sealed class ObserverSlot(IObserver<LiveContext> observer)
     {
         private readonly Lock _gate = new();
+        private readonly bool _allowSameThreadReentrancy = observer is ReentrantContextObserver;
         private bool _delivering;
         private int _deliveringThreadId;
         private LiveContext? _pendingNext;
@@ -449,7 +467,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
                 if (_delivering)
                 {
-                    if (_deliveringThreadId != currentThread)
+                    if (!_allowSameThreadReentrancy || _deliveringThreadId != currentThread)
                     {
                         return;
                     }

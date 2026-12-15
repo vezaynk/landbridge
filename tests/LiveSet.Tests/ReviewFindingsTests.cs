@@ -1523,6 +1523,73 @@ public sealed class ReviewFindingsTests
         }
     }
 
+    // Cursor PR #429 (bc-7dd042c7): direct external subscribers on ILiveContext.Context must not have OnNext or OnError
+    // re-entered on the same stack when they emit a newer context value (or fault) inside OnNext, while LiveTable still
+    // applies the newer context immediately on its own slot.
+    [Fact]
+    public void ComposedLiveContext_ExternalSubscriberEmittingInsideOnNext_DeliversAfterOuterOnNextReturns()
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(inner));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var rows = new Recorder<Todo, int>(table.Connect());
+
+        var liveContext = scope.ServiceProvider.GetRequiredService<ILiveContext>();
+        string? applied = null;
+        var inOnNext = false;
+        var overlappedError = false;
+        Exception? seenError = null;
+        using var sub = liveContext.Context.Subscribe(
+            ctx =>
+            {
+                inOnNext = true;
+                var ws = ctx.Get(workspaceKey);
+                if (ws == "alpha")
+                {
+                    workspaceSubject.OnNext("beta");
+                }
+                else if (ws == "gamma")
+                {
+                    workspaceSubject.OnNext(null!);
+                }
+
+                applied = ws;
+                inOnNext = false;
+            },
+            err =>
+            {
+                overlappedError = inOnNext;
+                seenError = err;
+            });
+
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+
+        Assert.Equal("beta", applied);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal(1, inner["alice:beta"].SubscriberCount);
+
+        workspaceSubject.OnNext("gamma");
+        Assert.Equal("gamma", applied);
+        Assert.False(overlappedError);
+        Assert.NotNull(seenError);
+        Assert.Empty(rows.Items);
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;

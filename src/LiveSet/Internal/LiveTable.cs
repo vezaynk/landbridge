@@ -1011,7 +1011,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         // OnContext never throws, so a misbehaving context stream can't take this table (or its other observers) down.
-        _contextSubscription.Disposable = _liveContext.Context.Subscribe(OnContext, OnContextError);
+        _contextSubscription.Disposable = _liveContext.Context.Subscribe(new ReentrantContextObserver(OnContext, OnContextError));
     }
 
     /// <summary>
