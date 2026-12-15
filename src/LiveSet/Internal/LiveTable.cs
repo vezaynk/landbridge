@@ -238,7 +238,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         using (_scope.Enter())
         {
-            if (_life != TableLife.Live || _switchingContextDepth > 0)
+            if (_life != TableLife.Live)
             {
                 return Optional<TRow>.None;
             }
@@ -252,7 +252,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using var hold = Hold();
         using (_scope.Enter())
         {
-            return _life == TableLife.Live && _switchingContextDepth == 0 && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
+            return _life == TableLife.Live && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
         }
     }
 
@@ -900,18 +900,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     // ---- identity and attachment --------------------------------------------------------------------------------
 
-    private IObservable<T> Held<T>(Func<IObservable<T>> source) =>
-        Observable.Create<T>(observer =>
+    private HeldObservable<T> Held<T>(Func<IObservable<T>> source) => new(this, source);
+
+    private sealed class HeldObservable<T>(LiveTable<TRow, TKey> table, Func<IObservable<T>> source) : IObservable<T>
+    {
+        public IDisposable Subscribe(IObserver<T> observer)
         {
-            var hold = Hold();
+            ArgumentNullException.ThrowIfNull(observer);
+            var hold = table.Hold();
             try
             {
                 // Inside the gate: the gate is taken before the cache's lock, never after. A first snapshot that reads
                 // another table (a Transform calling Lookup) then re-enters the gate instead of waiting for a holder
-                // that is waiting for this cache.
-                using (_scope.Enter())
+                // that is waiting for this cache. Avoid Observable.Create here so Rx's AutoDetachObserver does not
+                // dispose the table subscription before GuardedObserver catches a throwing subscriber callback.
+                using (table._scope.Enter())
                 {
-                    return new CompositeDisposable(source().Subscribe(new GuardedObserver<T>(observer, ReportLocalError)), hold);
+                    return new CompositeDisposable(source().Subscribe(new GuardedObserver<T>(observer, table.ReportLocalError)), hold);
                 }
             }
             catch
@@ -919,7 +924,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 hold.Dispose();
                 throw;
             }
-        });
+        }
+    }
 
     /// <summary>Keeps the table attached to its source until disposed.</summary>
     private IDisposable Hold()
@@ -1485,7 +1491,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         using (_scope.Enter())
         {
-            if (_life != TableLife.Live || _switchingContextDepth > 0)
+            if (_life != TableLife.Live)
             {
                 return null;
             }
@@ -1496,7 +1502,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         LiveContext? context;
         using (_scope.Enter())
         {
-            attachment = _switchingContextDepth == 0 && IsCurrent(_attachment) ? _attachment : null;
+            attachment = IsCurrent(_attachment) ? _attachment : null;
             context = _context;
         }
 

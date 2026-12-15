@@ -1210,10 +1210,12 @@ public sealed class ReviewFindingsTests
         Assert.Equal(LiveTransactionState.Completed, tx.State);
     }
 
-    // Cursor PR #429 (bc-006a8bf0, Hole 1): a mutation attempted from a subscriber notified during FailAllTransactions's
-    // rollback publish must be rejected like any mid-switch mutation and never carry over onto the new source.
+    // Cursor PR #429 (bc-006a8bf0 & bc-43212a5b): a mutation attempted from a subscriber notified during
+    // FailAllTransactions's rollback publish must be rejected without detaching the throwing Connect subscription,
+    // Lookup must still see the current row during that rollback publish, the same subscription must then receive the
+    // new source's rows, and Error must end clear.
     [Fact]
-    public async Task ContextSwitch_MutationAttemptedFromRollbackSubscriber_IsRejectedAndNeverShownOnNewSource()
+    public async Task ContextSwitch_MutationThrowingOutOfRollbackSubscriber_KeepsSubscriptionAndInstallsNewSource()
     {
         var workspaceKey = new LiveContextKey<string>("workspace");
         var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
@@ -1243,7 +1245,8 @@ public sealed class ReviewFindingsTests
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
 
         var sawOptimistic = false;
-        Exception? sneakyMutationError = null;
+        var attemptedSneakyInsert = false;
+        DynamicData.Kernel.Optional<Todo> lookupDuringRollback = default;
         using var rows = new Recorder<Todo, int>(table.Connect(), items =>
         {
             if (items.TryGetValue(1, out var row))
@@ -1252,9 +1255,11 @@ public sealed class ReviewFindingsTests
                 {
                     sawOptimistic = true;
                 }
-                else if (sawOptimistic && sneakyMutationError is null && row.Title == "alice-alpha")
+                else if (sawOptimistic && !attemptedSneakyInsert && row.Title == "alice-alpha")
                 {
-                    sneakyMutationError = Record.Exception(() => table.Insert(new Todo(50, "sneaky")));
+                    attemptedSneakyInsert = true;
+                    lookupDuringRollback = table.Lookup(1);
+                    table.Insert(new Todo(50, "sneaky"));
                 }
             }
         });
@@ -1268,12 +1273,16 @@ public sealed class ReviewFindingsTests
 
         workspaceSubject.OnNext("beta");
 
-        Assert.IsType<InvalidOperationException>(sneakyMutationError);
+        Assert.True(attemptedSneakyInsert);
+        Assert.True(lookupDuringRollback.HasValue);
+        Assert.Equal("alice-alpha", lookupDuringRollback.Value.Title);
         Assert.False(insertHandlerCalled);
         await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
         Assert.Equal(0, table.PendingCount);
         Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("alice-beta", rows.Items[3].Title);
         Assert.False(table.Lookup(50).HasValue);
+        Assert.Null(table.Error);
 
         persistGate.TrySetResult();
     }
