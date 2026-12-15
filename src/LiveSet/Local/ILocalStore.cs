@@ -14,7 +14,8 @@ public interface ILocalStore<TRow>
 
     /// <summary>
     /// Replaces the stored rows with <paramref name="rows"/>. Called after each mutation, never concurrently. Throwing
-    /// rolls the mutation back.
+    /// rolls the mutation back. <paramref name="rows"/> is a transient read-only view valid only until the returned
+    /// <see cref="ValueTask"/> completes; implementations must consume or snapshot it before returning.
     /// </summary>
     ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken);
 }

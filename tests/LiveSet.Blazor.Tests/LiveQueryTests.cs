@@ -538,4 +538,29 @@ public sealed class LiveQueryTests : IAsyncDisposable
         var cut = Render<Row>(p => p.Live(() => _table.Connect()), r => r.Title);
         Assert.Equal("a", cut.Find("span").TextContent);
     }
+
+    [Fact]
+    public void UnreadItems_DoNotCauseSpuriousRendersOnSubsequentStatusTicks()
+    {
+        var renders = 0;
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => renders++);
+        var query = binder.UseLiveQuery(() => _table.Connect(), waitFor: [_table]);
+        Assert.True(query.IsLoading);
+
+        // Latch IsLoading off first so a subsequent SetSynced(false) genuinely emits through IsSyncedChanged
+        // and runs ApplyPending() without changing IsLoading or Error.
+        _table.SetSynced(true);
+        Assert.False(query.IsLoading);
+
+        _table.Upsert(new Row(1, "a"));
+        var rendersAfterRows = renders;
+        Assert.True(rendersAfterRows >= 2);
+
+        // Do not read query.Items; an unchanged status tick must not re-trigger StateHasChanged from a stuck _rowsDirty flag.
+        _table.SetSynced(false);
+        Assert.False(query.IsLoading);
+        Assert.Equal(rendersAfterRows, renders);
+
+        Assert.Equal("a", Assert.Single(query.Items).Title);
+    }
 }
