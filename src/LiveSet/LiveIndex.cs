@@ -175,8 +175,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 using (_scope.Enter())
                 {
                     var deliveringDepth = 0;
-                    var rows = ObservableCacheEx
-                        .Switch(ScopedNotifications(value.DistinctUntilChanged(), () => deliveringDepth > 0).Select(v => Group(built.Groups!, v)))
+                    var rows = FollowGroups(built.Groups!, ScopedNotifications(value.DistinctUntilChanged(), () => deliveringDepth > 0))
                         .TakeUntil(built.Completed);
                     var failures = built.Failure
                         .Where(error => error is not null)
@@ -217,31 +216,237 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             });
         });
 
-    // The group's rows, or nothing while no row has the value. The group can disappear (its last row left) and come
-    // back as a new instance, so follow it by value rather than holding on to one. A null value (a reactive value that
-    // is unset) matches nothing, and the query stays subscribed for the next value. Entering _scope around Watch /
-    // Connect / Dispose enforces a single global lock order (LiveScope -> DynamicData group caches).
-    private IObservable<IChangeSet<TRow, TKey>> Group(IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups, TValue? value) =>
-        value is null
-            ? Observable.Never<IChangeSet<TRow, TKey>>()
-            : Scoped(ObservableCacheEx.Switch(groups.Watch(Slot.Of(value)).Select(change => change.Reason == ChangeReason.Remove
-                ? Observable.Empty<IChangeSet<TRow, TKey>>()
-                : Scoped(change.Current.Cache.Connect()))));
-
-    private IObservable<T> Scoped<T>(IObservable<T> source) =>
-        Observable.Create<T>(observer =>
+    // Follows the group matching the latest value, switching between groups in a single ChangeSet (old removes + new adds)
+    // so subscribers never observe an artificial empty snapshot between two non-empty groups. A null value matches nothing
+    // while keeping the query open for future values. Entering _scope around Watch / Connect / Dispose enforces a single
+    // global lock order (LiveScope -> DynamicData group caches).
+    private IObservable<IChangeSet<TRow, TKey>> FollowGroups(
+        IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups,
+        IObservable<TValue?> values) =>
+        Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
-            IDisposable sub;
-            using (_scope.Enter())
+            var current = new Dictionary<TKey, TRow>();
+            var watchSub = new SerialDisposable();
+            var groupSub = new SerialDisposable();
+            var disposed = false;
+
+            void ReconcileToSnapshot(IObservableCache<TRow, TKey>? target)
             {
-                sub = source.Subscribe(observer);
+                if (disposed)
+                {
+                    return;
+                }
+
+                ChangeSet<TRow, TKey>? output = null;
+                if (target is null || target.Count == 0)
+                {
+                    if (current.Count > 0)
+                    {
+                        output = new ChangeSet<TRow, TKey>(current.Count);
+                        foreach (var (key, previous) in current)
+                        {
+                            output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, previous));
+                        }
+
+                        current.Clear();
+                    }
+                }
+                else
+                {
+                    if (current.Count > 0)
+                    {
+                        List<TKey>? removed = null;
+                        foreach (var key in current.Keys)
+                        {
+                            if (!target.Lookup(key).HasValue)
+                            {
+                                (removed ??= []).Add(key);
+                            }
+                        }
+
+                        if (removed is not null)
+                        {
+                            output ??= new ChangeSet<TRow, TKey>();
+                            foreach (var key in removed)
+                            {
+                                if (current.Remove(key, out var previous))
+                                {
+                                    output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, previous));
+                                }
+                            }
+                        }
+                    }
+
+                    foreach (var pair in target.KeyValues)
+                    {
+                        if (current.TryGetValue(pair.Key, out var existing))
+                        {
+                            if (!ReferenceEquals(existing, pair.Value))
+                            {
+                                current[pair.Key] = pair.Value;
+                                (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                    new Change<TRow, TKey>(ChangeReason.Update, pair.Key, pair.Value, DynamicData.Kernel.Optional.Some(existing)));
+                            }
+                        }
+                        else
+                        {
+                            current[pair.Key] = pair.Value;
+                            (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                new Change<TRow, TKey>(ChangeReason.Add, pair.Key, pair.Value));
+                        }
+                    }
+                }
+
+                if (output is { Count: > 0 })
+                {
+                    observer.OnNext(output);
+                }
             }
+
+            void ApplyGroupChanges(IChangeSet<TRow, TKey> changes)
+            {
+                if (disposed)
+                {
+                    return;
+                }
+
+                ChangeSet<TRow, TKey>? output = null;
+                foreach (var change in changes)
+                {
+                    switch (change.Reason)
+                    {
+                        case ChangeReason.Add:
+                        case ChangeReason.Update:
+                            if (current.TryGetValue(change.Key, out var existing))
+                            {
+                                current[change.Key] = change.Current;
+                                (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                    new Change<TRow, TKey>(ChangeReason.Update, change.Key, change.Current, DynamicData.Kernel.Optional.Some(existing)));
+                            }
+                            else
+                            {
+                                current[change.Key] = change.Current;
+                                (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                    new Change<TRow, TKey>(ChangeReason.Add, change.Key, change.Current));
+                            }
+
+                            break;
+
+                        case ChangeReason.Remove:
+                            if (current.Remove(change.Key, out var removed))
+                            {
+                                (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                    new Change<TRow, TKey>(ChangeReason.Remove, change.Key, removed));
+                            }
+
+                            break;
+
+                        case ChangeReason.Refresh:
+                            if (current.ContainsKey(change.Key))
+                            {
+                                current[change.Key] = change.Current;
+                                (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                    new Change<TRow, TKey>(ChangeReason.Refresh, change.Key, change.Current));
+                            }
+
+                            break;
+                    }
+                }
+
+                if (output is { Count: > 0 })
+                {
+                    observer.OnNext(output);
+                }
+            }
+
+            void AttachGroup(IGroup<TRow, TKey, Slot> group)
+            {
+                if (disposed)
+                {
+                    return;
+                }
+
+                var skippingInitial = true;
+                groupSub.Disposable = group.Cache.Connect().Subscribe(
+                    changes =>
+                    {
+                        if (!skippingInitial)
+                        {
+                            ApplyGroupChanges(changes);
+                        }
+                    },
+                    observer.OnError);
+                skippingInitial = false;
+                ReconcileToSnapshot(group.Cache);
+            }
+
+            void OnValue(TValue? value)
+            {
+                using (_scope.Enter())
+                {
+                    if (disposed)
+                    {
+                        return;
+                    }
+
+                    groupSub.Disposable = Disposable.Empty;
+                    watchSub.Disposable = Disposable.Empty;
+                    if (value is null)
+                    {
+                        ReconcileToSnapshot(target: null);
+                        return;
+                    }
+
+                    var attachedSynchronously = false;
+                    var subscribingWatch = true;
+                    watchSub.Disposable = groups.Watch(Slot.Of(value)).Subscribe(
+                        change =>
+                        {
+                            using (_scope.Enter())
+                            {
+                                if (disposed)
+                                {
+                                    return;
+                                }
+
+                                if (change.Reason == ChangeReason.Remove)
+                                {
+                                    groupSub.Disposable = Disposable.Empty;
+                                    ReconcileToSnapshot(target: null);
+                                }
+                                else
+                                {
+                                    if (subscribingWatch)
+                                    {
+                                        attachedSynchronously = true;
+                                    }
+
+                                    AttachGroup(change.Current);
+                                }
+                            }
+                        },
+                        observer.OnError);
+                    subscribingWatch = false;
+                    if (!disposed && !attachedSynchronously)
+                    {
+                        ReconcileToSnapshot(target: null);
+                    }
+                }
+            }
+
+            // Do not forward values.OnCompleted: Is(constant) uses Observable.Return(constant), which completes immediately
+            // while the query stays live until built.Completed fires on table/scope disposal.
+            var valueSub = values.Subscribe(OnValue, observer.OnError);
 
             return Disposable.Create(() =>
             {
                 using (_scope.Enter())
                 {
-                    sub.Dispose();
+                    disposed = true;
+                    valueSub.Dispose();
+                    groupSub.Dispose();
+                    watchSub.Dispose();
+                    current.Clear();
                 }
             });
         });

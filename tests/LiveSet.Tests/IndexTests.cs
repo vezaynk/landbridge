@@ -584,4 +584,59 @@ public sealed class IndexTests
             batchVarRec?.Dispose();
         }
     }
+
+    // Cursor PR #414 Round 6: switching between two non-empty groups must emit old removes + new adds in one atomic
+    // changeset so subscribers never observe an artificial empty snapshot between them; switching to an actually empty
+    // group still produces one empty notification.
+    [Fact]
+    public void ReactiveWhere_SwitchingBetweenNonEmptyGroups_EmitsSingleAtomicChangeSetWithoutIntermediateEmpty()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+        using var indexProject = new ReactiveVar<int>(1);
+        using var whereProject = new ReactiveVar<int>(1);
+
+        List<int[]> indexSnapshots = [];
+        List<int[]> whereSnapshots = [];
+        using var indexRecorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(indexProject)), items =>
+        {
+            indexSnapshots.Add([.. items.Keys.Order()]);
+            if (items.Count == 0)
+            {
+                indexProject.Value = 1;
+            }
+        });
+        using var whereRecorder = new Recorder<Todo, int>(scope.Todos.Where(whereProject, (row, p) => row.ProjectId == p), items =>
+        {
+            whereSnapshots.Add([.. items.Keys.Order()]);
+            if (items.Count == 0)
+            {
+                whereProject.Value = 1;
+            }
+        });
+
+        indexProject.Value = 2;
+        whereProject.Value = 2;
+
+        Assert.Equal(2, indexProject.Value);
+        Assert.Equal(2, whereProject.Value);
+        Assert.Equal([2], indexRecorder.Items.Keys.Order());
+        Assert.Equal(whereSnapshots.Count, indexSnapshots.Count);
+        Assert.Equal([[1], [2]], indexSnapshots);
+        Assert.Equal(2, indexRecorder.ChangeSets.Count);
+        Assert.Equal(2, indexRecorder.ChangeSets[1].Count);
+        Assert.Contains(indexRecorder.ChangeSets[1], c => c.Reason == ChangeReason.Remove && c.Key == 1);
+        Assert.Contains(indexRecorder.ChangeSets[1], c => c.Reason == ChangeReason.Add && c.Key == 2);
+
+        // Switching to an actually empty group still emits one empty notification (which our callback bounces back to 1).
+        indexProject.Value = 9;
+        whereProject.Value = 9;
+
+        Assert.Equal(1, indexProject.Value);
+        Assert.Equal(1, whereProject.Value);
+        Assert.Equal([1], indexRecorder.Items.Keys.Order());
+        Assert.Equal(whereSnapshots.Count, indexSnapshots.Count);
+        Assert.Equal([[1], [2], [], [1]], indexSnapshots);
+    }
 }
