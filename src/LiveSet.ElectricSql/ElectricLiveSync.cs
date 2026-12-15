@@ -17,7 +17,7 @@ namespace LiveSet.ElectricSql;
 /// </remarks>
 /// <typeparam name="TRow">The row type.</typeparam>
 /// <typeparam name="TKey">The table's key.</typeparam>
-public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<ulong>
+public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<ulong>, ITxFenceDeliveryProbe<ulong>
     where TRow : notnull
     where TKey : notnull
 {
@@ -97,6 +97,18 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         {
             throw new TimeoutException($"Transaction {token} was not synced into shape '{_shape.Options.Table}' within {timeout}.");
         }
+    }
+
+    /// <inheritdoc />
+    public bool IsDeliveringOrSeen(ulong token)
+    {
+        Shape<TRow>? shape;
+        lock (_gate)
+        {
+            shape = _current;
+        }
+
+        return shape?.IsTxIdStagedOrCommitted(token) == true;
     }
 
     /// <summary>

@@ -11,6 +11,7 @@
     <InternalsVisibleTo Include="ElectricSql.Tests" />
     <InternalsVisibleTo Include="ElectricSql.AspNetCore" />
     <InternalsVisibleTo Include="ElectricSql.AspNetCore.Tests" />
+    <InternalsVisibleTo Include="LiveSet.ElectricSql" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.0" />

@@ -14,6 +14,11 @@ internal static class LiveSetRegistration
             sp.GetRequiredService<ILiveUser>(),
             sp.GetServices<LiveContextBinding>(),
             sp));
+        services.TryAddScoped<ILiveTransactions>(sp => new LiveTransactionRunner(
+            sp,
+            sp.GetRequiredService<LiveScope>(),
+            sp.GetRequiredService<ILiveContext>(),
+            sp.GetRequiredService<TimeProvider>()));
     }
 
     public static void AddTable<TRow, TKey>(IServiceCollection services, LiveTableOptions<TRow, TKey> options)

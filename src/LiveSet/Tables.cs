@@ -24,8 +24,9 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     LiveTransaction Insert(TRow row);
 
     /// <summary>
-    /// Optimistically applies <paramref name="change"/> and starts persisting it. The lambda must be pure: it is replayed
-    /// on every recompute of the key (spec §6.3). Throws <see cref="KeyNotFoundException"/> if the row is missing or not visible.
+    /// Optimistically applies <paramref name="change"/> and starts persisting it. The lambda must be pure and deterministic:
+    /// LiveSet may replay it as synced rows change while the transaction is pending (spec §6.3). Throws
+    /// <see cref="KeyNotFoundException"/> if the row is missing or not visible.
     /// </summary>
     LiveTransaction Update(TKey key, Func<TRow, TRow> change);
 

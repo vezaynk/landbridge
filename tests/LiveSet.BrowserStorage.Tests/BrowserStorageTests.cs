@@ -238,6 +238,36 @@ public sealed class BrowserStorageTests
         Assert.Contains("kept", js.Local["notes"], StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Batch_WritesLocalStorageOnce_AndRollsBackAllOnFailure()
+    {
+        var js = new FakeStorage();
+        using var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await app.Loaded();
+
+        await app.Table.Batch(b =>
+        {
+            b.Insert(new Note(1, "one"));
+            b.Insert(new Note(2, "two"));
+            b.Insert(new Note(3, "three"));
+            b.Update(2, n => n with { Text = "TWO" });
+        }).IsPersisted;
+
+        Assert.Equal(1, js.WriteCount);
+        Assert.Equal(["one", "three", "TWO"], app.Cache.Items.Select(n => n.Text).Order());
+
+        js.FailWrites = true;
+        var failed = app.Table.Batch(b =>
+        {
+            b.Delete(1);
+            b.Delete(2);
+            b.Update(3, n => n with { Text = "THREE" });
+        });
+        await Assert.ThrowsAsync<JSException>(() => failed.IsPersisted);
+        Assert.Equal(1, js.WriteCount);
+        Assert.Equal(["one", "three", "TWO"], app.Cache.Items.Select(n => n.Text).Order());
+    }
+
     private sealed class App : IDisposable
     {
         private readonly ServiceProvider _root;
@@ -345,6 +375,8 @@ public sealed class BrowserStorageTests
 
         public bool FailWrites { get; set; }
 
+        public int WriteCount { get; private set; }
+
         public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
             InvokeAsync<TValue>(identifier, CancellationToken.None, args);
 
@@ -370,6 +402,7 @@ public sealed class BrowserStorageTests
                     }
 
                     store[key] = (string)args[1]!;
+                    WriteCount++;
                     return default!;
                 default:
                     throw new InvalidOperationException(identifier);
