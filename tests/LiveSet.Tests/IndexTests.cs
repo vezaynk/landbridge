@@ -777,4 +777,70 @@ public sealed class IndexTests
         Assert.Equal(2, directProject.Value);
         Assert.Equal([2], directRecorder.Items.Keys.Order());
     }
+
+    // Cursor PR #414 Round 9: a ReactiveVar value set from another thread while a source delivery (Post) holds the scope
+    // must be applied before that delivery's index watcher callbacks run, matching Where without deadlocking on ReactiveVar._gate.
+    [Fact]
+    public async Task ReactiveWhere_CrossThreadValueSetDuringSourcePost_AppliesBeforeIndexWatcherCallback()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+
+        using var inDelivery = new ManualResetEventSlim();
+        using var releaseDelivery = new ManualResetEventSlim();
+        using var earlySub = scope.Todos.Connect().Subscribe(changes =>
+        {
+            if (changes.Any(c => c.Key == 3))
+            {
+                inDelivery.Set();
+                Assert.True(releaseDelivery.Wait(TimeSpan.FromSeconds(5)));
+            }
+        });
+
+        using var indexProject = new ReactiveVar<int>(1);
+        using var whereProject = new ReactiveVar<int>(1);
+        List<int[]> indexSnapshots = [];
+        List<int[]> whereSnapshots = [];
+        using var indexRecorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(indexProject)), items =>
+        {
+            indexSnapshots.Add([.. items.Keys.Order()]);
+            if (items.ContainsKey(3))
+            {
+                indexProject.Value = 2;
+            }
+        });
+        using var whereRecorder = new Recorder<Todo, int>(scope.Todos.Where(whereProject, (row, p) => row.ProjectId == p), items =>
+        {
+            whereSnapshots.Add([.. items.Keys.Order()]);
+            if (items.ContainsKey(3))
+            {
+                whereProject.Value = 2;
+            }
+        });
+
+        var upsertTask = Task.Run(() => host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 1)));
+        try
+        {
+            Assert.True(inDelivery.Wait(TimeSpan.FromSeconds(5)));
+            indexProject.Value = 9;
+            whereProject.Value = 9;
+        }
+        finally
+        {
+            releaseDelivery.Set();
+        }
+
+        await upsertTask.WaitAsync(TimeSpan.FromSeconds(5));
+        using (((LiveTable<Todo, int>)scope.Todos).Scope.Enter())
+        {
+        }
+
+        Assert.Equal(9, indexProject.Value);
+        Assert.Equal(9, whereProject.Value);
+        Assert.Empty(indexRecorder.Items);
+        Assert.Empty(whereRecorder.Items);
+        Assert.Equal(whereSnapshots, indexSnapshots);
+        Assert.Equal([[1], []], indexSnapshots);
+    }
 }

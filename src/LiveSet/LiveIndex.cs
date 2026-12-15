@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
@@ -228,7 +229,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
                     if (Volatile.Read(ref ended) == 0)
                     {
-                        subscriptions.Add(FollowGroups(built, ScopedNotifications(value.DistinctUntilChanged()), DeliverNext, Fault));
+                        subscriptions.Add(FollowGroups(built, ScopedNotifications(value.DistinctUntilChanged(), built), DeliverNext, Fault));
                     }
                 }
             }
@@ -435,25 +436,20 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         });
     }
 
-    private IObservable<T> ScopedNotifications<T>(IObservable<T> source) =>
+    private IObservable<T> ScopedNotifications<T>(IObservable<T> source, Built built) =>
         Observable.Create<T>(observer =>
         {
             var disposed = 0;
-            var pendingDeferred = 0;
             void Schedule(Action action)
             {
-                if (_scope.IsEntered && Volatile.Read(ref pendingDeferred) == 0)
+                built.EnqueueValueChange(action);
+                if (_scope.IsEntered)
                 {
-                    action();
+                    built.DrainValueChanges();
                 }
                 else
                 {
-                    Interlocked.Increment(ref pendingDeferred);
-                    _scope.Defer(() =>
-                    {
-                        Interlocked.Decrement(ref pendingDeferred);
-                        action();
-                    });
+                    _scope.Defer(built.DrainValueChanges);
                 }
             }
 
@@ -612,6 +608,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         private readonly Dictionary<Slot, Dictionary<TKey, TRow>> _groups = [];
         private readonly Dictionary<Slot, List<WatcherEntry>> _watchers = [];
         private readonly Dictionary<TKey, Exception> _failures = [];
+        private readonly ConcurrentQueue<Action> _pendingValueChanges = new();
 
         public int References { get; set; }
 
@@ -650,8 +647,20 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             }
         }
 
+        public void EnqueueValueChange(Action work) => _pendingValueChanges.Enqueue(work);
+
+        public void DrainValueChanges()
+        {
+            while (_pendingValueChanges.TryDequeue(out var work))
+            {
+                work();
+            }
+        }
+
         public void Apply(IChangeSet<TRow, TKey> changes, Func<TRow, TValue> selector)
         {
+            DrainValueChanges();
+
             Dictionary<Slot, (HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>? affected = null;
 
             void MarkTouched(Slot slot, TKey key, bool updated = false, bool refreshed = false)
@@ -794,6 +803,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         return;
                     }
 
+                    DrainValueChanges();
                     if (entry.Active)
                     {
                         entry.Callback(touched, updated, refreshed);
@@ -805,6 +815,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         public void Dispose()
         {
             Upstream?.Dispose();
+            _pendingValueChanges.Clear();
             _watchers.Clear();
             _groups.Clear();
             _rows.Clear();
