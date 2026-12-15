@@ -1210,6 +1210,139 @@ public sealed class ReviewFindingsTests
         Assert.Equal(LiveTransactionState.Completed, tx.State);
     }
 
+    // Cursor PR #429 (bc-006a8bf0, Hole 1): a mutation attempted from a subscriber notified during FailAllTransactions's
+    // rollback publish must be rejected like any mid-switch mutation and never carry over onto the new source.
+    [Fact]
+    public async Task ContextSwitch_MutationAttemptedFromRollbackSubscriber_IsRejectedAndNeverShownOnNewSource()
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+        var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
+
+        var insertHandlerCalled = false;
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .InMemory(inner)
+                .OnInsert(_ =>
+                {
+                    insertHandlerCalled = true;
+                    return persistGate.Task;
+                })
+                .OnUpdate(_ => persistGate.Task));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var sawOptimistic = false;
+        Exception? sneakyMutationError = null;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        {
+            if (items.TryGetValue(1, out var row))
+            {
+                if (row.Title == "optimistic")
+                {
+                    sawOptimistic = true;
+                }
+                else if (sawOptimistic && sneakyMutationError is null && row.Title == "alice-alpha")
+                {
+                    sneakyMutationError = Record.Exception(() => table.Insert(new Todo(50, "sneaky")));
+                }
+            }
+        });
+
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+        Assert.Equal([1], rows.Items.Keys);
+
+        var pending = table.Update(1, r => r with { Title = "optimistic" });
+        Assert.True(sawOptimistic);
+
+        workspaceSubject.OnNext("beta");
+
+        Assert.IsType<InvalidOperationException>(sneakyMutationError);
+        Assert.False(insertHandlerCalled);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
+        Assert.Equal(0, table.PendingCount);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.False(table.Lookup(50).HasValue);
+
+        persistGate.TrySetResult();
+    }
+
+    // Cursor PR #429 (bc-006a8bf0, Hole 2): if a PendingCountChanged or row subscriber switches context during Mutate,
+    // FailAllTransactions has already failed the staged transaction, so Mutate must not invoke the handler afterwards.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Mutate_SubscriberSwitchesContext_SkipsHandlerAndLeavesTransactionFailed(bool switchFromRowSubscriber)
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
+
+        var handlerInvocations = 0;
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .InMemory(inner)
+                .OnUpdate(_ =>
+                {
+                    Interlocked.Increment(ref handlerInvocations);
+                    return Task.CompletedTask;
+                }));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var switched = false;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        {
+            if (switchFromRowSubscriber && !switched && items.TryGetValue(1, out var r) && r.Title == "optimistic")
+            {
+                switched = true;
+                workspaceSubject.OnNext("beta");
+            }
+        });
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+        Assert.Equal([1], rows.Items.Keys);
+
+        using var pendingSub = table.PendingCountChanged.Subscribe(count =>
+        {
+            if (!switchFromRowSubscriber && count == 1 && !switched)
+            {
+                switched = true;
+                workspaceSubject.OnNext("beta");
+            }
+        });
+
+        var tx = table.Update(1, r => r with { Title = "optimistic" });
+
+        Assert.True(switched);
+        Assert.Equal(0, handlerInvocations);
+        Assert.Equal(LiveTransactionState.Failed, tx.State);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        Assert.Equal(0, table.PendingCount);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("alice-beta", rows.Items[3].Title);
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;

@@ -69,6 +69,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     // The newest switch's generation. A create whose generation is overtaken re-entrantly is disposed instead of installed.
     private long _attachGeneration;
     private int _reconcilingDepth;
+    private int _switchingContextDepth;
     private bool _needsRecompute;
     private bool _attachmentCheckQueued;
 
@@ -237,7 +238,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         using (_scope.Enter())
         {
-            if (_life != TableLife.Live)
+            if (_life != TableLife.Live || _switchingContextDepth > 0)
             {
                 return Optional<TRow>.None;
             }
@@ -251,7 +252,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         using var hold = Hold();
         using (_scope.Enter())
         {
-            return _life == TableLife.Live && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
+            return _life == TableLife.Live && _switchingContextDepth == 0 && IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
         }
     }
 
@@ -280,10 +281,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             var attachment = _attachment;
-            if (attachment is not null && !IsCurrent(attachment))
+            if (_switchingContextDepth > 0 || (attachment is not null && !IsCurrent(attachment)))
             {
-                // The user changed and the switch hasn't finished (another thread): never apply a mutation against the
-                // previous context's rows as the new one (spec §4.4).
+                // The user changed and the switch hasn't finished: never apply a mutation against the previous context's
+                // rows as the new one (spec §4.4).
                 throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is switching to another context's source; retry.");
             }
 
@@ -333,18 +334,35 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             transaction.SetState(LiveTransactionState.Persisting);
             entry = new TxEntry(transaction, key, kind, row, change);
             AddTransaction(entry);
+            var modified = ComputeSafe(key, out _);
+            var mutationContext = _context;
+            if (!IsTrackedTransaction(entry))
+            {
+                FlushPending();
+                FlushFailures();
+                return entry.Transaction;
+            }
+
             Recompute([key]);
             PublishPending();
+            if (!IsTrackedTransaction(entry))
+            {
+                if (_life != TableLife.Live && !IsQueuedFailure(entry))
+                {
+                    entry.Transaction.TryFail(new ObjectDisposedException(GetType().Name));
+                }
 
-            var modified = ComputeSafe(key, out _);
+                return entry.Transaction;
+            }
+
             context = new MutationContext<TRow, TKey>(
                 transaction, key,
                 original.HasValue ? original.Value.Value : default,
                 modified.HasValue ? modified.Value : default,
-                _services, _context?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
+                _services, mutationContext?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
                 Change = change,
-                Context = _context,
+                Context = mutationContext,
             };
         }
 
@@ -483,6 +501,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     private bool IsQueuedFailure(TxEntry entry) => _failed?.Exists(f => ReferenceEquals(f.Entry, entry)) == true;
 
+    private bool IsTrackedTransaction(TxEntry entry) =>
+        _transactions.TryGetValue(entry.Key, out var list) && list.Contains(entry);
+
     /// <summary>Publishes deferred pending state changes once the rollback is visible in the caches.</summary>
     private void FlushPending()
     {
@@ -532,27 +553,26 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </summary>
     private void FailAllTransactions()
     {
-        if (_transactions.Count == 0)
+        for (var pass = 0; pass < 8 && _transactions.Count > 0 && _life == TableLife.Live; pass++)
         {
-            return;
-        }
+            var all = _transactions.Values.SelectMany(l => l).ToList();
+            _transactions.Clear();
+            _transactionCount = 0;
+            _pendingDirty = true;
+            foreach (var entry in all)
+            {
+                (_failed ??= []).Add((entry, new LiveContextChangedException()));
+            }
 
-        var all = _transactions.Values.SelectMany(l => l).ToList();
-        _transactions.Clear();
-        _transactionCount = 0;
-        _pendingDirty = true;
-        foreach (var entry in all)
-        {
-            (_failed ??= []).Add((entry, new LiveContextChangedException()));
-        }
-
-        // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
-        // the keys that had transactions: everything else is reconciled by the switch.
-        Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
-        if (_life != TableLife.Live)
-        {
-            FlushPending();
-            FlushFailures();
+            // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
+            // the keys that had transactions: everything else is reconciled by the switch.
+            Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
+            if (_life != TableLife.Live)
+            {
+                FlushPending();
+                FlushFailures();
+                return;
+            }
         }
     }
 
@@ -905,12 +925,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private IDisposable Hold()
     {
         bool initialize;
+        bool needNow;
         using (_scope.Enter())
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             _holders++;
             initialize = !_initialized;
             _initialized = true;
+            needNow = _attachment is null && _switchingContextDepth == 0;
         }
 
         var release = Disposable.Create(() =>
@@ -929,9 +951,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 Initialize();
             }
 
-            // The holder reads the rows right away (a lookup, a mutation's staging), so attach now even inside a gate
-            // section: only then does the create run under the gate.
-            UpdateAttachment(needNow: true);
+            // A newly initialized or unattached table needs its source right away (a lookup, a mutation's staging).
+            // While switching away from an attached source inside a callback, leave the switch deferred so mutations
+            // against the in-progress switch are rejected consistently.
+            UpdateAttachment(needNow: needNow);
         }
         catch
         {
@@ -994,34 +1017,42 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _contextFaulted = true;
             _attachGeneration++;
             var previous = _resolved;
-            if (previous is not null)
+            _switchingContextDepth++;
+            try
             {
-                FailAllTransactions();
-                if (_life != TableLife.Live)
+                if (previous is not null)
                 {
-                    return;
+                    FailAllTransactions();
+                    if (_life != TableLife.Live)
+                    {
+                        return;
+                    }
+                }
+
+                var detached = _attachment;
+                _attachment = null;
+                _resolved = null;
+                _contextError = error;
+                _attachError = null;
+                _needsRecompute = false;
+                if (_items.Count > 0 || _rows.Count > 0)
+                {
+                    RecomputeAll();
+                }
+
+                PublishStatusContained();
+                if (detached is not null)
+                {
+                    _scope.AfterExit(() =>
+                    {
+                        DisposeQuietly(detached);
+                        TryTearDown();
+                    });
                 }
             }
-
-            var detached = _attachment;
-            _attachment = null;
-            _resolved = null;
-            _contextError = error;
-            _attachError = null;
-            _needsRecompute = false;
-            if (_items.Count > 0 || _rows.Count > 0)
+            finally
             {
-                RecomputeAll();
-            }
-
-            PublishStatusContained();
-            if (detached is not null)
-            {
-                _scope.AfterExit(() =>
-                {
-                    DisposeQuietly(detached);
-                    TryTearDown();
-                });
+                _switchingContextDepth--;
             }
         }
     }
@@ -1056,68 +1087,85 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _contextSequence = Math.Max(_contextSequence, context.Sequence);
             var ticket = ++_contextApplyTicket;
             var previous = _resolved;
-            if (previous is not null && (resolved is null || !previous.Equals(resolved)))
+            var switchingSource = previous is not null && (resolved is null || !previous.Equals(resolved));
+            if (switchingSource)
             {
-                // Different source or fail-closed: no optimistic change survives into another context's view (spec §4.4).
-                // Dropped while the previous context still applies, so its visible rows stay up until the switch below
-                // reconciles them to the new source in one diff. An equal ref (a token refresh, a value only VisibleWhen
-                // reads) keeps pending transactions.
-                FailAllTransactions();
+                _switchingContextDepth++;
+            }
+
+            try
+            {
+                if (switchingSource)
+                {
+                    // Different source or fail-closed: no optimistic change survives into another context's view (spec §4.4).
+                    // Dropped while the previous context still applies, so its visible rows stay up until the switch below
+                    // reconciles them to the new source in one diff. An equal ref (a token refresh, a value only VisibleWhen
+                    // reads) keeps pending transactions.
+                    FailAllTransactions();
+                    if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
+                    {
+                        return;
+                    }
+                }
+
+                if (!Equals(previous, resolved))
+                {
+                    _attachGeneration++;
+                    _attachError = null;
+                    if (_attachment is not null && resolved is not null && !resolved.Equals(_attachment.Source))
+                    {
+                        _needsRecompute = true;
+                    }
+                }
+
+                _context = context;
+                _resolved = resolved;
+                _contextError = failure;
+                if (resolved is null)
+                {
+                    // Resolving failed (fail closed): detach and empty the view immediately.
+                    var detached = _attachment;
+                    _attachment = null;
+                    _needsRecompute = false;
+                    if (_items.Count > 0 || _rows.Count > 0)
+                    {
+                        RecomputeAll();
+                    }
+
+                    if (detached is not null)
+                    {
+                        _scope.AfterExit(() =>
+                        {
+                            DisposeQuietly(detached);
+                            TryTearDown();
+                        });
+                    }
+                }
+                else if (IsCurrent(_attachment))
+                {
+                    _attachment!.Context = context;
+                    if (_needsRecompute || _options.VisibleWhen is not null)
+                    {
+                        _needsRecompute = false;
+                        RecomputeAll();
+                    }
+                }
+
                 if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
                 {
                     return;
                 }
-            }
 
-            if (!Equals(previous, resolved))
+                PublishStatusContained();
+            }
+            finally
             {
-                _attachGeneration++;
-                _attachError = null;
-                if (_attachment is not null && resolved is not null && !resolved.Equals(_attachment.Source))
+                if (switchingSource)
                 {
-                    _needsRecompute = true;
+                    _switchingContextDepth--;
                 }
             }
 
-            _context = context;
-            _resolved = resolved;
-            _contextError = failure;
-            if (resolved is null)
-            {
-                // Resolving failed (fail closed): detach and empty the view immediately.
-                var detached = _attachment;
-                _attachment = null;
-                _needsRecompute = false;
-                if (_items.Count > 0 || _rows.Count > 0)
-                {
-                    RecomputeAll();
-                }
-
-                if (detached is not null)
-                {
-                    _scope.AfterExit(() =>
-                    {
-                        DisposeQuietly(detached);
-                        TryTearDown();
-                    });
-                }
-            }
-            else if (IsCurrent(_attachment))
-            {
-                _attachment!.Context = context;
-                if (_needsRecompute || _options.VisibleWhen is not null)
-                {
-                    _needsRecompute = false;
-                    RecomputeAll();
-                }
-            }
-
-            if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
-            {
-                return;
-            }
-
-            PublishStatusContained();
             if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
             {
                 return;
@@ -1437,7 +1485,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         using (_scope.Enter())
         {
-            if (_life != TableLife.Live)
+            if (_life != TableLife.Live || _switchingContextDepth > 0)
             {
                 return null;
             }
@@ -1448,7 +1496,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         LiveContext? context;
         using (_scope.Enter())
         {
-            attachment = IsCurrent(_attachment) ? _attachment : null;
+            attachment = _switchingContextDepth == 0 && IsCurrent(_attachment) ? _attachment : null;
             context = _context;
         }
 
