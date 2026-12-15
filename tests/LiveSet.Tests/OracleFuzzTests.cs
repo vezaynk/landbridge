@@ -1268,6 +1268,10 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         private void Verify(string what)
         {
+            using (((ILiveScopedTable)_scope.Todos).Scope.Enter())
+            {
+            }
+
             Assert.Null(_pipelineError);
             var keys = _host.Todos[_user].Rows.Keys.Concat(_active.Select(t => t.Key)).Distinct();
             var expectedMeta = keys
