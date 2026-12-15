@@ -563,4 +563,22 @@ public sealed class LiveQueryTests : IAsyncDisposable
 
         Assert.Equal("a", Assert.Single(query.Items).Title);
     }
+
+    [Fact]
+    public void UsePacedMutations_ValidatesNullArgumentsOnRerender()
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Row, int>(r => r.Id, b => b.Local([new Row(1, "a")]));
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var tx = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+
+        var strategy = LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(50));
+        _ = binder.UsePacedMutations<string>(tx, (_, _) => { }, _ => Task.CompletedTask, strategy, key: "p");
+
+        Assert.Throws<ArgumentNullException>(() => binder.UsePacedMutations<string>(tx, null!, _ => Task.CompletedTask, strategy, key: "p"));
+        Assert.Throws<ArgumentNullException>(() => binder.UsePacedMutations<string>(tx, (_, _) => { }, null!, strategy, key: "p"));
+        Assert.Throws<ArgumentNullException>(() => binder.UsePacedMutations<string>(tx, (_, _) => { }, _ => Task.CompletedTask, null!, key: "p"));
+    }
 }
