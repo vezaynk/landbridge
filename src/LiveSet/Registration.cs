@@ -1,4 +1,4 @@
-using System.Security.Claims;
+using System.Reactive.Linq;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -8,8 +8,9 @@ namespace LiveSet;
 public static class LiveSetServiceCollectionExtensions
 {
     /// <summary>
-    /// Adds LiveSet's services: the scope's gate, <see cref="TimeProvider"/> if missing, and a
-    /// default anonymous <see cref="ILiveIdentity"/> (scoped, replaced by <c>LiveSet.Blazor</c>). Idempotent.
+    /// Adds LiveSet's services: the scope's gate, <see cref="TimeProvider"/> if missing, an anonymous
+    /// <see cref="ILiveUser"/> (scoped, replaced by <c>LiveSet.Blazor</c>) and the scoped <see cref="ILiveContext"/> that
+    /// combines that user with every <see cref="LiveSetBuilder.WithContext{T}(LiveContextKey{T}, IObservable{T})"/>. Idempotent.
     /// </summary>
     public static LiveSetBuilder AddLiveSet(this IServiceCollection services)
     {
@@ -48,6 +49,42 @@ public sealed class LiveSetBuilder
         LiveSetRegistration.AddTable(Services, builder.Options);
         return this;
     }
+
+    /// <summary>
+    /// Adds a per-scope context value under <paramref name="key"/> (a workspace, tenant, or locale).
+    /// <paramref name="values"/> must replay its current value (<see cref="ReactiveVar{T}"/> and <c>Observable.Return</c> do).
+    /// The context emits nothing until this value and every other input have emitted once.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A value with the same name is already registered.</exception>
+    public LiveSetBuilder WithContext<T>(LiveContextKey<T> key, IObservable<T> values)
+        where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        return WithContext(key, _ => values);
+    }
+
+    /// <inheritdoc cref="WithContext{T}(LiveContextKey{T}, IObservable{T})"/>
+    public LiveSetBuilder WithContext<T>(LiveContextKey<T> key, Func<IServiceProvider, IObservable<T>> values)
+        where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(values);
+        foreach (var descriptor in Services)
+        {
+            if (descriptor.ImplementationInstance is LiveContextBinding existing
+                && string.Equals(existing.Name, key.Name, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"A LiveSet context value named '{key.Name}' is already registered.");
+            }
+        }
+
+        Services.AddSingleton(new LiveContextBinding(key.Name, services =>
+        {
+            var observable = values(services) ?? throw new InvalidOperationException($"The LiveSet context value '{key.Name}' has no observable.");
+            return observable.Select(value => (object)value);
+        }));
+        return this;
+    }
 }
 
 /// <summary>Configures one table (spec §6, §9.4). Connectors add extension methods that call <c>Source</c>.</summary>
@@ -72,8 +109,11 @@ public sealed class LiveTableBuilder<TRow, TKey>
         return this;
     }
 
-    /// <summary>Adds the optional in-memory visibility restriction (spec §4.3).</summary>
-    public LiveTableBuilder<TRow, TKey> VisibleWhen(Func<ClaimsPrincipal, TRow, bool> predicate)
+    /// <summary>
+    /// Adds the optional in-memory visibility restriction (spec §4.3). Defence in depth only: it filters rows already on
+    /// the client, including optimistic ones. The source's partition is the access control.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> VisibleWhen(Func<LiveContext, TRow, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         Options.VisibleWhen = predicate;
@@ -143,7 +183,7 @@ public sealed class LiveTableOptions<TRow, TKey>
     public Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>>? SourceFactory { get; internal set; }
 
     /// <summary>The optional visibility predicate.</summary>
-    public Func<ClaimsPrincipal, TRow, bool>? VisibleWhen { get; internal set; }
+    public Func<LiveContext, TRow, bool>? VisibleWhen { get; internal set; }
 
     /// <summary>Insert handler, or <see langword="null"/> (inserts then complete immediately).</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnInsert { get; internal set; }

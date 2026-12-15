@@ -30,7 +30,7 @@ public static class AppTables
                 .Shape(Projects)
                 .Persist(AppJson.Default.Project))
             .AddElectricTable<Todo, Guid>(t => t.Id, t => t
-                .Shape(user => TodosFor(UserId(user)))
+                .Shape(context => TodosFor(UserId(context.User)))
                 .Persist(AppJson.Default.Todo)
                 .OnInsert(async ctx =>
                 {

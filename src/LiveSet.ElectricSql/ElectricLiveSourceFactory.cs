@@ -1,10 +1,9 @@
-using System.Security.Claims;
 using ElectricSql;
 
 namespace LiveSet.ElectricSql;
 
 /// <summary>
-/// Creates Electric sources for one table (spec §9.3): a fixed shape, or a shape computed from the user. Source keys
+/// Creates Electric sources for one table (spec §9.3): a fixed shape, or a shape computed from the context. Source keys
 /// come from <see cref="ElectricSourceKey"/>; the client's shape cache shares one stream per shape between scopes.
 /// </summary>
 /// <typeparam name="TRow">The row type.</typeparam>
@@ -15,7 +14,7 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
 {
     private readonly IElectricClient _client;
     private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<ClaimsPrincipal, ShapeDefinition<TRow>>? _shapeFactory;
+    private readonly Func<LiveContext, ShapeDefinition<TRow>>? _shapeFactory;
     private readonly LiveSourceRef? _fixed;
     private readonly TimeProvider? _time;
 
@@ -34,16 +33,16 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
         _fixed = ElectricSourceKey.Create<TRow, TKey>(shape, allowDynamicValues: true);
     }
 
-    /// <summary>A factory for a user-dependent shape (spec §9.3).</summary>
+    /// <summary>A factory for a request-dependent shape (spec §9.3).</summary>
     /// <param name="client">The Electric client (singleton).</param>
     /// <param name="keySelector">The table's key selector.</param>
-    /// <param name="shapeFactory">Builds the shape a user may read. Called on each identity change; it must be pure and
+    /// <param name="shapeFactory">Builds the shape a context may read. Called on each context change; it must be pure and
     /// must not use dynamic <see cref="RequestValue"/>s.</param>
     /// <param name="timeProvider">Clock for fence timeouts.</param>
     public ElectricLiveSourceFactory(
         IElectricClient client,
         Func<TRow, TKey> keySelector,
-        Func<ClaimsPrincipal, ShapeDefinition<TRow>> shapeFactory,
+        Func<LiveContext, ShapeDefinition<TRow>> shapeFactory,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(client);
@@ -56,14 +55,14 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
     }
 
     /// <inheritdoc />
-    public bool IsUserDependent => _shapeFactory is not null;
+    public bool IsRequestDependent => _shapeFactory is not null;
 
     /// <inheritdoc />
-    /// <exception cref="ArgumentException">The user's shape carries a dynamic <see cref="RequestValue"/>.</exception>
-    public LiveSourceRef Resolve(ClaimsPrincipal user)
+    /// <exception cref="ArgumentException">The request's shape carries a dynamic <see cref="RequestValue"/>.</exception>
+    public LiveSourceRef Resolve(LiveSourceRequest request)
     {
-        ArgumentNullException.ThrowIfNull(user);
-        return _fixed ?? ElectricSourceKey.For<TRow, TKey>(_shapeFactory!(user));
+        ArgumentNullException.ThrowIfNull(request);
+        return _fixed ?? ElectricSourceKey.For<TRow, TKey>(_shapeFactory!(request.Context));
     }
 
     /// <inheritdoc />

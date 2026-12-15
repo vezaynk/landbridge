@@ -9,7 +9,11 @@ internal static class LiveSetRegistration
     {
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddScoped(_ => new LiveScope());
-        services.TryAddScoped<ILiveIdentity>(_ => new FixedLiveIdentity());
+        services.TryAddScoped<ILiveUser>(_ => new AnonymousLiveUser());
+        services.TryAddScoped<ILiveContext>(sp => new ComposedLiveContext(
+            sp.GetRequiredService<ILiveUser>(),
+            sp.GetServices<LiveContextBinding>(),
+            sp));
     }
 
     public static void AddTable<TRow, TKey>(IServiceCollection services, LiveTableOptions<TRow, TKey> options)
@@ -29,7 +33,7 @@ internal static class LiveSetRegistration
         services.AddScoped(sp => new LiveTableRegistration<TRow, TKey>(options, sourceFactory(sp)));
         services.AddScoped(sp => new LiveTable<TRow, TKey>(
             sp.GetRequiredService<LiveTableRegistration<TRow, TKey>>(),
-            sp.GetRequiredService<ILiveIdentity>(),
+            sp.GetRequiredService<ILiveContext>(),
             sp,
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<LiveScope>()));

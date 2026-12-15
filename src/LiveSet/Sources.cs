@@ -60,18 +60,20 @@ public interface ILiveSourceFactory<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
-    /// <summary>True when <see cref="Resolve"/> depends on the user; false for a fixed source shared by every scope.</summary>
-    bool IsUserDependent { get; }
+    /// <summary>True when <see cref="Resolve"/> reads the request; false for a fixed source shared by every scope.</summary>
+    bool IsRequestDependent { get; }
 
-    /// <summary>The source a given user reads. Called on each identity change; equal refs mean no switch (spec §4.4).</summary>
-    LiveSourceRef Resolve(System.Security.Claims.ClaimsPrincipal user);
+    /// <summary>The source a request reads. Called on each context change; equal refs mean no switch (spec §4.4).</summary>
+    LiveSourceRef Resolve(LiveSourceRequest request);
 
     /// <summary>
-    /// Creates the source for <paramref name="source"/>. Called by a table each time it connects; the table owns the result and disposes it when it detaches. A factory may
-    /// share the work behind equal keys (the Electric client shares one stream per shape). When
-    /// <paramref name="seed"/> is given (its <see cref="LiveSeed{TRow}.SourceKey"/> equals <paramref name="source"/>'s key),
-    /// the factory should resume from <see cref="LiveSeed{TRow}.ResumeToken"/> when it can; the table itself starts
-    /// with the seed's rows either way.
+    /// Creates the source for <paramref name="source"/>. Called under the scope's serial gate each time a table connects;
+    /// like <see cref="Resolve"/>, implementations must be fast, non-blocking, and free of synchronous I/O — starting any
+    /// network, disk, or background work asynchronously when <see cref="ILiveSync{TRow, TKey}.Batches"/> is subscribed.
+    /// The table owns the result and disposes it after leaving the gate when it detaches. A factory may share the work
+    /// behind equal keys (the Electric client shares one stream per shape). When <paramref name="seed"/> is given (its
+    /// <see cref="LiveSeed{TRow}.SourceKey"/> equals <paramref name="source"/>'s key), the factory should resume from
+    /// <see cref="LiveSeed{TRow}.ResumeToken"/> when it can; the table itself starts with the seed's rows either way.
     /// </summary>
     LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed);
 }

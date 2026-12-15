@@ -8,8 +8,8 @@ namespace LiveSet.Blazor;
 public static class LiveSetBlazorExtensions
 {
     /// <summary>
-    /// Adds the Blazor integration: replaces the default anonymous <see cref="ILiveIdentity"/> with a scoped
-    /// <see cref="AuthenticationStateLiveIdentity"/> (from the app's <see cref="AuthenticationStateProvider"/>, anonymous
+    /// Adds the Blazor integration: replaces the default anonymous <see cref="ILiveUser"/> with a scoped
+    /// <see cref="AuthenticationStateLiveUser"/> (from the app's <see cref="AuthenticationStateProvider"/>, anonymous
     /// when none is registered), and adds the scoped <see cref="LiveSeedState"/> used for prerender seeding. Idempotent.
     /// Register the same way on the server and in the WebAssembly client.
     /// </summary>
@@ -25,9 +25,9 @@ public static class LiveSetBlazorExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         var services = builder.Services;
-        services.RemoveAll<ILiveIdentity>();
-        services.TryAddScoped<AuthenticationStateLiveIdentity>(sp => new AuthenticationStateLiveIdentity(sp.GetService<AuthenticationStateProvider>()));
-        services.AddScoped<ILiveIdentity>(sp => sp.GetRequiredService<AuthenticationStateLiveIdentity>());
+        services.RemoveAll<ILiveUser>();
+        services.TryAddScoped<AuthenticationStateLiveUser>(sp => new AuthenticationStateLiveUser(sp.GetService<AuthenticationStateProvider>()));
+        services.AddScoped<ILiveUser>(sp => sp.GetRequiredService<AuthenticationStateLiveUser>());
         services.TryAddScoped<LiveSeedState>();
         return builder;
     }

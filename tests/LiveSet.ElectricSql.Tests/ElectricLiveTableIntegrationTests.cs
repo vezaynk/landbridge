@@ -18,8 +18,8 @@ public sealed class ElectricLiveTableIntegrationTests
 {
     private static readonly ShapeDefinition<FakeRunnerRow> Runners = ShapeDefinition.ForTable("runners", typeInfo: TestElectricJsonContext.Default.FakeRunnerRow);
 
-    private static ShapeDefinition<FakeRunnerRow> OwnedBy(ClaimsPrincipal user) =>
-        ShapeDefinition.ForTable("runners", "owner_id = $1", [user.FindFirstValue("sub") ?? "anonymous"], TestElectricJsonContext.Default.FakeRunnerRow);
+    private static ShapeDefinition<FakeRunnerRow> OwnedBy(LiveContext context) =>
+        ShapeDefinition.ForTable("runners", "owner_id = $1", [context.User.FindFirstValue("sub") ?? "anonymous"], TestElectricJsonContext.Default.FakeRunnerRow);
 
     private static ClaimsPrincipal User(string sub) => new(new ClaimsIdentity([new Claim("sub", sub)], "test"));
 
@@ -166,7 +166,7 @@ public sealed class ElectricLiveTableIntegrationTests
         services.AddSingleton(client);
         services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, configure);
         services.AddScoped<UserHolder>();
-        services.AddScoped<ILiveIdentity>(sp => new FixedLiveIdentity(sp.GetRequiredService<UserHolder>().User));
+        services.AddScoped<ILiveContext>(sp => new FixedLiveContext(sp.GetRequiredService<UserHolder>().User));
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
     }
 
