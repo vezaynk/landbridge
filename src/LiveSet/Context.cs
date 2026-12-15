@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Reactive.Linq;
 using System.Security.Claims;
+using System.Text;
 
 namespace LiveSet;
 
@@ -57,6 +59,28 @@ public sealed class LiveContext
     internal long Sequence { get; init; }
 
     /// <summary>
+    /// The partition this context names, for sources that share by it: the user's stable id plus every context value,
+    /// so two scopes get the same key exactly when they are the same user in the same context. Unauthenticated users
+    /// are <c>user:anonymous</c>. <see langword="null"/> when that can't be told: an authenticated user with no
+    /// <see cref="ClaimTypes.NameIdentifier"/>, <c>sub</c> claim or name (a name-only user is keyed by name, apart from
+    /// ids), or a value with no stable text form (not a
+    /// string, number, <see cref="Guid"/>, enum, date or other <see cref="IFormattable"/>). A scope with no partition key
+    /// must not share.
+    /// </summary>
+    public string? PartitionKey
+    {
+        get
+        {
+            _partitionKey ??= ComputePartitionKey() ?? NoPartition;
+            return _partitionKey.Length == 0 ? null : _partitionKey;
+        }
+    }
+
+    private const string NoPartition = "";
+
+    private string? _partitionKey;
+
+    /// <summary>
     /// The value stored for <paramref name="key"/>, or <see langword="default"/> when the key is absent.
     /// </summary>
     /// <exception cref="InvalidOperationException">A value is present but is not <typeparamref name="T"/>.</exception>
@@ -80,6 +104,105 @@ public sealed class LiveContext
         }
 
         throw new InvalidOperationException($"LiveContext value '{key.Name}' is a {value.GetType()} but was read as {typeof(T)}.");
+    }
+
+    private string? ComputePartitionKey()
+    {
+        List<ClaimsIdentity>? authenticated = null;
+        foreach (var identity in User.Identities)
+        {
+            if (identity is { IsAuthenticated: true })
+            {
+                (authenticated ??= []).Add(identity);
+            }
+        }
+
+        var key = new StringBuilder("user:");
+        if (authenticated is null)
+        {
+            key.Append("anonymous");
+        }
+        else
+        {
+            for (var i = 0; i < authenticated.Count; i++)
+            {
+                if (i > 0)
+                {
+                    key.Append('+');
+                }
+
+                var identity = authenticated[i];
+                var idClaim = identity.FindFirst(ClaimTypes.NameIdentifier);
+                if (idClaim is not { Value.Length: > 0 })
+                {
+                    // OIDC principals without inbound claim mapping carry the subject as "sub".
+                    idClaim = identity.FindFirst("sub");
+                }
+
+                string kind;
+                string who;
+                string? claimIssuer;
+                if (idClaim is { Value.Length: > 0 })
+                {
+                    kind = "id";
+                    who = idClaim.Value;
+                    claimIssuer = string.Equals(idClaim.Issuer, ClaimsIdentity.DefaultIssuer, StringComparison.Ordinal)
+                        ? null
+                        : idClaim.Issuer;
+                }
+                else if (identity.Name is { Length: > 0 } name)
+                {
+                    // A name is not an id: its own prefix, so a display name never shares with a user whose id it equals.
+                    kind = "name";
+                    who = name;
+                    claimIssuer = null;
+                }
+                else
+                {
+                    return null;
+                }
+
+                var iss = identity.FindFirst("iss")?.Value;
+                var tid = (identity.FindFirst("tid") ?? identity.FindFirst("http://schemas.microsoft.com/identity/claims/tenantid"))?.Value;
+
+                AppendPart(key, identity.AuthenticationType);
+                key.Append(':');
+                AppendPart(key, claimIssuer);
+                key.Append(':');
+                AppendPart(key, iss);
+                key.Append(':');
+                AppendPart(key, tid);
+                key.Append(':').Append(kind).Append(':');
+                AppendPart(key, who);
+            }
+        }
+
+        foreach (var (name, value) in _values.OrderBy(v => v.Key, StringComparer.Ordinal))
+        {
+            var text = value switch
+            {
+                string s => s,
+                bool b => b ? "true" : "false",
+                IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+                _ => null,
+            };
+            if (text is null)
+            {
+                return null;
+            }
+
+            key.Append('|').Append(Uri.EscapeDataString(name)).Append('=').Append(Uri.EscapeDataString(text));
+        }
+
+        return key.ToString();
+
+        static void AppendPart(StringBuilder sb, string? value)
+        {
+            if (!string.IsNullOrEmpty(value))
+            {
+                sb.Append(Uri.EscapeDataString(value));
+            }
+        }
     }
 }
 

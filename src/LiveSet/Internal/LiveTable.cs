@@ -147,6 +147,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     public int PendingCount => _pendingCount.Value;
 
+    /// <inheritdoc />
+    public string? SourceKey
+    {
+        get
+        {
+            using (_scope.Enter())
+            {
+                return _resolved?.Key;
+            }
+        }
+    }
+
     public IObservable<int> PendingCountChanged => Held(() => _pendingCount.Changes);
 
     public IObservable<IReadOnlySet<TKey>> PendingKeys => Held(() => _pendingKeys.Changes);
@@ -2793,6 +2805,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _resolved = resolved;
                 _contextError = failure;
                 _contextReady.TrySetResult();
+                if (resolved is not null)
+                {
+                    try
+                    {
+                        _registration.Factory.OnAccepted(resolved);
+                    }
+                    catch (Exception)
+                    {
+                        // A factory's bookkeeping must not take the table down (see ILiveSourceFactory.OnAccepted).
+                    }
+                }
+
                 if (resolved is null)
                 {
                     // Resolving failed (fail closed): detach and empty the view immediately.

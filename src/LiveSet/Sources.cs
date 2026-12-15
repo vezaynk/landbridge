@@ -67,6 +67,25 @@ public interface ILiveSourceFactory<TRow, TKey>
     LiveSourceRef Resolve(LiveSourceRequest request);
 
     /// <summary>
+    /// Called when a table accepts <paramref name="source"/>, a result of <see cref="Resolve"/>, as the source for its
+    /// scope's current context. A resolve that a newer context overtook, or that arrives after the context stream
+    /// failed or the table was disposed, is never accepted, so this is where a factory records per-context state (not
+    /// in <see cref="Resolve"/>). Runs inside the table's serial gate: keep it quick and don't call into LiveSet.
+    /// Exceptions are ignored. The default does nothing.
+    /// </summary>
+    void OnAccepted(LiveSourceRef source)
+    {
+    }
+
+    /// <summary>
+    /// Called by <see cref="LiveSourceSharing"/> when a scope leases an already-live shared source for <paramref name="source"/>
+    /// without invoking <see cref="Create"/>, allowing the factory to refresh per-partition context state. The default does nothing.
+    /// </summary>
+    void OnLeasing(LiveSourceRef source)
+    {
+    }
+
+    /// <summary>
     /// Creates the source for <paramref name="source"/>. Called under the scope's serial gate each time a table connects;
     /// like <see cref="Resolve"/>, implementations must be fast, non-blocking, and free of synchronous I/O — starting any
     /// network, disk, or background work asynchronously when <see cref="ILiveSync{TRow, TKey}.Batches"/> is subscribed.
