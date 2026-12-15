@@ -235,21 +235,21 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         {
             var disposed = 0;
             var sub = source.Subscribe(
-                onNext: item => _scope.Post(() =>
+                onNext: item => _scope.Defer(() =>
                 {
                     if (Volatile.Read(ref disposed) == 0)
                     {
                         observer.OnNext(item);
                     }
                 }),
-                onError: error => _scope.Post(() =>
+                onError: error => _scope.Defer(() =>
                 {
                     if (Volatile.Read(ref disposed) == 0)
                     {
                         observer.OnError(error);
                     }
                 }),
-                onCompleted: () => _scope.Post(() =>
+                onCompleted: () => _scope.Defer(() =>
                 {
                     if (Volatile.Read(ref disposed) == 0)
                     {

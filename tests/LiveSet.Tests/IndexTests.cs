@@ -477,4 +477,58 @@ public sealed class IndexTests
         await Task.WhenAll(writer, setter).WaitAsync(TimeSpan.FromSeconds(10));
         querySub.Dispose();
     }
+
+    // Cursor PR #414 Round 4: when a subscriber to Where(index.Is(reactiveVar)) mutates the reactiveVar
+    // synchronously inside onNext (both on initial Subscribe and on subsequent Upsert), ScopedNotifications must
+    // defer rather than re-entering out-of-order so the cache settles on the updated group without corruption.
+    [Fact]
+    public async Task ReactiveWhere_SubscriberMutatingQueryReactiveVar_DeliversUpdatedGroupOnSubscribeAndUpsert()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+        using var project = new ReactiveVar<int>(1);
+
+        var switchedOnSubscribe = false;
+        var switchedOnUpsert = false;
+        var settledAfterUpsert = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var recorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(project)), items =>
+        {
+            if (!switchedOnSubscribe)
+            {
+                switchedOnSubscribe = true;
+                project.Value = 2;
+            }
+            else if (!switchedOnUpsert && items.ContainsKey(3))
+            {
+                switchedOnUpsert = true;
+                project.Value = 2;
+            }
+            else if (switchedOnUpsert && items.Count == 1 && items.ContainsKey(2))
+            {
+                settledAfterUpsert.TrySetResult();
+            }
+        });
+
+        Assert.True(switchedOnSubscribe);
+        Assert.Null(recorder.Error);
+        Assert.Equal([2], recorder.Items.Keys.Order());
+
+        project.Value = 9;
+        Assert.Null(recorder.Error);
+        Assert.Empty(recorder.Items);
+
+        project.Value = 1;
+        Assert.Equal([1], recorder.Items.Keys.Order());
+
+        host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 1));
+        await settledAfterUpsert.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using (((LiveTable<Todo, int>)scope.Todos).Scope.Enter())
+        {
+        }
+
+        Assert.True(switchedOnUpsert);
+        Assert.Null(recorder.Error);
+        Assert.Equal([2], recorder.Items.Keys.Order());
+    }
 }
