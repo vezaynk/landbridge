@@ -281,9 +281,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             var attachment = _attachment;
-            if (_switchingContextDepth > 0 || (attachment is not null && !IsCurrent(attachment)))
+            if (_reconcilingDepth == 0 && (_switchingContextDepth > 0 || (attachment is not null && !IsCurrent(attachment))))
             {
-                // The user changed and the switch hasn't finished: never apply a mutation against the previous context's
+                // A context switch is underway inside a notification callback: reject by returning a transaction already
+                // faulted with LiveContextChangedException so no synchronous exception escapes into Rx/DynamicData
+                // AutoDetachObserver (which would dispose downstream Watch or Filter subscriptions before the switch lands).
+                var rejected = new LiveTransaction(Interlocked.Increment(ref s_sequence), _time.GetUtcNow());
+                rejected.SetState(LiveTransactionState.Persisting);
+                rejected.TryFail(new LiveContextChangedException());
+                return rejected;
+            }
+
+            if (attachment is not null && !IsCurrent(attachment))
+            {
+                // Re-entrant factory Create hook during switch: never apply a mutation against the previous context's
                 // rows as the new one (spec §4.4).
                 throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is switching to another context's source; retry.");
             }

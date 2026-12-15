@@ -1210,12 +1210,16 @@ public sealed class ReviewFindingsTests
         Assert.Equal(LiveTransactionState.Completed, tx.State);
     }
 
-    // Cursor PR #429 (bc-006a8bf0 & bc-43212a5b): a mutation attempted from a subscriber notified during
-    // FailAllTransactions's rollback publish must be rejected without detaching the throwing Connect subscription,
-    // Lookup must still see the current row during that rollback publish, the same subscription must then receive the
-    // new source's rows, and Error must end clear.
-    [Fact]
-    public async Task ContextSwitch_MutationThrowingOutOfRollbackSubscriber_KeepsSubscriptionAndInstallsNewSource()
+    // Cursor PR #429 (bc-006a8bf0, bc-43212a5b, bc-75a472e6): a mutation attempted from a subscriber notified during
+    // FailAllTransactions's rollback publish must be rejected without throwing out of the callback (so direct Connect,
+    // Watch, and DynamicData operators like Connect().Filter all stay subscribed as the sole holder), Lookup must still
+    // see the current row during that rollback publish, the new source must be created and observed by that same
+    // subscription, and Error must end null.
+    [Theory]
+    [InlineData("connect")]
+    [InlineData("filter")]
+    [InlineData("watch")]
+    public async Task ContextSwitch_MutationInRollbackSubscriber_KeepsOperatorSubscriptionsAndInstallsNewSource(string subscriberKind)
     {
         var workspaceKey = new LiveContextKey<string>("workspace");
         var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
@@ -1246,45 +1250,104 @@ public sealed class ReviewFindingsTests
 
         var sawOptimistic = false;
         var attemptedSneakyInsert = false;
+        LiveTransaction? sneakyTx = null;
         DynamicData.Kernel.Optional<Todo> lookupDuringRollback = default;
-        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        List<DynamicData.Kernel.Optional<Todo>> watched = [];
+        Recorder<Todo, int>? rows = null;
+        IDisposable? watchSub = null;
+
+        if (subscriberKind == "watch")
         {
-            if (items.TryGetValue(1, out var row))
+            watchSub = table.Watch(1).Subscribe(opt =>
             {
-                if (row.Title == "optimistic")
+                watched.Add(opt);
+                if (opt.HasValue)
                 {
-                    sawOptimistic = true;
+                    if (opt.Value.Title == "optimistic")
+                    {
+                        sawOptimistic = true;
+                    }
+                    else if (sawOptimistic && !attemptedSneakyInsert && opt.Value.Title == "alice-alpha")
+                    {
+                        attemptedSneakyInsert = true;
+                        lookupDuringRollback = table.Lookup(1);
+                        sneakyTx = table.Insert(new Todo(50, "sneaky"));
+                    }
                 }
-                else if (sawOptimistic && !attemptedSneakyInsert && row.Title == "alice-alpha")
+            });
+        }
+        else
+        {
+            var stream = subscriberKind == "filter"
+                ? table.Connect().Filter(static _ => true)
+                : table.Connect();
+            rows = new Recorder<Todo, int>(stream, items =>
+            {
+                if (items.TryGetValue(1, out var row))
                 {
-                    attemptedSneakyInsert = true;
-                    lookupDuringRollback = table.Lookup(1);
-                    table.Insert(new Todo(50, "sneaky"));
+                    if (row.Title == "optimistic")
+                    {
+                        sawOptimistic = true;
+                    }
+                    else if (sawOptimistic && !attemptedSneakyInsert && row.Title == "alice-alpha")
+                    {
+                        attemptedSneakyInsert = true;
+                        lookupDuringRollback = table.Lookup(1);
+                        sneakyTx = table.Insert(new Todo(50, "sneaky"));
+                    }
                 }
+            });
+        }
+
+        try
+        {
+            userSubject.OnNext(TestIdentity.Principal("alice"));
+            workspaceSubject.OnNext("alpha");
+            if (rows is not null)
+            {
+                Assert.Equal([1], rows.Items.Keys);
             }
-        });
+            else
+            {
+                Assert.True(watched[^1].HasValue);
+                Assert.Equal("alice-alpha", watched[^1].Value.Title);
+            }
 
-        userSubject.OnNext(TestIdentity.Principal("alice"));
-        workspaceSubject.OnNext("alpha");
-        Assert.Equal([1], rows.Items.Keys);
+            var pending = table.Update(1, r => r with { Title = "optimistic" });
+            Assert.True(sawOptimistic);
 
-        var pending = table.Update(1, r => r with { Title = "optimistic" });
-        Assert.True(sawOptimistic);
+            workspaceSubject.OnNext("beta");
 
-        workspaceSubject.OnNext("beta");
+            Assert.True(attemptedSneakyInsert);
+            Assert.True(lookupDuringRollback.HasValue);
+            Assert.Equal("alice-alpha", lookupDuringRollback.Value.Title);
+            Assert.NotNull(sneakyTx);
+            Assert.Equal(LiveTransactionState.Failed, sneakyTx!.State);
+            await Assert.ThrowsAsync<LiveContextChangedException>(() => sneakyTx.IsPersisted);
+            Assert.False(insertHandlerCalled);
+            await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
+            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, inner["alice:alpha"].SubscriberCount);
+            Assert.Equal(1, inner["alice:beta"].SubscriberCount);
+            Assert.False(table.Lookup(50).HasValue);
+            Assert.Null(table.Error);
 
-        Assert.True(attemptedSneakyInsert);
-        Assert.True(lookupDuringRollback.HasValue);
-        Assert.Equal("alice-alpha", lookupDuringRollback.Value.Title);
-        Assert.False(insertHandlerCalled);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
-        Assert.Equal(0, table.PendingCount);
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal("alice-beta", rows.Items[3].Title);
-        Assert.False(table.Lookup(50).HasValue);
-        Assert.Null(table.Error);
-
-        persistGate.TrySetResult();
+            if (rows is not null)
+            {
+                Assert.Equal([3], rows.Items.Keys);
+                Assert.Equal("alice-beta", rows.Items[3].Title);
+            }
+            else
+            {
+                Assert.False(watched[^1].HasValue);
+            }
+        }
+        finally
+        {
+            rows?.Dispose();
+            watchSub?.Dispose();
+            persistGate.TrySetResult();
+        }
     }
 
     // Cursor PR #429 (bc-006a8bf0, Hole 2): if a PendingCountChanged or row subscriber switches context during Mutate,
