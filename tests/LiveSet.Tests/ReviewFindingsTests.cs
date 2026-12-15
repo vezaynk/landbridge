@@ -1449,8 +1449,9 @@ public sealed class ReviewFindingsTests
         }
     }
 
-    // Cursor PR #429 Round 3: if a row subscriber emits a newer context synchronously on the same thread during
-    // FailAllTransactions rollback in OnContext, the outer OnContext must not overwrite the newer context/source.
+    // Cursor PR #429 Round 3 & Round 4: if a row subscriber emits a newer context synchronously on the same thread during
+    // FailAllTransactions rollback in OnContext, the outer OnContext must not overwrite the newer context/source, and
+    // the outgoing rolled-back rows must stay in the cache until the newer source's Create installs.
     [Fact]
     public async Task OnContext_SameThreadSubscriberEmitsNewerContextDuringRollback_KeepsNewerSource()
     {
@@ -1458,18 +1459,32 @@ public sealed class ReviewFindingsTests
         var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
         var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
         var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var createEntered = new ManualResetEventSlim();
+        using var releaseCreate = new ManualResetEventSlim();
 
         var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
         inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
         inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
         inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
 
+        var factory = new HookedFactory(
+            inner,
+            onCreate: key =>
+            {
+                if (key == "bob:beta")
+                {
+                    createEntered.Set();
+                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release bob:beta Create");
+                }
+            },
+            onDispose: null);
+
         var services = new ServiceCollection();
         services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
         services.AddLiveSet()
             .WithContext(workspaceKey, _ => workspaceSubject)
             .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => inner)
+                .Source(_ => factory)
                 .OnUpdate(_ => persistGate.Task));
 
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
@@ -1478,8 +1493,14 @@ public sealed class ReviewFindingsTests
 
         var sawOptimistic = false;
         var switchedDuringRollback = false;
+        var sawEmptyAfterInitialLoad = false;
         using var rows = new Recorder<Todo, int>(table.Connect(), items =>
         {
+            if (sawOptimistic && items.Count == 0)
+            {
+                sawEmptyAfterInitialLoad = true;
+            }
+
             if (items.TryGetValue(1, out var row))
             {
                 if (row.Title == "optimistic")
@@ -1503,9 +1524,23 @@ public sealed class ReviewFindingsTests
         Assert.True(sawOptimistic);
         Assert.Equal(1, table.PendingCount);
 
-        userSubject.OnNext(TestIdentity.Principal("bob"));
+        var switchTask = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("bob")));
+        try
+        {
+            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected bob:beta Create to start");
+            Assert.True(switchedDuringRollback);
+            Assert.False(sawEmptyAfterInitialLoad);
+            Assert.Equal([1], rows.Items.Keys);
+            Assert.Equal("alice-alpha", rows.Items[1].Title);
+        }
+        finally
+        {
+            releaseCreate.Set();
+        }
 
-        Assert.True(switchedDuringRollback);
+        await switchTask;
+
+        Assert.False(sawEmptyAfterInitialLoad);
         await Assert.ThrowsAnyAsync<Exception>(() => pending.IsPersisted);
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("bob-beta", rows.Items[3].Title);

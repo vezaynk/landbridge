@@ -673,6 +673,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     break;
                 }
 
+                if (!IsCurrent(_attachment) && _resolved is not null)
+                {
+                    // A subscriber re-entered OnContext and switched _resolved to a new source whose Create hasn't installed yet:
+                    // keep the outgoing rows on screen until that install publishes the single diff (spec §4.4).
+                    _deferredRecompute = true;
+                    break;
+                }
+
                 pending = SnapshotKeys();
             }
         }
