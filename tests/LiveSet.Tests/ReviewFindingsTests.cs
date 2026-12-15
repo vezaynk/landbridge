@@ -1658,6 +1658,7 @@ public sealed class ReviewFindingsTests
         var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var createEntered = new ManualResetEventSlim();
         using var releaseCreate = new ManualResetEventSlim();
+        using var switchedToBeta = new ManualResetEventSlim();
 
         var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
         inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
@@ -1695,6 +1696,11 @@ public sealed class ReviewFindingsTests
             if (sawPending && items.Count == 0)
             {
                 sawEmptyAfterInitialLoad = true;
+            }
+
+            if (items.ContainsKey(3))
+            {
+                switchedToBeta.Set();
             }
         });
         using var items = new Recorder<LiveItem<Todo>, int>(table.ConnectWithMetadata());
@@ -1739,6 +1745,11 @@ public sealed class ReviewFindingsTests
         }
 
         await failTask;
+
+        Assert.True(switchedToBeta.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta rows to install");
+        using (((LiveTable<Todo, int>)table).Scope.Enter())
+        {
+        }
 
         Assert.False(sawEmptyAfterInitialLoad);
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => pending.IsPersisted);

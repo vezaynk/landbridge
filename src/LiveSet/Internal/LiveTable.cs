@@ -511,6 +511,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </summary>
     private void FailAllTransactions()
     {
+        if (_transactions.Count == 0)
+        {
+            return;
+        }
+
         var all = _transactions.Values.SelectMany(l => l).ToList();
         _transactions.Clear();
         _transactionCount = 0;
@@ -685,15 +690,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     // _resolved moved to a new source whose Create hasn't installed yet: keep the outgoing rows on screen
                     // until that install publishes the single diff (spec §4.4).
                     _deferredRecompute = true;
+                    FlushPending();
                     FlushFailures();
                     break;
                 }
 
                 _recomputeDirty = false;
                 RecomputeCore(pending);
-                // Continuations run only once this pass is in the caches. An inline continuation may re-enter.
+                // Pending status and continuations run only once this pass is in the caches. Either may re-enter.
+                FlushPending();
                 FlushFailures();
-                if (!_recomputeDirty && _failed is not { Count: > 0 })
+                if (!_recomputeDirty && !_pendingDirty && _failed is not { Count: > 0 })
                 {
                     break;
                 }
@@ -704,11 +711,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         finally
         {
             _recomputeDepth--;
-        }
-
-        if (_recomputeDepth == 0)
-        {
-            FlushPending();
         }
     }
 
