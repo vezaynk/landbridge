@@ -20,7 +20,7 @@ public static class LocalLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         var rows = initialData is null ? null : initialData.ToArray();
-        return Configure(builder, _ => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store: null, rows));
+        return Configure(builder, _ => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store: null, rows, () => builder.Options.Comparer));
     }
 
     /// <summary>
@@ -34,7 +34,7 @@ public static class LocalLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(store);
-        return Configure(builder, services => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store(services), initialData: null));
+        return Configure(builder, services => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store(services), initialData: null, () => builder.Options.Comparer));
     }
 
     private static LiveTableBuilder<TRow, TKey> Configure<TRow, TKey>(

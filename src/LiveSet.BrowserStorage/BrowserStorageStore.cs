@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -22,23 +21,21 @@ public enum BrowserStorageKind
 /// <summary>
 /// An <see cref="ILocalStore{TRow}"/> over <c>localStorage</c> or <c>sessionStorage</c>. All rows are stored under one
 /// key as a JSON object of row key → row, read once when the table is first used and rewritten after each mutation.
-/// Each save writes this scope's rows over the whole key, so it replaces anything another tab saved in between.
+/// For <c>localStorage</c>, another tab's writes are picked up through the <c>storage</c> event and applied as synced
+/// rows. Two tabs saving at nearly the same moment still race: the later save replaces the earlier one, and both tabs
+/// then show it.
 /// Row keys become property names through their invariant-culture string form, or the given key format; they must be
 /// unique.
 /// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/>, so it is trimming- and AOT-safe and needs no
 /// JavaScript file.
 /// </summary>
-public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
+public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
     private static readonly Action<ILogger, string, string, string, Exception?> LogUnreadable = LoggerMessage.Define<string, string, string>(
         LogLevel.Warning, new EventId(1, "UnreadableStorage"),
         "LiveSet data in {Area}[\"{Key}\"] is unreadable; starting empty. The original was copied to the same area under \"{Aside}\".");
-
-    private static readonly Action<ILogger, string, string, string, Exception?> LogUnreadableRow = LoggerMessage.Define<string, string, string>(
-        LogLevel.Warning, new EventId(2, "UnreadableRow"),
-        "Skipping unreadable row \"{Name}\" in {Area}[\"{Key}\"]; it is kept in storage as-is.");
 
     private static readonly Action<ILogger, string, string, string, string, Exception?> LogDuplicateRow = LoggerMessage.Define<string, string, string, string>(
         LogLevel.Warning, new EventId(3, "DuplicateRow"),
@@ -47,11 +44,12 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
     private readonly IJSRuntime _js;
     private readonly string _area;
     private readonly string _key;
-    private readonly JsonTypeInfo<TRow> _typeInfo;
-    private readonly Func<TRow, TKey> _keySelector;
-    private readonly Func<TKey, string> _formatKey;
+    private readonly BrowserStorageKind _kind;
+    private readonly RowCodec<TRow, TKey> _codec;
     private readonly ILogger _logger;
-    private readonly Dictionary<string, string> _unreadableRows = new(StringComparer.Ordinal);
+    // Rows kept as stored because they don't read, written back on save. Replaced only by a load that succeeded.
+    private Dictionary<string, string> _unreadableRows = new(StringComparer.Ordinal);
+    private StorageWatch? _watch;
 
     /// <summary>Creates the store.</summary>
     public BrowserStorageStore(
@@ -74,11 +72,28 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
             BrowserStorageKind.Session => "sessionStorage",
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
+        _kind = kind;
         _key = key;
-        _typeInfo = typeInfo;
-        _keySelector = keySelector;
-        _formatKey = formatKey ?? DefaultFormatKey;
         _logger = logger ?? NullLogger.Instance;
+        _codec = new RowCodec<TRow, TKey>(typeInfo, keySelector, formatKey, _logger, _area, key);
+    }
+
+    /// <summary>
+    /// For <c>localStorage</c>, reports other tabs' writes to <paramref name="changed"/> (their <c>storage</c> events);
+    /// the whole key is read again. <c>sessionStorage</c> belongs to one tab, so there is nothing to watch.
+    /// </summary>
+    public IDisposable Watch(Func<LocalStoreChangeReader<TRow, TKey>, Task> changed)
+    {
+        ArgumentNullException.ThrowIfNull(changed);
+        if (_kind != BrowserStorageKind.Local)
+        {
+            return NoWatch.Instance;
+        }
+
+        var watch = StorageWatch.Start(_js, "watchStorage", _key, $"{_area}[\"{_key}\"]", _ => changed(async cancellationToken =>
+            new LocalStoreChanges<TRow, TKey>(await LoadAsync(cancellationToken).ConfigureAwait(false), isComplete: true)), _logger);
+        _watch = watch;
+        return watch;
     }
 
     /// <summary>
@@ -95,10 +110,16 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
     /// </summary>
     public async ValueTask<IReadOnlyList<TRow>> LoadAsync(CancellationToken cancellationToken)
     {
-        _unreadableRows.Clear();
+        // Read only once other tabs' writes are heard: one landing in between would otherwise be missed.
+        if (_watch is { } watch)
+        {
+            await watch.Listening.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         var json = await _js.InvokeAsync<string?>(_area + ".getItem", cancellationToken, _key).ConfigureAwait(false);
         if (string.IsNullOrEmpty(json))
         {
+            _unreadableRows = new(StringComparer.Ordinal);
             return [];
         }
 
@@ -110,6 +131,7 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
         catch (JsonException ex)
         {
             await SetAsideAsync(json, ex, cancellationToken).ConfigureAwait(false);
+            _unreadableRows = new(StringComparer.Ordinal);
             return [];
         }
 
@@ -118,10 +140,12 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
                 await SetAsideAsync(json, new JsonException("Expected a JSON object of rows."), cancellationToken).ConfigureAwait(false);
+                _unreadableRows = new(StringComparer.Ordinal);
                 return [];
             }
 
             List<TRow> rows = [];
+            Dictionary<string, string> unreadable = new(StringComparer.Ordinal);
             HashSet<string> seen = new(StringComparer.Ordinal);
             var setAside = false;
             foreach (var property in document.RootElement.EnumerateObject())
@@ -141,34 +165,16 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
                     continue;
                 }
 
-                try
+                if (_codec.TryRead(property, out var row, out _))
                 {
-                    if (property.Value.Deserialize(_typeInfo) is { } row)
-                    {
-                        // Only a row stored under its own key's name is loaded. Anything else (a missing or unbound key
-                        // field, a row filed under another name) would be saved back under a different name, and could
-                        // replace the row that really has that key.
-                        var key = _keySelector(row);
-                        var name = key is null ? null : _formatKey(key);
-                        if (string.Equals(name, property.Name, StringComparison.Ordinal))
-                        {
-                            rows.Add(row);
-                            continue;
-                        }
-
-                        LogUnreadableRow(_logger, property.Name, _area, _key, new JsonException(name is null
-                            ? $"The row stored under '{property.Name}' has no key. It is kept as stored and not loaded."
-                            : $"The row stored under '{property.Name}' has the key '{name}'. It is kept as stored and not loaded."));
-                    }
-                }
-                catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
-                {
-                    LogUnreadableRow(_logger, property.Name, _area, _key, ex);
+                    rows.Add(row);
+                    continue;
                 }
 
-                _unreadableRows[property.Name] = property.Value.GetRawText();
+                unreadable[property.Name] = property.Value.GetRawText();
             }
 
+            _unreadableRows = unreadable;
             return rows;
         }
     }
@@ -187,17 +193,13 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
             writer.WriteStartObject();
             foreach (var row in rows)
             {
-                var key = _keySelector(row);
-                var name = _formatKey(key);
+                var name = _codec.Name(_codec.KeyOf(row));
                 if (!names.Add(name))
                 {
-                    throw new InvalidOperationException(
-                        $"Two {typeof(TRow).Name} keys are stored under the same name '{name}'. " +
-                        $"Give {typeof(TKey).Name} a unique, stable ToString(), or pass a key format to LocalStorage/SessionStorage.");
+                    throw RowCodec<TRow, TKey>.DuplicateName(name);
                 }
 
-                writer.WritePropertyName(name);
-                JsonSerializer.Serialize(writer, row, _typeInfo);
+                _codec.Write(writer, name, row);
             }
 
             foreach (var (name, raw) in _unreadableRows)
@@ -213,7 +215,10 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
         }
 
         var json = Encoding.UTF8.GetString(buffer.WrittenSpan);
-        await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, _key, json).ConfigureAwait(false);
+
+        // Cancelled before the write: nothing is written. Once started, wait for it rather than abandon it in the page.
+        cancellationToken.ThrowIfCancellationRequested();
+        await _js.InvokeVoidAsync(_area + ".setItem", CancellationToken.None, _key, json).ConfigureAwait(false);
     }
 
     private async ValueTask SetAsideAsync(string json, Exception error, CancellationToken cancellationToken)
@@ -222,11 +227,13 @@ public sealed class BrowserStorageStore<TRow, TKey> : ILocalStore<TRow>
         LogUnreadable(_logger, _area, _key, aside, error);
         await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, aside, json).ConfigureAwait(false);
     }
+}
 
-    private static string DefaultFormatKey(TKey key) => key switch
+internal sealed class NoWatch : IDisposable
+{
+    public static readonly NoWatch Instance = new();
+
+    public void Dispose()
     {
-        string text => text,
-        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-        _ => key.ToString() ?? string.Empty,
-    };
+    }
 }

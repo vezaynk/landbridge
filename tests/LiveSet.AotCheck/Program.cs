@@ -11,7 +11,10 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.JSInterop;
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 // Spec §12.6: one Native AOT publish that actually uses LiveSet, the Electric connector, and LiveSet.Blazor.
@@ -27,6 +30,7 @@ services.AddLiveSet()
     .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
+    .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
     .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
@@ -99,9 +103,18 @@ await notes.Batch(b =>
     b.Insert(new Note(8, "second-note"));
     b.Delete(8);
 }).IsPersisted;
+var memos = scope.ServiceProvider.GetRequiredService<ILiveTable<Memo, int>>();
+using var memoCache = memos.Connect().AsObservableCache();
+await memos.Insert(new Memo(11, "indexed")).IsPersisted;
 var addDraft = scope.ServiceProvider.GetRequiredService<LiveAction<string>>();
 await addDraft.ExecuteAsync("from-action");
-if (draftCache.Count != 3 || !storage.Items.TryGetValue("notes", out var savedNotes) || !savedNotes.Contains("\"saved\"", StringComparison.Ordinal))
+if (draftCache.Count != 3 ||
+    !storage.Items.TryGetValue("notes", out var savedNotes) ||
+    !savedNotes.Contains("\"saved\"", StringComparison.Ordinal) ||
+    memoCache.Count != 1 ||
+    !storage.IndexedDb.TryGetValue("memos", out var savedMemos) ||
+    !savedMemos.TryGetValue("11", out var savedMemo) ||
+    !savedMemo.Contains("\"indexed\"", StringComparison.Ordinal))
 {
     throw new InvalidOperationException("Local, action, or browser-storage batch did not persist.");
 }
@@ -160,19 +173,33 @@ internal sealed record Draft(int Id, string Text);
 
 internal sealed record Note(int Id, string Text);
 
+internal sealed record Memo(int Id, string Text);
+
 [JsonSerializable(typeof(Note))]
+[JsonSerializable(typeof(Memo))]
 internal sealed partial class AotJson : JsonSerializerContext;
 
-/// <summary>A stand-in for the browser's localStorage.</summary>
+/// <summary>A stand-in for the browser's localStorage and IndexedDB module.</summary>
 internal sealed class MemoryStorage : IJSRuntime
 {
+    private readonly MemoryModule _module;
+
+    public MemoryStorage() => _module = new MemoryModule(this);
+
     public Dictionary<string, string> Items { get; } = [];
+
+    public Dictionary<string, Dictionary<string, string>> IndexedDb { get; } = [];
 
     public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
         InvokeAsync<TValue>(identifier, CancellationToken.None, args);
 
     public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
     {
+        if (identifier == "import")
+        {
+            return new((TValue)(object)_module);
+        }
+
         var key = (string)args![0]!;
         if (identifier == "localStorage.setItem")
         {
@@ -181,5 +208,106 @@ internal sealed class MemoryStorage : IJSRuntime
         }
 
         return new((TValue)(object?)Items.GetValueOrDefault(key)!);
+    }
+
+    private sealed class MemoryModule(MemoryStorage owner) : IJSObjectReference
+    {
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            switch (identifier)
+            {
+                case "watchStorage":
+                case "idbWatch":
+                    return new((TValue)(object)new NoopHandle());
+
+                case "idbReadAll":
+                {
+                    var database = (string)args![0]!;
+                    var store = owner.IndexedDb.GetValueOrDefault(database);
+                    return new((TValue)(object)SerializeMap(store));
+                }
+
+                case "idbRead":
+                {
+                    var database = (string)args![0]!;
+                    var keys = (string[])args[1]!;
+                    var store = owner.IndexedDb.GetValueOrDefault(database);
+                    Dictionary<string, string> found = [];
+                    if (store is not null)
+                    {
+                        foreach (var key in keys)
+                        {
+                            if (store.TryGetValue(key, out var value))
+                            {
+                                found[key] = value;
+                            }
+                        }
+                    }
+
+                    return new((TValue)(object)SerializeMap(found));
+                }
+
+                case "idbApply":
+                {
+                    var database = (string)args![0]!;
+                    var putsJson = (string)args[1]!;
+                    var deletes = (string[])args[2]!;
+                    if (!owner.IndexedDb.TryGetValue(database, out var store))
+                    {
+                        store = owner.IndexedDb[database] = [];
+                    }
+
+                    foreach (var key in deletes)
+                    {
+                        store.Remove(key);
+                    }
+
+                    using var doc = JsonDocument.Parse(putsJson);
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        store[prop.Name] = prop.Value.GetString()!;
+                    }
+
+                    return default;
+                }
+
+                default:
+                    throw new NotSupportedException(identifier);
+            }
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private static string SerializeMap(Dictionary<string, string>? map)
+        {
+            var buffer = new ArrayBufferWriter<byte>(64);
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                if (map is not null)
+                {
+                    foreach (var (key, value) in map)
+                    {
+                        writer.WriteString(key, value);
+                    }
+                }
+
+                writer.WriteEndObject();
+            }
+
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        }
+    }
+
+    private sealed class NoopHandle : IJSObjectReference
+    {
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) => default;
+
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args) => default;
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
