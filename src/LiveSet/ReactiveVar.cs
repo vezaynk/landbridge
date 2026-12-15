@@ -201,6 +201,7 @@ public sealed class ReactiveVar<T> : IObservable<T>, IDisposable
                 }
             }
 
+            List<Exception>? errors = null;
             try
             {
                 while (true)
@@ -217,7 +218,7 @@ public sealed class ReactiveVar<T> : IObservable<T>, IDisposable
                                 isRootDrain = false;
                             }
 
-                            return;
+                            break;
                         }
 
                         item = _queue.Dequeue();
@@ -228,13 +229,22 @@ public sealed class ReactiveVar<T> : IObservable<T>, IDisposable
                         }
                     }
 
-                    if (item.IsCompleted)
+                    try
                     {
-                        observer.OnCompleted();
+                        if (item.IsCompleted)
+                        {
+                            observer.OnCompleted();
+                        }
+                        else
+                        {
+                            observer.OnNext(item.Value);
+                        }
                     }
-                    else
+#pragma warning disable CA1031 // Finish draining queued values before rethrowing.
+                    catch (Exception ex)
+#pragma warning restore CA1031
                     {
-                        observer.OnNext(item.Value);
+                        (errors ??= []).Add(ex);
                     }
                 }
             }
@@ -248,6 +258,15 @@ public sealed class ReactiveVar<T> : IObservable<T>, IDisposable
                         _deliveringThreadId = 0;
                     }
                 }
+            }
+
+            if (errors is [var single])
+            {
+                ExceptionDispatchInfo.Capture(single).Throw();
+            }
+            else if (errors is not null)
+            {
+                throw new AggregateException(errors);
             }
         }
     }

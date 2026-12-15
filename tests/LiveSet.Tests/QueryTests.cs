@@ -84,6 +84,40 @@ public sealed class QueryTests
     }
 
     [Fact]
+    public async Task ReactiveVar_ThrowingSubscriber_StillDrainsConcurrentQueuedValue()
+    {
+        using var variable = new ReactiveVar<int>(0);
+        using var inOnNext1 = new ManualResetEventSlim();
+        using var releaseOnNext1 = new ManualResetEventSlim();
+        var seen = new List<int>();
+        using var subscription = variable.Subscribe(v =>
+        {
+            seen.Add(v);
+            if (v == 1)
+            {
+                inOnNext1.Set();
+                Assert.True(releaseOnNext1.Wait(TimeSpan.FromSeconds(5)));
+                throw new InvalidOperationException("boom on 1");
+            }
+        });
+
+        var set1Task = Task.Run(() => variable.Value = 1);
+        try
+        {
+            Assert.True(inOnNext1.Wait(TimeSpan.FromSeconds(5)));
+            variable.Value = 2;
+        }
+        finally
+        {
+            releaseOnNext1.Set();
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => set1Task);
+        Assert.Equal(2, variable.Value);
+        Assert.Equal([0, 1, 2], seen);
+    }
+
+    [Fact]
     public void Filter_TwoAndThreeVariables()
     {
         using var host = Host.Create();

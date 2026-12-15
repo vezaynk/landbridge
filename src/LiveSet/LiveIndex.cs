@@ -340,6 +340,12 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 {
                     if (deliveringThreadId != currentThread)
                     {
+                        // Rx IObserver<T> contract (§4.2/§6.7): OnNext calls on one observer must never overlap across
+                        // threads (overlapping OnNext would race on downstream Dictionaries / DynamicData caches and could
+                        // apply a Remove before an in-flight Add, leaving ghost rows). Unlike DynamicData.Filter — which
+                        // holds its lock across OnNext and therefore deadlocks if Where's own OnNext blocks waiting on a
+                        // cross-thread ReactiveVar setter — returning here lets the setter return deadlock-free while the
+                        // active OnNext thread drains the queued group switch immediately upon finishing its current frame.
                         return;
                     }
                 }
