@@ -2004,6 +2004,129 @@ public sealed class ReviewFindingsTests
         persistGate2.TrySetResult();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandlerFinishesAndSwitchesContextInSameUpsertCallback_PublishesSyncedRowBeforeTerminalStateWhileCreateBlocks(bool succeed)
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+        var persistGate = new TaskCompletionSource();
+        using var createEntered = new ManualResetEventSlim();
+        using var releaseCreate = new ManualResetEventSlim();
+        using var switchedToBeta = new ManualResetEventSlim();
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
+
+        var factory = new HookedFactory(
+            inner,
+            onCreate: key =>
+            {
+                if (key == "alice:beta")
+                {
+                    createEntered.Set();
+                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release alice:beta Create");
+                }
+            },
+            onDispose: null);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Source(_ => factory)
+                .OnUpdate(_ => persistGate.Task));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        LiveTransaction? pending = null;
+        LiveTransactionState? stateRightAfterHandlerResolved = null;
+        var sawEmptyAfterInitialLoad = false;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        {
+            if (pending is not null && items.Count == 0)
+            {
+                sawEmptyAfterInitialLoad = true;
+            }
+
+            if (items.ContainsKey(99) && stateRightAfterHandlerResolved is null)
+            {
+                if (succeed)
+                {
+                    persistGate.TrySetResult();
+                }
+                else
+                {
+                    persistGate.TrySetException(new InvalidOperationException("boom"));
+                }
+
+                stateRightAfterHandlerResolved = pending!.State;
+                workspaceSubject.OnNext("beta");
+            }
+
+            if (items.ContainsKey(3))
+            {
+                switchedToBeta.Set();
+            }
+        });
+        using var items = new Recorder<LiveItem<Todo>, int>(table.ConnectWithMetadata());
+
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+        Assert.Equal([1], rows.Items.Keys);
+        Assert.Equal("alice-alpha", rows.Items[1].Title);
+
+        pending = table.Update(1, r => r with { Title = "optimistic" });
+        Assert.Equal("optimistic", rows.Items[1].Title);
+        Assert.True(items.Items[1].IsOptimistic);
+
+        var upsertTask = Task.Run(() => inner["alice:alpha"].Upsert(new Todo(99, "trigger")));
+        try
+        {
+            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta Create to start");
+            Assert.Equal(LiveTransactionState.Persisting, stateRightAfterHandlerResolved);
+            Assert.False(sawEmptyAfterInitialLoad);
+            Assert.Equal("alice-alpha", rows.Items[1].Title);
+            Assert.Equal("alice-alpha", items.Items[1].Value.Title);
+            Assert.False(items.Items[1].IsOptimistic);
+            Assert.Equal(succeed ? LiveTransactionState.Completed : LiveTransactionState.Failed, pending.State);
+            Assert.Equal(0, table.PendingCount);
+        }
+        finally
+        {
+            releaseCreate.Set();
+        }
+
+        await upsertTask;
+
+        Assert.True(switchedToBeta.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta rows to install");
+        using (((LiveTable<Todo, int>)table).Scope.Enter())
+        {
+        }
+
+        Assert.False(sawEmptyAfterInitialLoad);
+        if (succeed)
+        {
+            await pending.IsPersisted;
+        }
+        else
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => pending.IsPersisted);
+            Assert.Equal("boom", ex.Message);
+        }
+
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("alice-beta", rows.Items[3].Title);
+        Assert.False(table.Lookup(1).HasValue);
+        Assert.True(table.Lookup(3).HasValue);
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;

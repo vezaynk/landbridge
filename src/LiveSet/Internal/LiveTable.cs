@@ -537,15 +537,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </summary>
     private void FailAllTransactions()
     {
-        if (_transactions.Count == 0)
-        {
-            return;
-        }
-
         if (_recomputeDepth > 0 && IsCurrent(_attachment))
         {
             _rollbackAttachment ??= _attachment;
             _rollbackContext ??= _context;
+        }
+
+        if (_transactions.Count == 0)
+        {
+            return;
         }
 
         var all = _transactions.Values.SelectMany(l => l).ToList();
