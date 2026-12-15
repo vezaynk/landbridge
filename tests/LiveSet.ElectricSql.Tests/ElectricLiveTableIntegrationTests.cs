@@ -173,6 +173,7 @@ public sealed class ElectricLiveTableIntegrationTests
         await using var sp = BuildServices(client, t => t
             .Shape(OwnedBy)
             .OnInsert(_ => insertHandler.Task) // keeps the insert pending (optimistic) until the test ends
+            .OnDelete(_ => Task.CompletedTask)
             .OnUpdate(async ctx =>
             {
                 var txid = Interlocked.Increment(ref nextTxId);

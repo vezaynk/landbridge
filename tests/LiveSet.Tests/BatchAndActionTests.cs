@@ -110,7 +110,7 @@ public sealed class BatchAndActionTests
     [Fact]
     public void Batch_ValidationFailureMidBatch_LeavesTableUnchanged()
     {
-        using var host = Host.Create();
+        using var host = Host.Create(t => t.OnBatch(_ => Task.CompletedTask));
         host.Todos.Default.Reset([new Todo(1, "one")]);
 
         using var scope = host.CreateScope();
@@ -524,21 +524,77 @@ public sealed class BatchAndActionTests
         Assert.Equal("Beta", projectCache.Lookup(1).Value.Name);
     }
 
-    [Fact]
-    public void Transactions_MultiTableCustomHandlersWithoutPersistCallback_ThrowsClearInvalidOperationException()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Transactions_MultiTableCustomHandlersWithoutPersistCallback_ThrowsClearInvalidOperationException(bool todosFirst)
     {
-        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask));
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask), configureProjects: p => p.OnUpdate(_ => Task.CompletedTask));
         host.Todos.Default.Reset([new Todo(1, "t")]);
         host.Projects.Default.Reset([new Project(1, "p")]);
 
         using var scope = host.CreateScope();
         var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
 
-        Assert.Throws<InvalidOperationException>(() => transactions.Execute(b =>
+        Assert.Throws<InvalidOperationException>(() => transactions.Execute(b => UpdateBoth(b, scope, todosFirst)));
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal(0, scope.Projects.PendingCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Transactions_HandlerlessParticipant_ThrowsMissingHandler_InEitherOrder(bool todosFirst)
+    {
+        // Todos can persist updates, Projects has no handlers: the missing handler wins over the cross-table rule.
+        using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask));
+        host.Todos.Default.Reset([new Todo(1, "t")]);
+        host.Projects.Default.Reset([new Project(1, "p")]);
+
+        using var scope = host.CreateScope();
+        using var todos = scope.Todos.Connect().AsObservableCache();
+        using var projects = scope.Projects.Connect().AsObservableCache();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        var error = Assert.Throws<LiveMissingHandlerException>(() => transactions.Execute(b => UpdateBoth(b, scope, todosFirst)));
+
+        Assert.Equal(LiveMutationKind.Update, error.Kind);
+        Assert.StartsWith("An update on ILiveTable<Project, Int32>", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal(0, scope.Projects.PendingCount);
+        Assert.False(todos.Lookup(1).Value.Done);
+        Assert.Equal("p", projects.Lookup(1).Value.Name);
+    }
+
+    [Fact]
+    public void Transactions_MultipleMutationsOnAHandlerlessTable_ThrowMissingHandler()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "t"), new Todo(2, "u")]);
+
+        using var scope = host.CreateScope();
+        var transactions = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        Assert.Throws<LiveMissingHandlerException>(() => transactions.Execute(b =>
+        {
+            b.Update(scope.Todos, 1, t => t with { Done = true });
+            b.Update(scope.Todos, 2, t => t with { Done = true });
+        }));
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    private static void UpdateBoth(ILiveTransactionBuilder b, Scope scope, bool todosFirst)
+    {
+        if (todosFirst)
         {
             b.Update(scope.Todos, 1, t => t with { Done = true });
             b.Update(scope.Projects, 1, p => p with { Name = "P2" });
-        }));
+        }
+        else
+        {
+            b.Update(scope.Projects, 1, p => p with { Name = "P2" });
+            b.Update(scope.Todos, 1, t => t with { Done = true });
+        }
     }
 
     [Fact]
@@ -734,65 +790,59 @@ public sealed class BatchAndActionTests
     [Fact]
     public async Task AbortedTwoPhaseSave_RevertsStoreWhenSaveCompletesAfterCancellation()
     {
-        var userTodos = new InMemoryLiveSource<Todo, int>(t => t.Id, static request => request.Context.User.Identity?.Name ?? "anon");
-        userTodos["alice"].Reset([new Todo(1, "alice-todo")]);
-        userTodos["bob"].Reset([new Todo(2, "bob-todo")]);
-
+        // A cross-table default persist across two local tables, aborted (scope disposal) while the second table's
+        // SaveAsync is parked; SaveAsync then ignores cancellation and finishes writing "Beta", so the store is reverted.
         var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var revertCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var projectStore = new GatedUncancelableStore<Project>([new Project(1, "Alpha")], saveStarted, releaseSave, revertCompleted);
 
-        var identity = new TestIdentity();
-        identity.Set(TestIdentity.Principal("alice"));
         var services = new ServiceCollection();
-        services.AddSingleton<ILiveUser>(identity);
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, b => b.InMemory(userTodos))
+            .AddTable<Todo, int>(t => t.Id, b => b.Local([new Todo(1, "todo")]))
             .AddTable<Project, int>(p => p.Id, b => b.Local(_ => projectStore));
 
         await using var provider = services.BuildServiceProvider();
-        using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
-        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
-
-        using var todoCache = todos.Connect().AsObservableCache();
+        LiveTransaction tx;
         var projectNames = new List<string>();
-        using var projectSub = projects.Connect().Subscribe(cs =>
+        using (var scope = provider.CreateScope())
         {
-            foreach (var change in cs)
-            {
-                if (change.Reason is ChangeReason.Add or ChangeReason.Update)
-                {
-                    projectNames.Add(change.Current.Name);
-                }
-            }
-        });
+            var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+            var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
-        while (!todos.IsSynced || !projects.IsSynced)
-        {
-            await Task.Delay(5);
+            using var todoCache = todos.Connect().AsObservableCache();
+            using var projectSub = projects.Connect().Subscribe(cs =>
+            {
+                foreach (var change in cs)
+                {
+                    if (change.Reason is ChangeReason.Add or ChangeReason.Update)
+                    {
+                        projectNames.Add(change.Current.Name);
+                    }
+                }
+            });
+
+            while (!todos.IsSynced || !projects.IsSynced)
+            {
+                await Task.Delay(5);
+            }
+
+            Assert.Equal(["Alpha"], projectNames);
+
+            tx = txRunner.Execute(b =>
+            {
+                b.Update(todos, 1, t => t with { Title = "updated" });
+                b.Update(projects, 1, p => p with { Name = "Beta" });
+            });
+
+            await saveStarted.Task;
+            Assert.Equal(["Alpha", "Beta"], projectNames);
         }
 
-        Assert.Equal(["Alpha"], projectNames);
-
-        var tx = txRunner.Execute(b =>
-        {
-            b.Update(todos, 1, t => t with { Title = "alice-updated" });
-            b.Update(projects, 1, p => p with { Name = "Beta" });
-        });
-
-        await saveStarted.Task;
-        Assert.Equal(["Alpha", "Beta"], projectNames);
-
-        // Switch identity while SaveAsync is parked; SaveAsync then ignores cancellation and finishes writing "Beta".
-        identity.Set(TestIdentity.Principal("bob"));
         releaseSave.TrySetResult();
-
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tx.IsPersisted);
         await revertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(["Alpha", "Beta", "Alpha"], projectNames);
         Assert.Equal(2, projectStore.SaveCalls);
         Assert.Equal("Alpha", Assert.Single(projectStore.LastSaved).Name);
     }
@@ -973,45 +1023,40 @@ public sealed class BatchAndActionTests
             releaseSave,
             revertCompleted);
 
-        var userTodos = new InMemoryLiveSource<Todo, int>(t => t.Id, static request => request.Context.User.Identity?.Name ?? "anon");
-        userTodos["alice"].Reset([new Todo(1, "alice-todo")]);
-        userTodos["bob"].Reset([new Todo(2, "bob-todo")]);
-
-        var identity = new TestIdentity();
-        identity.Set(TestIdentity.Principal("alice"));
-
+        // A cross-table default persist across two local tables, aborted (scope disposal) while the second table's
+        // SaveAsync is parked; SaveAsync then writes and throws OperationCanceledException, so the store is reverted.
         var services = new ServiceCollection();
-        services.AddSingleton<ILiveUser>(identity);
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(userTodos))
+            .AddTable<Todo, int>(t => t.Id, t => t.Local([new Todo(1, "todo")]))
             .AddTable<Project, int>(p => p.Id, p => p.Local(_ => projectStore));
 
         await using var provider = services.BuildServiceProvider();
-        using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
-        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
-
-        using var todoSub = todos.Connect().Subscribe(_ => { });
-        using var projectCache = projects.Connect().AsObservableCache();
-        while (!todos.IsSynced || !projects.IsSynced)
+        LiveTransaction tx;
+        using (var scope = provider.CreateScope())
         {
-            await Task.Delay(5);
+            var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+            var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+            using var todoSub = todos.Connect().Subscribe(_ => { });
+            using var projectCache = projects.Connect().AsObservableCache();
+            while (!todos.IsSynced || !projects.IsSynced)
+            {
+                await Task.Delay(5);
+            }
+
+            tx = txRunner.Execute(b =>
+            {
+                b.Update(todos, 1, t => t with { Title = "updated" });
+                b.Update(projects, 1, p => p with { Name = "Beta" });
+            });
+
+            await saveStarted.Task;
         }
 
-        var tx = txRunner.Execute(b =>
-        {
-            b.Update(todos, 1, t => t with { Title = "alice-updated" });
-            b.Update(projects, 1, p => p with { Name = "Beta" });
-        });
-
-        await saveStarted.Task;
-        identity.Set(TestIdentity.Principal("bob"));
         releaseSave.TrySetResult();
-
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tx.IsPersisted);
         await revertCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal("Alpha", projectCache.Lookup(1).Value.Name);
         Assert.Equal(2, projectStore.SaveCalls);
         Assert.Equal("Alpha", Assert.Single(projectStore.LastSaved).Name);
 
@@ -1208,12 +1253,12 @@ public sealed class BatchAndActionTests
     public async Task Tombstone_UpsertAfterTheRemovalWhileTheInsertIsPending_DoesNotReArmIt()
     {
         var insert = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var host = Host.Create(t => t.OnInsert(_ => insert.Task));
+        using var host = Host.Create(t => t.OnInsert(_ => insert.Task).OnDelete(_ => Task.CompletedTask));
         using var scope = host.CreateScope();
         using var cache = scope.Todos.Connect().AsObservableCache();
 
         var inserted = scope.Todos.Insert(new Todo(1, "local"));
-        var deleted = scope.Todos.Delete(1); // no OnDelete: completes at once, a tombstone over the pending insert
+        var deleted = scope.Todos.Delete(1); // OnDelete completes at once: a tombstone over the pending insert
         Assert.Equal(LiveTransactionState.Completed, deleted.State);
 
         host.Todos.Default.Upsert(new Todo(1, "server", Value: 1));
@@ -1235,7 +1280,7 @@ public sealed class BatchAndActionTests
     public async Task Tombstone_RemovalLandsOnTheActiveDelete_NotOneALaterInsertSuperseded()
     {
         var inserts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var host = Host.Create(t => t.OnInsert(_ => inserts.Task));
+        using var host = Host.Create(t => t.OnInsert(_ => inserts.Task).OnDelete(_ => Task.CompletedTask));
         using var scope = host.CreateScope();
         using var cache = scope.Todos.Connect().AsObservableCache();
 
@@ -1748,8 +1793,9 @@ public sealed class BatchAndActionTests
             Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
         }
 
-        // 10. Delete stacked on a still-pending Insert (both without OnDelete and with OnDelete awaiting a fence)
-        //     keeps the tombstone until the Insert finishes rather than popping the row back on Delete completion.
+        // 10. Delete stacked on a still-pending Insert. OnDelete completes at once, so the
+        //     delete finishes immediately and the tombstone stays until the Insert finishes
+        //     rather than popping the row back.
         {
             var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var source = new InMemoryLiveSource<Todo, int>(r => r.Id);
@@ -1761,7 +1807,8 @@ public sealed class BatchAndActionTests
                     r => r.Id,
                     b => b
                         .InMemory(source)
-                        .OnInsert(_ => insertGate.Task));
+                        .OnInsert(_ => insertGate.Task)
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -1782,7 +1829,7 @@ public sealed class BatchAndActionTests
         }
 
         // 11. Echoed Insert + Update stack ({local, 11} already in synced, PendingCount == 2), followed by Delete:
-        //     (a) no OnDelete -> emits absence once and stays hidden (never re-emitting {local, 11} before returning);
+        //     (a) OnDelete completes at once -> emits absence once and stays hidden (never re-emitting {local, 11} before returning);
         //     (b) OnDelete awaiting fence -> CompleteTx on delete token without removing key upstream stays hidden.
         {
             var insertGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1797,7 +1844,8 @@ public sealed class BatchAndActionTests
                     b => b
                         .InMemory(source)
                         .OnInsert(_ => insertGate.Task)
-                        .OnUpdate(_ => updateGate.Task));
+                        .OnUpdate(_ => updateGate.Task)
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -1896,7 +1944,8 @@ public sealed class BatchAndActionTests
                         {
                             await insertGate.Task;
                             source.Default.Upsert([ctx.Modified!]);
-                        }));
+                        })
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -1986,7 +2035,8 @@ public sealed class BatchAndActionTests
                             var w = ctx.WaitForTxAsync(1301L);
                             insertWaiting.TrySetResult();
                             await w;
-                        }));
+                        })
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -2280,7 +2330,8 @@ public sealed class BatchAndActionTests
                     r => r.Id,
                     b => b
                         .InMemory(source)
-                        .OnInsert(_ => insertGate.Task));
+                        .OnInsert(_ => insertGate.Task)
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -2320,7 +2371,8 @@ public sealed class BatchAndActionTests
                             var w = ctx.WaitForTxAsync(1801L);
                             insWaiting.TrySetResult();
                             await w;
-                        }));
+                        })
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -2455,7 +2507,7 @@ public sealed class BatchAndActionTests
 
         // 18. Upstream removal recorded while Delete is inside WaitForTxAsync or while an earlier Insert is still blocked:
         //     (a) Insert & Delete both inside WaitForTxAsync; Upsert row, then Delete([1], deleteToken); complete both -> Upsert {recreated, 9} is visible;
-        //     (b) Insert blocked, Delete (no handler) already completed; Upsert row, then Delete([1]) while Insert still blocked; release Insert -> Upsert {recreated, 7} is visible.
+        //     (b) Insert blocked, OnDelete completes at once; Upsert row, then Delete([1]) while Insert still blocked; release Insert -> Upsert {recreated, 7} is visible.
         {
             var insWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var delWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2513,7 +2565,8 @@ public sealed class BatchAndActionTests
                     r => r.Id,
                     b => b
                         .InMemory(source)
-                        .OnInsert(_ => insertGate.Task));
+                        .OnInsert(_ => insertGate.Task)
+                        .OnDelete(_ => Task.CompletedTask));
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();

@@ -66,7 +66,8 @@ internal sealed class Host : IDisposable
         bool manualIdentity = false,
         Action<IServiceCollection>? services = null,
         Func<LiveSourceRequest, string>? keyForRequest = null,
-        Action<LiveSetBuilder>? contexts = null)
+        Action<LiveSetBuilder>? contexts = null,
+        Action<LiveTableBuilder<Project, int>>? configureProjects = null)
     {
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         Func<LiveSourceRequest, string>? key = keyForRequest
@@ -88,7 +89,11 @@ internal sealed class Host : IDisposable
                 t.InMemory(todos);
                 configure?.Invoke(t);
             })
-            .AddTable<Project, int>(p => p.Id, t => t.InMemory(projects));
+            .AddTable<Project, int>(p => p.Id, t =>
+            {
+                t.InMemory(projects);
+                configureProjects?.Invoke(t);
+            });
         contexts?.Invoke(set);
         var root = collection.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         return new Host(root, todos, projects, time);
