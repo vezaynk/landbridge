@@ -175,7 +175,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 using (_scope.Enter())
                 {
                     var deliveringDepth = 0;
-                    var rows = FollowGroups(built.Groups!, ScopedNotifications(value.DistinctUntilChanged(), () => deliveringDepth > 0))
+                    var rows = FollowGroups(built, ScopedNotifications(value.DistinctUntilChanged(), () => deliveringDepth > 0))
                         .TakeUntil(built.Completed);
                     var failures = built.Failure
                         .Where(error => error is not null)
@@ -216,21 +216,31 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             });
         });
 
-    // Follows the group matching the latest value, switching between groups in a single ChangeSet (old removes + new adds)
-    // so subscribers never observe an artificial empty snapshot between two non-empty groups. A null value matches nothing
-    // while keeping the query open for future values. Entering _scope around Watch / Connect / Dispose enforces a single
-    // global lock order (LiveScope -> DynamicData group caches).
+    // Follows the group matching the latest value, switching between groups and processing upstream batches in a single
+    // ChangeSet (removes + adds together) so subscribers never observe an artificial empty snapshot. A null value matches
+    // nothing while keeping the query open for future values. All group state and watcher dispatch run under _scope.
     private IObservable<IChangeSet<TRow, TKey>> FollowGroups(
-        IObservableCache<IGroup<TRow, TKey, Slot>, Slot> groups,
+        Built built,
         IObservable<TValue?> values) =>
         Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
             var current = new Dictionary<TKey, TRow>();
-            var watchSub = new SerialDisposable();
-            var groupSub = new SerialDisposable();
+            var watchedSlot = Slot.None;
+            WatcherEntry? activeWatcher = null;
             var disposed = false;
 
-            void ReconcileToSnapshot(IObservableCache<TRow, TKey>? target)
+            void DetachWatcher()
+            {
+                if (activeWatcher is not null)
+                {
+                    built.RemoveWatcher(watchedSlot, activeWatcher);
+                    activeWatcher = null;
+                }
+
+                watchedSlot = Slot.None;
+            }
+
+            void ReconcileToSnapshot(Dictionary<TKey, TRow>? target)
             {
                 if (disposed)
                 {
@@ -258,7 +268,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         List<TKey>? removed = null;
                         foreach (var key in current.Keys)
                         {
-                            if (!target.Lookup(key).HasValue)
+                            if (!target.ContainsKey(key))
                             {
                                 (removed ??= []).Add(key);
                             }
@@ -277,22 +287,22 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         }
                     }
 
-                    foreach (var pair in target.KeyValues)
+                    foreach (var (key, row) in target)
                     {
-                        if (current.TryGetValue(pair.Key, out var existing))
+                        if (current.TryGetValue(key, out var existing))
                         {
-                            if (!ReferenceEquals(existing, pair.Value))
+                            if (!ReferenceEquals(existing, row))
                             {
-                                current[pair.Key] = pair.Value;
+                                current[key] = row;
                                 (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                    new Change<TRow, TKey>(ChangeReason.Update, pair.Key, pair.Value, DynamicData.Kernel.Optional.Some(existing)));
+                                    new Change<TRow, TKey>(ChangeReason.Update, key, row, DynamicData.Kernel.Optional.Some(existing)));
                             }
                         }
                         else
                         {
-                            current[pair.Key] = pair.Value;
+                            current[key] = row;
                             (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                new Change<TRow, TKey>(ChangeReason.Add, pair.Key, pair.Value));
+                                new Change<TRow, TKey>(ChangeReason.Add, key, row));
                         }
                     }
                 }
@@ -303,53 +313,45 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 }
             }
 
-            void ApplyGroupChanges(IChangeSet<TRow, TKey> changes)
+            void OnSlotBatch(IReadOnlySet<TKey> touchedKeys, HashSet<TKey>? updatedKeys, HashSet<TKey>? refreshedKeys)
             {
-                if (disposed)
+                if (disposed || !watchedSlot.HasValue)
                 {
                     return;
                 }
 
+                var target = built.GetGroupOrNull(watchedSlot);
                 ChangeSet<TRow, TKey>? output = null;
-                foreach (var change in changes)
+                foreach (var key in touchedKeys)
                 {
-                    switch (change.Reason)
+                    var inCurrent = current.TryGetValue(key, out var existing);
+                    TRow? next = default;
+                    var inTarget = target is not null && target.TryGetValue(key, out next);
+                    if (inCurrent && !inTarget)
                     {
-                        case ChangeReason.Add:
-                        case ChangeReason.Update:
-                            if (current.TryGetValue(change.Key, out var existing))
-                            {
-                                current[change.Key] = change.Current;
-                                (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                    new Change<TRow, TKey>(ChangeReason.Update, change.Key, change.Current, DynamicData.Kernel.Optional.Some(existing)));
-                            }
-                            else
-                            {
-                                current[change.Key] = change.Current;
-                                (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                    new Change<TRow, TKey>(ChangeReason.Add, change.Key, change.Current));
-                            }
-
-                            break;
-
-                        case ChangeReason.Remove:
-                            if (current.Remove(change.Key, out var removed))
-                            {
-                                (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                    new Change<TRow, TKey>(ChangeReason.Remove, change.Key, removed));
-                            }
-
-                            break;
-
-                        case ChangeReason.Refresh:
-                            if (current.ContainsKey(change.Key))
-                            {
-                                current[change.Key] = change.Current;
-                                (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                    new Change<TRow, TKey>(ChangeReason.Refresh, change.Key, change.Current));
-                            }
-
-                            break;
+                        current.Remove(key);
+                        (output ??= new ChangeSet<TRow, TKey>()).Add(
+                            new Change<TRow, TKey>(ChangeReason.Remove, key, existing!));
+                    }
+                    else if (!inCurrent && inTarget)
+                    {
+                        current[key] = next!;
+                        (output ??= new ChangeSet<TRow, TKey>()).Add(
+                            new Change<TRow, TKey>(ChangeReason.Add, key, next!));
+                    }
+                    else if (inCurrent && inTarget)
+                    {
+                        if (!ReferenceEquals(existing, next) || updatedKeys?.Contains(key) == true)
+                        {
+                            current[key] = next!;
+                            (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                new Change<TRow, TKey>(ChangeReason.Update, key, next!, DynamicData.Kernel.Optional.Some(existing!)));
+                        }
+                        else if (refreshedKeys?.Contains(key) == true)
+                        {
+                            (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                new Change<TRow, TKey>(ChangeReason.Refresh, key, next!));
+                        }
                     }
                 }
 
@@ -357,27 +359,6 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 {
                     observer.OnNext(output);
                 }
-            }
-
-            void AttachGroup(IGroup<TRow, TKey, Slot> group)
-            {
-                if (disposed)
-                {
-                    return;
-                }
-
-                var skippingInitial = true;
-                groupSub.Disposable = group.Cache.Connect().Subscribe(
-                    changes =>
-                    {
-                        if (!skippingInitial)
-                        {
-                            ApplyGroupChanges(changes);
-                        }
-                    },
-                    observer.OnError);
-                skippingInitial = false;
-                ReconcileToSnapshot(group.Cache);
             }
 
             void OnValue(TValue? value)
@@ -389,48 +370,17 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         return;
                     }
 
-                    groupSub.Disposable = Disposable.Empty;
-                    watchSub.Disposable = Disposable.Empty;
+                    DetachWatcher();
                     if (value is null)
                     {
                         ReconcileToSnapshot(target: null);
                         return;
                     }
 
-                    var attachedSynchronously = false;
-                    var subscribingWatch = true;
-                    watchSub.Disposable = groups.Watch(Slot.Of(value)).Subscribe(
-                        change =>
-                        {
-                            using (_scope.Enter())
-                            {
-                                if (disposed)
-                                {
-                                    return;
-                                }
-
-                                if (change.Reason == ChangeReason.Remove)
-                                {
-                                    groupSub.Disposable = Disposable.Empty;
-                                    ReconcileToSnapshot(target: null);
-                                }
-                                else
-                                {
-                                    if (subscribingWatch)
-                                    {
-                                        attachedSynchronously = true;
-                                    }
-
-                                    AttachGroup(change.Current);
-                                }
-                            }
-                        },
-                        observer.OnError);
-                    subscribingWatch = false;
-                    if (!disposed && !attachedSynchronously)
-                    {
-                        ReconcileToSnapshot(target: null);
-                    }
+                    var slot = Slot.Of(value);
+                    watchedSlot = slot;
+                    activeWatcher = built.AddWatcher(slot, OnSlotBatch);
+                    ReconcileToSnapshot(built.GetGroupOrNull(slot));
                 }
             }
 
@@ -444,8 +394,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 {
                     disposed = true;
                     valueSub.Dispose();
-                    groupSub.Dispose();
-                    watchSub.Dispose();
+                    DetachWatcher();
                     current.Clear();
                 }
             });
@@ -520,13 +469,10 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 built.References = 1;
                 try
                 {
-                    built.Groups = _connect()
-                        .Do(
-                            built.Track(_selector),
-                            ex => OnUpstreamEnded(built, ex),
-                            () => OnUpstreamEnded(built, error: null))
-                        .Group(row => SlotOf(row))
-                        .AsObservableCache();
+                    built.Upstream = _connect().Subscribe(
+                        changes => OnBatch(built, changes),
+                        ex => OnUpstreamEnded(built, ex),
+                        () => OnUpstreamEnded(built, error: null));
                 }
                 catch
                 {
@@ -545,6 +491,19 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
             _built.References++;
             return _built;
+        }
+    }
+
+    private void OnBatch(Built built, IChangeSet<TRow, TKey> changes)
+    {
+        using (_scope.Enter())
+        {
+            if (built.IsTerminated)
+            {
+                return;
+            }
+
+            built.Apply(changes, _selector);
         }
     }
 
@@ -573,21 +532,6 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 built.Completed.OnNext(Unit.Default);
                 built.Completed.OnCompleted();
             }
-        }
-    }
-
-    // Never throws into the shared grouping: a null value or a throwing selector puts the row in no group.
-    private Slot SlotOf(TRow row)
-    {
-        try
-        {
-            return _selector(row) is { } value ? Slot.Of(value) : Slot.None;
-        }
-#pragma warning disable CA1031 // Reported to the queries by Built.Track.
-        catch (Exception)
-#pragma warning restore CA1031
-        {
-            return Slot.None;
         }
     }
 
@@ -625,17 +569,26 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         public static Slot Of(TValue value) => new(true, value);
     }
 
-    /// <summary>The groups, and the rows whose selector currently throws.</summary>
+    private sealed class WatcherEntry(Action<IReadOnlySet<TKey>, HashSet<TKey>?, HashSet<TKey>?> callback)
+    {
+        public bool Active { get; set; } = true;
+
+        public Action<IReadOnlySet<TKey>, HashSet<TKey>?, HashSet<TKey>?> Callback { get; } = callback;
+    }
+
+    /// <summary>The groups, watchers, and the rows whose selector currently throws.</summary>
     private sealed class Built : IDisposable
     {
-        private readonly Lock _gate = new();
+        private readonly Dictionary<TKey, (Slot Slot, TRow Row)> _rows = [];
+        private readonly Dictionary<Slot, Dictionary<TKey, TRow>> _groups = [];
+        private readonly Dictionary<Slot, List<WatcherEntry>> _watchers = [];
         private readonly Dictionary<TKey, Exception> _failures = [];
 
         public int References { get; set; }
 
         public bool IsTerminated { get; set; }
 
-        public IObservableCache<IGroup<TRow, TKey, Slot>, Slot>? Groups { get; set; }
+        public IDisposable? Upstream { get; set; }
 
         /// <summary>The first row failure while any row's selector throws, else null. Replays the current value.</summary>
         public System.Reactive.Subjects.BehaviorSubject<Exception?> Failure { get; } = new(null);
@@ -643,47 +596,190 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         /// <summary>Signals when the upstream table stream completes (table/scope disposal).</summary>
         public System.Reactive.Subjects.AsyncSubject<Unit> Completed { get; } = new();
 
-        public Action<IChangeSet<TRow, TKey>> Track(Func<TRow, TValue> selector) => changes =>
+        public Dictionary<TKey, TRow>? GetGroupOrNull(Slot slot) =>
+            _groups.TryGetValue(slot, out var group) ? group : null;
+
+        public WatcherEntry AddWatcher(Slot slot, Action<IReadOnlySet<TKey>, HashSet<TKey>?, HashSet<TKey>?> callback)
         {
-            Exception? first;
-            lock (_gate)
+            var entry = new WatcherEntry(callback);
+            if (!_watchers.TryGetValue(slot, out var list))
             {
-                foreach (var change in changes)
-                {
-                    if (change.Reason == ChangeReason.Remove)
-                    {
-                        _failures.Remove(change.Key);
-                        continue;
-                    }
-
-                    if (change.Reason is ChangeReason.Add or ChangeReason.Update or ChangeReason.Refresh)
-                    {
-                        try
-                        {
-                            _ = selector(change.Current);
-                            _failures.Remove(change.Key);
-                        }
-#pragma warning disable CA1031 // Reported to the queries on the index.
-                        catch (Exception ex)
-#pragma warning restore CA1031
-                        {
-                            _failures[change.Key] = ex;
-                        }
-                    }
-                }
-
-                first = _failures.Count == 0 ? null : _failures.Values.First();
+                list = [];
+                _watchers.Add(slot, list);
             }
 
+            list.Add(entry);
+            return entry;
+        }
+
+        public void RemoveWatcher(Slot slot, WatcherEntry entry)
+        {
+            entry.Active = false;
+            if (slot.HasValue && _watchers.TryGetValue(slot, out var list) && list.Remove(entry) && list.Count == 0)
+            {
+                _watchers.Remove(slot);
+            }
+        }
+
+        public void Apply(IChangeSet<TRow, TKey> changes, Func<TRow, TValue> selector)
+        {
+            Dictionary<Slot, (HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>? affected = null;
+
+            void MarkTouched(Slot slot, TKey key, bool updated = false, bool refreshed = false)
+            {
+                if (!slot.HasValue || !_watchers.ContainsKey(slot))
+                {
+                    return;
+                }
+
+                affected ??= [];
+                if (!affected.TryGetValue(slot, out var delta))
+                {
+                    delta = ([], null, null);
+                }
+
+                delta.Touched.Add(key);
+                if (updated)
+                {
+                    (delta.Updated ??= []).Add(key);
+                }
+
+                if (refreshed)
+                {
+                    (delta.Refreshed ??= []).Add(key);
+                }
+
+                affected[slot] = delta;
+            }
+
+            void RemoveFromGroup(Slot slot, TKey key)
+            {
+                if (slot.HasValue && _groups.TryGetValue(slot, out var group) && group.Remove(key) && group.Count == 0)
+                {
+                    _groups.Remove(slot);
+                }
+            }
+
+            void SetInGroup(Slot slot, TKey key, TRow row)
+            {
+                if (!slot.HasValue)
+                {
+                    return;
+                }
+
+                if (!_groups.TryGetValue(slot, out var group))
+                {
+                    group = [];
+                    _groups.Add(slot, group);
+                }
+
+                group[key] = row;
+            }
+
+            foreach (var change in changes)
+            {
+                if (change.Reason == ChangeReason.Remove)
+                {
+                    _failures.Remove(change.Key);
+                    if (_rows.Remove(change.Key, out var prev) && prev.Slot.HasValue)
+                    {
+                        RemoveFromGroup(prev.Slot, change.Key);
+                        MarkTouched(prev.Slot, change.Key);
+                    }
+
+                    continue;
+                }
+
+                if (change.Reason is ChangeReason.Add or ChangeReason.Update or ChangeReason.Refresh)
+                {
+                    Slot nextSlot;
+                    try
+                    {
+                        nextSlot = selector(change.Current) is { } v ? Slot.Of(v) : Slot.None;
+                        _failures.Remove(change.Key);
+                    }
+#pragma warning disable CA1031 // Reported to the queries on the index.
+                    catch (Exception ex)
+#pragma warning restore CA1031
+                    {
+                        nextSlot = Slot.None;
+                        _failures[change.Key] = ex;
+                    }
+
+                    if (_rows.TryGetValue(change.Key, out var prev))
+                    {
+                        if (prev.Slot.Equals(nextSlot))
+                        {
+                            _rows[change.Key] = (nextSlot, change.Current);
+                            SetInGroup(nextSlot, change.Key, change.Current);
+                            MarkTouched(
+                                nextSlot,
+                                change.Key,
+                                updated: change.Reason is ChangeReason.Update or ChangeReason.Add,
+                                refreshed: change.Reason == ChangeReason.Refresh);
+                        }
+                        else
+                        {
+                            RemoveFromGroup(prev.Slot, change.Key);
+                            MarkTouched(prev.Slot, change.Key);
+                            _rows[change.Key] = (nextSlot, change.Current);
+                            SetInGroup(nextSlot, change.Key, change.Current);
+                            MarkTouched(nextSlot, change.Key);
+                        }
+                    }
+                    else
+                    {
+                        _rows[change.Key] = (nextSlot, change.Current);
+                        SetInGroup(nextSlot, change.Key, change.Current);
+                        MarkTouched(nextSlot, change.Key);
+                    }
+                }
+            }
+
+            var first = _failures.Count == 0 ? null : _failures.Values.First();
             if (!IsTerminated && !ReferenceEquals(first, Failure.Value))
             {
                 Failure.OnNext(first);
             }
-        };
+
+            if (IsTerminated || affected is null)
+            {
+                return;
+            }
+
+            var deliveries = new List<(WatcherEntry[] Watchers, HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>(affected.Count);
+            foreach (var (slot, delta) in affected)
+            {
+                if (_watchers.TryGetValue(slot, out var list) && list.Count > 0)
+                {
+                    deliveries.Add((list.ToArray(), delta.Touched, delta.Updated, delta.Refreshed));
+                }
+            }
+
+            foreach (var (watchers, touched, updated, refreshed) in deliveries)
+            {
+                foreach (var entry in watchers)
+                {
+                    if (IsTerminated)
+                    {
+                        return;
+                    }
+
+                    if (entry.Active)
+                    {
+                        entry.Callback(touched, updated, refreshed);
+                    }
+                }
+            }
+        }
 
         public void Dispose()
         {
-            Groups?.Dispose();
+            Upstream?.Dispose();
+            _watchers.Clear();
+            _groups.Clear();
+            _rows.Clear();
+            _failures.Clear();
             Failure.Dispose();
             Completed.Dispose();
         }

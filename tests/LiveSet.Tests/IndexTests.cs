@@ -639,4 +639,79 @@ public sealed class IndexTests
         Assert.Equal(whereSnapshots.Count, indexSnapshots.Count);
         Assert.Equal([[1], [2], [], [1]], indexSnapshots);
     }
+
+    // Cursor PR #414 Round 7: a single upstream batch that moves a group's last row out and another row in
+    // (or swaps two rows' indexed values) must deliver the removes and adds in one ChangeSet without an
+    // intermediate empty snapshot; a batch that truly leaves the group empty still emits one empty notification.
+    [Fact]
+    public void BatchRewritingGroupMembership_DeliversRemovesAndAddsInOneChangeSetWithoutIntermediateEmpty()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+
+        // 1. Static index lookup vs Where
+        List<int[]> staticIndexSnapshots = [];
+        List<int[]> staticWhereSnapshots = [];
+        using var staticIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)), items => staticIndexSnapshots.Add([.. items.Keys.Order()]));
+        using var staticWhere = new Recorder<Todo, int>(scope.Todos.Where(t => t.ProjectId == 1), items => staticWhereSnapshots.Add([.. items.Keys.Order()]));
+
+        // 2. Reactive index lookup vs reactive Where with an empty-reacting callback
+        using var indexProject = new ReactiveVar<int>(1);
+        using var whereProject = new ReactiveVar<int>(1);
+        List<int[]> reactiveIndexSnapshots = [];
+        List<int[]> reactiveWhereSnapshots = [];
+        using var reactiveIndex = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(indexProject)), items =>
+        {
+            reactiveIndexSnapshots.Add([.. items.Keys.Order()]);
+            if (items.Count == 0)
+            {
+                indexProject.Value = 2;
+            }
+        });
+        using var reactiveWhere = new Recorder<Todo, int>(scope.Todos.Where(whereProject, (row, p) => row.ProjectId == p), items =>
+        {
+            reactiveWhereSnapshots.Add([.. items.Keys.Order()]);
+            if (items.Count == 0)
+            {
+                whereProject.Value = 2;
+            }
+        });
+
+        // Remove the only row in project 1 and add row 5 to project 1 in the same batch.
+        host.Todos.Default.Upsert(new Todo(1, "a", ProjectId: 9), new Todo(5, "e", ProjectId: 1));
+
+        Assert.Equal([[1], [5]], staticIndexSnapshots);
+        Assert.Equal(staticWhereSnapshots, staticIndexSnapshots);
+        Assert.Equal(2, staticIndex.ChangeSets.Count);
+        Assert.Equal(2, staticIndex.ChangeSets[1].Count);
+        Assert.Contains(staticIndex.ChangeSets[1], c => c.Reason == ChangeReason.Remove && c.Key == 1);
+        Assert.Contains(staticIndex.ChangeSets[1], c => c.Reason == ChangeReason.Add && c.Key == 5);
+        Assert.Equal(1, indexProject.Value);
+        Assert.Equal(1, whereProject.Value);
+        Assert.Equal(reactiveWhereSnapshots, reactiveIndexSnapshots);
+
+        // Swap two rows' projects in one batch.
+        host.Todos.Default.Upsert(new Todo(5, "e", ProjectId: 2), new Todo(2, "b", ProjectId: 1));
+
+        Assert.Equal([[1], [5], [2]], staticIndexSnapshots);
+        Assert.Equal(staticWhereSnapshots, staticIndexSnapshots);
+        Assert.Equal(3, staticIndex.ChangeSets.Count);
+        Assert.Equal(2, staticIndex.ChangeSets[2].Count);
+        Assert.Contains(staticIndex.ChangeSets[2], c => c.Reason == ChangeReason.Remove && c.Key == 5);
+        Assert.Contains(staticIndex.ChangeSets[2], c => c.Reason == ChangeReason.Add && c.Key == 2);
+        Assert.Equal(1, indexProject.Value);
+        Assert.Equal(1, whereProject.Value);
+        Assert.Equal(reactiveWhereSnapshots, reactiveIndexSnapshots);
+
+        // Truly emptying project 1 still emits one empty notification, letting the reactive callback switch to project 2.
+        host.Todos.Default.Upsert(new Todo(2, "b", ProjectId: 9));
+
+        Assert.Equal([[1], [5], [2], []], staticIndexSnapshots);
+        Assert.Equal(staticWhereSnapshots, staticIndexSnapshots);
+        Assert.Equal(2, indexProject.Value);
+        Assert.Equal(2, whereProject.Value);
+        Assert.Equal([5], reactiveIndex.Items.Keys.Order());
+        Assert.Equal(reactiveWhereSnapshots, reactiveIndexSnapshots);
+    }
 }
