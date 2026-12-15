@@ -69,6 +69,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     // The newest switch's generation. A create whose generation is overtaken re-entrantly is disposed instead of installed.
     private long _attachGeneration;
     private int _reconcilingDepth;
+    private int _attachingDepth;
     private int _switchingContextDepth;
     private bool _needsRecompute;
     private bool _attachmentCheckQueued;
@@ -281,14 +282,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             var attachment = _attachment;
-            if (_reconcilingDepth == 0 && (_switchingContextDepth > 0 || (attachment is not null && !IsCurrent(attachment))))
+            if (_attachingDepth == 0 && (_switchingContextDepth > 0 || (attachment is not null && !IsCurrent(attachment)) || (_recomputeDepth > 0 && attachment is null)))
             {
-                // A context switch is underway inside a notification callback: reject by returning a transaction already
-                // faulted with LiveContextChangedException so no synchronous exception escapes into Rx/DynamicData
-                // AutoDetachObserver (which would dispose downstream Watch or Filter subscriptions before the switch lands).
+                // A context switch (or fail-close) is underway inside a notification callback: reject by returning a
+                // transaction already faulted so no synchronous exception escapes into Rx/DynamicData AutoDetachObserver
+                // (which would dispose downstream Watch or Filter subscriptions).
                 var rejected = new LiveTransaction(Interlocked.Increment(ref s_sequence), _time.GetUtcNow());
                 rejected.SetState(LiveTransactionState.Persisting);
-                rejected.TryFail(new LiveContextChangedException());
+                rejected.TryFail(attachment is null && _switchingContextDepth == 0
+                    ? (_contextError ?? _attachError ?? new LiveContextChangedException())
+                    : new LiveContextChangedException());
                 return rejected;
             }
 
@@ -1294,6 +1297,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
                     Attachment? next = null;
                     Exception? attachError = null;
+                    _attachingDepth++;
                     try
                     {
                         next = Attach(wanted, seed);
@@ -1301,6 +1305,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                     catch (Exception ex)
                     {
                         attachError = ex;
+                    }
+                    finally
+                    {
+                        _attachingDepth--;
                     }
 
                     if (generation != _attachGeneration)

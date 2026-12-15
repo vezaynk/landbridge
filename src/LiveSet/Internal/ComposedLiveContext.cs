@@ -392,6 +392,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     {
         private readonly Lock _gate = new();
         private bool _delivering;
+        private int _deliveringThreadId;
         private LiveContext? _pendingNext;
         private Exception? _pendingError;
         private long _maxQueuedOrDeliveredSequence;
@@ -437,17 +438,30 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
         public void Drain()
         {
+            var currentThread = Environment.CurrentManagedThreadId;
+            var isRootDrain = false;
             lock (_gate)
             {
-                if (_delivering || _stopped)
+                if (_stopped || (_pendingError is null && _pendingNext is null))
                 {
                     return;
                 }
 
-                _delivering = true;
+                if (_delivering)
+                {
+                    if (_deliveringThreadId != currentThread)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    _delivering = true;
+                    _deliveringThreadId = currentThread;
+                    isRootDrain = true;
+                }
             }
 
-            var ownsDrain = true;
             List<Exception>? errors = null;
             try
             {
@@ -459,8 +473,13 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
                     {
                         if (_stopped)
                         {
-                            _delivering = false;
-                            ownsDrain = false;
+                            if (isRootDrain)
+                            {
+                                _delivering = false;
+                                _deliveringThreadId = 0;
+                                isRootDrain = false;
+                            }
+
                             break;
                         }
 
@@ -477,8 +496,13 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
                         }
                         else
                         {
-                            _delivering = false;
-                            ownsDrain = false;
+                            if (isRootDrain)
+                            {
+                                _delivering = false;
+                                _deliveringThreadId = 0;
+                                isRootDrain = false;
+                            }
+
                             break;
                         }
                     }
@@ -504,11 +528,12 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             }
             finally
             {
-                if (ownsDrain)
+                if (isRootDrain)
                 {
                     lock (_gate)
                     {
                         _delivering = false;
+                        _deliveringThreadId = 0;
                     }
                 }
             }

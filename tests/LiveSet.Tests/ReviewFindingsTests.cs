@@ -1415,6 +1415,114 @@ public sealed class ReviewFindingsTests
         Assert.Equal("alice-beta", rows.Items[3].Title);
     }
 
+    // Cursor PR #429 (bc-c673f666): when the sole subscriber (Connect, Connect().Filter, or Watch) receiving a newly
+    // installed source's rows emits a newer context value and then immediately calls Insert, ComposedLiveContext must
+    // deliver the newer context before OnNext returns, Mutate must reject the insert with a LiveContextChangedException-
+    // faulted transaction (never invoking the handler or detaching AutoDetachObserver), and the table must end on the
+    // newest source with Error == null.
+    [Theory]
+    [InlineData("connect")]
+    [InlineData("filter")]
+    [InlineData("watch")]
+    public async Task ContextSwitch_NewSourceSubscriberEmitsNewerContextBeforeMutating_RejectsMutationAndInstallsLatestSource(string subscriberKind)
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
+        inner["alice:gamma"].Reset([new Todo(4, "alice-gamma")]);
+
+        var insertHandlerInvocations = 0;
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .InMemory(inner)
+                .OnInsert(_ =>
+                {
+                    Interlocked.Increment(ref insertHandlerInvocations);
+                    return Task.CompletedTask;
+                }));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var switchedToGamma = false;
+        LiveTransaction? sneakyTx = null;
+        List<DynamicData.Kernel.Optional<Todo>> watched = [];
+        Recorder<Todo, int>? rows = null;
+        IDisposable? watchSub = null;
+
+        if (subscriberKind == "watch")
+        {
+            watchSub = table.Watch(3).Subscribe(opt =>
+            {
+                watched.Add(opt);
+                if (!switchedToGamma && opt.HasValue && opt.Value.Title == "alice-beta")
+                {
+                    switchedToGamma = true;
+                    workspaceSubject.OnNext("gamma");
+                    sneakyTx = table.Insert(new Todo(50, "sneaky"));
+                }
+            });
+        }
+        else
+        {
+            var stream = subscriberKind == "filter"
+                ? table.Connect().Filter(static _ => true)
+                : table.Connect();
+            rows = new Recorder<Todo, int>(stream, items =>
+            {
+                if (!switchedToGamma && items.TryGetValue(3, out var row) && row.Title == "alice-beta")
+                {
+                    switchedToGamma = true;
+                    workspaceSubject.OnNext("gamma");
+                    sneakyTx = table.Insert(new Todo(50, "sneaky"));
+                }
+            });
+        }
+
+        try
+        {
+            userSubject.OnNext(TestIdentity.Principal("alice"));
+            workspaceSubject.OnNext("alpha");
+            workspaceSubject.OnNext("beta");
+
+            Assert.True(switchedToGamma);
+            Assert.NotNull(sneakyTx);
+            Assert.Equal(0, insertHandlerInvocations);
+            Assert.Equal(LiveTransactionState.Failed, sneakyTx!.State);
+            await Assert.ThrowsAsync<LiveContextChangedException>(() => sneakyTx.IsPersisted);
+            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, inner["alice:alpha"].SubscriberCount);
+            Assert.Equal(0, inner["alice:beta"].SubscriberCount);
+            Assert.Equal(1, inner["alice:gamma"].SubscriberCount);
+            Assert.False(table.Lookup(50).HasValue);
+            Assert.True(table.Lookup(4).HasValue);
+            Assert.Null(table.Error);
+
+            if (rows is not null)
+            {
+                Assert.Equal([4], rows.Items.Keys);
+                Assert.Equal("alice-gamma", rows.Items[4].Title);
+            }
+            else
+            {
+                Assert.False(watched[^1].HasValue);
+            }
+        }
+        finally
+        {
+            rows?.Dispose();
+            watchSub?.Dispose();
+        }
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;
