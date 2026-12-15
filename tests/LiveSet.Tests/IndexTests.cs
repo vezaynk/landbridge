@@ -843,4 +843,103 @@ public sealed class IndexTests
         Assert.Equal(whereSnapshots, indexSnapshots);
         Assert.Equal([[1], []], indexSnapshots);
     }
+
+    // Cursor PR #414 Round 10 (bc-aa37299f): a cross-thread ReactiveVar setter must switch the index query on the
+    // setter's stack before Value returns (without taking LiveScope), so code already holding the scope (whether
+    // before Apply in an earlier Connect subscriber, or inside an explicit Scope.Enter with no upsert) immediately
+    // observes the updated query items, matching Where.
+    [Fact]
+    public async Task ReactiveWhere_CrossThreadValueSetWhileScopeHeld_UpdatesQueryBeforeSetterReturnsWithoutTakingScope()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+
+        // 1. No upsert: hold the scope, set value = 2 on another thread and await its return, then check query items.
+        using (var indexProject1 = new ReactiveVar<int>(1))
+        using (var whereProject1 = new ReactiveVar<int>(1))
+        using (var indexRecorder1 = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(indexProject1))))
+        using (var whereRecorder1 = new Recorder<Todo, int>(scope.Todos.Where(whereProject1, (row, p) => row.ProjectId == p)))
+        {
+            using (((LiveTable<Todo, int>)scope.Todos).Scope.Enter())
+            {
+                var setterThread = new Thread(() =>
+                {
+                    indexProject1.Value = 2;
+                    whereProject1.Value = 2;
+                })
+                {
+                    IsBackground = true,
+                };
+                setterThread.Start();
+                Assert.True(setterThread.Join(TimeSpan.FromSeconds(5)));
+
+                if (indexRecorder1.Items.ContainsKey(1))
+                {
+                    indexProject1.Value = 9;
+                }
+
+                if (whereRecorder1.Items.ContainsKey(1))
+                {
+                    whereProject1.Value = 9;
+                }
+            }
+
+            Assert.Equal(2, indexProject1.Value);
+            Assert.Equal(2, whereProject1.Value);
+            Assert.Equal([2], indexRecorder1.Items.Keys.Order());
+            Assert.Equal([2], whereRecorder1.Items.Keys.Order());
+        }
+
+        // 2. Earlier Connect subscriber during Upsert reads query items right after cross-thread setter returns (before Apply).
+        using var inDelivery = new ManualResetEventSlim();
+        using var releaseDelivery = new ManualResetEventSlim();
+        using var indexProject2 = new ReactiveVar<int>(1);
+        using var whereProject2 = new ReactiveVar<int>(1);
+        Recorder<Todo, int>? indexRecorder2 = null;
+        Recorder<Todo, int>? whereRecorder2 = null;
+
+        using var earlySub = scope.Todos.Connect().Subscribe(changes =>
+        {
+            if (changes.Any(c => c.Key == 3))
+            {
+                inDelivery.Set();
+                Assert.True(releaseDelivery.Wait(TimeSpan.FromSeconds(5)));
+
+                if (indexRecorder2!.Items.ContainsKey(1))
+                {
+                    indexProject2.Value = 4;
+                }
+
+                if (whereRecorder2!.Items.ContainsKey(1))
+                {
+                    whereProject2.Value = 4;
+                }
+            }
+        });
+
+        indexRecorder2 = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(indexProject2)));
+        whereRecorder2 = new Recorder<Todo, int>(scope.Todos.Where(whereProject2, (row, p) => row.ProjectId == p));
+        using var _1 = indexRecorder2;
+        using var _2 = whereRecorder2;
+
+        var upsertTask = Task.Run(() => host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 1)));
+        try
+        {
+            Assert.True(inDelivery.Wait(TimeSpan.FromSeconds(5)));
+            indexProject2.Value = 9;
+            whereProject2.Value = 9;
+        }
+        finally
+        {
+            releaseDelivery.Set();
+        }
+
+        await upsertTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(9, indexProject2.Value);
+        Assert.Equal(9, whereProject2.Value);
+        Assert.Empty(indexRecorder2.Items);
+        Assert.Empty(whereRecorder2.Items);
+    }
 }
