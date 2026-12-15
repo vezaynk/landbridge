@@ -86,6 +86,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private bool _recomputeDirty;
     private bool _pendingDirty;
     private List<(TxEntry Entry, Exception Error)>? _failed;
+    private List<TxEntry>? _completed;
+    private Attachment? _rollbackAttachment;
+    private LiveContext? _rollbackContext;
     private LiveContext? _context;
     private LiveSourceRef? _resolved;
     private Attachment? _attachment;
@@ -411,9 +414,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         {
             if (RemoveTransaction(entry))
             {
+                _pendingDirty = true;
+                (_completed ??= []).Add(entry);
                 Recompute([entry.Key]);
-                PublishPending();
-                entry.Transaction.TryComplete();
+                if (_life != TableLife.Live)
+                {
+                    FlushPending();
+                    FlushCompleted();
+                }
             }
             else if (!IsQueuedFailure(entry))
             {
@@ -492,6 +500,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         PublishPending();
     }
 
+    /// <summary>Completes the transactions <see cref="Complete"/> removed. Call after the handoff is visible in the caches.</summary>
+    private void FlushCompleted()
+    {
+        if (_completed is not { Count: > 0 } completed)
+        {
+            return;
+        }
+
+        _completed = null;
+        foreach (var entry in completed)
+        {
+            entry.Transaction.TryComplete();
+        }
+    }
+
     /// <summary>Fails the transactions <see cref="RollBack"/> removed. Call after the rollback is visible in the caches.</summary>
     private void FlushFailures()
     {
@@ -519,9 +542,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
+        if (_recomputeDepth > 0 && IsCurrent(_attachment))
+        {
+            _rollbackAttachment ??= _attachment;
+            _rollbackContext ??= _context;
+        }
+
         var all = _transactions.Values.SelectMany(l => l).ToList();
         _transactions.Clear();
         _transactionCount = 0;
+        _pendingDirty = true;
         foreach (var entry in all)
         {
             (_failed ??= []).Add((entry, new LiveContextChangedException()));
@@ -530,7 +560,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
         // the keys that had transactions: everything else is reconciled by the switch.
         Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
-        PublishPending();
+        if (_life != TableLife.Live)
+        {
+            FlushPending();
+            FlushFailures();
+        }
     }
 
     private void AddTransaction(TxEntry entry)
@@ -591,7 +625,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private Optional<TRow> ComputeRaw(TKey key, out bool optimistic)
     {
         optimistic = false;
-        var row = IsCurrent(_attachment) && _attachment!.Rows.TryGetValue(key, out var synced)
+        var sourceAttachment = _rollbackAttachment ?? (IsCurrent(_attachment) ? _attachment : null);
+        var row = sourceAttachment is not null && sourceAttachment.Rows.TryGetValue(key, out var synced)
             ? Optional.Some(synced)
             : Optional<TRow>.None;
         if (!_transactions.TryGetValue(key, out var list))
@@ -661,7 +696,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     }
 
     private bool IsVisible(TRow row) =>
-        _options.VisibleWhen is not { } predicate || (_context is { } context && predicate(context, row));
+        _options.VisibleWhen is not { } predicate || ((_rollbackContext ?? _context) is { } context && predicate(context, row));
 
     /// <summary>Recomputes keys and publishes rows that differ (row comparer) in one edit per cache.</summary>
     /// <remarks>
@@ -682,50 +717,66 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        _recomputeDepth++;
-        try
+        var pending = keys;
+        for (var pass = 0; pass < 8 && _life == TableLife.Live; pass++)
         {
-            var pending = keys;
-            for (var pass = 0; pass < 4 && _life == TableLife.Live; pass++)
+            if (_attachment is not null && !IsCurrent(_attachment) && _resolved is not null && _rollbackAttachment is null)
             {
+                // _resolved moved to a new source whose Create hasn't installed yet: keep the outgoing rows on screen
+                // until that install publishes the single diff (spec §4.4).
+                _deferredRecompute = true;
+                FlushPending();
+                FlushCompleted();
+                FlushFailures();
+                break;
+            }
+
+            _recomputeDirty = false;
+            _recomputeDepth++;
+            try
+            {
+                RecomputeCore(pending);
+            }
+            finally
+            {
+                _recomputeDepth--;
+            }
+
+            if (_recomputeDirty)
+            {
+                pending = SnapshotKeys();
+                continue;
+            }
+
+            if (_rollbackAttachment is not null)
+            {
+                _rollbackAttachment = null;
+                _rollbackContext = null;
                 if (_attachment is not null && !IsCurrent(_attachment) && _resolved is not null)
                 {
-                    // _resolved moved to a new source whose Create hasn't installed yet: keep the outgoing rows on screen
-                    // until that install publishes the single diff (spec §4.4).
                     _deferredRecompute = true;
-                    FlushPending();
-                    FlushFailures();
-                    break;
                 }
-
-                _recomputeDirty = false;
-                RecomputeCore(pending);
-                if (_recomputeDirty)
-                {
-                    pending = SnapshotKeys();
-                    continue;
-                }
-
-                // Pending status and continuations run only once the settled state is in the caches. Either may re-enter.
-                FlushPending();
-                FlushFailures();
-                if (!_recomputeDirty && !_pendingDirty && _failed is not { Count: > 0 })
-                {
-                    break;
-                }
-
-                pending = SnapshotKeys();
             }
 
-            if (_life == TableLife.Live)
+            // Pending status and continuations run only once the settled state is in the caches. Either may re-enter.
+            FlushPending();
+            FlushCompleted();
+            FlushFailures();
+            if (!_recomputeDirty && !_pendingDirty && _completed is not { Count: > 0 } && _failed is not { Count: > 0 })
             {
-                FlushPending();
-                FlushFailures();
+                break;
             }
+
+            pending = SnapshotKeys();
         }
-        finally
+
+        if (_life == TableLife.Live)
         {
-            _recomputeDepth--;
+            _rollbackAttachment = null;
+            _rollbackContext = null;
+            FlushPending();
+            FlushCompleted();
+            FlushFailures();
         }
     }
 
@@ -821,6 +872,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         if (_attachment is { } attachment)
         {
             keys.UnionWith(attachment.Rows.Keys);
+        }
+
+        if (_rollbackAttachment is { } rollbackAttachment)
+        {
+            keys.UnionWith(rollbackAttachment.Rows.Keys);
         }
 
         keys.UnionWith(_transactions.Keys);
@@ -976,6 +1032,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 FailAllTransactions();
             }
 
+            _rollbackAttachment = null;
+            _rollbackContext = null;
+
             if (_attachment is not null)
             {
                 _deferredRecompute = true;
@@ -1047,6 +1106,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 // Resolving failed (fail closed): empty the view immediately, even if an earlier switch is still inside
                 // Create.
+                _rollbackAttachment = null;
+                _rollbackContext = null;
                 if (_attachment is not null)
                 {
                     _deferredRecompute = true;
@@ -1061,6 +1122,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             {
                 // Already attached to this context's source (a token refresh, a VisibleWhen-only value, or a switch
                 // that swung back before an in-flight Create finished): reconcile visibility and any deferred changes.
+                _rollbackAttachment = null;
+                _rollbackContext = null;
                 _deferredRecompute = false;
                 RecomputeAll();
             }
@@ -1124,6 +1187,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             if (Equals(wanted, current?.Source))
             {
+                _rollbackAttachment = null;
+                _rollbackContext = null;
                 if (_creating is not null)
                 {
                     // The switch swung back to the attached source before its create finished: overtake it.
@@ -1149,6 +1214,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _creating = null;
                 detached = current;
                 _attachment = null;
+                _rollbackAttachment = null;
+                _rollbackContext = null;
                 _attachError = null;
                 _deferredRecompute = false;
                 RecomputeAll();
@@ -1219,6 +1286,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 _creating = null;
                 release = _attachment;
                 _attachment = next;
+                _rollbackAttachment = null;
+                _rollbackContext = null;
                 _attachError = attachError;
                 if (next is not null)
                 {
