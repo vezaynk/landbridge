@@ -19,28 +19,9 @@ internal sealed class AnonymousLiveUser : ILiveUser
 }
 
 /// <summary>
-/// Marker for internal observers (<see cref="LiveTable{TRow, TKey}"/>) that order notifications by
-/// <see cref="LiveContext.Sequence"/> under their own scope gate and must receive newer contexts or errors concurrently
-/// even while an earlier <see cref="IObserver{T}.OnNext"/> is blocked inside a source factory.
-/// </summary>
-internal interface IConcurrentContextObserver : IObserver<LiveContext>;
-
-internal sealed class ConcurrentContextObserver(Action<LiveContext> onNext, Action<Exception> onError) : IConcurrentContextObserver
-{
-    public void OnNext(LiveContext value) => onNext(value);
-
-    public void OnError(Exception error) => onError(error);
-
-    public void OnCompleted()
-    {
-    }
-}
-
-/// <summary>
 /// Combines the scope's user stream with every <see cref="LiveContextBinding"/>. Emits nothing until each input has
 /// emitted once, then emits a new <see cref="LiveContext"/> on every input change. Delivery does not hold the shared
-/// lock, so a second change can reach a table while the first change's source is still being created; per-observer
-/// slots serialize notifications in monotonic sequence order and isolate observer exceptions.
+/// lock; per-observer slots serialize notifications in monotonic sequence order and isolate observer exceptions.
 /// </summary>
 internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContext>, IDisposable
 {
@@ -104,7 +85,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             {
                 slot = new ObserverSlot(observer);
                 initial = _latest;
-                if (!slot.IsConcurrent && initial is not null)
+                if (initial is not null)
                 {
                     slot.EnqueueNext(initial);
                 }
@@ -125,17 +106,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
             return Disposable.Empty;
         }
 
-        if (slot!.IsConcurrent)
-        {
-            if (initial is not null)
-            {
-                slot.DeliverConcurrentNext(initial);
-            }
-        }
-        else
-        {
-            slot.Drain();
-        }
+        slot!.Drain();
 
         return Disposable.Create(() =>
         {
@@ -334,13 +305,10 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
         foreach (var slot in slots)
         {
-            if (!slot.IsConcurrent)
-            {
-                slot.EnqueueNext(snapshot);
-            }
+            slot.EnqueueNext(snapshot);
         }
 
-        DeliverNextAll(slots, snapshot);
+        DrainAll(slots);
     }
 
     /// <summary>Called under <see cref="_gate"/>.</summary>
@@ -378,65 +346,20 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
         foreach (var slot in slots)
         {
-            if (!slot.IsConcurrent)
-            {
-                slot.EnqueueError(error);
-            }
+            slot.EnqueueError(error);
         }
 
-        DeliverErrorAll(slots, error);
+        DrainAll(slots);
     }
 
-    private void DeliverNextAll(ObserverSlot[] slots, LiveContext snapshot)
+    private static void DrainAll(ObserverSlot[] slots)
     {
         List<Exception>? errors = null;
         foreach (var slot in slots)
         {
             try
             {
-                if (slot.IsConcurrent)
-                {
-                    lock (_gate)
-                    {
-                        if (_disposed != 0 || _faulted || snapshot.Sequence != _epoch)
-                        {
-                            continue;
-                        }
-                    }
-
-                    slot.DeliverConcurrentNext(snapshot);
-                }
-                else
-                {
-                    slot.Drain();
-                }
-            }
-#pragma warning disable CA1031 // Isolate observer exceptions so every table receives revocation / context updates.
-            catch (Exception ex)
-#pragma warning restore CA1031
-            {
-                (errors ??= []).Add(ex);
-            }
-        }
-
-        Rethrow(errors);
-    }
-
-    private static void DeliverErrorAll(ObserverSlot[] slots, Exception error)
-    {
-        List<Exception>? errors = null;
-        foreach (var slot in slots)
-        {
-            try
-            {
-                if (slot.IsConcurrent)
-                {
-                    slot.DeliverConcurrentError(error);
-                }
-                else
-                {
-                    slot.Drain();
-                }
+                slot.Drain();
             }
 #pragma warning disable CA1031 // Isolate observer exceptions so every table receives revocation / context updates.
             catch (Exception ex)
@@ -462,9 +385,8 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     }
 
     /// <summary>
-    /// Tracks delivery for one observer. External observers are serialized in monotonic <see cref="LiveContext.Sequence"/>
-    /// order; <see cref="IConcurrentContextObserver"/>s (<see cref="LiveTable{TRow, TKey}"/>) receive newer snapshots and
-    /// errors concurrently so they can overtake a blocked source factory or fail closed immediately.
+    /// Serializes delivery for one observer in monotonic <see cref="LiveContext.Sequence"/> order, coalescing superseded
+    /// intermediate snapshots while an earlier callback is draining.
     /// </summary>
     private sealed class ObserverSlot(IObserver<LiveContext> observer)
     {
@@ -474,39 +396,6 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
         private Exception? _pendingError;
         private long _maxQueuedOrDeliveredSequence;
         private bool _stopped;
-
-        public bool IsConcurrent { get; } = observer is IConcurrentContextObserver;
-
-        public void DeliverConcurrentNext(LiveContext snapshot)
-        {
-            lock (_gate)
-            {
-                if (_stopped || _pendingError is not null || snapshot.Sequence <= _maxQueuedOrDeliveredSequence)
-                {
-                    return;
-                }
-
-                _maxQueuedOrDeliveredSequence = snapshot.Sequence;
-            }
-
-            observer.OnNext(snapshot);
-        }
-
-        public void DeliverConcurrentError(Exception error)
-        {
-            lock (_gate)
-            {
-                if (_stopped || _pendingError is not null)
-                {
-                    return;
-                }
-
-                _pendingError = error;
-                _stopped = true;
-            }
-
-            observer.OnError(error);
-        }
 
         public void EnqueueNext(LiveContext snapshot)
         {

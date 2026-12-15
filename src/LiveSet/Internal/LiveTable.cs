@@ -20,9 +20,10 @@ namespace LiveSet;
 /// <para>
 /// Threading: the table's state is guarded by its scope's gate (<see cref="LiveScope"/>), shared by every table of the
 /// scope, so a scope runs one thing at a time. The source's batches are posted to the gate and never wait for it.
-/// Switching sources is decided and installed inside the gate, but the source is created outside it (a factory may
-/// block): each switch takes a generation, and a create that a newer switch overtook is disposed instead of installed,
-/// leaving the previous source in place until the newest create lands.
+/// Switching sources (<see cref="ILiveSourceFactory{TRow, TKey}.Create"/>, subscribing, and publishing the single row
+/// diff) runs inside the gate; detached sources are disposed after the gate section exits. Each switch takes a
+/// generation, so a create overtaken re-entrantly by a newer switch is disposed after leaving the gate instead of
+/// installed.
 /// </para>
 /// <para>
 /// Failure isolation: a source may deliver to many scopes (the Electric client shares one stream per shape), so nothing
@@ -65,17 +66,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private bool _initialized;
     private TableLife _life;
 
-    // The newest switch's generation, and the source its create is for (null: no create in flight). A create whose
-    // generation is no longer the newest is disposed when it finishes.
+    // The newest switch's generation. A create whose generation is overtaken re-entrantly is disposed instead of installed.
     private long _attachGeneration;
-    private LiveSourceRef? _creating;
-
-    // A delta arrived while the attached source wasn't the resolved source's (a switch in progress): its rows were
-    // stored but not published, because visibility already follows the new context. The install publishes them.
-    private bool _deferredRecompute;
+    private int _reconcilingDepth;
+    private bool _needsRecompute;
     private bool _attachmentCheckQueued;
 
-    /// <summary>A disposed table can still have a create in flight, so lifetime and the switch are separate.</summary>
+    /// <summary>A disposed table tears down its caches once detached after leaving the gate.</summary>
     private enum TableLife
     {
         Live,
@@ -87,8 +84,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private bool _pendingDirty;
     private List<(TxEntry Entry, Exception Error)>? _failed;
     private List<TxEntry>? _completed;
-    private Attachment? _rollbackAttachment;
-    private LiveContext? _rollbackContext;
     private LiveContext? _context;
     private LiveSourceRef? _resolved;
     private Attachment? _attachment;
@@ -191,7 +186,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
-        _isSynced.Set(_creating is null && attachment is not null && attachment.IsSynced);
+        _isSynced.Set(attachment is not null && attachment.IsSynced);
         _error.Set(_contextError ?? _attachError ?? attachment?.Error ?? _localError);
     }
 
@@ -247,9 +242,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return Optional<TRow>.None;
             }
 
-            if (_attachment is not null)
+            if (IsCurrent(_attachment))
             {
-                return IsCurrent(_attachment) ? _rows.Lookup(key) : Optional<TRow>.None;
+                return _rows.Lookup(key);
             }
         }
 
@@ -537,12 +532,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     /// </summary>
     private void FailAllTransactions()
     {
-        if (_recomputeDepth > 0 && IsCurrent(_attachment))
-        {
-            _rollbackAttachment ??= _attachment;
-            _rollbackContext ??= _context;
-        }
-
         if (_transactions.Count == 0)
         {
             return;
@@ -625,7 +614,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private Optional<TRow> ComputeRaw(TKey key, out bool optimistic)
     {
         optimistic = false;
-        var sourceAttachment = _rollbackAttachment ?? (IsCurrent(_attachment) ? _attachment : null);
+        var sourceAttachment = _resolved is not null ? _attachment : null;
         var row = sourceAttachment is not null && sourceAttachment.Rows.TryGetValue(key, out var synced)
             ? Optional.Some(synced)
             : Optional<TRow>.None;
@@ -695,8 +684,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
     }
 
-    private bool IsVisible(TRow row) =>
-        _options.VisibleWhen is not { } predicate || ((_rollbackContext ?? _context) is { } context && predicate(context, row));
+    private bool IsVisible(TRow row)
+    {
+        if (_options.VisibleWhen is not { } predicate)
+        {
+            return true;
+        }
+
+        var context = IsCurrent(_attachment) || _attachment is null ? _context : _attachment.Context;
+        return context is not null && predicate(context, row);
+    }
 
     /// <summary>Recomputes keys and publishes rows that differ (row comparer) in one edit per cache.</summary>
     /// <remarks>
@@ -708,6 +705,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         if (_life != TableLife.Live)
         {
+            FlushPending();
+            FlushCompleted();
+            FlushFailures();
             return;
         }
 
@@ -720,17 +720,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         var pending = keys;
         for (var pass = 0; pass < 8 && _life == TableLife.Live; pass++)
         {
-            if (_attachment is not null && !IsCurrent(_attachment) && _resolved is not null && _rollbackAttachment is null)
-            {
-                // _resolved moved to a new source whose Create hasn't installed yet: keep the outgoing rows on screen
-                // until that install publishes the single diff (spec §4.4).
-                _deferredRecompute = true;
-                FlushPending();
-                FlushCompleted();
-                FlushFailures();
-                break;
-            }
-
             _recomputeDirty = false;
             _recomputeDepth++;
             try
@@ -748,16 +737,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 continue;
             }
 
-            if (_rollbackAttachment is not null)
-            {
-                _rollbackAttachment = null;
-                _rollbackContext = null;
-                if (_attachment is not null && !IsCurrent(_attachment) && _resolved is not null)
-                {
-                    _deferredRecompute = true;
-                }
-            }
-
             // Pending status and continuations run only once the settled state is in the caches. Either may re-enter.
             FlushPending();
             FlushCompleted();
@@ -770,14 +749,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             pending = SnapshotKeys();
         }
 
-        if (_life == TableLife.Live)
-        {
-            _rollbackAttachment = null;
-            _rollbackContext = null;
-            FlushPending();
-            FlushCompleted();
-            FlushFailures();
-        }
+        FlushPending();
+        FlushCompleted();
+        FlushFailures();
     }
 
     private void RecomputeCore(IEnumerable<TKey> keys)
@@ -874,11 +848,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             keys.UnionWith(attachment.Rows.Keys);
         }
 
-        if (_rollbackAttachment is { } rollbackAttachment)
-        {
-            keys.UnionWith(rollbackAttachment.Rows.Keys);
-        }
-
         keys.UnionWith(_transactions.Keys);
         return keys;
     }
@@ -900,7 +869,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _attachmentCheckQueued = false;
             try
             {
-                ReconcileAttachment(createInline: false);
+                ReconcileAttachment();
             }
             catch (Exception ex)
             {
@@ -999,7 +968,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         }
 
         // OnContext never throws, so a misbehaving context stream can't take this table (or its other observers) down.
-        _contextSubscription.Disposable = _liveContext.Context.Subscribe(new ConcurrentContextObserver(OnContext, OnContextError));
+        _contextSubscription.Disposable = _liveContext.Context.Subscribe(OnContext, OnContextError);
     }
 
     /// <summary>
@@ -1023,32 +992,38 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             _contextApplyTicket++;
             _contextFaulted = true;
+            _attachGeneration++;
             var previous = _resolved;
-            _resolved = null;
-            _contextError = error;
-            _attachError = null;
             if (previous is not null)
             {
                 FailAllTransactions();
+                if (_life != TableLife.Live)
+                {
+                    return;
+                }
             }
 
-            _rollbackAttachment = null;
-            _rollbackContext = null;
-
-            if (_attachment is not null)
-            {
-                _deferredRecompute = true;
-            }
-
+            var detached = _attachment;
+            _attachment = null;
+            _resolved = null;
+            _contextError = error;
+            _attachError = null;
+            _needsRecompute = false;
             if (_items.Count > 0 || _rows.Count > 0)
             {
                 RecomputeAll();
             }
 
-            PublishStatus();
+            PublishStatusContained();
+            if (detached is not null)
+            {
+                _scope.AfterExit(() =>
+                {
+                    DisposeQuietly(detached);
+                    TryTearDown();
+                });
+            }
         }
-
-        UpdateAttachment();
     }
 
     private void OnContext(LiveContext context)
@@ -1064,7 +1039,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             failure = ex;
         }
 
-        var shouldUpdateAttachment = false;
+        var wasEntered = _scope.IsEntered;
         using (_scope.Enter())
         {
             if (_life != TableLife.Live)
@@ -1074,7 +1049,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             if (_contextFaulted || (context.Sequence != 0 && context.Sequence < _contextSequence))
             {
-                // Overtaken by a newer context (its inputs notify concurrently), or after the stream failed closed.
+                // Overtaken by a newer context, or after the stream failed closed.
                 return;
             }
 
@@ -1096,7 +1071,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
             if (!Equals(previous, resolved))
             {
+                _attachGeneration++;
                 _attachError = null;
+                if (_attachment is not null && resolved is not null && !resolved.Equals(_attachment.Source))
+                {
+                    _needsRecompute = true;
+                }
             }
 
             _context = context;
@@ -1104,28 +1084,32 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _contextError = failure;
             if (resolved is null)
             {
-                // Resolving failed (fail closed): empty the view immediately, even if an earlier switch is still inside
-                // Create.
-                _rollbackAttachment = null;
-                _rollbackContext = null;
-                if (_attachment is not null)
-                {
-                    _deferredRecompute = true;
-                }
-
+                // Resolving failed (fail closed): detach and empty the view immediately.
+                var detached = _attachment;
+                _attachment = null;
+                _needsRecompute = false;
                 if (_items.Count > 0 || _rows.Count > 0)
                 {
                     RecomputeAll();
                 }
+
+                if (detached is not null)
+                {
+                    _scope.AfterExit(() =>
+                    {
+                        DisposeQuietly(detached);
+                        TryTearDown();
+                    });
+                }
             }
-            else if (IsCurrent(_attachment) && (_deferredRecompute || _options.VisibleWhen is not null))
+            else if (IsCurrent(_attachment))
             {
-                // Already attached to this context's source (a token refresh, a VisibleWhen-only value, or a switch
-                // that swung back before an in-flight Create finished): reconcile visibility and any deferred changes.
-                _rollbackAttachment = null;
-                _rollbackContext = null;
-                _deferredRecompute = false;
-                RecomputeAll();
+                _attachment!.Context = context;
+                if (_needsRecompute || _options.VisibleWhen is not null)
+                {
+                    _needsRecompute = false;
+                    RecomputeAll();
+                }
             }
 
             if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
@@ -1133,21 +1117,28 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
-            PublishStatus();
-            shouldUpdateAttachment = _life == TableLife.Live && !_contextFaulted && ticket == _contextApplyTicket;
-        }
+            PublishStatusContained();
+            if (_life != TableLife.Live || _contextFaulted || ticket != _contextApplyTicket)
+            {
+                return;
+            }
 
-        if (shouldUpdateAttachment)
-        {
-            UpdateAttachment();
+            if (wasEntered)
+            {
+                QueueAttachmentCheck();
+            }
+            else
+            {
+                ReconcileAttachment();
+            }
         }
     }
 
     /// <summary>
     /// Attaches to the source the table should read now, or detaches. Never throws: an attach failure detaches the
     /// previous source (fail closed) and surfaces as <see cref="Error"/>. Inside a gate section (a subscriber releasing
-    /// the table from a callback, say) it runs once the section ends, unless <paramref name="needNow"/>: a new holder
-    /// that reads the rows at once.
+    /// the table from a callback, or a context switch raised from a source's delivery) it runs once the section ends,
+    /// unless <paramref name="needNow"/>: a new holder that reads the rows at once.
     /// </summary>
     private void UpdateAttachment(bool needNow = false)
     {
@@ -1161,147 +1152,137 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             return;
         }
 
-        ReconcileAttachment(createInline: true);
+        ReconcileAttachment();
     }
 
     /// <summary>
-    /// Decides inside the gate what the table should read, and installs it there: nothing to do, a detach, or a switch
-    /// that creates the new source outside the gate (a factory may block): now, or, when called inside the gate, on
-    /// this thread right after it leaves. A newer switch overtakes an older one; the older create is then disposed.
+    /// Creates, subscribes to, and installs the wanted source inside the gate, publishing one diff against the previous
+    /// rows. Detached or re-entrantly overtaken sources are disposed after the gate section exits.
     /// </summary>
-    private void ReconcileAttachment(bool createInline)
+    private void ReconcileAttachment()
     {
-        LiveSourceRef? desired = null;
-        long generation = 0;
-        LiveSeed<TRow>? seed = null;
-        Attachment? detached = null;
         using (_scope.Enter())
         {
-            LiveSourceRef? wanted = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
-            var current = _attachment;
-            if (wanted is not null && wanted.Equals(_creating))
+            if (_reconcilingDepth > 0)
             {
-                // Already being created; that create installs it.
                 return;
             }
 
-            if (Equals(wanted, current?.Source))
+            if (_recomputeDepth > 0)
             {
-                _rollbackAttachment = null;
-                _rollbackContext = null;
-                if (_creating is not null)
-                {
-                    // The switch swung back to the attached source before its create finished: overtake it.
-                    _attachGeneration++;
-                    _creating = null;
-                    PublishStatusContained();
-                }
+                QueueAttachmentCheck();
+                return;
+            }
 
-                if (_deferredRecompute)
+            _reconcilingDepth++;
+            try
+            {
+                for (var pass = 0; pass < 8; pass++)
                 {
-                    // Back on the attached source: publish what arrived meanwhile.
-                    _deferredRecompute = false;
+                    LiveSourceRef? wanted = _life == TableLife.Live && (_holders > 0 || _transactionCount > 0) ? _resolved : null;
+                    var current = _attachment;
+                    if (Equals(wanted, current?.Source))
+                    {
+                        if (current is not null)
+                        {
+                            current.Context = _context;
+                        }
+
+                        if (_needsRecompute)
+                        {
+                            _needsRecompute = false;
+                            RecomputeAll();
+                            PublishStatusContained();
+                        }
+
+                        return;
+                    }
+
+                    if (wanted is null)
+                    {
+                        _attachGeneration++;
+                        _attachment = null;
+                        _attachError = null;
+                        _needsRecompute = false;
+                        RecomputeAll();
+                        PublishStatusContained();
+                        if (current is not null)
+                        {
+                            _scope.AfterExit(() =>
+                            {
+                                DisposeQuietly(current);
+                                TryTearDown();
+                            });
+                        }
+
+                        return;
+                    }
+
+                    var generation = ++_attachGeneration;
+                    LiveSeed<TRow>? seed = null;
+                    if (!_everAttached)
+                    {
+                        _everAttached = true;
+                        seed = _pendingSeed is { } s && string.Equals(s.SourceKey, wanted.Key, StringComparison.Ordinal) ? s : null;
+                        _pendingSeed = null;
+                    }
+
+                    Attachment? next = null;
+                    Exception? attachError = null;
+                    try
+                    {
+                        next = Attach(wanted, seed);
+                    }
+                    catch (Exception ex)
+                    {
+                        attachError = ex;
+                    }
+
+                    if (generation != _attachGeneration)
+                    {
+                        // Overtaken re-entrantly during Attach: dispose the superseded source after leaving the gate
+                        // and reconcile toward the latest state.
+                        if (next is not null)
+                        {
+                            _scope.AfterExit(() =>
+                            {
+                                DisposeQuietly(next);
+                                TryTearDown();
+                            });
+                        }
+
+                        continue;
+                    }
+
+                    var release = _attachment;
+                    _attachment = next;
+                    _attachError = attachError;
+                    _needsRecompute = false;
+                    if (next is not null)
+                    {
+                        next.Context = _context;
+                        _localError = null;
+                    }
+
                     RecomputeAll();
-                }
+                    PublishStatusContained();
+                    if (release is not null)
+                    {
+                        _scope.AfterExit(() =>
+                        {
+                            DisposeQuietly(release);
+                            TryTearDown();
+                        });
+                    }
 
-                return;
-            }
-
-            if (wanted is null)
-            {
-                // Released, disposed, or failed closed: detach now and overtake any create in flight.
-                _attachGeneration++;
-                _creating = null;
-                detached = current;
-                _attachment = null;
-                _rollbackAttachment = null;
-                _rollbackContext = null;
-                _attachError = null;
-                _deferredRecompute = false;
-                RecomputeAll();
-                PublishStatusContained();
-            }
-            else
-            {
-                desired = wanted;
-                generation = ++_attachGeneration;
-                _creating = desired;
-                PublishStatusContained();
-                if (!_everAttached)
-                {
-                    _everAttached = true;
-                    seed = _pendingSeed is { } s && string.Equals(s.SourceKey, desired.Key, StringComparison.Ordinal) ? s : null;
-                    _pendingSeed = null;
+                    return;
                 }
             }
-        }
-
-        if (desired is null)
-        {
-            // Unsubscribing can block too: never while holding the gate (on a deferred check, after this thread leaves).
-            _scope.AfterExit(() =>
+            finally
             {
-                DisposeQuietly(detached);
-                TryTearDown();
-            });
-            return;
-        }
-
-        if (createInline)
-        {
-            CreateAndInstall(desired, generation, seed);
-        }
-        else
-        {
-            // Inside the gate (a deferred check): create once this thread has left it.
-            _scope.AfterExit(() => CreateAndInstall(desired, generation, seed));
-        }
-    }
-
-    /// <summary>Creates the source outside the gate, then installs it inside, unless a newer switch overtook it.</summary>
-    private void CreateAndInstall(LiveSourceRef desired, long generation, LiveSeed<TRow>? seed)
-    {
-        Attachment? next = null;
-        Exception? attachError = null;
-        try
-        {
-            next = Attach(desired, seed);
-        }
-        catch (Exception ex)
-        {
-            attachError = ex;
-        }
-
-        Attachment? release;
-        using (_scope.Enter())
-        {
-            if (generation != _attachGeneration)
-            {
-                // Overtaken (another user, a release, a disposal): never install or fail closed for it. Whatever is
-                // attached stays until the newest switch lands.
-                release = next;
-            }
-            else
-            {
-                _creating = null;
-                release = _attachment;
-                _attachment = next;
-                _rollbackAttachment = null;
-                _rollbackContext = null;
-                _attachError = attachError;
-                if (next is not null)
-                {
-                    _localError = null;
-                }
-
-                _deferredRecompute = false;
-                RecomputeAll();
-                PublishStatusContained();
+                _reconcilingDepth--;
             }
         }
-
-        DisposeQuietly(release);
-        TryTearDown();
     }
 
     // Releasing a source must not leave the switch half done.
@@ -1327,7 +1308,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Attachment? attachment = null;
         try
         {
-            attachment = new Attachment(this, source, created, usableSeed);
+            attachment = new Attachment(this, source, created, usableSeed) { Context = _context };
             attachment.Start();
             return attachment;
         }
@@ -1385,20 +1366,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            if (!IsCurrent(attachment))
+            {
+                _needsRecompute = true;
+                return;
+            }
+
             try
             {
-                if (!IsCurrent(attachment))
+                if (_needsRecompute)
                 {
-                    // Outgoing attachment: the context (and so VisibleWhen) is already the next one's, while these
-                    // rows are still the previous source's. Publishing them would flash the next user's view of the
-                    // wrong rows (or none); the switch publishes one diff when it installs the new source (spec §4.4).
-                    _deferredRecompute = true;
-                    return;
-                }
-
-                if (_deferredRecompute)
-                {
-                    _deferredRecompute = false;
+                    _needsRecompute = false;
                     RecomputeAll();
                 }
                 else
@@ -1556,10 +1534,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
 
             _life = TableLife.Disposed;
+            _attachGeneration++;
 
             // In-flight transactions keep running; their outcome only resolves IsPersisted now.
             _transactions.Clear();
             _transactionCount = 0;
+            FlushCompleted();
             FlushFailures();
         }
 
@@ -1573,8 +1553,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             // A handler's cancellation callback threw; disposal goes on.
         }
 
-        // Detaches now; a create still in flight is overtaken and disposes its source when it finishes.
+        // Detaches now; any create in flight on this stack is overtaken and disposed after leaving the gate.
         UpdateAttachment();
+        _scope.AfterExit(TryTearDown);
 
         // _cts is not disposed: in-flight handlers may still read or register on its (cancelled) token.
     }
@@ -1584,7 +1565,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     {
         using (_scope.Enter())
         {
-            if (_life != TableLife.Disposed || _creating is not null || _attachment is not null)
+            if (_life != TableLife.Disposed || _reconcilingDepth > 0 || _attachment is not null)
             {
                 return;
             }
@@ -1631,6 +1612,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public LiveSourceRef Source { get; } = source;
 
         public LiveSource<TRow, TKey> Created { get; } = created;
+
+        public LiveContext? Context { get; set; }
 
         /// <summary>The source's rows (guarded by the scope's gate).</summary>
         public Dictionary<TKey, TRow> Rows { get; } = seed is null

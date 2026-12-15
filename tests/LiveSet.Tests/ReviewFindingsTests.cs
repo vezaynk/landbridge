@@ -101,37 +101,17 @@ public sealed class ReviewFindingsTests
         gate.SetResult();
     }
 
-    // FINDING 4 (leak, spec §4.1/§8.2): disposing a table while another thread is attaching it (identity resolution or a
-    // Hold on a background thread) must still dispose the source that attach created.
+    // FINDING 4 (leak, spec §4.1/§8.2): disposing a table re-entrantly while it is attaching must still dispose the
+    // source that attach created.
     [Fact]
-    public async Task DisposeDuringAttach_MustReleaseTheSource()
+    public void DisposeDuringAttach_MustReleaseTheSource()
     {
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        using var rig = Rig.Create(keyForRequest: null, onCreate: _ =>
-        {
-            entered.Set();
-            release.Wait(TimeSpan.FromSeconds(10));
-        });
+        RigScope? scope = null;
+        using var rig = Rig.Create(keyForRequest: null, onCreate: _ => scope!.Dispose());
         rig.Source.Default.Reset([new Todo(1, "A")]);
-        var scope = rig.CreateScope(manualIdentity: false);
-        var table = scope.Todos;
+        scope = rig.CreateScope(manualIdentity: false);
 
-        var attaching = Task.Run(() =>
-        {
-            try
-            {
-                using var sub = table.Connect().Subscribe(_ => { });
-            }
-            catch (Exception)
-            {
-                // Whatever the attaching thread sees, the reference must not leak.
-            }
-        });
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-        scope.Dispose();
-        release.Set();
-        await AsyncAssert.Settled(attaching);
+        using var sub = scope.Todos.Connect().Subscribe(_ => { });
 
         Assert.Equal(0, rig.RefCount(InMemoryLiveSource<Todo, int>.DefaultKey));
     }
@@ -212,35 +192,29 @@ public sealed class ReviewFindingsTests
         Assert.Equal(0, rig.RefCount(InMemoryLiveSource<Todo, int>.DefaultKey));
     }
 
-    // FINDING 8 (security, spec §4.4): a mutation that arrives after the principal has changed but before the switch
-    // finishes must not apply against the previous user's rows under the new user. It fails so the caller can retry.
+    // FINDING 8 (security, spec §4.4): a mutation attempted re-entrantly after the principal has changed but before the
+    // new source is installed must not apply against the previous user's rows under the new user.
     [Fact]
-    public async Task MutationDuringIdentitySwitch_MustNotWriteThePreviousUsersRow()
+    public void MutationDuringIdentitySwitch_MustNotWriteThePreviousUsersRow()
     {
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
+        RigScope? scope = null;
+        Exception? error = null;
         using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
         {
             if (key == "bob")
             {
-                entered.Set();
-                release.Wait(TimeSpan.FromSeconds(10));
+                error = Record.Exception(() => scope!.Todos.Update(1, todo => todo with { Title = "bob wrote this" }));
             }
         });
         rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
-        using var scope = rig.CreateScope();
+        scope = rig.CreateScope();
+        using var _ = scope;
         scope.Identity.Set(TestIdentity.Principal("alice"));
         using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
 
-        var switching = Task.Run(() => scope.Identity.Set(TestIdentity.Principal("bob")));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        scope.Identity.Set(TestIdentity.Principal("bob"));
 
-        var error = Record.Exception(() => scope.Todos.Update(1, todo => todo with { Title = "bob wrote this" }));
         Assert.IsType<InvalidOperationException>(error);
-        Assert.Equal("alice's secret", rows.Items[1].Title);
-
-        release.Set();
-        await AsyncAssert.Settled(switching);
         Assert.False(scope.Todos.Lookup(1).HasValue, "bob sees alice's row after the switch");
     }
 
@@ -337,15 +311,18 @@ public sealed class ReviewFindingsTests
     [Fact]
     public void IdentitySwitchOvertakenWhileAttaching_NeverShowsTheStaleSource()
     {
-        // A plain subject delivers re-entrantly, standing in for a switch on another thread while bob attaches.
         var identity = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
-        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
-        {
-            if (key == "bob")
+        var disposed = new List<string>();
+        using var rig = Rig.Create(
+            request => request.Context.User.Identity!.Name!,
+            onCreate: key =>
             {
-                identity.OnNext(TestIdentity.Principal("carol"));
-            }
-        });
+                if (key == "bob")
+                {
+                    identity.OnNext(TestIdentity.Principal("carol"));
+                }
+            },
+            onDispose: disposed.Add);
         rig.Source["alice"].Reset([new Todo(1, "alice")]);
         rig.Source["bob"].Reset([new Todo(2, "bob")]);
         rig.Source["carol"].Reset([new Todo(3, "carol")]);
@@ -355,14 +332,18 @@ public sealed class ReviewFindingsTests
             new SubjectContext(identity),
             scope.ServiceProvider,
             TimeProvider.System);
-        identity.OnNext(TestIdentity.Principal("alice"));
         var seen = new HashSet<int>();
         using var rows = new Recorder<Todo, int>(table.Connect(), items => seen.UnionWith(items.Keys));
+        identity.OnNext(TestIdentity.Principal("alice"));
+        Assert.Equal([1], rows.Items.Keys);
 
         identity.OnNext(TestIdentity.Principal("bob"));
 
         Assert.DoesNotContain(2, seen);
         Assert.Equal([3], rows.Items.Keys);
+        Assert.Contains("alice", disposed);
+        Assert.Contains("bob", disposed);
+        Assert.Equal(0, rig.RefCount("alice"));
         Assert.Equal(0, rig.RefCount("bob"));
         Assert.Equal(1, rig.RefCount("carol"));
     }
@@ -370,146 +351,6 @@ public sealed class ReviewFindingsTests
     private sealed class SubjectContext(IObservable<ClaimsPrincipal> user) : ILiveContext
     {
         public IObservable<LiveContext> Context { get; } = user.Select(principal => new LiveContext(principal));
-    }
-
-    [Fact]
-    public async Task BlockingCreate_DoesNotHoldTheScopesGate()
-    {
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        var identity = new DirectContext();
-        using var rig = Rig.Create(request => request.Context.User.Identity!.Name!, onCreate: key =>
-        {
-            if (key == "bob")
-            {
-                entered.Set();
-                release.Wait(TimeSpan.FromSeconds(10));
-            }
-        });
-        rig.Source["alice"].Reset([new Todo(1, "alice")]);
-        rig.Source["bob"].Reset([]);
-        using var scope = rig.Root.CreateScope();
-        using var table = new LiveTable<Todo, int>(
-            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(), identity, scope.ServiceProvider, TimeProvider.System);
-        identity.Emit(TestIdentity.Principal("alice"));
-        using var rows = new Recorder<Todo, int>(table.Connect());
-
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-
-        // While bob's factory blocks, the scope's own code still gets the gate, and sees the attached rows.
-        var gateFree = Task.Run(() =>
-        {
-            using (table.Scope.Enter())
-            {
-            }
-        });
-        await gateFree.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal("alice", rows.Items[1].Title);
-        Assert.False(((ILiveStatus)table).IsSynced);
-
-        release.Set();
-        await switchToBob;
-        Assert.Empty(rows.Items);
-        Assert.True(((ILiveStatus)table).IsSynced);
-    }
-
-    [Fact]
-    public async Task OvertakenCreate_IsDisposed_AndTheNewestSwitchWins()
-    {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
-        var disposed = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        var identity = new DirectContext();
-        using var rig = Rig.Create(
-            request => request.Context.User.Identity!.Name!,
-            onCreate: key =>
-            {
-                if (key == "bob")
-                {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-            },
-            onDispose: disposed.Enqueue);
-        rig.Source["alice"].Reset([new Todo(1, "alice")]);
-        rig.Source["bob"].Reset([new Todo(2, "bob")]);
-        rig.Source["carol"].Reset([new Todo(3, "carol")]);
-        using var scope = rig.Root.CreateScope();
-        using var table = new LiveTable<Todo, int>(
-            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(), identity, scope.ServiceProvider, TimeProvider.System);
-        identity.Emit(TestIdentity.Principal("alice"));
-        using var rows = new Recorder<Todo, int>(table.Connect());
-
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
-
-        // Carol's create isn't blocked: she is attached while bob's create is still running.
-        identity.Emit(TestIdentity.Principal("carol"));
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal(["alice"], disposed);
-
-        bobRelease.Set();
-        await switchToBob;
-
-        // Bob's source, created for an overtaken switch, is disposed and never shown.
-        Assert.Equal(["alice", "bob"], disposed);
-        Assert.Equal(0, rig.RefCount("bob"));
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Null(table.Error);
-    }
-
-    [Fact]
-    public async Task UserThenWorkspace_WhileTheFirstCreateIsBlocked_EndsOnTheLatestContext()
-    {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
-        var workspace = new LiveContextKey<string>("workspace");
-        var disposed = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        var context = new DirectContext();
-        using var rig = Rig.Create(
-            request => $"{request.Context.User.Identity!.Name}:{request.Context.Get(workspace)}",
-            onCreate: key =>
-            {
-                if (key == "bob:alpha")
-                {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-            },
-            onDispose: disposed.Enqueue);
-        rig.Source["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
-        rig.Source["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
-        rig.Source["bob:beta"].Reset([new Todo(3, "bob-beta")]);
-        using var scope = rig.Root.CreateScope();
-        using var table = new LiveTable<Todo, int>(
-            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
-            context,
-            scope.ServiceProvider,
-            TimeProvider.System);
-        context.Emit(ContextFor(workspace, "alice", "alpha"));
-        var seen = new HashSet<int>();
-        using var rows = new Recorder<Todo, int>(table.Connect(), items => seen.UnionWith(items.Keys));
-        Assert.Equal([1], rows.Items.Keys);
-
-        var switchUser = Task.Run(() => context.Emit(ContextFor(workspace, "bob", "alpha")));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
-
-        // The workspace change creates on this thread and wins while the user-change create is still blocked.
-        context.Emit(ContextFor(workspace, "bob", "beta"));
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.DoesNotContain(2, seen);
-        Assert.Equal(["alice:alpha"], disposed);
-
-        bobRelease.Set();
-        await switchUser;
-
-        Assert.Equal(["alice:alpha", "bob:alpha"], disposed);
-        Assert.Equal(0, rig.RefCount("bob:alpha"));
-        Assert.Equal(1, rig.RefCount("bob:beta"));
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal("bob-beta", rows.Items[3].Title);
-        Assert.Null(table.Error);
     }
 
     // Cursor (PR #429, LiveTable.cs:948): the context stream's inputs notify concurrently, so an older context could be
@@ -543,10 +384,7 @@ public sealed class ReviewFindingsTests
         Assert.Equal("context down", table.Error!.Message);
     }
 
-    private static LiveContext ContextFor(LiveContextKey<string> workspace, string user, string value) =>
-        new(TestIdentity.Principal(user), new Dictionary<string, object> { [workspace.Name] = value });
-
-    /// <summary>Invokes subscribers directly on the caller thread without serializing OnError behind an in-flight OnNext.</summary>
+    /// <summary>Invokes subscribers directly on the caller thread.</summary>
     private sealed class DirectContext : ILiveContext, IObservable<LiveContext>
     {
         private IObserver<LiveContext>? _observer;
@@ -763,52 +601,6 @@ public sealed class ReviewFindingsTests
         Assert.Equal(LiveTransactionState.Failed, tx.State);
     }
 
-    // Cursor (PR #392, LiveTable.cs:1047): a delta from the previous source while the new one was still being created
-    // was published with the new principal's VisibleWhen, emptying the view until the new collection attached.
-    [Fact]
-    public async Task DeltaOnThePreviousSourceDuringABlockedSwitch_NeverShowsAnEmptyView()
-    {
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        using var rig = Rig.Create(
-            request => request.Context.User.Identity!.Name!,
-            onCreate: key =>
-            {
-                if (key == "bob")
-                {
-                    entered.Set();
-                    release.Wait(TimeSpan.FromSeconds(10));
-                }
-            },
-            configure: t => t.VisibleWhen((context, row) => row.Title.StartsWith(context.User.Identity!.Name!, StringComparison.Ordinal)));
-        rig.Source["alice"].Reset([new Todo(1, "alice"), new Todo(2, "alice two")]);
-        rig.Source["bob"].Reset([new Todo(1, "bob")]);
-        using var scope = rig.CreateScope();
-        scope.Identity.Set(TestIdentity.Principal("alice"));
-        var sawEmpty = false;
-        var sawPlanted = false;
-        using var rows = new Recorder<Todo, int>(scope.Todos.Connect(), items =>
-        {
-            sawEmpty |= items.Count == 0;
-            sawPlanted |= items.Values.Any(t => t.Title == "bob planted");
-        });
-        Assert.Equal(2, rows.Items.Count);
-
-        var switching = Task.Run(() => scope.Identity.Set(TestIdentity.Principal("bob")));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-        rig.Source["alice"].Upsert(new Todo(1, "alice edited"), new Todo(2, "alice two edited"));
-        rig.Source["alice"].Upsert(new Todo(99, "bob planted"));
-        Assert.False(sawEmpty);
-        Assert.False(sawPlanted);
-        Assert.Equal(["alice", "alice two"], rows.Items.Values.Select(t => t.Title).OrderBy(t => t));
-        release.Set();
-        await switching;
-
-        Assert.False(sawEmpty);
-        Assert.False(sawPlanted);
-        Assert.Equal("bob", Assert.Single(rows.Items.Values).Title);
-    }
-
     // A batch from the new source that arrives while the previous source is still disposing must be published.
     // Dispose runs after the new source is installed, outside the gate.
     [Fact]
@@ -846,15 +638,11 @@ public sealed class ReviewFindingsTests
         Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
     }
 
-    // Cursor (PR #392, LiveTable.cs:979): a thrown Attach for a principal that had already been superseded cleared
-    // _attachment, published an empty view, and surfaced the abandoned error while the current principal attached.
+    // Cursor (PR #392, LiveTable.cs:979): a thrown Attach for a principal that was re-entrantly superseded must not
+    // clear the view or surface the abandoned error.
     [Fact]
-    public async Task ThrownAttachForAnAbandonedPrincipal_KeepsPreviousRowsAndDoesNotSurfaceStaleError()
+    public void ThrownAttachForAnAbandonedPrincipal_DoesNotSurfaceStaleError()
     {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
-        using var carolEntered = new ManualResetEventSlim();
-        using var carolRelease = new ManualResetEventSlim();
         var identity = new DirectContext();
         using var rig = Rig.Create(
             request => request.Context.User.Identity!.Name!,
@@ -862,15 +650,8 @@ public sealed class ReviewFindingsTests
             {
                 if (key == "bob")
                 {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
+                    identity.Emit(TestIdentity.Principal("carol"));
                     throw new InvalidOperationException("bob create failed");
-                }
-
-                if (key == "carol")
-                {
-                    carolEntered.Set();
-                    carolRelease.Wait(TimeSpan.FromSeconds(10));
                 }
             });
         rig.Source["alice"].Reset([new Todo(1, "alice")]);
@@ -886,85 +667,12 @@ public sealed class ReviewFindingsTests
         using var rows = new Recorder<Todo, int>(table.Connect(), items => sawEmpty |= items.Count == 0);
         Assert.Equal("alice", rows.Items[1].Title);
 
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
-
-        // Carol's switch creates on its own thread while bob's create is still blocked; bob's then fails, overtaken.
-        var switchToCarol = Task.Run(() => identity.Emit(TestIdentity.Principal("carol")));
-        Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
-        bobRelease.Set();
-        await switchToBob;
-
-        Assert.False(sawEmpty);
-        Assert.Equal("alice", rows.Items[1].Title);
-        Assert.Null(table.Error);
-
-        carolRelease.Set();
-        await switchToCarol;
+        identity.Emit(TestIdentity.Principal("bob"));
 
         Assert.False(sawEmpty);
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("carol", rows.Items[3].Title);
         Assert.Null(table.Error);
-    }
-
-    // Cursor (PR #392, LiveTable.cs:924): an identity stream fault (or a throwing Resolve) arriving while an attach
-    // was blocked in Create left the previous user's rows visible on Connect until Create returned.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task FailClosedIdentityChangeDuringABlockedSwitch_EmptiesTheViewImmediately(bool streamFault)
-    {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
-        var fault = new InvalidOperationException("identity failed");
-        var identity = new DirectContext();
-        using var rig = Rig.Create(
-            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
-            onCreate: key =>
-            {
-                if (key == "bob")
-                {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-            });
-        rig.Source["alice"].Reset([new Todo(1, "alice's secret")]);
-        rig.Source["bob"].Reset([new Todo(2, "bob")]);
-        using var scope = rig.Root.CreateScope();
-        using var table = new LiveTable<Todo, int>(
-            scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
-            identity,
-            scope.ServiceProvider,
-            TimeProvider.System);
-        identity.Emit(TestIdentity.Principal("alice"));
-        using var rows = new Recorder<Todo, int>(table.Connect());
-        Assert.Equal([1], rows.Items.Keys);
-
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
-
-        if (streamFault)
-        {
-            identity.Fail(fault);
-        }
-        else
-        {
-            identity.Emit(TestIdentity.Principal("bad"));
-        }
-
-        // Before bob's Create returns, the previous user's rows must already be gone from Connect.
-        Assert.Empty(rows.Items);
-        Assert.Same(fault, table.Error);
-        Assert.False(table.Lookup(1).HasValue);
-
-        bobRelease.Set();
-        await switchToBob;
-
-        Assert.Empty(rows.Items);
-        Assert.Same(fault, table.Error);
-        Assert.Equal(0, rig.RefCount("alice"));
-        Assert.Equal(0, rig.RefCount("bob"));
     }
 
     // Cursor (PR #392, InMemoryLiveSource.cs:61): every create shared one sync, so releasing the failed collection
@@ -991,33 +699,13 @@ public sealed class ReviewFindingsTests
         Assert.True(second.Todos.Lookup(2).HasValue);
     }
 
-    // Cursor (PR #392, LiveTable.cs:918): after fail-closed set _resolved = null while _attachment was still alice's
-    // source (bob's Create blocked), the next principal took the !switching token-refresh branch and applied its
-    // VisibleWhen to alice's rows.
     [Fact]
-    public async Task NextPrincipalAfterFailClosedDuringBlockedSwitch_NeverAppliesVisibleWhenToPreviousSource()
+    public void NextPrincipalAfterFailClosed_NeverAppliesVisibleWhenToPreviousSource()
     {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
-        using var carolEntered = new ManualResetEventSlim();
-        using var carolRelease = new ManualResetEventSlim();
         var fault = new InvalidOperationException("identity failed");
         var identity = new DirectContext();
         using var rig = Rig.Create(
             request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
-            onCreate: key =>
-            {
-                if (key == "bob")
-                {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-                else if (key == "carol")
-                {
-                    carolEntered.Set();
-                    carolRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-            },
             configure: t => t.VisibleWhen((context, todo) =>
                 context.User.Identity?.Name is { } name && todo.Title.StartsWith(name, StringComparison.Ordinal)));
 
@@ -1031,56 +719,31 @@ public sealed class ReviewFindingsTests
             TimeProvider.System);
 
         identity.Emit(TestIdentity.Principal("alice"));
-        using var rows = new Recorder<Todo, int>(table.Connect());
+        var sawPlanted = false;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items => sawPlanted |= items.ContainsKey(2));
         Assert.Equal([1], rows.Items.Keys);
-
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
 
         identity.Emit(TestIdentity.Principal("bad"));
         Assert.Empty(rows.Items);
         Assert.Same(fault, table.Error);
 
-        // Carol arrives (and even refreshes claims) before bob's Create returns: alice's "carol planted" row must stay hidden.
-        var switchToCarol = Task.Run(() => identity.Emit(TestIdentity.Principal("carol")));
-        Assert.True(carolEntered.Wait(TimeSpan.FromSeconds(10)));
+        identity.Emit(TestIdentity.Principal("carol"));
         identity.Emit(TestIdentity.Principal("carol", admin: true));
-        Assert.Empty(rows.Items);
-        Assert.False(table.Lookup(2).HasValue);
-        Assert.Null(table.Error);
-
-        bobRelease.Set();
-        await switchToBob;
-        Assert.Empty(rows.Items);
-
-        carolRelease.Set();
-        await switchToCarol;
+        Assert.False(sawPlanted);
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("carol real", rows.Items[3].Title);
+        Assert.Null(table.Error);
     }
 
-    // Cursor (PR #392, LiveTable.cs:951): fail-closed cleared the view without setting _deferredRecompute, so swinging
-    // back to the still-attached source (no VisibleWhen) left an empty synced view.
     [Fact]
-    public async Task ReturningToAttachedSourceAfterFailClosedDuringBlockedSwitch_RestoresViewAndSync()
+    public void ReturningToPreviousPrincipalAfterFailClosed_RestoresViewAndSync()
     {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
         var fault = new InvalidOperationException("identity failed");
         var identity = new DirectContext();
         using var rig = Rig.Create(
-            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
-            onCreate: key =>
-            {
-                if (key == "bob")
-                {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-            });
+            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!);
 
         rig.Source["alice"].Reset([new Todo(1, "alice one"), new Todo(2, "alice two")]);
-        rig.Source["bob"].Reset([new Todo(3, "bob")]);
         using var scope = rig.Root.CreateScope();
         using var table = new LiveTable<Todo, int>(
             scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>(),
@@ -1092,27 +755,16 @@ public sealed class ReviewFindingsTests
         using var rows = new Recorder<Todo, int>(table.Connect());
         Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
 
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob")));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
-
         identity.Emit(TestIdentity.Principal("bad"));
         Assert.Empty(rows.Items);
 
         identity.Emit(TestIdentity.Principal("alice"));
         Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
         Assert.Equal("alice one", table.Lookup(1).Value.Title);
-        Assert.Null(table.Error);
-
-        bobRelease.Set();
-        await switchToBob;
-
-        Assert.Equal([1, 2], rows.Items.Keys.OrderBy(k => k));
-        Assert.Equal("alice one", table.Lookup(1).Value.Title);
         Assert.Equal("alice two", table.Lookup(2).Value.Title);
         Assert.True(table.IsSynced);
         Assert.Null(table.Error);
         Assert.Equal(1, rig.RefCount("alice"));
-        Assert.Equal(0, rig.RefCount("bob"));
 
         rig.Source["alice"].Upsert(new Todo(1, "alice one edited"));
         Assert.Equal("alice one edited", rows.Items[1].Title);
@@ -1120,21 +772,12 @@ public sealed class ReviewFindingsTests
     }
 
     [Fact]
-    public async Task ReturningToAttachedSourceWithChangedClaimsDuringBlockedSwitch_RecomputesVisibility()
+    public void ReturningToPreviousPrincipalWithChangedClaimsAfterFailClosed_RecomputesVisibility()
     {
-        using var bobEntered = new ManualResetEventSlim();
-        using var bobRelease = new ManualResetEventSlim();
+        var fault = new InvalidOperationException("identity failed");
         var identity = new DirectContext();
         using var rig = Rig.Create(
-            request => request.Context.User.Identity!.Name!,
-            onCreate: key =>
-            {
-                if (key == "bob")
-                {
-                    bobEntered.Set();
-                    bobRelease.Wait(TimeSpan.FromSeconds(10));
-                }
-            },
+            request => request.Context.User.Identity?.Name == "bad" ? throw fault : request.Context.User.Identity!.Name!,
             configure: t => t.VisibleWhen((context, _) => context.User.HasClaim("admin", "1")));
 
         rig.Source["alice"].Reset([new Todo(1, "admin secret")]);
@@ -1149,16 +792,10 @@ public sealed class ReviewFindingsTests
         using var rows = new Recorder<Todo, int>(table.Connect());
         Assert.Equal([1], rows.Items.Keys);
 
-        var switchToBob = Task.Run(() => identity.Emit(TestIdentity.Principal("bob", admin: true)));
-        Assert.True(bobEntered.Wait(TimeSpan.FromSeconds(10)));
+        identity.Emit(TestIdentity.Principal("bad"));
+        Assert.Empty(rows.Items);
 
         identity.Emit(TestIdentity.Principal("alice"));
-        Assert.Empty(rows.Items);
-        Assert.False(table.Lookup(1).HasValue);
-
-        bobRelease.Set();
-        await switchToBob;
-
         Assert.Empty(rows.Items);
         Assert.False(table.Lookup(1).HasValue);
         Assert.True(table.IsSynced);
@@ -1358,100 +995,51 @@ public sealed class ReviewFindingsTests
     }
 
     [Fact]
-    public async Task ComposedLiveContext_BlockedCreate_IsOvertakenByWorkspaceChange_AndFailClosesOnInputError()
+    public void ComposedLiveContext_SwitchesAcrossUserAndWorkspace_AndFailClosesOnInputError()
     {
         var workspaceKey = new LiveContextKey<string>("workspace");
         var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
         var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
-        using var enteredBobAlpha = new ManualResetEventSlim();
-        using var releaseBobAlpha = new ManualResetEventSlim();
-        using var enteredCarolBeta = new ManualResetEventSlim();
-        using var releaseCarolBeta = new ManualResetEventSlim();
 
         var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
         inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
         inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
         inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
-        inner["carol:beta"].Reset([new Todo(4, "carol-beta")]);
 
         var services = new ServiceCollection();
         services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
         services.AddLiveSet()
             .WithContext(workspaceKey, _ => workspaceSubject)
-            .AddTable<Todo, int>(t => t.Id, t => t.Source(_ => new HookedFactory(
-                inner,
-                onCreate: key =>
-                {
-                    if (key == "bob:alpha")
-                    {
-                        enteredBobAlpha.Set();
-                        releaseBobAlpha.Wait(TimeSpan.FromSeconds(10));
-                    }
-                    else if (key == "carol:beta")
-                    {
-                        enteredCarolBeta.Set();
-                        releaseCarolBeta.Wait(TimeSpan.FromSeconds(10));
-                    }
-                },
-                onDispose: null)));
+            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(inner));
 
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         using var scope = provider.CreateScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var seenIds = new HashSet<int>();
-        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
-        {
-            lock (seenIds)
-            {
-                seenIds.UnionWith(items.Keys);
-            }
-        });
+        using var rows = new Recorder<Todo, int>(table.Connect());
 
         userSubject.OnNext(TestIdentity.Principal("alice"));
         workspaceSubject.OnNext("alpha");
         Assert.Equal([1], rows.Items.Keys);
 
-        // User change blocks in Create("bob:alpha"); workspace change on another thread must overtake it immediately.
-        var userSwitch = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("bob")));
-        Assert.True(enteredBobAlpha.Wait(TimeSpan.FromSeconds(5)));
+        userSubject.OnNext(TestIdentity.Principal("bob"));
+        Assert.Equal([2], rows.Items.Keys);
+        Assert.Equal(0, inner["alice:alpha"].SubscriberCount);
+        Assert.Equal(1, inner["bob:alpha"].SubscriberCount);
 
         workspaceSubject.OnNext("beta");
         Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal(0, inner["bob:alpha"].SubscriberCount);
+        Assert.Equal(1, inner["bob:beta"].SubscriberCount);
 
-        releaseBobAlpha.Set();
-        await AsyncAssert.Settled(userSwitch);
-        Assert.Equal([3], rows.Items.Keys);
-        lock (seenIds)
-        {
-            Assert.DoesNotContain(2, seenIds);
-        }
-
-        // Next user change blocks in Create("carol:beta"); input error must fail-close immediately while Create is blocked.
-        var blockedSwitch = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("carol")));
-        Assert.True(enteredCarolBeta.Wait(TimeSpan.FromSeconds(5)));
-
-        try
-        {
-            workspaceSubject.OnError(new InvalidOperationException("workspace lost"));
-            Assert.Empty(rows.Items);
-            Assert.IsType<InvalidOperationException>(table.Error);
-        }
-        finally
-        {
-            releaseCarolBeta.Set();
-        }
-
-        await AsyncAssert.Settled(blockedSwitch);
+        workspaceSubject.OnError(new InvalidOperationException("workspace lost"));
         Assert.Empty(rows.Items);
-        lock (seenIds)
-        {
-            Assert.DoesNotContain(4, seenIds);
-        }
+        Assert.IsType<InvalidOperationException>(table.Error);
+        Assert.Equal(0, inner["bob:beta"].SubscriberCount);
     }
 
     // Cursor PR #429 Round 3 & Round 4: if a row subscriber emits a newer context synchronously on the same thread during
     // FailAllTransactions rollback in OnContext, the outer OnContext must not overwrite the newer context/source, and
-    // the outgoing rolled-back rows must stay in the cache until the newer source's Create installs.
+    // the view must switch without an empty flash.
     [Fact]
     public async Task OnContext_SameThreadSubscriberEmitsNewerContextDuringRollback_KeepsNewerSource()
     {
@@ -1459,32 +1047,18 @@ public sealed class ReviewFindingsTests
         var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
         var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
         var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var createEntered = new ManualResetEventSlim();
-        using var releaseCreate = new ManualResetEventSlim();
 
         var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
         inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
         inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
         inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
 
-        var factory = new HookedFactory(
-            inner,
-            onCreate: key =>
-            {
-                if (key == "bob:beta")
-                {
-                    createEntered.Set();
-                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release bob:beta Create");
-                }
-            },
-            onDispose: null);
-
         var services = new ServiceCollection();
         services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
         services.AddLiveSet()
             .WithContext(workspaceKey, _ => workspaceSubject)
             .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => factory)
+                .InMemory(inner)
                 .OnUpdate(_ => persistGate.Task));
 
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
@@ -1524,24 +1098,11 @@ public sealed class ReviewFindingsTests
         Assert.True(sawOptimistic);
         Assert.Equal(1, table.PendingCount);
 
-        var switchTask = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("bob")));
-        try
-        {
-            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected bob:beta Create to start");
-            Assert.True(switchedDuringRollback);
-            Assert.False(sawEmptyAfterInitialLoad);
-            Assert.Equal([1], rows.Items.Keys);
-            Assert.Equal("alice-alpha", rows.Items[1].Title);
-        }
-        finally
-        {
-            releaseCreate.Set();
-        }
+        userSubject.OnNext(TestIdentity.Principal("bob"));
 
-        await switchTask;
-
+        Assert.True(switchedDuringRollback);
         Assert.False(sawEmptyAfterInitialLoad);
-        await Assert.ThrowsAnyAsync<Exception>(() => pending.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("bob-beta", rows.Items[3].Title);
         Assert.False(table.Lookup(2).HasValue);
@@ -1551,40 +1112,26 @@ public sealed class ReviewFindingsTests
     }
 
     // Cursor PR #429 Round 5: a PendingCountChanged subscriber switching context during FailAllTransactions must
-    // run after the rollback Recompute publishes the synced row, so the cache keeps alice:alpha (not empty) while Create blocks.
+    // run after the rollback Recompute publishes the synced row and switch cleanly to the newer source without an empty flash.
     [Fact]
-    public async Task OnContext_PendingStatusSubscriberEmitsNewerContextDuringRollback_KeepsRolledBackRowsWhileCreateBlocks()
+    public async Task OnContext_PendingStatusSubscriberEmitsNewerContextDuringRollback_KeepsNewerSource()
     {
         var workspaceKey = new LiveContextKey<string>("workspace");
         var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
         var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
         var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var createEntered = new ManualResetEventSlim();
-        using var releaseCreate = new ManualResetEventSlim();
 
         var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
         inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
         inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
         inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
 
-        var factory = new HookedFactory(
-            inner,
-            onCreate: key =>
-            {
-                if (key == "bob:beta")
-                {
-                    createEntered.Set();
-                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release bob:beta Create");
-                }
-            },
-            onDispose: null);
-
         var services = new ServiceCollection();
         services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
         services.AddLiveSet()
             .WithContext(workspaceKey, _ => workspaceSubject)
             .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => factory)
+                .InMemory(inner)
                 .OnUpdate(_ => persistGate.Task));
 
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
@@ -1623,24 +1170,11 @@ public sealed class ReviewFindingsTests
         Assert.True(sawPending);
         Assert.Equal("optimistic", rows.Items[1].Title);
 
-        var switchTask = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("bob")));
-        try
-        {
-            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected bob:beta Create to start");
-            Assert.True(switchedOnPendingDrop);
-            Assert.False(sawEmptyAfterInitialLoad);
-            Assert.Equal([1], rows.Items.Keys);
-            Assert.Equal("alice-alpha", rows.Items[1].Title);
-        }
-        finally
-        {
-            releaseCreate.Set();
-        }
+        userSubject.OnNext(TestIdentity.Principal("bob"));
 
-        await switchTask;
-
+        Assert.True(switchedOnPendingDrop);
         Assert.False(sawEmptyAfterInitialLoad);
-        await Assert.ThrowsAnyAsync<Exception>(() => pending.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("bob-beta", rows.Items[3].Title);
         Assert.False(table.Lookup(2).HasValue);
@@ -1649,482 +1183,31 @@ public sealed class ReviewFindingsTests
         persistGate.TrySetResult();
     }
 
+    // Cursor PR #429 (bc-c3ad6c05): if a handler completes during an in-flight RecomputeCore callback and that same
+    // callback disposes the scope/table, the completed transaction's IsPersisted task must still resolve.
     [Fact]
-    public async Task HandlerFault_PendingStatusSubscriberEmitsNewerContextDuringRollback_KeepsRolledBackRowsWhileCreateBlocks()
+    public async Task InFlightRecompute_HandlerCompletesAndCallbackDisposesScope_StillCompletesIsPersisted()
     {
-        var workspaceKey = new LiveContextKey<string>("workspace");
-        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
-        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
-        var persistGate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var persistGate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var createEntered = new ManualResetEventSlim();
-        using var releaseCreate = new ManualResetEventSlim();
-        using var switchedToBeta = new ManualResetEventSlim();
-
-        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
-        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha"), new Todo(2, "alice-alpha-2")]);
-        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
-
-        var factory = new HookedFactory(
-            inner,
-            onCreate: key =>
-            {
-                if (key == "alice:beta")
-                {
-                    createEntered.Set();
-                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release alice:beta Create");
-                }
-            },
-            onDispose: null);
-
-        var services = new ServiceCollection();
-        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
-        services.AddLiveSet()
-            .WithContext(workspaceKey, _ => workspaceSubject)
-            .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => factory)
-                .OnUpdate(ctx => ctx.Key == 1 ? persistGate1.Task : persistGate2.Task));
-
-        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-        using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-
-        var sawTwoPending = false;
-        var switchedOnPendingDrop = false;
-        var sawEmptyAfterInitialLoad = false;
-        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
-        {
-            if (sawTwoPending && items.Count == 0)
-            {
-                sawEmptyAfterInitialLoad = true;
-            }
-
-            if (items.ContainsKey(3))
-            {
-                switchedToBeta.Set();
-            }
-        });
-        using var items = new Recorder<LiveItem<Todo>, int>(table.ConnectWithMetadata());
-        using var pendingSub = table.PendingCountChanged.Subscribe(count =>
-        {
-            if (count == 2)
-            {
-                sawTwoPending = true;
-            }
-            else if (sawTwoPending && !switchedOnPendingDrop && count < 2)
-            {
-                switchedOnPendingDrop = true;
-                workspaceSubject.OnNext("beta");
-            }
-        });
-
-        userSubject.OnNext(TestIdentity.Principal("alice"));
-        workspaceSubject.OnNext("alpha");
-        Assert.Equal([1, 2], rows.Items.Keys.Order());
-        Assert.Equal("alice-alpha", rows.Items[1].Title);
-        Assert.Equal("alice-alpha-2", rows.Items[2].Title);
-
-        var pending1 = table.Update(1, r => r with { Title = "optimistic" });
-        var pending2 = table.Update(2, r => r with { Title = "row2-optimistic" });
-        Assert.True(sawTwoPending);
-        Assert.Equal("optimistic", rows.Items[1].Title);
-        Assert.Equal("row2-optimistic", rows.Items[2].Title);
-        Assert.True(items.Items[1].IsOptimistic);
-        Assert.True(items.Items[2].IsOptimistic);
-
-        var failTask = Task.Run(() => persistGate1.SetException(new InvalidOperationException("boom")));
-        try
-        {
-            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta Create to start");
-            Assert.True(switchedOnPendingDrop);
-            Assert.False(sawEmptyAfterInitialLoad);
-            Assert.Equal([1, 2], rows.Items.Keys.Order());
-            Assert.Equal("alice-alpha", rows.Items[1].Title);
-            Assert.Equal("alice-alpha", items.Items[1].Value.Title);
-            Assert.False(items.Items[1].IsOptimistic);
-            Assert.Equal("alice-alpha-2", rows.Items[2].Title);
-            Assert.Equal("alice-alpha-2", items.Items[2].Value.Title);
-            Assert.False(items.Items[2].IsOptimistic);
-            Assert.Equal(LiveTransactionState.Failed, pending1.State);
-            Assert.Equal(LiveTransactionState.Failed, pending2.State);
-            Assert.Equal(0, table.PendingCount);
-        }
-        finally
-        {
-            releaseCreate.Set();
-        }
-
-        await failTask;
-
-        Assert.True(switchedToBeta.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta rows to install");
-        using (((LiveTable<Todo, int>)table).Scope.Enter())
-        {
-        }
-
-        Assert.False(sawEmptyAfterInitialLoad);
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => pending1.IsPersisted);
-        Assert.Equal("boom", ex.Message);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending2.IsPersisted);
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal("alice-beta", rows.Items[3].Title);
-        Assert.False(table.Lookup(1).HasValue);
-        Assert.False(table.Lookup(2).HasValue);
-        Assert.True(table.Lookup(3).HasValue);
-
-        persistGate2.TrySetResult();
-    }
-
-    [Fact]
-    public async Task HandlerFaultDuringInFlightRecompute_PendingStatusSubscriberEmitsNewerContext_KeepsRolledBackRowsWhileCreateBlocks()
-    {
-        var workspaceKey = new LiveContextKey<string>("workspace");
-        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
-        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
         var persistGate = new TaskCompletionSource();
-        using var createEntered = new ManualResetEventSlim();
-        using var releaseCreate = new ManualResetEventSlim();
-        using var switchedToBeta = new ManualResetEventSlim();
-
-        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
-        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
-        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
-
-        var factory = new HookedFactory(
-            inner,
-            onCreate: key =>
-            {
-                if (key == "alice:beta")
-                {
-                    createEntered.Set();
-                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release alice:beta Create");
-                }
-            },
-            onDispose: null);
-
-        var services = new ServiceCollection();
-        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
-        services.AddLiveSet()
-            .WithContext(workspaceKey, _ => workspaceSubject)
-            .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => factory)
-                .OnUpdate(_ => persistGate.Task));
-
-        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-        using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-
-        var sawPending = false;
-        var switchedOnPendingDrop = false;
-        var sawEmptyAfterInitialLoad = false;
-        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        using var host = Host.Create(t => t.OnUpdate(_ => persistGate.Task));
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var scope = host.CreateScope();
+        IDisposable? sub = null;
+        sub = scope.Todos.Connect().Subscribe(changes =>
         {
-            if (sawPending && items.Count == 0)
+            if (changes.Any(c => c.Key == 99))
             {
-                sawEmptyAfterInitialLoad = true;
-            }
-
-            if (items.ContainsKey(99))
-            {
-                persistGate.TrySetException(new InvalidOperationException("boom"));
-            }
-
-            if (items.ContainsKey(3))
-            {
-                switchedToBeta.Set();
-            }
-        });
-        using var items = new Recorder<LiveItem<Todo>, int>(table.ConnectWithMetadata());
-        using var pendingSub = table.PendingCountChanged.Subscribe(count =>
-        {
-            if (count > 0)
-            {
-                sawPending = true;
-            }
-            else if (sawPending && !switchedOnPendingDrop)
-            {
-                switchedOnPendingDrop = true;
-                workspaceSubject.OnNext("beta");
+                persistGate.TrySetResult();
+                sub!.Dispose();
+                scope.Dispose();
             }
         });
 
-        userSubject.OnNext(TestIdentity.Principal("alice"));
-        workspaceSubject.OnNext("alpha");
-        Assert.Equal([1], rows.Items.Keys);
-        Assert.Equal("alice-alpha", rows.Items[1].Title);
+        var tx = scope.Todos.Update(1, t => t with { Title = "B" });
+        host.Todos.Default.Upsert(new Todo(99, "trigger"));
 
-        var pending = table.Update(1, r => r with { Title = "optimistic" });
-        Assert.True(sawPending);
-        Assert.Equal("optimistic", rows.Items[1].Title);
-        Assert.True(items.Items[1].IsOptimistic);
-
-        var upsertTask = Task.Run(() => inner["alice:alpha"].Upsert(new Todo(99, "trigger")));
-        try
-        {
-            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta Create to start");
-            Assert.True(switchedOnPendingDrop);
-            Assert.False(sawEmptyAfterInitialLoad);
-            Assert.Equal("alice-alpha", rows.Items[1].Title);
-            Assert.Equal("alice-alpha", items.Items[1].Value.Title);
-            Assert.False(items.Items[1].IsOptimistic);
-            Assert.Equal(LiveTransactionState.Failed, pending.State);
-        }
-        finally
-        {
-            releaseCreate.Set();
-        }
-
-        await upsertTask;
-
-        Assert.True(switchedToBeta.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta rows to install");
-        using (((LiveTable<Todo, int>)table).Scope.Enter())
-        {
-        }
-
-        Assert.False(sawEmptyAfterInitialLoad);
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => pending.IsPersisted);
-        Assert.Equal("boom", ex.Message);
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal("alice-beta", rows.Items[3].Title);
-        Assert.False(table.Lookup(1).HasValue);
-        Assert.True(table.Lookup(3).HasValue);
-    }
-
-    [Fact]
-    public async Task RowSubscriberEmitsNewerContextDuringRollbackWithSecondPendingUpdate_KeepsBothSyncedRowsWhileCreateBlocks()
-    {
-        var workspaceKey = new LiveContextKey<string>("workspace");
-        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
-        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
-        var persistGate1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var persistGate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var createEntered = new ManualResetEventSlim();
-        using var releaseCreate = new ManualResetEventSlim();
-        using var switchedToBeta = new ManualResetEventSlim();
-
-        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
-        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha"), new Todo(2, "alice-alpha-2")]);
-        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
-
-        var factory = new HookedFactory(
-            inner,
-            onCreate: key =>
-            {
-                if (key == "alice:beta")
-                {
-                    createEntered.Set();
-                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release alice:beta Create");
-                }
-            },
-            onDispose: null);
-
-        var services = new ServiceCollection();
-        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
-        services.AddLiveSet()
-            .WithContext(workspaceKey, _ => workspaceSubject)
-            .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => factory)
-                .OnUpdate(ctx => ctx.Key == 1 ? persistGate1.Task : persistGate2.Task));
-
-        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-        using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-
-        var sawBothOptimistic = false;
-        var switchedDuringRollback = false;
-        var sawEmptyAfterInitialLoad = false;
-        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
-        {
-            if (sawBothOptimistic && items.Count == 0)
-            {
-                sawEmptyAfterInitialLoad = true;
-            }
-
-            if (items.TryGetValue(1, out var row1) && items.TryGetValue(2, out var row2))
-            {
-                if (row1.Title == "optimistic" && row2.Title == "row2-optimistic")
-                {
-                    sawBothOptimistic = true;
-                }
-                else if (sawBothOptimistic && !switchedDuringRollback && row1.Title == "alice-alpha")
-                {
-                    switchedDuringRollback = true;
-                    workspaceSubject.OnNext("beta");
-                }
-            }
-
-            if (items.ContainsKey(3))
-            {
-                switchedToBeta.Set();
-            }
-        });
-        using var items = new Recorder<LiveItem<Todo>, int>(table.ConnectWithMetadata());
-
-        userSubject.OnNext(TestIdentity.Principal("alice"));
-        workspaceSubject.OnNext("alpha");
-        Assert.Equal([1, 2], rows.Items.Keys.Order());
-
-        var pending1 = table.Update(1, r => r with { Title = "optimistic" });
-        var pending2 = table.Update(2, r => r with { Title = "row2-optimistic" });
-        Assert.True(sawBothOptimistic);
-
-        var failTask = Task.Run(() => persistGate1.SetException(new InvalidOperationException("boom")));
-        try
-        {
-            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta Create to start");
-            Assert.True(switchedDuringRollback);
-            Assert.False(sawEmptyAfterInitialLoad);
-            Assert.Equal([1, 2], rows.Items.Keys.Order());
-            Assert.Equal("alice-alpha", rows.Items[1].Title);
-            Assert.False(items.Items[1].IsOptimistic);
-            Assert.Equal("alice-alpha-2", rows.Items[2].Title);
-            Assert.False(items.Items[2].IsOptimistic);
-            Assert.Equal(LiveTransactionState.Failed, pending1.State);
-            Assert.Equal(LiveTransactionState.Failed, pending2.State);
-            Assert.Equal(0, table.PendingCount);
-        }
-        finally
-        {
-            releaseCreate.Set();
-        }
-
-        await failTask;
-
-        Assert.True(switchedToBeta.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta rows to install");
-        using (((LiveTable<Todo, int>)table).Scope.Enter())
-        {
-        }
-
-        Assert.False(sawEmptyAfterInitialLoad);
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => pending1.IsPersisted);
-        Assert.Equal("boom", ex.Message);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending2.IsPersisted);
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal("alice-beta", rows.Items[3].Title);
-
-        persistGate2.TrySetResult();
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task HandlerFinishesAndSwitchesContextInSameUpsertCallback_PublishesSyncedRowBeforeTerminalStateWhileCreateBlocks(bool succeed)
-    {
-        var workspaceKey = new LiveContextKey<string>("workspace");
-        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
-        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
-        var persistGate = new TaskCompletionSource();
-        using var createEntered = new ManualResetEventSlim();
-        using var releaseCreate = new ManualResetEventSlim();
-        using var switchedToBeta = new ManualResetEventSlim();
-
-        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
-        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
-        inner["alice:beta"].Reset([new Todo(3, "alice-beta")]);
-
-        var factory = new HookedFactory(
-            inner,
-            onCreate: key =>
-            {
-                if (key == "alice:beta")
-                {
-                    createEntered.Set();
-                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release alice:beta Create");
-                }
-            },
-            onDispose: null);
-
-        var services = new ServiceCollection();
-        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
-        services.AddLiveSet()
-            .WithContext(workspaceKey, _ => workspaceSubject)
-            .AddTable<Todo, int>(t => t.Id, t => t
-                .Source(_ => factory)
-                .OnUpdate(_ => persistGate.Task));
-
-        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-        using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-
-        LiveTransaction? pending = null;
-        LiveTransactionState? stateRightAfterHandlerResolved = null;
-        var sawEmptyAfterInitialLoad = false;
-        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
-        {
-            if (pending is not null && items.Count == 0)
-            {
-                sawEmptyAfterInitialLoad = true;
-            }
-
-            if (items.ContainsKey(99) && stateRightAfterHandlerResolved is null)
-            {
-                if (succeed)
-                {
-                    persistGate.TrySetResult();
-                }
-                else
-                {
-                    persistGate.TrySetException(new InvalidOperationException("boom"));
-                }
-
-                stateRightAfterHandlerResolved = pending!.State;
-                workspaceSubject.OnNext("beta");
-            }
-
-            if (items.ContainsKey(3))
-            {
-                switchedToBeta.Set();
-            }
-        });
-        using var items = new Recorder<LiveItem<Todo>, int>(table.ConnectWithMetadata());
-
-        userSubject.OnNext(TestIdentity.Principal("alice"));
-        workspaceSubject.OnNext("alpha");
-        Assert.Equal([1], rows.Items.Keys);
-        Assert.Equal("alice-alpha", rows.Items[1].Title);
-
-        pending = table.Update(1, r => r with { Title = "optimistic" });
-        Assert.Equal("optimistic", rows.Items[1].Title);
-        Assert.True(items.Items[1].IsOptimistic);
-
-        var upsertTask = Task.Run(() => inner["alice:alpha"].Upsert(new Todo(99, "trigger")));
-        try
-        {
-            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta Create to start");
-            Assert.Equal(LiveTransactionState.Persisting, stateRightAfterHandlerResolved);
-            Assert.False(sawEmptyAfterInitialLoad);
-            Assert.Equal("alice-alpha", rows.Items[1].Title);
-            Assert.Equal("alice-alpha", items.Items[1].Value.Title);
-            Assert.False(items.Items[1].IsOptimistic);
-            Assert.Equal(succeed ? LiveTransactionState.Completed : LiveTransactionState.Failed, pending.State);
-            Assert.Equal(0, table.PendingCount);
-        }
-        finally
-        {
-            releaseCreate.Set();
-        }
-
-        await upsertTask;
-
-        Assert.True(switchedToBeta.Wait(TimeSpan.FromSeconds(5)), "Expected alice:beta rows to install");
-        using (((LiveTable<Todo, int>)table).Scope.Enter())
-        {
-        }
-
-        Assert.False(sawEmptyAfterInitialLoad);
-        if (succeed)
-        {
-            await pending.IsPersisted;
-        }
-        else
-        {
-            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => pending.IsPersisted);
-            Assert.Equal("boom", ex.Message);
-        }
-
-        Assert.Equal([3], rows.Items.Keys);
-        Assert.Equal("alice-beta", rows.Items[3].Title);
-        Assert.False(table.Lookup(1).HasValue);
-        Assert.True(table.Lookup(3).HasValue);
+        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LiveTransactionState.Completed, tx.State);
     }
 
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
