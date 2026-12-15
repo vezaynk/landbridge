@@ -434,8 +434,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             if (RollBack(entry, error))
             {
                 Recompute([entry.Key]);
-                FlushPending();
-                FlushFailures();
+                if (_life != TableLife.Live)
+                {
+                    FlushPending();
+                    FlushFailures();
+                }
             }
             else if (!IsQueuedFailure(entry))
             {
@@ -697,7 +700,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
                 _recomputeDirty = false;
                 RecomputeCore(pending);
-                // Pending status and continuations run only once this pass is in the caches. Either may re-enter.
+                if (_recomputeDirty)
+                {
+                    pending = SnapshotKeys();
+                    continue;
+                }
+
+                // Pending status and continuations run only once the settled state is in the caches. Either may re-enter.
                 FlushPending();
                 FlushFailures();
                 if (!_recomputeDirty && !_pendingDirty && _failed is not { Count: > 0 })
@@ -706,6 +715,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 }
 
                 pending = SnapshotKeys();
+            }
+
+            if (_life == TableLife.Live)
+            {
+                FlushPending();
+                FlushFailures();
             }
         }
         finally
