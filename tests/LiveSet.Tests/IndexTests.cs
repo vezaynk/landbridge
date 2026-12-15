@@ -531,4 +531,57 @@ public sealed class IndexTests
         Assert.Null(recorder.Error);
         Assert.Equal([2], recorder.Items.Keys.Order());
     }
+
+    // Cursor PR #414 Round 5: subscribing to an indexed query while LiveScope is already held (e.g. inside a
+    // Connect callback during a source batch or nested Scope.Enter) must replay rows synchronously on the subscribe stack.
+    [Fact]
+    public void ReactiveWhere_SubscribingWhileScopeAlreadyHeldOrInsideSourceBatch_ReplaysSynchronously()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+        using var project = new ReactiveVar<int>(1);
+
+        // 1. Nested Scope.Enter()
+        using (((LiveTable<Todo, int>)scope.Todos).Scope.Enter())
+        {
+            using var constRec = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)));
+            Assert.Equal([1], constRec.Items.Keys.Order());
+
+            using var varRec = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(project)));
+            Assert.Equal([1], varRec.Items.Keys.Order());
+        }
+
+        // 2. Subscribing from inside a Connect() callback while handling a source batch (Upsert)
+        Recorder<Todo, int>? batchConstRec = null;
+        Recorder<Todo, int>? batchVarRec = null;
+        int[]? constKeysInsideCallback = null;
+        int[]? varKeysInsideCallback = null;
+        using var connectSub = new Recorder<Todo, int>(scope.Todos.Connect(), items =>
+        {
+            if (batchConstRec is null && items.ContainsKey(4))
+            {
+                batchConstRec = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(1)));
+                constKeysInsideCallback = [.. batchConstRec.Items.Keys.Order()];
+                batchVarRec = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(project)));
+                varKeysInsideCallback = [.. batchVarRec.Items.Keys.Order()];
+            }
+        });
+
+        try
+        {
+            host.Todos.Default.Upsert(new Todo(4, "d", ProjectId: 1));
+            Assert.NotNull(constKeysInsideCallback);
+            Assert.NotNull(varKeysInsideCallback);
+            Assert.Equal([1, 4], constKeysInsideCallback!);
+            Assert.Equal([1, 4], varKeysInsideCallback!);
+            Assert.Equal([1, 4], batchConstRec!.Items.Keys.Order());
+            Assert.Equal([1, 4], batchVarRec!.Items.Keys.Order());
+        }
+        finally
+        {
+            batchConstRec?.Dispose();
+            batchVarRec?.Dispose();
+        }
+    }
 }

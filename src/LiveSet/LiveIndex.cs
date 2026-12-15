@@ -174,15 +174,31 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             {
                 using (_scope.Enter())
                 {
+                    var deliveringDepth = 0;
                     var rows = ObservableCacheEx
-                        .Switch(ScopedNotifications(value.DistinctUntilChanged()).Select(v => Group(built.Groups!, v)))
+                        .Switch(ScopedNotifications(value.DistinctUntilChanged(), () => deliveringDepth > 0).Select(v => Group(built.Groups!, v)))
                         .TakeUntil(built.Completed);
                     var failures = built.Failure
                         .Where(error => error is not null)
                         .Take(1)
                         .SelectMany(error => Observable.Throw<IChangeSet<TRow, TKey>>(error!));
+                    var tracked = System.Reactive.Observer.Create<IChangeSet<TRow, TKey>>(
+                        onNext: changes =>
+                        {
+                            deliveringDepth++;
+                            try
+                            {
+                                observer.OnNext(changes);
+                            }
+                            finally
+                            {
+                                deliveringDepth--;
+                            }
+                        },
+                        onError: observer.OnError,
+                        onCompleted: observer.OnCompleted);
                     // Subscribe failures before rows so an already-faulted index reports OnError without a partial initial snapshot.
-                    subscription.Disposable = failures.Merge(rows).SubscribeSafe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, Fault));
+                    subscription.Disposable = failures.Merge(rows).SubscribeSafe(new GuardedObserver<IChangeSet<TRow, TKey>>(tracked, Fault));
                 }
             }
             catch
@@ -230,26 +246,50 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             });
         });
 
-    private IObservable<T> ScopedNotifications<T>(IObservable<T> source) =>
+    private IObservable<T> ScopedNotifications<T>(IObservable<T> source, Func<bool> isDelivering) =>
         Observable.Create<T>(observer =>
         {
             var disposed = 0;
+            var pendingDeferred = 0;
+            void Schedule(Action action)
+            {
+                if (_scope.IsEntered && !isDelivering() && Volatile.Read(ref pendingDeferred) == 0)
+                {
+                    action();
+                }
+                else
+                {
+                    Interlocked.Increment(ref pendingDeferred);
+                    _scope.Defer(() =>
+                    {
+                        try
+                        {
+                            action();
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref pendingDeferred);
+                        }
+                    });
+                }
+            }
+
             var sub = source.Subscribe(
-                onNext: item => _scope.Defer(() =>
+                onNext: item => Schedule(() =>
                 {
                     if (Volatile.Read(ref disposed) == 0)
                     {
                         observer.OnNext(item);
                     }
                 }),
-                onError: error => _scope.Defer(() =>
+                onError: error => Schedule(() =>
                 {
                     if (Volatile.Read(ref disposed) == 0)
                     {
                         observer.OnError(error);
                     }
                 }),
-                onCompleted: () => _scope.Defer(() =>
+                onCompleted: () => Schedule(() =>
                 {
                     if (Volatile.Read(ref disposed) == 0)
                     {
