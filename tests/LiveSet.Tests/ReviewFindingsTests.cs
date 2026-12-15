@@ -1550,6 +1550,105 @@ public sealed class ReviewFindingsTests
         persistGate.TrySetResult();
     }
 
+    // Cursor PR #429 Round 5: a PendingCountChanged subscriber switching context during FailAllTransactions must
+    // run after the rollback Recompute publishes the synced row, so the cache keeps alice:alpha (not empty) while Create blocks.
+    [Fact]
+    public async Task OnContext_PendingStatusSubscriberEmitsNewerContextDuringRollback_KeepsRolledBackRowsWhileCreateBlocks()
+    {
+        var workspaceKey = new LiveContextKey<string>("workspace");
+        var userSubject = new System.Reactive.Subjects.Subject<ClaimsPrincipal>();
+        var workspaceSubject = new System.Reactive.Subjects.Subject<string>();
+        var persistGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var createEntered = new ManualResetEventSlim();
+        using var releaseCreate = new ManualResetEventSlim();
+
+        var inner = new InMemoryLiveSource<Todo, int>(t => t.Id, req => $"{req.Context.User.Identity?.Name}:{req.Context.Get(workspaceKey)}");
+        inner["alice:alpha"].Reset([new Todo(1, "alice-alpha")]);
+        inner["bob:alpha"].Reset([new Todo(2, "bob-alpha")]);
+        inner["bob:beta"].Reset([new Todo(3, "bob-beta")]);
+
+        var factory = new HookedFactory(
+            inner,
+            onCreate: key =>
+            {
+                if (key == "bob:beta")
+                {
+                    createEntered.Set();
+                    Assert.True(releaseCreate.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release bob:beta Create");
+                }
+            },
+            onDispose: null);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ILiveUser>(_ => new SubjectLiveUser(userSubject));
+        services.AddLiveSet()
+            .WithContext(workspaceKey, _ => workspaceSubject)
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Source(_ => factory)
+                .OnUpdate(_ => persistGate.Task));
+
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var sawPending = false;
+        var switchedOnPendingDrop = false;
+        var sawEmptyAfterInitialLoad = false;
+        using var rows = new Recorder<Todo, int>(table.Connect(), items =>
+        {
+            if (sawPending && items.Count == 0)
+            {
+                sawEmptyAfterInitialLoad = true;
+            }
+        });
+        using var pendingSub = table.PendingCountChanged.Subscribe(count =>
+        {
+            if (count > 0)
+            {
+                sawPending = true;
+            }
+            else if (sawPending && !switchedOnPendingDrop)
+            {
+                switchedOnPendingDrop = true;
+                workspaceSubject.OnNext("beta");
+            }
+        });
+
+        userSubject.OnNext(TestIdentity.Principal("alice"));
+        workspaceSubject.OnNext("alpha");
+        Assert.Equal([1], rows.Items.Keys);
+        Assert.Equal("alice-alpha", rows.Items[1].Title);
+
+        var pending = table.Update(1, r => r with { Title = "optimistic" });
+        Assert.True(sawPending);
+        Assert.Equal("optimistic", rows.Items[1].Title);
+
+        var switchTask = Task.Run(() => userSubject.OnNext(TestIdentity.Principal("bob")));
+        try
+        {
+            Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "Expected bob:beta Create to start");
+            Assert.True(switchedOnPendingDrop);
+            Assert.False(sawEmptyAfterInitialLoad);
+            Assert.Equal([1], rows.Items.Keys);
+            Assert.Equal("alice-alpha", rows.Items[1].Title);
+        }
+        finally
+        {
+            releaseCreate.Set();
+        }
+
+        await switchTask;
+
+        Assert.False(sawEmptyAfterInitialLoad);
+        await Assert.ThrowsAnyAsync<Exception>(() => pending.IsPersisted);
+        Assert.Equal([3], rows.Items.Keys);
+        Assert.Equal("bob-beta", rows.Items[3].Title);
+        Assert.False(table.Lookup(2).HasValue);
+        Assert.True(table.Lookup(3).HasValue);
+
+        persistGate.TrySetResult();
+    }
+
     private sealed class SubjectLiveUser(IObservable<ClaimsPrincipal> user) : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User { get; } = user;

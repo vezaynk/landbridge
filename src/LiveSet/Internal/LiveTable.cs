@@ -498,7 +498,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         var all = _transactions.Values.SelectMany(l => l).ToList();
         _transactions.Clear();
         _transactionCount = 0;
-        PublishPending();
         foreach (var entry in all)
         {
             (_failed ??= []).Add((entry, new LiveContextChangedException()));
@@ -507,6 +506,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
         // the keys that had transactions: everything else is reconciled by the switch.
         Recompute(all.Select(e => e.Key).Distinct(_keyComparer).ToList());
+        PublishPending();
     }
 
     private void AddTransaction(TxEntry entry)
@@ -664,20 +664,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var pending = keys;
             for (var pass = 0; pass < 4 && _life == TableLife.Live; pass++)
             {
+                if (_attachment is not null && !IsCurrent(_attachment) && _resolved is not null)
+                {
+                    // _resolved moved to a new source whose Create hasn't installed yet: keep the outgoing rows on screen
+                    // until that install publishes the single diff (spec §4.4).
+                    _deferredRecompute = true;
+                    FlushFailures();
+                    break;
+                }
+
                 _recomputeDirty = false;
                 RecomputeCore(pending);
                 // Continuations run only once this pass is in the caches. An inline continuation may re-enter.
                 FlushFailures();
                 if (!_recomputeDirty && _failed is not { Count: > 0 })
                 {
-                    break;
-                }
-
-                if (!IsCurrent(_attachment) && _resolved is not null)
-                {
-                    // A subscriber re-entered OnContext and switched _resolved to a new source whose Create hasn't installed yet:
-                    // keep the outgoing rows on screen until that install publishes the single diff (spec §4.4).
-                    _deferredRecompute = true;
                     break;
                 }
 
