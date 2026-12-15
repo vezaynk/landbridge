@@ -714,4 +714,67 @@ public sealed class IndexTests
         Assert.Equal([5], reactiveIndex.Items.Keys.Order());
         Assert.Equal(reactiveWhereSnapshots, reactiveIndexSnapshots);
     }
+
+    // Cursor PR #414 Round 8: assigning this query's ReactiveVar from a source-row callback (LiveScope.Post) must
+    // switch groups synchronously before the callback check and before Upsert returns, matching Where.
+    [Fact]
+    public void ReactiveWhere_AssigningQueryReactiveVarInsideSourceBatchCallback_SwitchesSynchronouslyBeforeCallbackAndUpsertReturn()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 2)]);
+        using var scope = host.CreateScope();
+
+        // 1. Callback assigns project = 2 on key 3, then reverts to 1 if key 1 is still present.
+        using var indexProject = new ReactiveVar<int>(1);
+        using var whereProject = new ReactiveVar<int>(1);
+        List<int[]> indexSnapshots = [];
+        List<int[]> whereSnapshots = [];
+        using var indexRecorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(indexProject)), items =>
+        {
+            indexSnapshots.Add([.. items.Keys.Order()]);
+            if (items.ContainsKey(3))
+            {
+                indexProject.Value = 2;
+                if (items.ContainsKey(1))
+                {
+                    indexProject.Value = 1;
+                }
+            }
+        });
+        using var whereRecorder = new Recorder<Todo, int>(scope.Todos.Where(whereProject, (row, p) => row.ProjectId == p), items =>
+        {
+            whereSnapshots.Add([.. items.Keys.Order()]);
+            if (items.ContainsKey(3))
+            {
+                whereProject.Value = 2;
+                if (items.ContainsKey(1))
+                {
+                    whereProject.Value = 1;
+                }
+            }
+        });
+
+        host.Todos.Default.Upsert(new Todo(3, "c", ProjectId: 1));
+
+        Assert.Equal(2, indexProject.Value);
+        Assert.Equal(2, whereProject.Value);
+        Assert.Equal([2], indexRecorder.Items.Keys.Order());
+        Assert.Equal(whereSnapshots, indexSnapshots);
+        Assert.Equal([[1], [1, 3], [2]], indexSnapshots);
+
+        // 2. Without revert: Upsert returns synchronously with the new group already applied.
+        using var directProject = new ReactiveVar<int>(1);
+        using var directRecorder = new Recorder<Todo, int>(scope.Todos.Where(ByProject.Is(directProject)), items =>
+        {
+            if (items.ContainsKey(4))
+            {
+                directProject.Value = 2;
+            }
+        });
+
+        host.Todos.Default.Upsert(new Todo(4, "d", ProjectId: 1));
+
+        Assert.Equal(2, directProject.Value);
+        Assert.Equal([2], directRecorder.Items.Keys.Order());
+    }
 }

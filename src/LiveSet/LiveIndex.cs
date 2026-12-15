@@ -148,7 +148,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
             var built = Acquire();
-            var subscription = new SingleAssignmentDisposable();
+            var subscriptions = new CompositeDisposable();
             var ended = 0;
 
             // This query's subscriber throwing must not reach the shared groups (it would stop them for every query):
@@ -157,7 +157,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             {
                 if (Interlocked.Exchange(ref ended, 1) == 0)
                 {
-                    subscription.Dispose();
+                    subscriptions.Dispose();
                     try
                     {
                         observer.OnError(error);
@@ -170,38 +170,71 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 }
             }
 
+            void Complete()
+            {
+                if (Interlocked.Exchange(ref ended, 1) == 0)
+                {
+                    subscriptions.Dispose();
+                    try
+                    {
+                        observer.OnCompleted();
+                    }
+#pragma warning disable CA1031 // The subscriber threw; it is already detached.
+                    catch (Exception)
+#pragma warning restore CA1031
+                    {
+                    }
+                }
+            }
+
+            void DeliverNext(IChangeSet<TRow, TKey> changes)
+            {
+                if (Volatile.Read(ref ended) != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    observer.OnNext(changes);
+                }
+#pragma warning disable CA1031 // This query's subscriber throwing must not reach the shared index; end only this query.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    Fault(ex);
+                }
+            }
+
             try
             {
                 using (_scope.Enter())
                 {
-                    var deliveringDepth = 0;
-                    var rows = FollowGroups(built, ScopedNotifications(value.DistinctUntilChanged(), () => deliveringDepth > 0))
-                        .TakeUntil(built.Completed);
-                    var failures = built.Failure
-                        .Where(error => error is not null)
-                        .Take(1)
-                        .SelectMany(error => Observable.Throw<IChangeSet<TRow, TKey>>(error!));
-                    var tracked = System.Reactive.Observer.Create<IChangeSet<TRow, TKey>>(
-                        onNext: changes =>
+                    // Subscribe Failure first so an already-faulted index reports OnError without a partial initial snapshot.
+                    subscriptions.Add(built.Failure.Subscribe(
+                        error =>
                         {
-                            deliveringDepth++;
-                            try
+                            if (error is not null)
                             {
-                                observer.OnNext(changes);
-                            }
-                            finally
-                            {
-                                deliveringDepth--;
+                                Fault(error);
                             }
                         },
-                        onError: observer.OnError,
-                        onCompleted: observer.OnCompleted);
-                    // Subscribe failures before rows so an already-faulted index reports OnError without a partial initial snapshot.
-                    subscription.Disposable = failures.Merge(rows).SubscribeSafe(new GuardedObserver<IChangeSet<TRow, TKey>>(tracked, Fault));
+                        Fault));
+
+                    if (Volatile.Read(ref ended) == 0)
+                    {
+                        subscriptions.Add(built.Completed.Subscribe(_ => Complete(), Fault, Complete));
+                    }
+
+                    if (Volatile.Read(ref ended) == 0)
+                    {
+                        subscriptions.Add(FollowGroups(built, ScopedNotifications(value.DistinctUntilChanged()), DeliverNext, Fault));
+                    }
                 }
             }
             catch
             {
+                subscriptions.Dispose();
                 Release(built);
                 throw;
             }
@@ -210,7 +243,8 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             {
                 using (_scope.Enter())
                 {
-                    subscription.Dispose();
+                    Interlocked.Exchange(ref ended, 1);
+                    subscriptions.Dispose();
                     ReleaseUnderGate(built);
                 }
             });
@@ -219,195 +253,196 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     // Follows the group matching the latest value, switching between groups and processing upstream batches in a single
     // ChangeSet (removes + adds together) so subscribers never observe an artificial empty snapshot. A null value matches
     // nothing while keeping the query open for future values. All group state and watcher dispatch run under _scope.
-    private IObservable<IChangeSet<TRow, TKey>> FollowGroups(
+    private IDisposable FollowGroups(
         Built built,
-        IObservable<TValue?> values) =>
-        Observable.Create<IChangeSet<TRow, TKey>>(observer =>
+        IObservable<TValue?> values,
+        Action<IChangeSet<TRow, TKey>> onNext,
+        Action<Exception> onError)
+    {
+        var current = new Dictionary<TKey, TRow>();
+        var watchedSlot = Slot.None;
+        WatcherEntry? activeWatcher = null;
+        var disposed = false;
+
+        void DetachWatcher()
         {
-            var current = new Dictionary<TKey, TRow>();
-            var watchedSlot = Slot.None;
-            WatcherEntry? activeWatcher = null;
-            var disposed = false;
-
-            void DetachWatcher()
+            if (activeWatcher is not null)
             {
-                if (activeWatcher is not null)
-                {
-                    built.RemoveWatcher(watchedSlot, activeWatcher);
-                    activeWatcher = null;
-                }
-
-                watchedSlot = Slot.None;
+                built.RemoveWatcher(watchedSlot, activeWatcher);
+                activeWatcher = null;
             }
 
-            void ReconcileToSnapshot(Dictionary<TKey, TRow>? target)
+            watchedSlot = Slot.None;
+        }
+
+        void ReconcileToSnapshot(Dictionary<TKey, TRow>? target)
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            ChangeSet<TRow, TKey>? output = null;
+            if (target is null || target.Count == 0)
+            {
+                if (current.Count > 0)
+                {
+                    output = new ChangeSet<TRow, TKey>(current.Count);
+                    foreach (var (key, previous) in current)
+                    {
+                        output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, previous));
+                    }
+
+                    current.Clear();
+                }
+            }
+            else
+            {
+                if (current.Count > 0)
+                {
+                    List<TKey>? removed = null;
+                    foreach (var key in current.Keys)
+                    {
+                        if (!target.ContainsKey(key))
+                        {
+                            (removed ??= []).Add(key);
+                        }
+                    }
+
+                    if (removed is not null)
+                    {
+                        output ??= new ChangeSet<TRow, TKey>();
+                        foreach (var key in removed)
+                        {
+                            if (current.Remove(key, out var previous))
+                            {
+                                output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, previous));
+                            }
+                        }
+                    }
+                }
+
+                foreach (var (key, row) in target)
+                {
+                    if (current.TryGetValue(key, out var existing))
+                    {
+                        if (!ReferenceEquals(existing, row))
+                        {
+                            current[key] = row;
+                            (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                new Change<TRow, TKey>(ChangeReason.Update, key, row, DynamicData.Kernel.Optional.Some(existing)));
+                        }
+                    }
+                    else
+                    {
+                        current[key] = row;
+                        (output ??= new ChangeSet<TRow, TKey>()).Add(
+                            new Change<TRow, TKey>(ChangeReason.Add, key, row));
+                    }
+                }
+            }
+
+            if (output is { Count: > 0 })
+            {
+                onNext(output);
+            }
+        }
+
+        void OnSlotBatch(IReadOnlySet<TKey> touchedKeys, HashSet<TKey>? updatedKeys, HashSet<TKey>? refreshedKeys)
+        {
+            if (disposed || !watchedSlot.HasValue)
+            {
+                return;
+            }
+
+            var target = built.GetGroupOrNull(watchedSlot);
+            ChangeSet<TRow, TKey>? output = null;
+            foreach (var key in touchedKeys)
+            {
+                var inCurrent = current.TryGetValue(key, out var existing);
+                TRow? next = default;
+                var inTarget = target is not null && target.TryGetValue(key, out next);
+                if (inCurrent && !inTarget)
+                {
+                    current.Remove(key);
+                    (output ??= new ChangeSet<TRow, TKey>()).Add(
+                        new Change<TRow, TKey>(ChangeReason.Remove, key, existing!));
+                }
+                else if (!inCurrent && inTarget)
+                {
+                    current[key] = next!;
+                    (output ??= new ChangeSet<TRow, TKey>()).Add(
+                        new Change<TRow, TKey>(ChangeReason.Add, key, next!));
+                }
+                else if (inCurrent && inTarget)
+                {
+                    if (!ReferenceEquals(existing, next) || updatedKeys?.Contains(key) == true)
+                    {
+                        current[key] = next!;
+                        (output ??= new ChangeSet<TRow, TKey>()).Add(
+                            new Change<TRow, TKey>(ChangeReason.Update, key, next!, DynamicData.Kernel.Optional.Some(existing!)));
+                    }
+                    else if (refreshedKeys?.Contains(key) == true)
+                    {
+                        (output ??= new ChangeSet<TRow, TKey>()).Add(
+                            new Change<TRow, TKey>(ChangeReason.Refresh, key, next!));
+                    }
+                }
+            }
+
+            if (output is { Count: > 0 })
+            {
+                onNext(output);
+            }
+        }
+
+        void OnValue(TValue? value)
+        {
+            using (_scope.Enter())
             {
                 if (disposed)
                 {
                     return;
                 }
 
-                ChangeSet<TRow, TKey>? output = null;
-                if (target is null || target.Count == 0)
+                DetachWatcher();
+                if (value is null)
                 {
-                    if (current.Count > 0)
-                    {
-                        output = new ChangeSet<TRow, TKey>(current.Count);
-                        foreach (var (key, previous) in current)
-                        {
-                            output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, previous));
-                        }
-
-                        current.Clear();
-                    }
-                }
-                else
-                {
-                    if (current.Count > 0)
-                    {
-                        List<TKey>? removed = null;
-                        foreach (var key in current.Keys)
-                        {
-                            if (!target.ContainsKey(key))
-                            {
-                                (removed ??= []).Add(key);
-                            }
-                        }
-
-                        if (removed is not null)
-                        {
-                            output ??= new ChangeSet<TRow, TKey>();
-                            foreach (var key in removed)
-                            {
-                                if (current.Remove(key, out var previous))
-                                {
-                                    output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, previous));
-                                }
-                            }
-                        }
-                    }
-
-                    foreach (var (key, row) in target)
-                    {
-                        if (current.TryGetValue(key, out var existing))
-                        {
-                            if (!ReferenceEquals(existing, row))
-                            {
-                                current[key] = row;
-                                (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                    new Change<TRow, TKey>(ChangeReason.Update, key, row, DynamicData.Kernel.Optional.Some(existing)));
-                            }
-                        }
-                        else
-                        {
-                            current[key] = row;
-                            (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                new Change<TRow, TKey>(ChangeReason.Add, key, row));
-                        }
-                    }
-                }
-
-                if (output is { Count: > 0 })
-                {
-                    observer.OnNext(output);
-                }
-            }
-
-            void OnSlotBatch(IReadOnlySet<TKey> touchedKeys, HashSet<TKey>? updatedKeys, HashSet<TKey>? refreshedKeys)
-            {
-                if (disposed || !watchedSlot.HasValue)
-                {
+                    ReconcileToSnapshot(target: null);
                     return;
                 }
 
-                var target = built.GetGroupOrNull(watchedSlot);
-                ChangeSet<TRow, TKey>? output = null;
-                foreach (var key in touchedKeys)
-                {
-                    var inCurrent = current.TryGetValue(key, out var existing);
-                    TRow? next = default;
-                    var inTarget = target is not null && target.TryGetValue(key, out next);
-                    if (inCurrent && !inTarget)
-                    {
-                        current.Remove(key);
-                        (output ??= new ChangeSet<TRow, TKey>()).Add(
-                            new Change<TRow, TKey>(ChangeReason.Remove, key, existing!));
-                    }
-                    else if (!inCurrent && inTarget)
-                    {
-                        current[key] = next!;
-                        (output ??= new ChangeSet<TRow, TKey>()).Add(
-                            new Change<TRow, TKey>(ChangeReason.Add, key, next!));
-                    }
-                    else if (inCurrent && inTarget)
-                    {
-                        if (!ReferenceEquals(existing, next) || updatedKeys?.Contains(key) == true)
-                        {
-                            current[key] = next!;
-                            (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                new Change<TRow, TKey>(ChangeReason.Update, key, next!, DynamicData.Kernel.Optional.Some(existing!)));
-                        }
-                        else if (refreshedKeys?.Contains(key) == true)
-                        {
-                            (output ??= new ChangeSet<TRow, TKey>()).Add(
-                                new Change<TRow, TKey>(ChangeReason.Refresh, key, next!));
-                        }
-                    }
-                }
-
-                if (output is { Count: > 0 })
-                {
-                    observer.OnNext(output);
-                }
+                var slot = Slot.Of(value);
+                watchedSlot = slot;
+                activeWatcher = built.AddWatcher(slot, OnSlotBatch);
+                ReconcileToSnapshot(built.GetGroupOrNull(slot));
             }
+        }
 
-            void OnValue(TValue? value)
+        // Do not forward values.OnCompleted: Is(constant) uses Observable.Return(constant), which completes immediately
+        // while the query stays live until built.Completed fires on table/scope disposal.
+        var valueSub = values.Subscribe(OnValue, onError);
+
+        return Disposable.Create(() =>
+        {
+            using (_scope.Enter())
             {
-                using (_scope.Enter())
-                {
-                    if (disposed)
-                    {
-                        return;
-                    }
-
-                    DetachWatcher();
-                    if (value is null)
-                    {
-                        ReconcileToSnapshot(target: null);
-                        return;
-                    }
-
-                    var slot = Slot.Of(value);
-                    watchedSlot = slot;
-                    activeWatcher = built.AddWatcher(slot, OnSlotBatch);
-                    ReconcileToSnapshot(built.GetGroupOrNull(slot));
-                }
+                disposed = true;
+                valueSub.Dispose();
+                DetachWatcher();
+                current.Clear();
             }
-
-            // Do not forward values.OnCompleted: Is(constant) uses Observable.Return(constant), which completes immediately
-            // while the query stays live until built.Completed fires on table/scope disposal.
-            var valueSub = values.Subscribe(OnValue, observer.OnError);
-
-            return Disposable.Create(() =>
-            {
-                using (_scope.Enter())
-                {
-                    disposed = true;
-                    valueSub.Dispose();
-                    DetachWatcher();
-                    current.Clear();
-                }
-            });
         });
+    }
 
-    private IObservable<T> ScopedNotifications<T>(IObservable<T> source, Func<bool> isDelivering) =>
+    private IObservable<T> ScopedNotifications<T>(IObservable<T> source) =>
         Observable.Create<T>(observer =>
         {
             var disposed = 0;
             var pendingDeferred = 0;
             void Schedule(Action action)
             {
-                if (_scope.IsEntered && !isDelivering() && Volatile.Read(ref pendingDeferred) == 0)
+                if (_scope.IsEntered && Volatile.Read(ref pendingDeferred) == 0)
                 {
                     action();
                 }
@@ -416,14 +451,8 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                     Interlocked.Increment(ref pendingDeferred);
                     _scope.Defer(() =>
                     {
-                        try
-                        {
-                            action();
-                        }
-                        finally
-                        {
-                            Interlocked.Decrement(ref pendingDeferred);
-                        }
+                        Interlocked.Decrement(ref pendingDeferred);
+                        action();
                     });
                 }
             }
