@@ -58,5 +58,9 @@ render mode, so each persisting callback writes only the tables that component o
 table's seed is persisted with `PersistentComponentState`; on the interactive side it is offered to the table
 (`TrySeed`) before the table connects. Rows are serialized through the table's `Persist(JsonTypeInfo)` contract.
 `PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON string (a built-in converter, no
-reflection over app types); hosts that disable reflection-based `System.Text.Json` entirely
-(`JsonSerializerIsReflectionEnabledByDefault=false`) can't persist component state of any kind on .NET 10.
+reflection over app types), making `UsePersistedTable` and `LiveSeedState.Persist` trim- and AOT-safe with no
+`[RequiresUnreferencedCode]` / `[RequiresDynamicCode]` warnings. When a client disables reflection-based
+`System.Text.Json` (`JsonSerializerIsReflectionEnabledByDefault=false`), `LiveSeedState` reads and writes the same
+JSON-string envelope through `PersistentComponentState`'s byte store directly (note that ASP.NET Core's server-side
+`PrerenderComponentApplicationStore` still requires reflection-enabled `System.Text.Json` to emit the outer HTML comment
+on .NET 10, whereas Blazor WebAssembly restores it via a source-generated context).

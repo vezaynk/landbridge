@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using DynamicData;
 using Microsoft.AspNetCore.Components;
@@ -169,8 +168,6 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
     /// without <c>Persist</c> (or on a static component whose host will not persist it) it returns <see langword="false"/>.
     /// </summary>
     /// <returns>Whether seeding is enabled for the table on this component.</returns>
-    [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
-    [RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
     protected bool UsePersistedTable<TRow, TKey>(ILiveTable<TRow, TKey> table)
         where TRow : notnull
         where TKey : notnull

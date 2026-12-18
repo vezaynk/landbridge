@@ -514,11 +514,10 @@ serialized through a `JsonTypeInfo<TRow>` the app supplies.
   (no flash).
 - On Blazor Server seeding is optional: the circuit's table resubscribes to the shape prerendering already loaded into
   the server's `IElectricClient` cache, with no new request.
-- **Trimming/AOT.** `PersistentComponentState` only offers reflection-based JSON (its byte API is internal), so the
-  seeding entry points (`LiveSeedState.Persist`, `LiveComponentBase.UsePersistedTable`) carry
-  `[RequiresUnreferencedCode]`/`[RequiresDynamicCode]`. Seeds themselves are written with the app's
-  `JsonTypeInfo<TRow>`; only the outer string goes through the framework. Blazor Server and WebAssembly support this;
-  Native AOT hosts don't use seeding.
+- **Trimming/AOT.** Prerender seeding (`LiveSeedState.Persist`, `LiveComponentBase.UsePersistedTable`) is trim- and
+  AOT-safe (`IsAotCompatible` / `IsTrimmable`, with no `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]`). Seeds
+  are serialized through the app's `JsonTypeInfo<TRow>`; only the outer `string` crosses `PersistentComponentState`
+  (falling back to its byte accessors when reflection-based `System.Text.Json` or dynamic code is disabled).
 
 ## 9. Electric connector (`LiveSet.ElectricSql`)
 
@@ -789,9 +788,10 @@ LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
    identity isolation (two users, two shapes, neither ever observes the other's rows through `Connect()`, `Lookup`,
    mutations, optimistic or seeded paths), and requests sent with the client's configured HTTP version. One live test
    against the Docker Electric container.
-6. **AOT.** `tests/LiveSet.AotCheck`: a Native AOT publish of a console app using all three packages (everything but
-   prerender seeding, which is marked as requiring dynamic code, §8.3), failing on any IL2xxx/IL3xxx warning. Passes;
-   the binary runs.
+6. **AOT and trimming.** `tests/LiveSet.AotCheck`: a Native AOT publish of a console app exercising all packages
+   (including `LiveSet.Blazor` prerender seeding), failing on any IL2xxx/IL3xxx warning; passes and the binary runs. A
+   trimmed Blazor WebAssembly publish of `samples/LiveSet.Sample.Client` (which uses `UsePersistedTable`) also completes
+   with zero IL2xxx/IL3xxx warnings.
 7. **Sample.** Todos + Projects page: a fixed `Projects` shape, a per-user `Todos` shape, `Filter(search)`,
    the §7.3 join, `ConnectWithMetadata()` for pending styling, txid-fenced mutations, running on both hosts.
 
