@@ -533,21 +533,25 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         {
             // Do NOT materialize rows here: LoadSubsetSlotAsync materializes and ref-counts rows atomically under
             // ReplaceSlotKeysLocked only if the slot was not released while RequestSnapshotAsync was in flight.
-            lock (_gate)
+            lock (_deliveryGate)
             {
-                foreach (var message in messages)
+                lock (_gate)
                 {
-                    if (message is ChangeMessage change)
+                    foreach (var message in messages)
                     {
-                        _txIds.RecordPending(change);
-                        _deletedDuringLoads.Remove(change.Key);
+                        if (message is ChangeMessage change)
+                        {
+                            _txIds.RecordPending(change);
+                            _deletedDuringLoads.Remove(change.Key);
+                        }
                     }
+
+                    _txIds.Stage();
                 }
 
-                _txIds.Stage();
+                _txIds.CommitBatch();
             }
 
-            _txIds.CommitBatch();
             return ValueTask.CompletedTask;
         }
 

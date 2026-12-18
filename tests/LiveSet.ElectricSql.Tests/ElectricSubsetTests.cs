@@ -80,13 +80,12 @@ public sealed class ElectricSubsetTests
         var busy1 = Guid.NewGuid();
         var busy2 = Guid.NewGuid();
         var idle1 = Guid.NewGuid();
-        var liveChannel = Channel.CreateUnbounded<string>();
+        var liveLog = new FakeElectricLiveLog("h-ondemand");
         var snapshotRequests = new ConcurrentQueue<HttpRequestSnapshot>();
         var db = new ConcurrentDictionary<Guid, FakeRunnerRow>
         {
             [busy1] = new(busy1, "worker-1", "busy", 4),
         };
-        var offsetSeq = 0;
 
         await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
         {
@@ -111,22 +110,12 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            var nextOffset = $"0_{Interlocked.Increment(ref offsetSeq)}";
             if (ctx.Request.Query["offset"] == "-1")
             {
                 Assert.Equal("changes_only", ctx.Request.Query["log"].ToString());
-                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-ondemand", offset: nextOffset, cursor: nextOffset);
-                return;
             }
 
-            try
-            {
-                var msg = await liveChannel.Reader.ReadAsync(ctx.RequestAborted);
-                await FakeElectric.WriteJsonAsync(ctx, $"[{msg},{FakeElectric.UpToDate}]", handle: "h-ondemand", offset: nextOffset, cursor: nextOffset);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            await liveLog.ServePollAsync(ctx);
         });
 
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
@@ -163,17 +152,17 @@ public sealed class ElectricSubsetTests
 
         // Live non-matching insert (status = "idle") is filtered out; live matching insert enters both scopes!
         db[idle1] = new(idle1, "idle-worker", "idle", 0);
-        liveChannel.Writer.TryWrite(FakeElectric.Insert($"r/{idle1}", idle1, "idle-worker", status: "idle", active: 0));
+        liveLog.Append(FakeElectric.Insert($"r/{idle1}", idle1, "idle-worker", status: "idle", active: 0));
         db[busy2] = new(busy2, "worker-2", "busy", 3);
-        liveChannel.Writer.TryWrite(FakeElectric.Insert($"r/{busy2}", busy2, "worker-2", status: "busy", active: 3));
+        liveLog.Append(FakeElectric.Insert($"r/{busy2}", busy2, "worker-2", status: "busy", active: 3));
         await TestExtensions.WaitUntilAsync(() => c1.Count == 2 && c2.Count == 2);
         Assert.False(c1.Lookup(idle1).HasValue);
 
         // Optimistic update + Replica.Default partial update (Msg.UpdateLabel sends ONLY id + label, preserving status="busy" & active_count=4!)
+        db[busy1] = db[busy1] with { Label = "worker-1-renamed" };
         var tx = t1.Update(busy1, r => r with { Label = "worker-1-renamed" });
         Assert.Equal("worker-1-renamed", c1.Lookup(busy1).Value.Label);
-        db[busy1] = db[busy1] with { Label = "worker-1-renamed" };
-        liveChannel.Writer.TryWrite(Msg.UpdateLabel($"r/{busy1}", busy1, "worker-1-renamed", 777UL));
+        liveLog.Append(Msg.UpdateLabel($"r/{busy1}", busy1, "worker-1-renamed", 777UL));
         await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(LiveTransactionState.Completed, tx.State);
         Assert.Equal("worker-1-renamed", c1.Lookup(busy1).Value.Label);
@@ -182,7 +171,7 @@ public sealed class ElectricSubsetTests
 
         // Live delete removes busy2 from both scopes!
         db.TryRemove(busy2, out _);
-        liveChannel.Writer.TryWrite(Msg.Delete($"r/{busy2}", busy2, 778UL));
+        liveLog.Append(Msg.Delete($"r/{busy2}", busy2, 778UL));
         await TestExtensions.WaitUntilAsync(() => c1.Count == 1 && c2.Count == 1);
     }
 
@@ -336,14 +325,13 @@ public sealed class ElectricSubsetTests
         var idlePromoted = Guid.NewGuid();
         var busyTop = Guid.NewGuid();
         var busyNext = Guid.NewGuid();
-        var liveChannel = Channel.CreateUnbounded<string>();
+        var liveLog = new FakeElectricLiveLog("h-refresh");
         var db = new ConcurrentDictionary<Guid, FakeRunnerRow>
         {
             [idlePromoted] = new(idlePromoted, "was-idle", "idle", 1),
             [busyTop] = new(busyTop, "top-busy", "busy", 10),
             [busyNext] = new(busyNext, "next-busy", "busy", 5),
         };
-        var offsetSeq = 0;
 
         await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
         {
@@ -375,21 +363,7 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            var nextOffset = $"0_{Interlocked.Increment(ref offsetSeq)}";
-            if (ctx.Request.Query["offset"] == "-1")
-            {
-                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-refresh", offset: nextOffset, cursor: nextOffset);
-                return;
-            }
-
-            try
-            {
-                var msg = await liveChannel.Reader.ReadAsync(ctx.RequestAborted);
-                await FakeElectric.WriteJsonAsync(ctx, $"[{msg},{FakeElectric.UpToDate}]", handle: "h-refresh", offset: nextOffset, cursor: nextOffset);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            await liveLog.ServePollAsync(ctx);
         });
 
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
@@ -412,7 +386,7 @@ public sealed class ElectricSubsetTests
         // Replica.Default partial update changes idlePromoted's status from "idle" to "busy" (only id + status in JSON!):
         // Coordinator refreshes active subsets and brings idlePromoted in WITHOUT a 409!
         db[idlePromoted] = db[idlePromoted] with { Status = "busy" };
-        liveChannel.Writer.TryWrite(Msg.UpdateStatus($"r/{idlePromoted}", idlePromoted, "busy", 901UL));
+        liveLog.Append(Msg.UpdateStatus($"r/{idlePromoted}", idlePromoted, "busy", 901UL));
         await TestExtensions.WaitUntilAsync(() => allBusy.Count == 3 && allBusy.Lookup(idlePromoted).HasValue);
         Assert.Equal("was-idle", allBusy.Lookup(idlePromoted).Value.Label);
 
@@ -423,7 +397,7 @@ public sealed class ElectricSubsetTests
 
         // Deleting busyTop (before the Offset page) refreshes BOTH topBusy -> [busyNext] AND secondBusyPage -> [idlePromoted]!
         db.TryRemove(busyTop, out _);
-        liveChannel.Writer.TryWrite(Msg.Delete($"r/{busyTop}", busyTop, 902UL));
+        liveLog.Append(Msg.Delete($"r/{busyTop}", busyTop, 902UL));
         await TestExtensions.WaitUntilAsync(() =>
             topBusy.Count == 1 && topBusy.Items.Single().Id == busyNext
             && secondBusyPage.Count == 1 && secondBusyPage.Items.Single().Id == idlePromoted);
@@ -436,10 +410,9 @@ public sealed class ElectricSubsetTests
         var unrelatedIdleId = Guid.NewGuid();
         var cancelledId1 = Guid.NewGuid();
         var cancelledId2 = Guid.NewGuid();
-        var liveChannel = Channel.CreateUnbounded<string>();
+        var liveLog = new FakeElectricLiveLog("h-iso");
         var inFlightEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var offsetSeq = 0;
 
         await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
         {
@@ -467,21 +440,7 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            var nextOffset = $"0_{Interlocked.Increment(ref offsetSeq)}";
-            if (ctx.Request.Query["offset"] == "-1")
-            {
-                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-iso", offset: nextOffset, cursor: nextOffset);
-                return;
-            }
-
-            try
-            {
-                var msg = await liveChannel.Reader.ReadAsync(ctx.RequestAborted);
-                await FakeElectric.WriteJsonAsync(ctx, $"[{msg},{FakeElectric.UpToDate}]", handle: "h-iso", offset: nextOffset, cursor: nextOffset);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            await liveLog.ServePollAsync(ctx);
         });
 
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
@@ -500,7 +459,7 @@ public sealed class ElectricSubsetTests
         await TestExtensions.WaitUntilAsync(() => c1.Count == 1);
 
         // Push an UNRELATED live insert (status = "idle") while Scope 1's subset is active.
-        liveChannel.Writer.TryWrite(FakeElectric.Insert($"r/{unrelatedIdleId}", unrelatedIdleId, "unrelated-idle", status: "idle", active: 0));
+        liveLog.Append(FakeElectric.Insert($"r/{unrelatedIdleId}", unrelatedIdleId, "unrelated-idle", status: "idle", active: 0));
         await Task.Delay(40);
 
         // Late-joining Scope 2 subscribes to Status == "busy": its raw table MUST hold ONLY busyId, never unrelatedIdleId!
@@ -527,9 +486,8 @@ public sealed class ElectricSubsetTests
     {
         var idLow = Guid.Parse("00000000-0000-0000-0000-000000000001");
         var idHigh = Guid.Parse("00000000-0000-0000-0000-000000000002");
-        var liveChannel = Channel.CreateUnbounded<string>();
+        var liveLog = new FakeElectricLiveLog("h-tie-pending");
         var observedLimits = new ConcurrentQueue<(string OrderBy, int Limit)>();
-        var offsetSeq = 0;
 
         // List ordered with idHigh FIRST and idLow SECOND while both tie on ActiveCount = 5:
         // only the pushed "id" NULLS FIRST tie-break picks idLow for Limit(1)!
@@ -570,21 +528,7 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            var nextOffset = $"0_{Interlocked.Increment(ref offsetSeq)}";
-            if (ctx.Request.Query["offset"] == "-1")
-            {
-                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-tie-pending", offset: nextOffset, cursor: nextOffset);
-                return;
-            }
-
-            try
-            {
-                var msg = await liveChannel.Reader.ReadAsync(ctx.RequestAborted);
-                await FakeElectric.WriteJsonAsync(ctx, $"[{msg},{FakeElectric.UpToDate}]", handle: "h-tie-pending", offset: nextOffset, cursor: nextOffset);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            await liveLog.ServePollAsync(ctx);
         });
 
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
@@ -622,9 +566,94 @@ public sealed class ElectricSubsetTests
             dbRows.RemoveAll(r => r.Id == idLow);
         }
 
-        liveChannel.Writer.TryWrite(Msg.Delete($"r/{idLow}", idLow, 950UL));
+        liveLog.Append(Msg.Delete($"r/{idLow}", idLow, 950UL));
         await pendingDelete.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(LiveTransactionState.Completed, pendingDelete.State);
         Assert.Equal([idHigh], top1.Items.Select(r => r.Id));
+    }
+
+    /// <summary>
+    /// Offset-indexed fake Electric change log so a long-poll aborted by <see cref="ShapeStream.RequestSnapshotAsync"/>'s
+    /// snapshot pause (<c>_requestCts.Cancel()</c>) re-serves any entries committed at or after the client's offset upon
+    /// resume instead of destructively dropping a <see cref="Channel{T}"/> item on the cancelled HTTP connection.
+    /// </summary>
+    private sealed class FakeElectricLiveLog(string handle)
+    {
+        private readonly Lock _gate = new();
+        private readonly List<string> _entries = [];
+        private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Append(string messageJson)
+        {
+            TaskCompletionSource signal;
+            lock (_gate)
+            {
+                _entries.Add(messageJson);
+                signal = _changed;
+                _changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            signal.TrySetResult();
+        }
+
+        public async Task ServePollAsync(HttpContext ctx)
+        {
+            var reqOffset = ctx.Request.Query["offset"].ToString();
+            if (reqOffset == "-1")
+            {
+                int cur;
+                lock (_gate)
+                {
+                    cur = _entries.Count;
+                }
+
+                var initOffset = $"0_{cur}";
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: handle, offset: initOffset, cursor: initOffset);
+                return;
+            }
+
+            var clientIndex = reqOffset.StartsWith("0_", StringComparison.Ordinal)
+                && int.TryParse(reqOffset.AsSpan(2), out var parsed)
+                ? parsed
+                : 0;
+
+            while (true)
+            {
+                List<string>? slice = null;
+                int nextIndex;
+                Task wait;
+                lock (_gate)
+                {
+                    if (clientIndex < _entries.Count)
+                    {
+                        slice = _entries.GetRange(clientIndex, _entries.Count - clientIndex);
+                        nextIndex = _entries.Count;
+                        wait = Task.CompletedTask;
+                    }
+                    else
+                    {
+                        nextIndex = clientIndex;
+                        wait = _changed.Task;
+                    }
+                }
+
+                if (slice is not null)
+                {
+                    var nextOffset = $"0_{nextIndex}";
+                    var body = $"[{string.Join(',', slice)},{FakeElectric.UpToDate}]";
+                    await FakeElectric.WriteJsonAsync(ctx, body, handle: handle, offset: nextOffset, cursor: nextOffset);
+                    return;
+                }
+
+                try
+                {
+                    await wait.WaitAsync(ctx.RequestAborted);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+        }
     }
 }
