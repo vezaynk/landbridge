@@ -778,7 +778,9 @@ fetch), `WriteUpsert`, `WriteDelete` and `WriteBatch` (`ILiveFetchWriteBatch<TRo
 `writeUpsert` / `writeDelete` / `writeBatch`) on `MutationContext`, `BatchMutationContext`, `LiveTransactionContext` and
 `ILiveTable` apply an incremental `SyncBatch(IsReset: false)` to the partition's shared `.Fetch` store (and active subset
 caches in `.OnDemand()` / `.Progressive()`), retiring the transaction's optimistic overlay in the same `LiveScope` turn
-with zero extra `GET` round-trips when `refetchAfterMutations: false`. Each written key is stamped with
+and automatically skipping the post-handler `RefetchAsync()` even when `refetchAfterMutations` is left at its default
+`true` (so zero extra `GET` round-trips run). The `WriteBatch` staging callback runs synchronously outside internal locks.
+Each written key is stamped with
 `FetchRefresh.NextStart()` so in-flight pulls started before the write (`pullStart < writeSeq`, including an in-flight
 initial pull) never clobber newer direct writes, while pulls started after the write supersede and prune the per-key
 stamp. Because direct writes update the partition's shared snapshot, on `.Public()` tables they update the process-wide

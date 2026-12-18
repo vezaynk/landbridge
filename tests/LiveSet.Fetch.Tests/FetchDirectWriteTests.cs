@@ -976,6 +976,436 @@ public sealed class FetchDirectWriteTests
         Assert.Empty(cache.Items);
     }
 
+    [Fact]
+    public async Task TerminatedFetchSource_ReconnectPullDelayedUntilAfterDirectWrite_PreservesDirectWrite()
+    {
+        var callCount = 0;
+        var recoveryPullEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowRecoveryPullToFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Fetch(async (_, _) =>
+                {
+                    var n = Interlocked.Increment(ref callCount);
+                    if (n == 1)
+                    {
+                        await Task.Yield();
+                        throw new HttpRequestException("initial 503");
+                    }
+
+                    // Delay on the thread pool so the direct write finishes BEFORE this recovery pull returns!
+                    await Task.Delay(25);
+                    recoveryPullEntered.TrySetResult();
+                    await allowRecoveryPullToFinish.Task;
+                    return [new Todo(1, "from-server")];
+                })
+                .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+
+        await WaitUntil(() => table.Error is not null);
+        Assert.False(table.IsSynced);
+
+        // Reconnects synchronously, reserves pull start < writeSeq BEFORE Task.Run runs, and writes row 2!
+        table.WriteUpsert(new Todo(2, "direct-before-pull-runs"));
+        Assert.Equal([2], cache.Keys.Order());
+
+        await Within(recoveryPullEntered.Task);
+        allowRecoveryPullToFinish.SetResult();
+
+        await WaitUntil(() => table.IsSynced);
+        Assert.Null(table.Error);
+        Assert.Equal([1, 2], cache.Keys.Order());
+        Assert.Equal("direct-before-pull-runs", cache.Lookup(2).Value.Title);
+    }
+
+    [Fact]
+    public async Task DirectWriteDeliveryProbe_IsNotSatisfiedByUnmergedPullSequence()
+    {
+        var sync = new FetchLiveSync<Todo, int>(
+            () => new FetchRequest(new ServiceCollection().BuildServiceProvider(), new LiveContext(new ClaimsPrincipal(new ClaimsIdentity()))),
+            scope: null,
+            release: null,
+            keySelector: t => t.Id,
+            fetch: (_, _) => Task.FromResult<IEnumerable<Todo>>([new Todo(1, "server")]),
+            options: new LiveFetchOptions(),
+            time: TimeProvider.System,
+            seed: null);
+
+        var hypotheticalWriteSeq = FetchRefresh.NextStart();
+        using var sub = sync.Subscribe(new NoopBatchObserver());
+        await WaitUntil(() => sync.HasSyncedOnce);
+
+        // Refresh so _lastCompleted advances strictly past hypotheticalWriteSeq without any direct write having occurred.
+        await sync.WaitForTxAsync(FetchRefresh.Now, TimeSpan.FromSeconds(5));
+        Assert.False(sync.IsDirectWriteDeliveredOrSeen(hypotheticalWriteSeq));
+
+        var realWriteSeq = FetchRefresh.NextStart();
+        sync.ApplyDirectWrite(
+            realWriteSeq,
+            [new FetchDirectWriteChange<Todo, int>(2, true, new Todo(2, "direct"))],
+            new Dictionary<int, (bool HasRow, Todo? Row)> { [2] = (true, new Todo(2, "direct")) });
+        Assert.True(sync.IsDirectWriteDeliveredOrSeen(realWriteSeq));
+
+        await sync.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task OnDemand_And_Progressive_PreSnapshotDirectWrites_AreVisibleImmediatelyToLateJoiningSubsetSubscribers()
+    {
+        foreach (var progressive in new[] { false, true })
+        {
+            var subsetPullStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var subsetPullGate = new TaskCompletionSource<IEnumerable<Todo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fullPullGate = new TaskCompletionSource<IEnumerable<Todo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(t => t.Id, t =>
+                {
+                    if (progressive)
+                    {
+                        t.Progressive();
+                    }
+                    else
+                    {
+                        t.OnDemand();
+                    }
+
+                    t.Fetch((req, _) =>
+                    {
+                        if (req.Subset is not null)
+                        {
+                            subsetPullStarted.TrySetResult();
+                            return subsetPullGate.Task;
+                        }
+
+                        return fullPullGate.Task;
+                    }).Public();
+                });
+
+            await using var provider = services.BuildServiceProvider();
+            using var scopeA = provider.CreateScope();
+            var tableA = scopeA.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var queryA = tableA.Where(r => r.ProjectId == 1);
+            var statusA = Assert.Single(queryA.Sources);
+            using var cacheA = queryA.AsObservableCache();
+
+            await Within(subsetPullStarted.Task);
+            Assert.False(statusA.IsSynced);
+
+            // Direct write in scope A while first subset pull is still blocked in flight!
+            tableA.WriteUpsert(new Todo(10, "pre-snapshot-direct", ProjectId: 1));
+            tableA.WriteUpsert(new Todo(20, "other-project", ProjectId: 2));
+            Assert.Equal([10], cacheA.Keys.Order());
+
+            // Scope B subscribes to the same subset BEFORE releasing the blocked subset pull!
+            using var scopeB = provider.CreateScope();
+            var tableB = scopeB.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var queryB = tableB.Where(r => r.ProjectId == 1);
+            var statusB = Assert.Single(queryB.Sources);
+            using var cacheB = queryB.AsObservableCache();
+
+            // Scope B must see key 10 immediately (and not key 20), while statusB.IsSynced remains false until the pull lands!
+            Assert.Equal([10], cacheB.Keys.Order());
+            Assert.Equal("pre-snapshot-direct", cacheB.Lookup(10).Value.Title);
+            Assert.False(statusB.IsSynced);
+
+            subsetPullGate.SetResult([new Todo(1, "from-subset-pull", ProjectId: 1)]);
+            await WaitUntil(() => statusA.IsSynced && statusB.IsSynced);
+
+            Assert.Equal([1, 10], cacheA.Keys.Order());
+            Assert.Equal([1, 10], cacheB.Keys.Order());
+
+            if (progressive)
+            {
+                fullPullGate.SetResult([new Todo(1, "from-subset-pull", ProjectId: 1), new Todo(2, "p2", ProjectId: 2)]);
+                await WaitUntil(() => tableA.IsSynced && tableB.IsSynced);
+                Assert.Equal([1, 10], cacheA.Keys.Order());
+                Assert.Equal([1, 10], cacheB.Keys.Order());
+            }
+        }
+    }
+
+    [Fact]
+    public async Task BatchAndMultiTableExecute_TempClientIdInserts_RetireImmediatelyOnServerIdWriteUpsert_WithoutRetiringSiblings()
+    {
+        var batchStep1Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Project, int>(p => p.Id, t => t
+                .Fetch((_, _) => Task.FromResult<IEnumerable<Project>>([new Project(1, "Initial")]), refetchAfterMutations: false)
+                .Public())
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([new Todo(2, "existing")]), refetchAfterMutations: false)
+                .Public()
+                .OnBatch(async ctx =>
+                {
+                    ctx.WriteUpsert(new Todo(100, "created-from-temp", ServerVersion: 1));
+                    batchStep1Done.TrySetResult();
+                    await finishBatch.Task;
+                    ctx.WriteUpsert(new Todo(2, "saved-2", ServerVersion: 2));
+                }));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+        using var projectMeta = projects.ConnectWithMetadata().AsObservableCache();
+        using var todoMeta = todos.ConnectWithMetadata().AsObservableCache();
+        await WaitUntil(() => projects.IsSynced && todos.IsSynced);
+
+        // 1. BatchMutationContext: temp insert -1 retires immediately when 100 is upserted, while sibling update on 2 stays optimistic!
+        var batchTx = todos.Batch(b =>
+        {
+            b.Insert(new Todo(-1, "temp-draft"));
+            b.Update(2, r => r with { Title = "opt-2" });
+        });
+
+        await Within(batchStep1Done.Task);
+        Assert.False(todoMeta.Lookup(-1).HasValue);
+        Assert.True(todoMeta.Lookup(100).HasValue);
+        Assert.False(todoMeta.Lookup(100).Value.IsOptimistic);
+        Assert.Equal("opt-2", todoMeta.Lookup(2).Value.Value.Title);
+        Assert.True(todoMeta.Lookup(2).Value.IsOptimistic);
+
+        finishBatch.SetResult();
+        await batchTx.IsPersisted;
+        Assert.Equal([2, 100], todoMeta.Keys.Order());
+        Assert.False(todoMeta.Lookup(2).Value.IsOptimistic);
+
+        // 2. LiveTransactionContext: two temp inserts (-10, -20) retire one-by-one as server IDs (201, 202) arrive!
+        var execStep1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowExecStep2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var execTx = transactions.Execute(
+            tx =>
+            {
+                tx.Insert(todos, new Todo(-10, "temp-a"));
+                tx.Insert(todos, new Todo(-20, "temp-b"));
+                tx.Update(projects, 1, p => p with { Name = "OptProject" });
+            },
+            async ctx =>
+            {
+                ctx.WriteUpsert(todos, new Todo(201, "saved-a", ServerVersion: 1));
+                execStep1.TrySetResult();
+                await allowExecStep2.Task;
+                ctx.WriteUpsert(todos, new Todo(202, "saved-b", ServerVersion: 1));
+                ctx.WriteUpsert(projects, new Project(1, "SavedProject", Revision: 2));
+            });
+
+        await Within(execStep1.Task);
+        Assert.False(todoMeta.Lookup(-10).HasValue);
+        Assert.True(todoMeta.Lookup(201).HasValue);
+        Assert.True(todoMeta.Lookup(-20).HasValue);
+        Assert.True(todoMeta.Lookup(-20).Value.IsOptimistic);
+        Assert.True(projectMeta.Lookup(1).Value.IsOptimistic);
+
+        allowExecStep2.SetResult();
+        await execTx.IsPersisted;
+        Assert.False(todoMeta.Lookup(-20).HasValue);
+        Assert.Equal([2, 100, 201, 202], todoMeta.Keys.Order());
+        Assert.Equal("SavedProject", projectMeta.Lookup(1).Value.Value.Name);
+        Assert.False(projectMeta.Lookup(1).Value.IsOptimistic);
+    }
+
+    [Fact]
+    public async Task OnDemand_OrderByWithLimitAndOffset_DirectWritesRespectWindow_AndDoNotCorruptOffsetPageAcrossStalePolls()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var staleOffsetPollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStaleOffsetPoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var offsetPulls = 0;
+
+        Todo[] allServerRows =
+        [
+            new(1, "r1", ProjectId: 1),
+            new(2, "r2", ProjectId: 1),
+            new(3, "r3", ProjectId: 1),
+            new(4, "r4", ProjectId: 1),
+            new(5, "r5", ProjectId: 1),
+            new(6, "r6", ProjectId: 1),
+        ];
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(time);
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .OnDemand()
+                .Fetch(
+                    async (req, _) =>
+                    {
+                        var subset = req.Subset!;
+                        if (subset.Offset == 2)
+                        {
+                            var call = Interlocked.Increment(ref offsetPulls);
+                            if (call == 2)
+                            {
+                                var stalePage = allServerRows.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2).ToArray();
+                                staleOffsetPollStarted.TrySetResult();
+                                await releaseStaleOffsetPoll.Task;
+                                return stalePage;
+                            }
+                        }
+
+                        IEnumerable<Todo> q = allServerRows.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
+                        if (subset.Offset is > 0)
+                        {
+                            q = q.Skip(subset.Offset.Value);
+                        }
+
+                        if (subset.Limit is { } lim)
+                        {
+                            q = q.Take(lim);
+                        }
+
+                        return q.ToArray();
+                    },
+                    o => o.PollEvery(TimeSpan.FromSeconds(10)))
+                .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scopeA = provider.CreateScope();
+        var tableA = scopeA.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        // Page 2: OrderBy(Id).Offset(2).Limit(2) -> [3, 4]
+        var page2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var page2StatusA = Assert.Single(page2QueryA.Sources);
+        using var page2CacheA = page2QueryA.AsObservableCache();
+
+        // Top 2 (Offset 0): OrderBy(Id).Limit(2) -> [1, 2]
+        var top2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+        var top2StatusA = Assert.Single(top2QueryA.Sources);
+        using var top2CacheA = top2QueryA.AsObservableCache();
+
+        await WaitUntil(() => page2StatusA.IsSynced && top2StatusA.IsSynced);
+        Assert.Equal([3, 4], page2CacheA.Keys.Order());
+        Assert.Equal([1, 2], top2CacheA.Keys.Order());
+
+        // Start stale poll #2 on Page 2.
+        time.Advance(TimeSpan.FromSeconds(10));
+        await Within(staleOffsetPollStarted.Task);
+
+        // Write out-of-page rows (key 0 before Offset 2, key 99 after Limit 2) and an in-page update on key 3:
+        // - Top-2 (Offset 0) promotes key 0 -> [0, 1] and ignores key 99.
+        // - Page-2 (Offset 2) updates key 3 in-place -> [3, 4] and NEVER lets key 0 or key 99 push key 4 out!
+        tableA.WriteBatch(b =>
+        {
+            b.Upsert(new Todo(0, "promoted-top", ProjectId: 1));
+            b.Upsert(new Todo(99, "far-tail", ProjectId: 1));
+            b.Upsert(new Todo(3, "r3-edited", ProjectId: 1));
+        });
+
+        Assert.Equal([0, 1], top2CacheA.Keys.Order());
+        Assert.Equal([3, 4], page2CacheA.Keys.Order());
+        Assert.Equal("r3-edited", page2CacheA.Lookup(3).Value.Title);
+
+        // Release stale poll #2 on Page 2: [3 ("r3-edited"), 4] stays intact!
+        releaseStaleOffsetPoll.SetResult();
+        await Task.Delay(40);
+        Assert.Equal([3, 4], page2CacheA.Keys.Order());
+        Assert.Equal("r3-edited", page2CacheA.Lookup(3).Value.Title);
+
+        // Late-joining scope B on Page 2 replays [3 ("r3-edited"), 4] without an extra network pull!
+        var pullsBeforeJoin = Volatile.Read(ref offsetPulls);
+        using var scopeB = provider.CreateScope();
+        var tableB = scopeB.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var page2QueryB = tableB.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var page2StatusB = Assert.Single(page2QueryB.Sources);
+        using var page2CacheB = page2QueryB.AsObservableCache();
+
+        await WaitUntil(() => page2StatusB.IsSynced && page2CacheB.Count == 2);
+        Assert.Equal(pullsBeforeJoin, Volatile.Read(ref offsetPulls));
+        Assert.Equal([3, 4], page2CacheB.Keys.Order());
+        Assert.Equal("r3-edited", page2CacheB.Lookup(3).Value.Title);
+    }
+
+    [Fact]
+    public async Task DefaultRefetchAfterMutationsTrue_SkipsAutomaticPostHandlerRefetchWhenDirectWriteIsUsed_AndRunsOutsideScopeGate()
+    {
+        var fetchCalls = 0;
+        var useDirectWriteOnUpdate = true;
+        Todo[] serverGetSnapshot = [new(1, "stale-get-replica")];
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                // Note: refetchAfterMutations left at default TRUE!
+                .Fetch((_, _) =>
+                {
+                    Interlocked.Increment(ref fetchCalls);
+                    return Task.FromResult<IEnumerable<Todo>>(serverGetSnapshot.ToArray());
+                })
+                .Public()
+                .OnInsert(ctx =>
+                {
+                    ctx.WriteUpsert(ctx.Modified! with { ServerVersion = 1 });
+                    return Task.CompletedTask;
+                })
+                .OnUpdate(ctx =>
+                {
+                    if (useDirectWriteOnUpdate)
+                    {
+                        ctx.WriteUpsert(ctx.Modified! with { ServerVersion = 2 });
+                    }
+                    else
+                    {
+                        serverGetSnapshot = [ctx.Modified! with { ServerVersion = 99 }];
+                    }
+
+                    return Task.CompletedTask;
+                })
+                .OnDelete(ctx =>
+                {
+                    ctx.WriteDelete(ctx.Key);
+                    return Task.CompletedTask;
+                }));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = table.Connect().AsObservableCache();
+        await WaitUntil(() => table.IsSynced);
+        Assert.Equal(1, Volatile.Read(ref fetchCalls));
+
+        // Direct writes inside OnInsert / OnUpdate / OnDelete skip automatic post-handler RefetchAsync(),
+        // so serverGetSnapshot ("stale-get-replica") does NOT overwrite them and fetchCalls stays 1!
+        await table.Insert(new Todo(2, "created")).IsPersisted;
+        await table.Update(1, r => r with { Title = "authoritative-post-response" }).IsPersisted;
+        await table.Delete(2).IsPersisted;
+
+        Assert.Equal(1, Volatile.Read(ref fetchCalls));
+        Assert.Equal([1], cache.Keys.Order());
+        Assert.Equal("authoritative-post-response", cache.Lookup(1).Value.Title);
+        Assert.Equal(2, cache.Lookup(1).Value.ServerVersion);
+
+        // Verify WriteBatch user callback executes outside the scope gate (a background thread can enter the scope gate immediately without blocking)!
+        var backgroundLookupSucceeded = false;
+        table.WriteBatch(b =>
+        {
+            backgroundLookupSucceeded = Task.Run(() => table.Lookup(1).HasValue).Wait(TimeSpan.FromSeconds(2));
+            b.Upsert(new Todo(1, "via-write-batch", ServerVersion: 3));
+        });
+        Assert.True(backgroundLookupSucceeded);
+        Assert.Equal("via-write-batch", cache.Lookup(1).Value.Title);
+
+        // And when a handler does NOT call Write*, automatic post-handler RefetchAsync() still fires as normal!
+        useDirectWriteOnUpdate = false;
+        await table.Update(1, r => r with { Title = "refetched-via-get" }).IsPersisted;
+        Assert.Equal(2, Volatile.Read(ref fetchCalls));
+        Assert.Equal("refetched-via-get", cache.Lookup(1).Value.Title);
+        Assert.Equal(99, cache.Lookup(1).Value.ServerVersion);
+    }
+
     private static Circuit Open(ServiceProvider provider, string userId)
     {
         var scope = provider.CreateScope();
@@ -1023,5 +1453,20 @@ public sealed class FetchDirectWriteTests
     private sealed class UnresolvedLiveUser : ILiveUser
     {
         public IObservable<ClaimsPrincipal> User => Observable.Never<ClaimsPrincipal>();
+    }
+
+    private sealed class NoopBatchObserver : IObserver<SyncBatch<Todo, int>>
+    {
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnNext(SyncBatch<Todo, int> value)
+        {
+        }
     }
 }

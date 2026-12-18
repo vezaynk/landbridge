@@ -384,6 +384,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
     private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
+    private readonly Func<List<TRow>, List<TRow>>? _windowSnapshot;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly List<IObserver<SyncBatch<TRow, TKey>>> _observers = [];
     private readonly List<(long MinStart, TaskCompletionSource Tcs)> _waiters = [];
@@ -395,6 +396,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
     private bool _hasSyncedOnce;
     private long _lastCompleted;
     private long _deliveringStart;
+    private long _reservedNextStart;
     private long _lastDirectWriteSeq;
     private long _deliveringDirectWriteSeq;
     private long _pendingMin;
@@ -416,7 +418,8 @@ internal sealed class FetchLiveSync<TRow, TKey>
         Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
-        LiveSeed<TRow>? seed)
+        LiveSeed<TRow>? seed,
+        Func<List<TRow>, List<TRow>>? windowSnapshot = null)
     {
         _request = request;
         _scope = scope;
@@ -425,6 +428,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
         _fetch = fetch;
         _options = options;
         _time = time;
+        _windowSnapshot = windowSnapshot;
         // The seed's rows are the seeding scope's own prerender state, often supplied by the browser: the seeding table
         // starts from them (its lease reports them synced), and this sync, which other scopes may share, publishes only rows
         // it fetched. A seed whose ResumeToken was stripped (e.g. VisibleWhen) must still fetch; otherwise it times the
@@ -492,11 +496,34 @@ internal sealed class FetchLiveSync<TRow, TKey>
     {
         lock (_gate)
         {
-            return writeSeq > 0
-                && (_lastDirectWriteSeq >= writeSeq
-                    || _deliveringDirectWriteSeq >= writeSeq
-                    || _lastCompleted >= writeSeq
-                    || _deliveringStart >= writeSeq);
+            return writeSeq > 0 && (_lastDirectWriteSeq >= writeSeq || _deliveringDirectWriteSeq >= writeSeq);
+        }
+    }
+
+    internal IReadOnlyList<TRow>? GetPreSyncDirectUpserts()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _terminated is not null || _hasSyncedOnce || _directWrites.Count == 0)
+            {
+                return null;
+            }
+
+            List<TRow>? rows = null;
+            foreach (var (_, ov) in _directWrites)
+            {
+                if (ov.HasRow)
+                {
+                    (rows ??= []).Add(ov.Row!);
+                }
+            }
+
+            if (rows is null || rows.Count == 0)
+            {
+                return null;
+            }
+
+            return _windowSnapshot is not null ? _windowSnapshot(rows) : rows;
         }
     }
 
@@ -544,7 +571,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
 
                 if (_hasSyncedOnce && _currentRows is not null)
                 {
-                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector);
+                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
                 }
 
                 isSynced = _hasSyncedOnce;
@@ -615,7 +642,72 @@ internal sealed class FetchLiveSync<TRow, TKey>
 
                 if (_hasSyncedOnce && _currentRows is not null)
                 {
-                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector);
+                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
+                }
+
+                if (_lastDirectWriteSeq < writeSeq)
+                {
+                    _lastDirectWriteSeq = writeSeq;
+                }
+            }
+        }
+    }
+
+    internal void RecordDirectWriteOverrideForOffsetPageQuietly(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Func<TRow, bool> matchesWhere)
+    {
+        if (orderedChanges.Count == 0)
+        {
+            return;
+        }
+
+        lock (_delivery)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _terminated is not null)
+                {
+                    return;
+                }
+
+                HashSet<TKey>? currentKeys = null;
+                if (_hasSyncedOnce && _currentRows is not null)
+                {
+                    currentKeys = new HashSet<TKey>(_currentRows.Count, EqualityComparer<TKey>.Default);
+                    foreach (var existing in _currentRows)
+                    {
+                        currentKeys.Add(_keySelector(existing));
+                    }
+                }
+
+                List<FetchDirectWriteChange<TRow, TKey>>? pageOrdered = null;
+                Dictionary<TKey, (bool HasRow, TRow? Row)>? pageMap = null;
+                foreach (var change in orderedChanges)
+                {
+                    if (!change.HasRow || !matchesWhere(change.Row!))
+                    {
+                        _directWrites[change.Key] = new DirectWriteOverride(writeSeq, false, default);
+                        (pageOrdered ??= []).Add(new FetchDirectWriteChange<TRow, TKey>(change.Key, false, default));
+                        (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (false, default);
+                    }
+                    else if (currentKeys is not null && currentKeys.Contains(change.Key))
+                    {
+                        _directWrites[change.Key] = new DirectWriteOverride(writeSeq, true, change.Row);
+                        (pageOrdered ??= []).Add(change);
+                        (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (true, change.Row);
+                    }
+                    else if (_directWrites.TryGetValue(change.Key, out var prev) && !prev.HasRow)
+                    {
+                        // Clear an earlier delete override without forcing an out-of-page upsert into this offset window.
+                        _directWrites.Remove(change.Key);
+                    }
+                }
+
+                if (_hasSyncedOnce && _currentRows is not null && pageOrdered is not null && pageMap is not null)
+                {
+                    _currentRows = PatchRows(_currentRows, pageOrdered, pageMap, _keySelector, _windowSnapshot);
                 }
 
                 if (_lastDirectWriteSeq < writeSeq)
@@ -793,9 +885,15 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         if (!_fetching && !isSeededLease)
                         {
                             // Nothing to replay and no pull running that will answer it: a subscriber without its own seed must
-                            // not wait out a seed's RevalidateSeed delay, or an unset poll interval, for a first pull. A start
-                            // after any earlier pull, so that pull's outcome doesn't clear the request.
-                            _pendingMin = Math.Max(_pendingMin, FetchRefresh.NextStart());
+                            // not wait out a seed's RevalidateSeed delay, or an unset poll interval, for a first pull. Reserve
+                            // the pull's start sequence synchronously here so any direct write after Subscribe gets writeSeq > start.
+                            if (_reservedNextStart == 0)
+                            {
+                                _reservedNextStart = FetchRefresh.NextStart();
+                            }
+
+                            _fetching = true;
+                            _pendingMin = Math.Max(_pendingMin, _reservedNextStart);
                             wakeForJoiner = _wake;
                         }
                     }
@@ -804,6 +902,11 @@ internal sealed class FetchLiveSync<TRow, TKey>
                     {
                         _loop = Task.CompletedTask;
                         startLoop = true;
+                        if (!(_seeded && !_options.RevalidateSeed) && _reservedNextStart == 0)
+                        {
+                            _reservedNextStart = FetchRefresh.NextStart();
+                            _fetching = true;
+                        }
                     }
                 }
             }
@@ -911,7 +1014,16 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         return;
                     }
 
-                    start = FetchRefresh.NextStart();
+                    if (_reservedNextStart > 0)
+                    {
+                        start = _reservedNextStart;
+                        _reservedNextStart = 0;
+                    }
+                    else
+                    {
+                        start = FetchRefresh.NextStart();
+                    }
+
                     _fetching = true;
                 }
 
@@ -1274,14 +1386,15 @@ internal sealed class FetchLiveSync<TRow, TKey>
             }
         }
 
-        return merged;
+        return _windowSnapshot is not null ? _windowSnapshot(merged) : merged;
     }
 
     private static List<TRow> PatchRows(
         IReadOnlyList<TRow> currentRows,
         IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
         Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap,
-        Func<TRow, TKey> keySelector)
+        Func<TRow, TKey> keySelector,
+        Func<List<TRow>, List<TRow>>? windowSnapshot)
     {
         var next = new List<TRow>(currentRows.Count + orderedChanges.Count);
         var placed = new HashSet<TKey>(EqualityComparer<TKey>.Default);
@@ -1309,7 +1422,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
             }
         }
 
-        return next;
+        return windowSnapshot is not null ? windowSnapshot(next) : next;
     }
 
     private sealed class ActionDisposable(Action dispose) : IDisposable
@@ -1329,13 +1442,32 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
     Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
     LiveFetchOptions options,
     TimeProvider time,
-    LiveColumnResolver<TRow> columnResolver) : ILiveSubsetLoader<TRow, TKey>, IAsyncDisposable
+    LiveColumnResolver<TRow> columnResolver) : ILiveSubsetLoader<TRow, TKey>, IPreSyncSubsetLoader<TRow>, IAsyncDisposable
     where TRow : notnull
     where TKey : notnull
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<LiveSubset, Slot> _slots = [];
     private bool _disposed;
+
+    public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset)
+    {
+        if (subset.Offset is > 0)
+        {
+            return null;
+        }
+
+        FetchLiveSync<TRow, TKey>? pull = null;
+        lock (_gate)
+        {
+            if (!_disposed && _slots.TryGetValue(subset, out var slot) && !slot.Pull.IsTerminated)
+            {
+                pull = slot.Pull;
+            }
+        }
+
+        return pull?.GetPreSyncDirectUpserts();
+    }
 
     public void RecordDirectWriteOverrides(
         long writeSeq,
@@ -1364,6 +1496,15 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 
         foreach (var (subset, pull) in active)
         {
+            if (subset.Offset is > 0)
+            {
+                pull.RecordDirectWriteOverrideForOffsetPageQuietly(
+                    writeSeq,
+                    orderedChanges,
+                    row => subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, subset.Where, columnResolver));
+                continue;
+            }
+
             var subsetOrdered = new List<FetchDirectWriteChange<TRow, TKey>>(orderedChanges.Count);
             var subsetMap = new Dictionary<TKey, (bool HasRow, TRow? Row)>(orderedChanges.Count, EqualityComparer<TKey>.Default);
             foreach (var change in orderedChanges)
@@ -1404,6 +1545,9 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                     _slots.Remove(subset);
                 }
 
+                Func<List<TRow>, List<TRow>>? windowSnapshot = subset is { Offset: null, Limit: not null }
+                    ? candidates => [.. LiveSubsetEvaluator.Evaluate(candidates, subset, columnResolver)]
+                    : null;
                 var pull = new FetchLiveSync<TRow, TKey>(
                     () => request() with { Subset = subset },
                     scope: null,
@@ -1412,7 +1556,8 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                     fetch,
                     options,
                     time,
-                    seed: null);
+                    seed: null,
+                    windowSnapshot: windowSnapshot);
                 slot = new Slot(subset, pull);
                 _slots[subset] = slot;
             }
@@ -1607,6 +1752,7 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 internal sealed class FetchOnDemandSync<TRow, TKey>
     : ILiveSync<TRow, TKey>,
       ILiveSubsetLoader<TRow, TKey>,
+      IPreSyncSubsetLoader<TRow>,
       ITxFence<FetchRefresh>,
       ITxFenceDeliveryProbe<FetchRefresh>,
       IFetchWriteTarget<TRow, TKey>,
@@ -1690,6 +1836,8 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
         Action<IReadOnlyList<TRow>> onSnapshot,
         Action<Exception> onError) =>
         _pool.SubscribeSubset(subset, onSnapshot, onError);
+
+    public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset) => _pool.TryGetPreSyncRows(subset);
 
     public bool IsDeliveringOrSeen(FetchRefresh token) => _pool.AreAllDeliveringOrSeen(token);
 
@@ -1821,6 +1969,7 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
 internal sealed class FetchProgressiveSync<TRow, TKey>
     : ILiveSync<TRow, TKey>,
       ILiveSubsetLoader<TRow, TKey>,
+      IPreSyncSubsetLoader<TRow>,
       ITxFence<FetchRefresh>,
       ITxFenceDeliveryProbe<FetchRefresh>,
       IFetchWriteTarget<TRow, TKey>
@@ -1858,6 +2007,9 @@ internal sealed class FetchProgressiveSync<TRow, TKey>
         Action<IReadOnlyList<TRow>> onSnapshot,
         Action<Exception> onError) =>
         _subsets.SubscribeSubset(subset, onSnapshot, onError);
+
+    public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset) =>
+        _full.HasSyncedOnce ? null : _subsets.TryGetPreSyncRows(subset);
 
     public bool IsDeliveringOrSeen(FetchRefresh token) =>
         _full.HasSyncedOnce

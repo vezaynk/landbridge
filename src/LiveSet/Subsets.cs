@@ -612,3 +612,13 @@ internal interface IColumnAwareSubsetLoader<TRow>
 {
     void SetColumnResolver(LiveColumnResolver<TRow> resolver);
 }
+
+/// <summary>
+/// Internal capability allowing a subset loader to expose pre-snapshot direct-write rows to late-joining queries while
+/// a subset's initial fetch is still in flight, without prematurely marking the subset as synced.
+/// </summary>
+internal interface IPreSyncSubsetLoader<TRow>
+    where TRow : notnull
+{
+    IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset);
+}

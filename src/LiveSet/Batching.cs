@@ -100,6 +100,8 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal object? Fence => _fence;
 
+    internal bool HasDirectSourceWrite { get; set; }
+
     /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
     internal ILiveTransactionParticipant? Participant { get; init; }
 

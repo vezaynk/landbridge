@@ -52,9 +52,11 @@ public static class FetchLiveSetExtensions
     /// </param>
     /// <param name="configure">Polling, stale-on-error and seed revalidation. Optional.</param>
     /// <param name="refetchAfterMutations">
-    /// When <see langword="true"/> (default), each insert, update, delete and batch handler refetches after it returns,
-    /// so the optimistic row is dropped only once the pulled rows are applied. Pass <see langword="false"/> when the
-    /// handler refetches itself, or when it does not need to.
+    /// When <see langword="true"/> (default), each insert, update, delete and batch handler that did not apply a direct
+    /// synced write (<c>WriteUpsert</c>, <c>WriteDelete</c>, <c>WriteBatch</c>) refetches after it returns, so the
+    /// optimistic row is dropped only once the pulled rows are applied. Handlers that call <c>WriteUpsert</c>,
+    /// <c>WriteDelete</c> or <c>WriteBatch</c> automatically skip this post-handler refetch. Pass <see langword="false"/>
+    /// when a handler neither applies direct writes nor needs an automatic refetch.
     /// </param>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
@@ -189,8 +191,9 @@ public static class FetchLiveSetExtensions
 
     /// <summary>
     /// Directly upserts <paramref name="row"/> into this <c>.Fetch</c> table's synced store (for example from a REST
-    /// <c>200 OK</c> / <c>201 Created</c> or GraphQL mutation payload) and retires the active transaction's optimistic
-    /// overlay in the same scope turn without an extra network pull (TanStack DB's <c>writeUpsert</c>).
+    /// <c>200 OK</c> / <c>201 Created</c> or GraphQL mutation payload), retires the active transaction's optimistic
+    /// overlay in the same scope turn, and skips the automatic post-handler refetch even when
+    /// <c>refetchAfterMutations</c> is <see langword="true"/> (TanStack DB's <c>writeUpsert</c>).
     /// </summary>
     /// <remarks>
     /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
@@ -206,8 +209,9 @@ public static class FetchLiveSetExtensions
     }
 
     /// <summary>
-    /// Directly deletes <paramref name="key"/> from this <c>.Fetch</c> table's synced store and retires the active
-    /// transaction's optimistic overlay in the same scope turn without an extra network pull (TanStack DB's <c>writeDelete</c>).
+    /// Directly deletes <paramref name="key"/> from this <c>.Fetch</c> table's synced store, retires the active
+    /// transaction's optimistic overlay in the same scope turn, and skips the automatic post-handler refetch even when
+    /// <c>refetchAfterMutations</c> is <see langword="true"/> (TanStack DB's <c>writeDelete</c>).
     /// </summary>
     /// <remarks>
     /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
@@ -223,11 +227,12 @@ public static class FetchLiveSetExtensions
     }
 
     /// <summary>
-    /// Applies a batch of direct upserts and deletes to this <c>.Fetch</c> table's synced store atomically and retires
-    /// the active transaction's optimistic overlay for the written keys in the same scope turn without an extra network
-    /// pull (TanStack DB's <c>writeBatch</c>).
+    /// Applies a batch of direct upserts and deletes to this <c>.Fetch</c> table's synced store atomically, retires
+    /// the active transaction's optimistic overlay for the written keys in the same scope turn, and skips the automatic
+    /// post-handler refetch even when <c>refetchAfterMutations</c> is <see langword="true"/> (TanStack DB's <c>writeBatch</c>).
     /// </summary>
     /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
     /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
     /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
     /// </remarks>
@@ -242,10 +247,12 @@ public static class FetchLiveSetExtensions
         if (context.Participant is LiveTable<TRow, TKey> live)
         {
             ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional.Some(context.Key), write);
+            context.HasDirectSourceWrite = true;
             return;
         }
 
         ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write);
+        context.HasDirectSourceWrite = true;
     }
 
     /// <inheritdoc cref="WriteUpsert{TRow, TKey}(MutationContext{TRow, TKey}, TRow)"/>
@@ -280,10 +287,12 @@ public static class FetchLiveSetExtensions
         if (context.Participant is LiveTable<TRow, TKey> live)
         {
             ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional<TKey>.None, write);
+            context.HasDirectSourceWrite = true;
             return;
         }
 
         ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write);
+        context.HasDirectSourceWrite = true;
     }
 
     /// <summary>
@@ -334,6 +343,7 @@ public static class FetchLiveSetExtensions
     /// in the same scope turn.
     /// </summary>
     /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
     /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
     /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
     /// </remarks>
@@ -394,6 +404,7 @@ public static class FetchLiveSetExtensions
     /// (for example fanning out a multi-entity response or push payload), protecting written keys against stale in-flight polls.
     /// </summary>
     /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
     /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
     /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
     /// </remarks>
@@ -423,32 +434,28 @@ public static class FetchLiveSetExtensions
         where TKey : notnull
     {
         long writeSeq = 0;
-        FetchWriteBatchCollector<TRow, TKey>? collected = null;
-        live.ExecuteDirectSourceWrite(
+        live.ExecuteDirectSourceWrite<IFetchWriteTarget<TRow, TKey>, FetchWriteBatchCollector<TRow, TKey>>(
             transaction,
             originContext,
             contextKey,
             resolveTarget: static fence => ResolveFetchWriteTarget<TRow, TKey>(fence),
-            prepare: target =>
+            collectOutsideGate: target =>
             {
                 var collector = new FetchWriteBatchCollector<TRow, TKey>(target.KeySelector);
                 write(collector);
-                if (collector.Count == 0)
-                {
-                    return null;
-                }
-
-                collected = collector;
+                return collector.Count == 0
+                    ? ((FetchWriteBatchCollector<TRow, TKey>, HashSet<TKey>, HashSet<TKey>)?)null
+                    : (collector, collector.TouchedKeys, collector.BuildUpsertedKeySet());
+            },
+            prepareDelivery: (target, _) =>
+            {
                 writeSeq = FetchRefresh.NextStart();
                 var seq = writeSeq;
-                return (() => target.IsDirectWriteDeliveredOrSeen(seq), collector.TouchedKeys);
+                return () => target.IsDirectWriteDeliveredOrSeen(seq);
             },
-            deliver: target =>
+            deliver: (target, collector) =>
             {
-                if (collected is { Count: > 0 } c)
-                {
-                    target.ApplyDirectWrite(writeSeq, c.BuildOrderedChanges(), c.ChangeMap);
-                }
+                target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap);
             });
     }
 
@@ -488,7 +495,10 @@ public static class FetchLiveSetExtensions
             builder.OnInsert(async ctx =>
             {
                 await (insert(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -497,7 +507,10 @@ public static class FetchLiveSetExtensions
             builder.OnUpdate(async ctx =>
             {
                 await (update(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -506,7 +519,10 @@ public static class FetchLiveSetExtensions
             builder.OnDelete(async ctx =>
             {
                 await (delete(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -515,7 +531,10 @@ public static class FetchLiveSetExtensions
             builder.OnBatch(async ctx =>
             {
                 await (batch(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
     }
@@ -593,6 +612,20 @@ public static class FetchLiveSetExtensions
             }
 
             return result;
+        }
+
+        public HashSet<TKey> BuildUpsertedKeySet()
+        {
+            var set = new HashSet<TKey>(EqualityComparer<TKey>.Default);
+            foreach (var (key, (hasRow, _)) in ChangeMap)
+            {
+                if (hasRow)
+                {
+                    set.Add(key);
+                }
+            }
+
+            return set;
         }
     }
 }

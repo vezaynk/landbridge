@@ -12,17 +12,19 @@ builder.Services.AddLiveSet()
 
 - **A pull is a reset.** Each call returns the whole table. The table diffs it against its synced rows, so an unchanged
   row does not surface as an update.
-- **Refetch after mutations.** Insert, update, delete and batch handlers pull again after they return, unless the table
-  is built with `refetchAfterMutations: false`. The optimistic row drops only once that pull is applied.
+- **Refetch after mutations.** Insert, update, delete and batch handlers that do not call `WriteUpsert` / `WriteDelete` /
+  `WriteBatch` pull again after they return, unless the table is built with `refetchAfterMutations: false`. The
+  optimistic row drops only once that pull is applied.
 - **Direct synced writes (`WriteUpsert`, `WriteDelete`, `WriteBatch`).** When an HTTP `POST` / `PATCH` or GraphQL
   mutation already returns the authoritative row(s) (or when fanning out a nested GraphQL payload or a SignalR / SSE
-  push event), configure `refetchAfterMutations: false` and write directly to the `.Fetch` synced store instead of
-  re-pulling the entire table:
+  push event), write directly to the `.Fetch` synced store instead of re-pulling the entire table (calling `ctx.Write*`
+  inside a handler automatically skips the post-handler `RefetchAsync()` even with default `refetchAfterMutations: true`):
   - Inside `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch`: `ctx.WriteUpsert(savedRow)`, `ctx.WriteDelete(ctx.Key)`,
     `ctx.WriteBatch(b => { b.UpsertRange(saved); b.DeleteRange(deletedKeys); })`.
   - Inside `ILiveTransactions.Execute(..., persist: async ctx => ...)`: `ctx.WriteUpsert(projects, payload.Project)` and
     `ctx.WriteBatch(todos, b => ...)`.
-  - Directly on an `ILiveTable<TRow, TKey>`: `table.WriteUpsert(row)`, `table.WriteDelete(key)`, `table.WriteBatch(...)`.
+  - Directly on an `ILiveTable<TRow, TKey>`: `table.WriteUpsert(row)`, `table.WriteDelete(key)`, `table.WriteBatch(...)`
+    (the `WriteBatch` callback runs synchronously to stage the batch).
   - **Zero-flicker handoff & stale-poll protection.** Handler writes coordinate with the active `LiveTransaction`'s
     delivery probe so the optimistic overlay retires in the same `LiveScope` turn as the incremental `SyncBatch(IsReset:
     false)`. Each written key is sequence-stamped (`FetchRefresh.NextStart()`): an in-flight background poll or subset
