@@ -479,6 +479,25 @@ internal sealed class FetchLiveSync<TRow, TKey>
         }
     }
 
+    public bool IsDisposed
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    public bool HasPendingRefreshFor(long minStart)
+    {
+        lock (_gate)
+        {
+            return !_disposed && _terminated is null && _pendingMin >= minStart && _lastCompleted < minStart;
+        }
+    }
+
     public LiveSeed<TRow>? CreateSeed()
     {
         lock (_gate)
@@ -1713,24 +1732,8 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
             return null;
         }
 
-        var token = new FetchRefresh(writeSeq);
-        if (refreshPulls.Count == 1)
-        {
-            var single = refreshPulls[0];
-            return (timeout, ct) => single.WaitForTxAsync(token, timeout, ct);
-        }
-
         var pulls = refreshPulls.ToArray();
-        return (timeout, ct) =>
-        {
-            var tasks = new Task[pulls.Length];
-            for (var i = 0; i < pulls.Length; i++)
-            {
-                tasks[i] = pulls[i].WaitForTxAsync(token, timeout, ct);
-            }
-
-            return Task.WhenAll(tasks);
-        };
+        return (timeout, ct) => WaitForDirectWriteSubsetRefreshesAsync(pulls, writeSeq, timeout, ct);
     }
 
     public IDisposable SubscribeSubset(
@@ -1852,6 +1855,11 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 
         foreach (var pull in pulls)
         {
+            if (!_disposed && pull.IsDisposed)
+            {
+                continue;
+            }
+
             if (!pull.IsDeliveringOrSeen(token))
             {
                 return false;
@@ -1886,16 +1894,100 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 
         if (pulls.Length == 1)
         {
-            return pulls[0].WaitForTxAsync(token, timeout, cancellationToken);
+            return WaitForSubsetPullCoreAsync(pulls[0], token, timeout, cancellationToken);
         }
 
         var tasks = new Task[pulls.Length];
         for (var i = 0; i < pulls.Length; i++)
         {
-            tasks[i] = pulls[i].WaitForTxAsync(token, timeout, cancellationToken);
+            tasks[i] = WaitForSubsetPullCoreAsync(pulls[i], token, timeout, cancellationToken);
         }
 
         return Task.WhenAll(tasks);
+    }
+
+    private async Task WaitForDirectWriteSubsetRefreshesAsync(
+        FetchLiveSync<TRow, TKey>[] initialPulls,
+        long writeSeq,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var token = new FetchRefresh(writeSeq);
+        var anySuperseded = false;
+        if (initialPulls.Length == 1)
+        {
+            anySuperseded = await WaitForSubsetPullCoreAsync(initialPulls[0], token, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var tasks = new Task<bool>[initialPulls.Length];
+            for (var i = 0; i < initialPulls.Length; i++)
+            {
+                tasks[i] = WaitForSubsetPullCoreAsync(initialPulls[i], token, timeout, cancellationToken);
+            }
+
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            for (var i = 0; i < results.Length; i++)
+            {
+                if (results[i])
+                {
+                    anySuperseded = true;
+                    break;
+                }
+            }
+        }
+
+        if (!anySuperseded)
+        {
+            return;
+        }
+
+        // If a refreshing slot was superseded by a replacement subset (e.g. dynamic overlay window widening) whose
+        // pre-write initial pull scheduled a follow-up refresh for writeSeq, wait for that replacement refresh too.
+        List<FetchLiveSync<TRow, TKey>>? replacementPulls = null;
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                foreach (var s in _slots.Values)
+                {
+                    if (s.Pull.HasPendingRefreshFor(writeSeq))
+                    {
+                        (replacementPulls ??= []).Add(s.Pull);
+                    }
+                }
+            }
+        }
+
+        if (replacementPulls is { Count: > 0 })
+        {
+            var tasks = new Task[replacementPulls.Count];
+            for (var i = 0; i < replacementPulls.Count; i++)
+            {
+                tasks[i] = WaitForSubsetPullCoreAsync(replacementPulls[i], token, timeout, cancellationToken);
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> WaitForSubsetPullCoreAsync(
+        FetchLiveSync<TRow, TKey> pull,
+        FetchRefresh token,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await pull.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+        catch (ObjectDisposedException) when (!_disposed && !cancellationToken.IsCancellationRequested)
+        {
+            // Subset slots are reference-counted per LiveSubset and are disposed dynamically whenever all queries
+            // release that exact subset (for example when dynamic overlay window widening swaps to a newly loaded wider subset).
+            return true;
+        }
     }
 
     public async ValueTask DisposeAsync()
