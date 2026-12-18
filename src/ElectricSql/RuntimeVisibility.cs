@@ -12,7 +12,7 @@ public enum RuntimeVisibilityState
 
 /// <summary>
 /// Reports foreground/background changes so streams can pause while hidden and catch up when visible again.
-/// The TypeScript <c>RuntimeVisibilityAdapter</c>. ElectricSql.Blazor provides one for Blazor WebAssembly.
+/// The TypeScript <c>RuntimeVisibilityAdapter</c>. <c>LiveSet.ElectricSql</c> provides <c>BrowserVisibility</c> for Blazor WebAssembly.
 /// </summary>
 /// <remarks>Only use this for streams owned by a single user's app instance. Never in Blazor Server, where streams are shared.</remarks>
 public interface IRuntimeVisibility

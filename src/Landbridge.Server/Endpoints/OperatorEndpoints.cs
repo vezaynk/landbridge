@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Landbridge.Contracts;
 using Landbridge.Server.Auth;
@@ -67,9 +68,13 @@ public static class OperatorEndpoints
             }
 
             await using var db = await dbFactory.CreateDbContextAsync(ct);
-            await db.Runners
-                .Where(r => r.Id == id)
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var updated = await db.Runners
+                .Where(r => r.Id == id && r.Connected)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.Connected, false), ct);
+            var txid = updated > 0 ? await ReadCurrentTxIdAsync(db, ct) : (ulong?)null;
+            await tx.CommitAsync(ct);
+            WriteTxIdHeader(http, txid);
             return Results.Ok();
         });
 
@@ -99,8 +104,17 @@ public static class OperatorEndpoints
                 return Results.NotFound();
             }
 
-            runner.Label = sanitized;
-            await db.SaveChangesAsync(ct);
+            ulong? txid = null;
+            if (!string.Equals(runner.Label, sanitized, StringComparison.Ordinal))
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                runner.Label = sanitized;
+                await db.SaveChangesAsync(ct);
+                txid = await ReadCurrentTxIdAsync(db, ct);
+                await tx.CommitAsync(ct);
+            }
+
+            WriteTxIdHeader(http, txid);
             return Results.Json(
                 new RunnerOutboxResponse(runner.Label, runner.Id),
                 LandbridgeJsonContext.Default.RunnerOutboxResponse);
@@ -133,9 +147,13 @@ public static class OperatorEndpoints
 
             var now = DateTimeOffset.UtcNow;
             await using var db = await dbFactory.CreateDbContextAsync(ct);
-            await db.Scopes
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var updated = await db.Scopes
                 .Where(s => s.Id == id && s.ArchivedAt == null)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.ArchivedAt, now), ct);
+            var txid = updated > 0 ? await ReadCurrentTxIdAsync(db, ct) : (ulong?)null;
+            await tx.CommitAsync(ct);
+            WriteTxIdHeader(http, txid);
             return Results.Ok();
         });
 
@@ -224,7 +242,8 @@ public static class OperatorEndpoints
                 return Results.Unauthorized();
             }
 
-            await orchestrator.StopSessionAsync(id, callerScopeId: null, ct);
+            var txid = await orchestrator.StopSessionAsync(id, callerScopeId: null, ct);
+            WriteTxIdHeader(http, txid);
             return Results.Ok();
         });
 
@@ -244,6 +263,7 @@ public static class OperatorEndpoints
             var now = DateTimeOffset.UtcNow;
 
             await using var db = await dbFactory.CreateDbContextAsync(ct);
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
             if (req.ScopeId is { } scopeId)
             {
                 var scope = await db.Scopes.FirstOrDefaultAsync(s => s.Id == scopeId, ct);
@@ -273,7 +293,10 @@ public static class OperatorEndpoints
                 }
             }
 
-            await db.SaveChangesAsync(ct);
+            var saved = await db.SaveChangesAsync(ct);
+            var txid = saved > 0 ? await ReadCurrentTxIdAsync(db, ct) : (ulong?)null;
+            await tx.CommitAsync(ct);
+            WriteTxIdHeader(http, txid);
             return Results.Ok();
         });
 
@@ -353,5 +376,21 @@ public static class OperatorEndpoints
                 new PreviewConnectResponse(true, true, tunnel.Id, rawGrant, relayWsUrl),
                 LandbridgeJsonContext.Default.PreviewConnectResponse);
         });
+    }
+
+    private static async Task<ulong> ReadCurrentTxIdAsync(LandbridgeDbContext db, CancellationToken ct)
+    {
+        var raw = await db.Database
+            .SqlQueryRaw<string>("SELECT pg_current_xact_id()::text AS \"Value\"")
+            .SingleAsync(ct);
+        return ulong.Parse(raw, CultureInfo.InvariantCulture);
+    }
+
+    private static void WriteTxIdHeader(HttpContext http, ulong? txid)
+    {
+        if (txid is { } value)
+        {
+            http.Response.Headers["X-Postgres-TxId"] = value.ToString(CultureInfo.InvariantCulture);
+        }
     }
 }

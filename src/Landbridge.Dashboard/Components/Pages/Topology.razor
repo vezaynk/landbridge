@@ -1,120 +1,175 @@
 @page "/"
 @rendermode InteractiveServer
-@inject DashboardReactiveQueries Queries
-@inject ServerApiClient Api
+@inherits LiveComponentBase
+@inject DashboardDb Db
+
+@{
+    var scopes = UseLiveQuery(
+        () => Db.Scopes.Where(static s => s.ArchivedAt is null),
+        order: LiveOrder.By(static (ScopeShapeRow s) => s.Label, StringComparer.Ordinal));
+    var runners = UseLiveQuery(
+        () => Db.Runners.Select(static r => new TopologyRunnerSummary(r.Id, r.Label, r.Connected)));
+    var sessions = UseLiveQuery(
+        () => Db.Sessions.LeftJoin(
+            Db.Runners,
+            static s => s.RunnerId,
+            static (s, r) => new TopologySessionItem(
+                s.Id,
+                s.ScopeId,
+                s.RunnerId,
+                r?.Label,
+                s.Label ?? s.Harness,
+                s.DesiredState,
+                s.ObservedState,
+                s.CreatedAt)),
+        order: LiveOrder.ByDescending(static (TopologySessionItem s) => s.CreatedAt));
+    var edgeSpans = UseLiveQuery(
+        () => Db.Spans
+            .Where(static s => !string.IsNullOrEmpty(s.SourceNode) && !string.IsNullOrEmpty(s.TargetNode))
+            .Select(static s => new SpanEdgeSample(s.SpanId, s.SourceNode!, s.TargetNode!, s.StartTime)));
+    var previews = UseLiveQuery(
+        Db.OpenPreviews,
+        order: LiveOrder.By(static (PreviewShapeRow p) => p.Slug, StringComparer.Ordinal));
+    var tunnels = UseLiveQuery(
+        Db.OpenTunnels,
+        order: LiveOrder.ByDescending(static (TunnelShapeRow t) => t.CreatedAt));
+    var openAttention = UseLiveQuery(Db.AttentionItems);
+
+    var error = scopes.Error ?? runners.Error ?? sessions.Error ?? edgeSpans.Error ?? previews.Error ?? tunnels.Error ?? openAttention.Error;
+    var isLoading = scopes.IsLoading || runners.IsLoading || sessions.IsLoading || edgeSpans.IsLoading || previews.IsLoading || tunnels.IsLoading || openAttention.IsLoading;
+}
 
 <h2>System Topology</h2>
 <p class="muted-text">Live communication graph across Lead scopes, control plane, runners, active sessions, and tunnels.</p>
 
-<ObservableView Stream="@Queries.ObserveTopology()" Context="topo">
-    <ChildContent>
-        <div class="grid-cards" style="margin-bottom: 1.25rem;">
-            <div class="card">
-                <div class="muted-text">Lead Scopes</div>
-                <div style="font-size: 24px; font-weight: 700;">@topo.Scopes.Count</div>
-            </div>
-            <div class="card">
-                <div class="muted-text">Online Runners</div>
-                <div style="font-size: 24px; font-weight: 700;">@topo.Runners.Count(r => r.Connected) <span class="muted-text" style="font-size:14px;">/ @topo.Runners.Count</span></div>
-            </div>
-            <div class="card">
-                <div class="muted-text">Active Sessions</div>
-                <div style="font-size: 24px; font-weight: 700;">@topo.Sessions.Count(s => s.DesiredState == "running")</div>
-            </div>
-            <div class="card">
-                <div class="muted-text">Open Attention</div>
-                <div style="font-size: 24px; font-weight: 700;">
-                    <a href="/attention">@topo.OpenAttentionCount</a>
-                </div>
+@if (MutationError is { } mutErr)
+{
+    <div class="card" style="border-color: var(--err); color: var(--err);">Action failed: @mutErr.Message</div>
+}
+
+@if (error is not null)
+{
+    <div class="card" style="border-color: var(--err); color: var(--err);">Stream error: @error.Message</div>
+}
+else if (isLoading)
+{
+    <div class="muted-text">Syncing…</div>
+}
+else
+{
+    var activeEdges = DashboardTopology.BuildActiveEdges(edgeSpans.Items, DateTimeOffset.UtcNow.AddMinutes(-15));
+
+    <div class="grid-cards" style="margin-bottom: 1.25rem;">
+        <div class="card">
+            <div class="muted-text">Lead Scopes</div>
+            <div style="font-size: 24px; font-weight: 700;">@scopes.Count</div>
+        </div>
+        <div class="card">
+            <div class="muted-text">Online Runners</div>
+            <div style="font-size: 24px; font-weight: 700;">@runners.Items.Count(static r => r.Connected) <span class="muted-text" style="font-size:14px;">/ @runners.Count</span></div>
+        </div>
+        <div class="card">
+            <div class="muted-text">Active Sessions</div>
+            <div style="font-size: 24px; font-weight: 700;">@sessions.Items.Count(static s => s.DesiredState == "running")</div>
+        </div>
+        <div class="card">
+            <div class="muted-text">Open Attention</div>
+            <div style="font-size: 24px; font-weight: 700;">
+                <a href="/attention">@openAttention.Count</a>
             </div>
         </div>
+    </div>
 
-        <div class="grid-2">
-            <div class="card">
-                <h3>Delegation Tree (Scope → Runner → Session)</h3>
-                @if (topo.Scopes.Count == 0 && topo.Sessions.Count == 0)
+    <div class="grid-2">
+        <div class="card">
+            <h3>Delegation Tree (Scope → Runner → Session)</h3>
+            @if (scopes.Count == 0 && sessions.Count == 0)
+            {
+                <p class="muted-text">No active Lead scopes yet. Connect a Lead via <a href="/setup">Setup</a> (<code class="mono">/mcp/lead</code>).</p>
+            }
+            else
+            {
+                @foreach (var scope in scopes.Items)
                 {
-                    <p class="muted-text">No active Lead scopes yet. Connect a Lead via <a href="/setup">Setup</a> (<code class="mono">/mcp/lead</code>).</p>
-                }
-                else
-                {
-                    @foreach (var scope in topo.Scopes)
-                    {
-                        var scopeSessions = topo.Sessions.Where(s => s.ScopeId == scope.Id).ToList();
-                        <div style="border-left: 2px solid var(--accent); padding-left: 0.75rem; margin-bottom: 1rem;">
-                            <div class="row">
-                                <span>
-                                    <strong>Scope: @scope.Label</strong>
-                                    <span class="mono muted-text" style="margin-left: 0.4rem;">@scope.Id.ToString()[..8]</span>
-                                </span>
-                                <button class="danger" style="padding: 2px 8px; font-size: 12px;" @onclick="() => Api.RevokeScopeAsync(scope.Id)">Revoke</button>
-                            </div>
-                            @if (scopeSessions.Count == 0)
-                            {
-                                <div class="muted-text" style="font-size:12.5px;">No sessions delegated</div>
-                            }
-                            else
-                            {
-                                @foreach (var sess in scopeSessions)
-                                {
-                                    var runner = topo.Runners.FirstOrDefault(r => r.Id == sess.RunnerId);
-                                    <div class="row" style="margin-top: 0.45rem; background: var(--bg); padding: 0.45rem 0.65rem; border-radius: 6px;">
-                                        <span>
-                                            <span class="badge muted">@(runner?.Label ?? sess.RunnerId.ToString()[..8])</span>
-                                            → <a href="/sessions/@sess.Id"><strong>@(sess.Label ?? sess.Harness)</strong></a>
-                                        </span>
-                                        <span class="badge @StateBadge(sess.ObservedState)">@sess.ObservedState</span>
-                                    </div>
-                                }
-                            }
+                    var scopeSessions = sessions.Items.Where(s => s.ScopeId == scope.Id).ToList();
+                    <div @key="scope.Id" style="border-left: 2px solid var(--accent); padding-left: 0.75rem; margin-bottom: 1rem;">
+                        <div class="row">
+                            <span>
+                                <strong>Scope: @scope.Label</strong>
+                                <span class="mono muted-text" style="margin-left: 0.4rem;">@scope.Id.ToString()[..8]</span>
+                            </span>
+                            <button class="danger" style="padding: 2px 8px; font-size: 12px;" @onclick="() => RevokeScope(scope.Id)">Revoke</button>
                         </div>
-                    }
-                }
-            </div>
-
-            <div class="card">
-                <h3>Recent Communication Edges (OTel Spans · 15m)</h3>
-                @if (topo.ActiveEdges.Count == 0)
-                {
-                    <p class="muted-text">No recent span traffic recorded yet.</p>
-                }
-                else
-                {
-                    <div class="stack">
-                        @foreach (var edge in topo.ActiveEdges.OrderByDescending(e => e.LastSeenAt))
+                        @if (scopeSessions.Count == 0)
                         {
-                            <div class="row" style="background: var(--bg); padding: 0.5rem 0.75rem; border-radius: 6px;">
-                                <span class="mono">@edge.SourceNode → @edge.TargetNode</span>
-                                <span class="badge ok">@edge.SpanCount spans</span>
-                            </div>
+                            <div class="muted-text" style="font-size:12.5px;">No sessions delegated</div>
+                        }
+                        else
+                        {
+                            @foreach (var sess in scopeSessions)
+                            {
+                                <div @key="sess.Id" class="row" style="margin-top: 0.45rem; background: var(--bg); padding: 0.45rem 0.65rem; border-radius: 6px;">
+                                    <span>
+                                        <span class="badge muted">@(sess.RunnerLabel ?? sess.RunnerId.ToString()[..8])</span>
+                                        → <a href="/sessions/@sess.Id"><strong>@sess.DisplayName</strong></a>
+                                    </span>
+                                    <span class="badge @StateBadge(sess.ObservedState)">@sess.ObservedState</span>
+                                </div>
+                            }
                         }
                     </div>
                 }
-
-                @if (topo.Previews.Count > 0 || topo.Tunnels.Count > 0)
-                {
-                    <h3 style="margin-top: 1.25rem;">Active Data-Plane Routes</h3>
-                    @foreach (var p in topo.Previews)
-                    {
-                        <div class="row mono" style="padding: 0.3rem 0;">
-                            <span>preview:@p.Slug → port @p.TargetPort</span>
-                            <span class="badge @(p.IsPublic ? "ok" : "muted")">@(p.IsPublic ? "public" : "gated")</span>
-                        </div>
-                    }
-                    @foreach (var t in topo.Tunnels)
-                    {
-                        <div class="row mono" style="padding: 0.3rem 0;">
-                            <span>tunnel:@t.Id.ToString()[..8] → port @t.TargetPort</span>
-                            <span class="badge ok">@t.Status</span>
-                        </div>
-                    }
-                }
-            </div>
+            }
         </div>
-    </ChildContent>
-</ObservableView>
+
+        <div class="card">
+            <h3>Recent Communication Edges (OTel Spans · 15m)</h3>
+            @if (activeEdges.Count == 0)
+            {
+                <p class="muted-text">No recent span traffic recorded yet.</p>
+            }
+            else
+            {
+                <div class="stack">
+                    @foreach (var edge in activeEdges)
+                    {
+                        <div class="row" style="background: var(--bg); padding: 0.5rem 0.75rem; border-radius: 6px;">
+                            <span class="mono">@edge.SourceNode → @edge.TargetNode</span>
+                            <span class="badge ok">@edge.SpanCount spans</span>
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (previews.Count > 0 || tunnels.Count > 0)
+            {
+                <h3 style="margin-top: 1.25rem;">Active Data-Plane Routes</h3>
+                @foreach (var p in previews.Items)
+                {
+                    <div @key="p.Id" class="row mono" style="padding: 0.3rem 0;">
+                        <span>preview:@p.Slug → port @p.TargetPort</span>
+                        <span class="badge @(p.IsPublic ? "ok" : "muted")">@(p.IsPublic ? "public" : "gated")</span>
+                    </div>
+                }
+                @foreach (var t in tunnels.Items)
+                {
+                    <div @key="t.Id" class="row mono" style="padding: 0.3rem 0;">
+                        <span>tunnel:@t.Id.ToString()[..8] → port @t.TargetPort</span>
+                        <span class="badge ok">@t.Status</span>
+                    </div>
+                }
+            }
+        </div>
+    </div>
+}
 
 @code {
+    private void RevokeScope(Guid scopeId)
+    {
+        var now = DateTimeOffset.UtcNow;
+        TrackMutation(Db.Scopes.Update(scopeId, s => s with { ArchivedAt = now }));
+    }
+
     private static string StateBadge(string state) => state switch
     {
         "idle" or "busy" => "ok",

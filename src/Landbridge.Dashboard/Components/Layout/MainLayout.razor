@@ -1,5 +1,4 @@
 @inherits LayoutComponentBase
-@inject DashboardReactiveQueries Queries
 
 <div class="shell">
     <header class="topbar">
@@ -13,28 +12,13 @@
             <NavLink href="/runners">Fleet</NavLink>
             <NavLink href="/attention">
                 Attention
-                <ObservableView Stream="@Queries.OpenAttention()" Context="items">
-                    @if (items.Count > 0)
-                    {
-                        <span class="badge warn">@items.Count</span>
-                    }
-                </ObservableView>
+                <AttentionBadge @rendermode="InteractiveServer" />
             </NavLink>
             <NavLink href="/setup">Setup</NavLink>
             <NavLink href="/settings">Settings</NavLink>
         </nav>
     </header>
     <main class="main-content">
-        <ElectricDefaults>
-            <Loading>
-                <div class="muted-text">Syncing…</div>
-            </Loading>
-            <ErrorContent Context="ex">
-                <div class="card" style="border-color: var(--err); color: var(--err);">Stream error: @ex.Message</div>
-            </ErrorContent>
-            <ChildContent>
-                @Body
-            </ChildContent>
-        </ElectricDefaults>
+        @Body
     </main>
 </div>

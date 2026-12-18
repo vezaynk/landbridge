@@ -1,7 +1,11 @@
 @page "/settings"
 @rendermode InteractiveServer
-@inject DashboardReactiveQueries Queries
-@inject ServerApiClient Api
+@inherits LiveComponentBase
+@inject DashboardDb Db
+
+@{
+    var webhookSetting = UseLiveRow(Db.SystemSettings, DashboardTables.ClassifierWebhookSettingKey);
+}
 
 <h2>Settings &amp; Onboarding</h2>
 
@@ -14,21 +18,30 @@
             returning <code class="mono">{"approved": false}</code> (DenyAll), unset, or error bubbles up as an <strong>Ask</strong> in the Attention Queue.
         </p>
 
-        <ObservableView Stream="@Queries.Settings()" Context="settings">
-            <ChildContent>
-                @{
-                    var current = settings.TryGetValue("classifier_webhook_url", out var row) ? row.Value : null;
-                }
-                <div class="muted-text mono" style="margin-bottom: 0.5rem;">
-                    Current: @(string.IsNullOrEmpty(current) ? "(unset — always Ask)" : current)
-                </div>
-                <div class="row" style="flex-wrap: nowrap;">
-                    <input type="text" @bind="_webhookInput" placeholder="http://127.0.0.1:5310/classify" />
-                    <button class="primary" @onclick="SaveWebhookAsync">Save</button>
-                    <button @onclick="ClearWebhookAsync">Clear</button>
-                </div>
-            </ChildContent>
-        </ObservableView>
+        @if (webhookSetting.Error is { } error)
+        {
+            <div class="card" style="border-color: var(--err); color: var(--err);">Stream error: @error.Message</div>
+        }
+        else if (webhookSetting.IsLoading)
+        {
+            <div class="muted-text">Syncing…</div>
+        }
+        else
+        {
+            var current = webhookSetting.Value?.Value;
+            <div class="muted-text mono" style="margin-bottom: 0.5rem;">
+                Current: @(string.IsNullOrEmpty(current) ? "(unset — always Ask)" : current)
+            </div>
+            <div class="row" style="flex-wrap: nowrap;">
+                <input type="text" @bind="_webhookInput" placeholder="http://127.0.0.1:5310/classify" />
+                <button class="primary" @onclick="SaveWebhook">Save</button>
+                <button @onclick="ClearWebhook">Clear</button>
+            </div>
+            @if (MutationError is { } mutErr)
+            {
+                <div style="color: var(--err); font-size: 12.5px; margin-top: 0.5rem;">Action failed: @mutErr.Message</div>
+            }
+        }
     </div>
 
     <div class="card">
@@ -43,14 +56,24 @@
 @code {
     private string _webhookInput = "";
 
-    private async Task SaveWebhookAsync()
-    {
-        await Api.UpdateClassifierWebhookAsync(_webhookInput);
-    }
+    private void SaveWebhook() => ApplyWebhookSetting(_webhookInput);
 
-    private async Task ClearWebhookAsync()
+    private void ClearWebhook()
     {
         _webhookInput = "";
-        await Api.UpdateClassifierWebhookAsync(null);
+        ApplyWebhookSetting(null);
+    }
+
+    private void ApplyWebhookSetting(string? rawValue)
+    {
+        var clean = string.IsNullOrWhiteSpace(rawValue) ? null : rawValue.Trim();
+        var now = DateTimeOffset.UtcNow;
+        var tx = Db.SystemSettings.Lookup(DashboardTables.ClassifierWebhookSettingKey).HasValue
+            ? Db.SystemSettings.Update(
+                DashboardTables.ClassifierWebhookSettingKey,
+                row => row with { Value = clean, UpdatedAt = now })
+            : Db.SystemSettings.Insert(
+                new SystemSettingShapeRow(DashboardTables.ClassifierWebhookSettingKey, clean, now));
+        TrackMutation(tx);
     }
 }

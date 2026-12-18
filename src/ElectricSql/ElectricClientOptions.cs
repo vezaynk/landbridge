@@ -36,7 +36,7 @@ public sealed class ElectricClientOptions
 
     /// <summary>
     /// Pauses streams while the app is hidden. Set this only where each app instance has its own streams
-    /// (Blazor WebAssembly, MAUI), never in Blazor Server. ElectricSql.Blazor's <c>AddElectricBrowserVisibility</c> sets it.
+    /// (Blazor WebAssembly, MAUI), never in Blazor Server. <c>LiveSet.ElectricSql</c>'s <c>AddElectricBrowserVisibility</c> sets it.
     /// </summary>
     public IRuntimeVisibility? RuntimeVisibility { get; set; }
 

@@ -1,4 +1,4 @@
-// Reports document visibility changes to .NET. Used by ElectricSql.Blazor's BrowserVisibility.
+// Reports document visibility changes to .NET. Used by LiveSet.ElectricSql's BrowserVisibility.
 const listeners = new Map();
 let nextId = 1;
 
@@ -7,7 +7,7 @@ export function subscribe(dotnetRef) {
   const handler = () => dotnetRef.invokeMethodAsync('OnVisibilityChanged', document.visibilityState === 'hidden');
   listeners.set(id, handler);
   document.addEventListener('visibilitychange', handler);
-  return { id, hidden: document.visibilityState === 'hidden' };
+  return document.visibilityState === 'hidden' ? -id : id;
 }
 
 export function unsubscribe(id) {

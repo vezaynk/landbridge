@@ -1,14 +1,17 @@
+using ElectricSql;
 using Microsoft.JSInterop;
 
-namespace ElectricSql.Blazor;
+namespace LiveSet.ElectricSql;
 
 /// <summary>
-/// Reports the browser tab's visibility so streams pause in background tabs and catch up when shown, like the
-/// TypeScript client does in browsers. For Blazor WebAssembly; register it with
-/// <see cref="ElectricBlazorServiceCollectionExtensions.AddElectricBrowserVisibility"/>.
+/// Reports the browser tab's visibility so Electric streams pause in background tabs and catch up when shown, matching
+/// the TypeScript client in browsers. For Blazor WebAssembly; register it with
+/// <see cref="ElectricLiveSetExtensions.AddElectricBrowserVisibility(Microsoft.Extensions.DependencyInjection.IServiceCollection)"/>.
 /// </summary>
 public sealed class BrowserVisibility : IRuntimeVisibility, IAsyncDisposable
 {
+    private const string ModulePath = "./_content/LiveSet.ElectricSql/electric-visibility.js";
+
     private readonly IJSRuntime _js;
     private readonly Lock _gate = new();
     private Action<RuntimeVisibilityState>[] _callbacks = [];
@@ -19,7 +22,7 @@ public sealed class BrowserVisibility : IRuntimeVisibility, IAsyncDisposable
     private volatile bool _hidden;
     private bool _disposed;
 
-    /// <summary>Creates the adapter.</summary>
+    /// <summary>Creates the browser visibility adapter backed by <paramref name="js"/>.</summary>
     public BrowserVisibility(IJSRuntime js)
     {
         ArgumentNullException.ThrowIfNull(js);
@@ -77,40 +80,66 @@ public sealed class BrowserVisibility : IRuntimeVisibility, IAsyncDisposable
             start = _start;
         }
 
-        // Let a subscription in progress finish, so the listener it registers is removed below rather than leaked.
+        // Let an in-flight subscription finish so the DOM listener it registers is removed below rather than leaked.
         if (start is not null)
         {
             await start.ConfigureAwait(false);
         }
 
-        if (_module is not null)
+        IJSObjectReference? module;
+        DotNetObjectReference<BrowserVisibility>? reference;
+        int listenerId;
+        lock (_gate)
+        {
+            module = _module;
+            reference = _reference;
+            listenerId = _listenerId;
+            _module = null;
+            _reference = null;
+            _listenerId = 0;
+        }
+
+        if (module is not null)
         {
             try
             {
-                await _module.InvokeVoidAsync("unsubscribe", _listenerId).ConfigureAwait(false);
-                await _module.DisposeAsync().ConfigureAwait(false);
+                if (listenerId > 0)
+                {
+                    await module.InvokeVoidAsync("unsubscribe", listenerId).ConfigureAwait(false);
+                }
+
+                await module.DisposeAsync().ConfigureAwait(false);
             }
-            catch (JSDisconnectedException)
+            catch (Exception ex) when (ex is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
             {
             }
         }
 
-        _reference?.Dispose();
+        reference?.Dispose();
     }
 
     private async Task StartAsync()
     {
+        DotNetObjectReference<BrowserVisibility>? createdRef = null;
         try
         {
-            _module = await _js.InvokeAsync<IJSObjectReference>("import", "./_content/ElectricSql.Blazor/electric-visibility.js").ConfigureAwait(false);
-            _reference = DotNetObjectReference.Create(this);
-            var result = await _module.InvokeAsync<SubscribeResult>("subscribe", _reference).ConfigureAwait(false);
-            _listenerId = result.Id;
-            OnVisibilityChanged(result.Hidden);
+            var module = await _js.InvokeAsync<IJSObjectReference>("import", ModulePath).ConfigureAwait(false);
+            createdRef = DotNetObjectReference.Create(this);
+            var code = await module.InvokeAsync<int>("subscribe", createdRef).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _module = module;
+                _reference = createdRef;
+                _listenerId = Math.Abs(code);
+            }
+
+            createdRef = null;
+            OnVisibilityChanged(code < 0);
         }
         catch (Exception ex) when (ex is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
         {
             // No usable JS runtime (no DOM, prerendering, or the circuit went away): stay visible.
+            createdRef?.Dispose();
         }
     }
 
@@ -121,8 +150,6 @@ public sealed class BrowserVisibility : IRuntimeVisibility, IAsyncDisposable
             _callbacks = [.. _callbacks.Where(c => c != callback)];
         }
     }
-
-    private sealed record SubscribeResult(int Id, bool Hidden);
 
     private sealed class Unsubscriber(BrowserVisibility owner, Action<RuntimeVisibilityState> callback) : IDisposable
     {

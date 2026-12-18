@@ -10,11 +10,10 @@
     <ContainerAppCommand Include="/app/Landbridge.Dashboard.dll" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="System.Reactive" Version="7.0.0" />
-  </ItemGroup>
-  <ItemGroup>
     <ProjectReference Include="..\ElectricSql\ElectricSql.csproj" />
-    <ProjectReference Include="..\ElectricSql.Blazor\ElectricSql.Blazor.csproj" />
+    <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\LiveSet.Blazor\LiveSet.Blazor.csproj" />
+    <ProjectReference Include="..\LiveSet.ElectricSql\LiveSet.ElectricSql.csproj" />
     <ProjectReference Include="..\Landbridge.Contracts\Landbridge.Contracts.csproj" />
     <ProjectReference Include="..\Landbridge.ServiceDefaults\Landbridge.ServiceDefaults.csproj" />
   </ItemGroup>

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using Landbridge.Contracts;
@@ -6,6 +7,8 @@ namespace Landbridge.Dashboard.Services;
 
 public sealed class ServerApiClient(HttpClient http, IConfiguration configuration)
 {
+    public const string TxIdHeaderName = "X-Postgres-TxId";
+
     public string PublicServerUrl =>
         (configuration["Landbridge:PublicServerUrl"] ?? http.BaseAddress?.ToString() ?? "http://127.0.0.1:5050").TrimEnd('/');
 
@@ -28,6 +31,22 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
         return req;
     }
 
+    private static ulong? TryReadTxId(HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues(TxIdHeaderName, out var values))
+        {
+            foreach (var raw in values)
+            {
+                if (ulong.TryParse(raw, CultureInfo.InvariantCulture, out var txid))
+                {
+                    return txid;
+                }
+            }
+        }
+
+        return null;
+    }
+
     public async Task<ResolveAttentionHttpResponse> ResolveAttentionAsync(Guid id, string decision, string? optionId = null, string? answer = null, CancellationToken ct = default)
     {
         var payload = new ResolveAttentionHttpRequest(decision, optionId, answer);
@@ -43,26 +62,29 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
             ?? new ResolveAttentionHttpResponse(true);
     }
 
-    public async Task RevokeRunnerAsync(Guid runnerId, CancellationToken ct = default)
+    public async Task<ulong?> RevokeRunnerAsync(Guid runnerId, CancellationToken ct = default)
     {
         using var req = CreateAuthorizedEmptyPost($"/api/operator/runners/{runnerId}/revoke");
         using var resp = await http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+        return TryReadTxId(resp);
     }
 
-    public async Task UpdateRunnerLabelAsync(Guid runnerId, string label, CancellationToken ct = default)
+    public async Task<ulong?> UpdateRunnerLabelAsync(Guid runnerId, string label, CancellationToken ct = default)
     {
         var payload = new UpdateRunnerLabelRequest(label);
         using var req = CreateAuthorizedPost($"/api/operator/runners/{runnerId}/label", payload, LandbridgeJsonContext.Default.UpdateRunnerLabelRequest);
         using var resp = await http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+        return TryReadTxId(resp);
     }
 
-    public async Task RevokeScopeAsync(Guid scopeId, CancellationToken ct = default)
+    public async Task<ulong?> RevokeScopeAsync(Guid scopeId, CancellationToken ct = default)
     {
         using var req = CreateAuthorizedEmptyPost($"/api/operator/scopes/{scopeId}/revoke");
         using var resp = await http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+        return TryReadTxId(resp);
     }
 
     public async Task RegisterRemoteAcpAsync(string label, string endpointUrl, string? authHeader, CancellationToken ct = default)
@@ -81,19 +103,21 @@ public sealed class ServerApiClient(HttpClient http, IConfiguration configuratio
         resp.EnsureSuccessStatusCode();
     }
 
-    public async Task StopSessionAsync(Guid sessionId, CancellationToken ct = default)
+    public async Task<ulong?> StopSessionAsync(Guid sessionId, CancellationToken ct = default)
     {
         using var req = CreateAuthorizedEmptyPost($"/api/operator/sessions/{sessionId}/stop");
         using var resp = await http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+        return TryReadTxId(resp);
     }
 
-    public async Task UpdateClassifierWebhookAsync(string? webhookUrl, Guid? scopeId = null, CancellationToken ct = default)
+    public async Task<ulong?> UpdateClassifierWebhookAsync(string? webhookUrl, Guid? scopeId = null, CancellationToken ct = default)
     {
         var payload = new UpdateClassifierWebhookRequest(webhookUrl, scopeId);
         using var req = CreateAuthorizedPost("/api/operator/settings/classifier", payload, LandbridgeJsonContext.Default.UpdateClassifierWebhookRequest);
         using var resp = await http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
+        return TryReadTxId(resp);
     }
 
     public async Task<MintLeadScopeResponse> MintLeadScopeAsync(string label, CancellationToken ct = default)

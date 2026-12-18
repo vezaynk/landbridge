@@ -1,7 +1,21 @@
 @page "/runners"
 @rendermode InteractiveServer
-@inject DashboardReactiveQueries Queries
+@inherits LiveComponentBase
+@inject DashboardDb Db
 @inject ServerApiClient Api
+
+@{
+    var runners = UseLiveQuery(
+        () => Db.Runners.Select(RunnerFleetItem.FromRow),
+        order: RunnerFleetItem.ByLabelOrder);
+    var activeSessions = UseLiveQuery(
+        () => Db.Sessions
+            .Where(static s => s.DesiredState == "running")
+            .Select(static s => new RunningSessionRef(s.Id, s.RunnerId)));
+
+    var error = runners.Error ?? activeSessions.Error;
+    var isLoading = runners.IsLoading || activeSessions.IsLoading;
+}
 
 <div class="row" style="margin-bottom: 1rem;">
     <div>
@@ -33,70 +47,96 @@
     }
 </div>
 
-<ObservableView Stream="@Queries.ObserveFleet()" Context="cards">
-    <ChildContent>
-        @if (cards.Count == 0)
+@if (MutationError is { } mutErr)
+{
+    <div class="card" style="border-color: var(--err); color: var(--err);">Action failed: @mutErr.Message</div>
+}
+
+@if (error is not null)
+{
+    <div class="card" style="border-color: var(--err); color: var(--err);">Stream error: @error.Message</div>
+}
+else if (isLoading)
+{
+    <div class="muted-text">Syncing…</div>
+}
+else if (runners.Count == 0)
+{
+    <div class="card">
+        <p class="muted-text">No runners enrolled yet.</p>
+    </div>
+}
+else
+{
+    var countsByRunner = CountActiveSessionsByRunner(activeSessions.Items);
+
+    <div class="grid-cards">
+        @foreach (var card in runners.Items)
         {
-            <div class="card">
-                <p class="muted-text">No runners enrolled yet.</p>
-            </div>
-        }
-        else
-        {
-            <div class="grid-cards">
-                @foreach (var card in cards)
-                {
-                    var r = card.Runner;
-                    <div class="card">
-                        <div class="row">
-                            <strong>@r.Label</strong>
-                            <span class="badge @(r.Connected ? "ok" : "muted")">@(r.Connected ? "online" : "offline")</span>
-                        </div>
-                        <div class="mono muted-text" style="margin: 0.35rem 0;">id: @r.Id</div>
-                        <div class="row" style="margin-bottom: 0.5rem;">
-                            <span class="badge muted">@r.Kind</span>
-                            @if (!string.IsNullOrEmpty(r.Os))
-                            {
-                                <span class="muted-text mono">@r.Os / @r.Arch</span>
-                            }
-                            else if (!string.IsNullOrEmpty(r.EndpointUrl))
-                            {
-                                <span class="muted-text mono">@r.EndpointUrl</span>
-                            }
-                        </div>
-                        <div style="margin-bottom: 0.6rem;">
-                            <div class="muted-text" style="font-size: 12px;">Harnesses &amp; Modules:</div>
-                            <div class="row" style="justify-content: flex-start; gap: 0.35rem; margin-top: 0.25rem;">
-                                @foreach (var h in card.Harnesses)
-                                {
-                                    <span class="badge ok">@h</span>
-                                }
-                                @if (card.SupportsTunnels)
-                                {
-                                    <span class="badge muted">tunnel</span>
-                                }
-                                @if (card.Harnesses.Count == 0 && !card.SupportsTunnels)
-                                {
-                                    <span class="muted-text">none reported</span>
-                                }
-                            </div>
-                        </div>
-                        <div class="row" style="border-top: 1px solid var(--border); padding-top: 0.6rem;">
-                            <span class="muted-text">Active sessions: <strong>@card.ActiveSessions.Count</strong></span>
-                            <button class="danger" @onclick="() => Api.RevokeRunnerAsync(r.Id)">Revoke</button>
-                        </div>
+            var r = card.Runner;
+            var activeCount = countsByRunner.GetValueOrDefault(r.Id, 0);
+            <div @key="r.Id" class="card">
+                <div class="row">
+                    <strong>@r.Label</strong>
+                    <span class="badge @(r.Connected ? "ok" : "muted")">@(r.Connected ? "online" : "offline")</span>
+                </div>
+                <div class="mono muted-text" style="margin: 0.35rem 0;">id: @r.Id</div>
+                <div class="row" style="margin-bottom: 0.5rem;">
+                    <span class="badge muted">@r.Kind</span>
+                    @if (!string.IsNullOrEmpty(r.Os))
+                    {
+                        <span class="muted-text mono">@r.Os / @r.Arch</span>
+                    }
+                    else if (!string.IsNullOrEmpty(r.EndpointUrl))
+                    {
+                        <span class="muted-text mono">@r.EndpointUrl</span>
+                    }
+                </div>
+                <div style="margin-bottom: 0.6rem;">
+                    <div class="muted-text" style="font-size: 12px;">Harnesses &amp; Modules:</div>
+                    <div class="row" style="justify-content: flex-start; gap: 0.35rem; margin-top: 0.25rem;">
+                        @foreach (var h in card.Harnesses)
+                        {
+                            <span class="badge ok">@h</span>
+                        }
+                        @if (card.SupportsTunnels)
+                        {
+                            <span class="badge muted">tunnel</span>
+                        }
+                        @if (card.Harnesses.Count == 0 && !card.SupportsTunnels)
+                        {
+                            <span class="muted-text">none reported</span>
+                        }
                     </div>
-                }
+                </div>
+                <div class="row" style="border-top: 1px solid var(--border); padding-top: 0.6rem;">
+                    <span class="muted-text">Active sessions: <strong>@activeCount</strong></span>
+                    <button class="danger" @onclick="() => RevokeRunner(r.Id)">Revoke</button>
+                </div>
             </div>
         }
-    </ChildContent>
-</ObservableView>
+    </div>
+}
 
 @code {
     private string _remoteLabel = "";
     private string _remoteUrl = "";
     private string _remoteAuth = "";
     private string? _statusMessage;
+
+    private static Dictionary<Guid, int> CountActiveSessionsByRunner(IReadOnlyList<RunningSessionRef> sessions)
+    {
+        var counts = new Dictionary<Guid, int>();
+        foreach (var session in sessions)
+        {
+            counts[session.RunnerId] = counts.GetValueOrDefault(session.RunnerId, 0) + 1;
+        }
+
+        return counts;
+    }
+
+    private void RevokeRunner(Guid runnerId) =>
+        TrackMutation(Db.Runners.Update(runnerId, static r => r with { Connected = false }));
 
     private async Task AddRemoteAcpAsync()
     {

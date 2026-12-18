@@ -488,13 +488,15 @@ public sealed class SessionOrchestratorService(
             : null;
     }
 
-    public async Task StopSessionAsync(Guid sessionId, Guid? callerScopeId, CancellationToken ct)
+    public async Task<ulong?> StopSessionAsync(Guid sessionId, Guid? callerScopeId, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         SessionEntity session;
+        ulong? txid;
 
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
             session = await db.Sessions.FirstOrDefaultAsync(s => s.Id == sessionId, ct)
                 ?? throw new InvalidOperationException($"Session {sessionId} not found.");
 
@@ -519,7 +521,13 @@ public sealed class SessionOrchestratorService(
                 .Where(t => t.SessionId == sessionId && t.Status == "open")
                 .ExecuteUpdateAsync(s => s.SetProperty(t => t.Status, "closed").SetProperty(t => t.ClosedAt, now), ct);
 
-            await db.SaveChangesAsync(ct);
+            var saved = await db.SaveChangesAsync(ct);
+            txid = saved > 0
+                ? ulong.Parse(
+                    await db.Database.SqlQueryRaw<string>("SELECT pg_current_xact_id()::text AS \"Value\"").SingleAsync(ct),
+                    System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+            await tx.CommitAsync(ct);
         }
 
         await credentials.RevokeSubjectCredentialsAsync(sessionId, ct);
@@ -531,6 +539,7 @@ public sealed class SessionOrchestratorService(
             "acp.stop",
             JsonSerializer.SerializeToElement(stopPayload, LandbridgeJsonContext.Default.AcpStopPayload),
             ct: ct);
+        return txid;
     }
 
     public async Task<(TunnelEntity Tunnel, string RawGrant, string RelayWsUrl)> OpenTunnelAsync(
