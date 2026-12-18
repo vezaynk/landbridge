@@ -146,8 +146,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var compiled = keySelector.Compile();
         var resolver = _table is ILiveSubsetTable<TRow, TKey> st ? st.ColumnResolver : LiveColumnResolver<TRow>.Default;
         var hasCustomComparer = comparer is not null
-            && !ReferenceEquals(comparer, Comparer<TProp>.Default)
-            && !(typeof(TProp) == typeof(string) && ReferenceEquals(comparer, StringComparer.Ordinal));
+            && !ReferenceEquals(comparer, Comparer<TProp>.Default);
 
         LiveSubsetTranslator.TryTranslateOrderClause(
             keySelector,
@@ -216,7 +215,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     {
         LiveWhereNode? whereNode = null;
         Func<TRow, bool>? wherePred = null;
-        var whereWasBroadened = _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
+        var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
+        var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
 
         if (_where is not null)
         {
@@ -421,12 +421,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
             else
             {
-                var serverAppliedOffset = !table.IsEagerSyncedUnderGate && activeSubset?.Offset is > 0;
-                var retained = serverAppliedOffset ? table.GetSubsetRetainedKeysUnderGate(activeSubset!) : null;
+                var retained = (!table.IsEagerSyncedUnderGate && activeSubset?.Offset is > 0)
+                    ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
+                    : null;
+                var serverAppliedOffset = retained is not null;
                 var matching = new List<(TKey Key, TRow Row)>();
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (retained is not null && !retained.Contains(k) && !table.HasPendingTransactionUnderGate(k))
+                    if (retained is not null && !retained.Contains(k))
                     {
                         continue;
                     }
@@ -634,22 +636,33 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         {
                             using (scope.Enter())
                             {
-                                if (Volatile.Read(ref stopped) || candidate is null || !ReferenceEquals(pendingLease, candidate))
+                                if (Volatile.Read(ref stopped) || candidate is null)
                                 {
                                     return;
                                 }
 
-                                var old = activeLease;
-                                activeLease = candidate;
-                                activeSubset = pendingSubset;
-                                activeFilter = pendingFilter;
-                                hasActiveFilter = true;
-                                pendingLease = null;
-                                pendingSubset = null;
-                                pendingFilter = null;
+                                if (ReferenceEquals(pendingLease, candidate))
+                                {
+                                    var old = activeLease;
+                                    activeLease = candidate;
+                                    activeSubset = pendingSubset;
+                                    activeFilter = pendingFilter;
+                                    hasActiveFilter = true;
+                                    pendingLease = null;
+                                    pendingSubset = null;
+                                    pendingFilter = null;
 
-                                ReconcileUnderGate();
-                                old?.Dispose();
+                                    ReconcileUnderGate();
+                                    old?.Dispose();
+                                }
+                                else if (ReferenceEquals(activeLease, candidate))
+                                {
+                                    ReconcileUnderGate();
+                                }
+                                else
+                                {
+                                    return;
+                                }
                             }
 
                             Drain();

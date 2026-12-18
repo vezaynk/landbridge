@@ -4,12 +4,6 @@ using System.Reactive.Linq;
 
 namespace LiveSet.Testing;
 
-internal interface IColumnAwareSubsetLoader<TRow>
-    where TRow : notnull
-{
-    void SetColumnResolver(LiveColumnResolver<TRow> resolver);
-}
-
 /// <summary>
 /// A deterministic in-memory source for tests and samples (spec §5). Holds its own rows; every new subscription first
 /// receives a reset with the current rows. Pushing a batch delivers it synchronously to all subscribers, then completes
@@ -227,7 +221,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                         {
                             var snap = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
                             slot.CachedRows = snap;
-                            if (batch.IsReset)
+                            if (batch.IsReset || slot.Subset.Limit.HasValue || slot.Subset.Offset is > 0)
                             {
                                 (subsetRefreshes ??= []).Add(([.. slot.Listeners.Select(static l => l.OnSnapshot)], snap));
                             }
@@ -238,6 +232,11 @@ public sealed class InMemoryLiveSync<TRow, TKey>
 
             try
             {
+                foreach (var observer in observers)
+                {
+                    observer.OnNext(batch);
+                }
+
                 if (subsetRefreshes is not null)
                 {
                     foreach (var (callbacks, snap) in subsetRefreshes)
@@ -247,11 +246,6 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                             cb(snap);
                         }
                     }
-                }
-
-                foreach (var observer in observers)
-                {
-                    observer.OnNext(batch);
                 }
 
                 // Atomically transition tokens from _deliveringTokens to _seenTokens under one lock acquisition so

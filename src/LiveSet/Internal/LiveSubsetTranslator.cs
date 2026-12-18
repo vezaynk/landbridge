@@ -418,8 +418,18 @@ internal static class LiveSubsetTranslator
             return false;
         }
 
-        if (resolver.TryResolveColumnAccess(keySelector.Body, keySelector.Parameters[0], out var column, out _, out _))
+        if (resolver.TryResolveColumnAccess(keySelector.Body, keySelector.Parameters[0], out var column, out var columnType, out _))
         {
+            if (!IsPushableOrderType(columnType))
+            {
+                var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
+                clause = null;
+                untranslated = new LiveUntranslatedFragment(
+                    keySelector.Body,
+                    $"OrderBy on '{underlying.Name}' depends on database collation or representation and is evaluated in memory");
+                return false;
+            }
+
             clause = new LiveOrderClause(column, direction);
             untranslated = null;
             return true;
@@ -428,6 +438,33 @@ internal static class LiveSubsetTranslator
         clause = null;
         untranslated = new LiveUntranslatedFragment(keySelector.Body, "OrderBy expression is not a direct mapped row property");
         return false;
+    }
+
+    private static bool IsPushableOrderType(Type columnType)
+    {
+        var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
+        if (underlying.IsEnum)
+        {
+            return false;
+        }
+
+        return underlying == typeof(bool)
+            || underlying == typeof(byte)
+            || underlying == typeof(sbyte)
+            || underlying == typeof(short)
+            || underlying == typeof(ushort)
+            || underlying == typeof(int)
+            || underlying == typeof(uint)
+            || underlying == typeof(long)
+            || underlying == typeof(ulong)
+            || underlying == typeof(float)
+            || underlying == typeof(double)
+            || underlying == typeof(decimal)
+            || underlying == typeof(Guid)
+            || underlying == typeof(DateTime)
+            || underlying == typeof(DateTimeOffset)
+            || underlying == typeof(DateOnly)
+            || underlying == typeof(TimeOnly);
     }
 
     public static LiveWhereNode? TranslateWhere<TRow>(
@@ -941,7 +978,7 @@ internal static class LiveSubsetTranslator
             // 2. string instance StartsWith / Contains / EndsWith / Equals
             if (method.DeclaringType == typeof(string)
                 && call.Object is { } strObj
-                && resolver.TryResolveColumnAccess(strObj, rowParam, out var strCol, out _, out var strCanBeNull))
+                && resolver.TryResolveColumnAccess(strObj, rowParam, out var strCol, out _, out _))
             {
                 if (method.Name is nameof(string.StartsWith) or nameof(string.Contains) or nameof(string.EndsWith))
                 {
@@ -954,13 +991,9 @@ internal static class LiveSubsetTranslator
                             _ => LiveStringOperator.EndsWith,
                         };
                         var matchNode = LiveWhereNode.StringMatch(strCol, strOp, pattern, comparison);
-                        if (!negated)
-                        {
-                            return matchNode;
-                        }
-
-                        var negMatch = LiveWhereNode.Not(matchNode);
-                        return strCanBeNull ? LiveWhereNode.Or(LiveWhereNode.IsNull(strCol), negMatch) : negMatch;
+                        // Push negation as NOT <match> (without IS NULL OR): null.StartsWith(...) throws in C#,
+                        // so SQL NULL rows must stay out of the snapshot rather than reaching the compiled call.
+                        return !negated ? matchNode : LiveWhereNode.Not(matchNode);
                     }
                 }
                 else if (method.Name == nameof(string.Equals) && call.Arguments.Count is 1 or 2)
@@ -981,23 +1014,16 @@ internal static class LiveSubsetTranslator
                             comparison = sc;
                         }
 
-                        if (eqTarget is null)
-                        {
-                            // Instance `t.Col.Equals(null)` is always false (or throws if t.Col is null).
-                            return negated ? null : new LiveWhereConstant(false);
-                        }
-
                         if (eqTarget is string eqStr)
                         {
                             if (comparison == StringComparison.Ordinal)
                             {
-                                return BuildComparisonWith3VL(strCol, LiveComparisonOperator.Equal, eqStr, strCanBeNull, negated);
+                                // Instance call throws on null receiver, so pass canBeNull: false to keep NULLs out of != snapshots.
+                                return BuildComparisonWith3VL(strCol, LiveComparisonOperator.Equal, eqStr, canBeNull: false, negated);
                             }
 
                             var strEq = LiveWhereNode.StringMatch(strCol, LiveStringOperator.Equals, eqStr, comparison);
-                            return !negated
-                                ? strEq
-                                : (strCanBeNull ? LiveWhereNode.Or(LiveWhereNode.IsNull(strCol), LiveWhereNode.Not(strEq)) : LiveWhereNode.Not(strEq));
+                            return !negated ? strEq : LiveWhereNode.Not(strEq);
                         }
                     }
                 }
@@ -1061,8 +1087,14 @@ internal static class LiveSubsetTranslator
                         && (Nullable.GetUnderlyingType(eqColType) ?? eqColType) != typeof(string)
                         && TryEval(valExpr, out var eqVal))
                     {
-                        var norm = NormalizeScalarForColumn(eqVal, eqColType);
-                        return BuildComparisonWith3VL(eqCol, LiveComparisonOperator.Equal, norm, eqCanBeNull, negated);
+                        // Avoid translating reference-type receiver `.Equals(null)` or `((object?)null).Equals(t.Col)` which throw NRE in C#.
+                        var receiverIsRef = !call.Object.Type.IsValueType;
+                        if (!(receiverIsRef && eqVal is null))
+                        {
+                            var norm = NormalizeScalarForColumn(eqVal, eqColType);
+                            var effectiveCanBeNull = objHasRow && receiverIsRef ? false : eqCanBeNull;
+                            return BuildComparisonWith3VL(eqCol, LiveComparisonOperator.Equal, norm, effectiveCanBeNull, negated);
+                        }
                     }
                 }
             }
@@ -1389,6 +1421,13 @@ internal static class LiveSubsetEvaluator
         TRow row,
         LiveWhereNode node,
         LiveColumnResolver<TRow> resolver)
+        where TRow : notnull =>
+        EvaluateNode3VL(row, node, resolver) == true;
+
+    private static bool? EvaluateNode3VL<TRow>(
+        TRow row,
+        LiveWhereNode node,
+        LiveColumnResolver<TRow> resolver)
         where TRow : notnull
     {
         switch (node)
@@ -1397,29 +1436,50 @@ internal static class LiveSubsetEvaluator
                 return c.Value;
 
             case LiveWhereNot not:
-                return !EvaluateNode(row, not.Operand, resolver);
+            {
+                var inner = EvaluateNode3VL(row, not.Operand, resolver);
+                return inner.HasValue ? !inner.Value : null;
+            }
 
             case LiveWhereAnd and:
+            {
+                var sawUnknown = false;
                 for (var i = 0; i < and.Clauses.Count; i++)
                 {
-                    if (!EvaluateNode(row, and.Clauses[i], resolver))
+                    var res = EvaluateNode3VL(row, and.Clauses[i], resolver);
+                    if (res == false)
                     {
                         return false;
                     }
-                }
 
-                return true;
-
-            case LiveWhereOr or:
-                for (var i = 0; i < or.Clauses.Count; i++)
-                {
-                    if (EvaluateNode(row, or.Clauses[i], resolver))
+                    if (res is null)
                     {
-                        return true;
+                        sawUnknown = true;
                     }
                 }
 
-                return false;
+                return sawUnknown ? null : true;
+            }
+
+            case LiveWhereOr or:
+            {
+                var sawUnknown = false;
+                for (var i = 0; i < or.Clauses.Count; i++)
+                {
+                    var res = EvaluateNode3VL(row, or.Clauses[i], resolver);
+                    if (res == true)
+                    {
+                        return true;
+                    }
+
+                    if (res is null)
+                    {
+                        sawUnknown = true;
+                    }
+                }
+
+                return sawUnknown ? null : false;
+            }
 
             case LiveWhereIsNull isNull:
                 // Conservatively return true if column cannot be resolved so we never narrow.
@@ -1435,7 +1495,9 @@ internal static class LiveSubsetEvaluator
                 var actual = getter(row);
                 if (actual is null)
                 {
-                    return cmp.Operator == LiveComparisonOperator.NotEqual;
+                    return cmp.Operator == LiveComparisonOperator.NotEqual && cmp.ColumnCanBeNull
+                        ? true
+                        : null;
                 }
 
                 if (cmp.Operator == LiveComparisonOperator.Equal)
@@ -1469,7 +1531,7 @@ internal static class LiveSubsetEvaluator
                 var actual = getter(row);
                 if (actual is null)
                 {
-                    return false;
+                    return null;
                 }
 
                 for (var i = 0; i < inNode.Values.Count; i++)
@@ -1492,7 +1554,7 @@ internal static class LiveSubsetEvaluator
 
                 if (getter(row) is not string s)
                 {
-                    return false;
+                    return null;
                 }
 
                 return strNode.Operator switch

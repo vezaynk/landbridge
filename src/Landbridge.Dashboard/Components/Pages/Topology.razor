@@ -5,7 +5,7 @@
 
 @{
     var scopes = UseLiveQuery(
-        () => Db.Scopes.Where(static s => s.ArchivedAt is null),
+        () => Db.Scopes.Filter(static s => s.ArchivedAt is null),
         order: LiveOrder.By(static (ScopeShapeRow s) => s.Label, StringComparer.Ordinal));
     var runners = UseLiveQuery(
         () => Db.Runners.Select(static r => new TopologyRunnerSummary(r.Id, r.Label, r.Connected)));
@@ -25,7 +25,7 @@
         order: LiveOrder.ByDescending(static (TopologySessionItem s) => s.CreatedAt));
     var edgeSpans = UseLiveQuery(
         () => Db.Spans
-            .Where(static s => !string.IsNullOrEmpty(s.SourceNode) && !string.IsNullOrEmpty(s.TargetNode))
+            .Filter(static s => !string.IsNullOrEmpty(s.SourceNode) && !string.IsNullOrEmpty(s.TargetNode))
             .Select(static s => new SpanEdgeSample(s.SpanId, s.SourceNode!, s.TargetNode!, s.StartTime)));
     var previews = UseLiveQuery(
         Db.OpenPreviews,

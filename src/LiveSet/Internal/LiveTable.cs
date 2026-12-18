@@ -23,6 +23,8 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     LiveColumnResolver<TRow> ColumnResolver { get; }
 
+    bool HasClientVisibilityFilter { get; }
+
     bool IsEagerSyncedUnderGate { get; }
 
     bool HasPendingTransactionUnderGate(TKey key);
@@ -214,6 +216,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     public LiveColumnResolver<TRow> ColumnResolver =>
         _columnResolver ??= _options.GetColumnResolver(_registration.Factory.RowTypeInfo);
+
+    bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;
 
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;
@@ -3204,11 +3208,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Attachment? attachment = null;
         try
         {
-            if (created.Sync is Testing.IColumnAwareSubsetLoader<TRow> syncColAware)
+            if (created.Sync is IColumnAwareSubsetLoader<TRow> syncColAware)
             {
                 syncColAware.SetColumnResolver(ColumnResolver);
             }
-            else if (created.SubsetLoader is Testing.IColumnAwareSubsetLoader<TRow> loaderColAware)
+            else if (created.SubsetLoader is IColumnAwareSubsetLoader<TRow> loaderColAware)
             {
                 loaderColAware.SetColumnResolver(ColumnResolver);
             }
@@ -4503,10 +4507,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     var matchedAny = false;
                     foreach (var entry in ActiveSubsets.Values)
                     {
+                        var isWindowed = entry.Subset.Limit.HasValue || entry.Subset.Offset is > 0;
                         if (entry.MatchesLiveRow(row, resolver))
                         {
-                            entry.RetainedKeys.Add(key);
-                            matchedAny = true;
+                            if (!isWindowed)
+                            {
+                                entry.RetainedKeys.Add(key);
+                                matchedAny = true;
+                            }
+                            else if (entry.RetainedKeys.Contains(key))
+                            {
+                                // Keep already-retained window row updated in place; window membership additions/shifts
+                                // arrive via the refreshed subset snapshot so Offset/Limit pages never drift.
+                                matchedAny = true;
+                            }
                         }
                         else
                         {
@@ -4780,7 +4794,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             if (!lease.IsDisposed)
             {
-                lease.NotifyLoadedOnce();
+                lease.NotifySnapshot();
             }
         }
     }
@@ -4797,7 +4811,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             if (attachment.IsSynced || attachment.IsEagerSynced)
             {
-                lease.NotifyLoadedOnce();
+                lease.NotifySnapshot();
             }
 
             return;
@@ -4818,7 +4832,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             lease.BoundEntry = existing;
             if (existing.HasLoaded)
             {
-                lease.NotifyLoadedOnce();
+                lease.NotifySnapshot();
             }
             else if (existing.LoadError is { } loadErr)
             {
@@ -4836,6 +4850,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         try
         {
+            (loader as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(ColumnResolver);
             var handle = loader.SubscribeSubset(
                 lease.Subset,
                 rows => _scope.Post(() => OnSubsetSnapshot(attachment, entry, rows)),
@@ -4950,7 +4965,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 entry.HasLoaded = true;
                 foreach (var lease in entry.Leases.ToArray())
                 {
-                    lease.NotifyLoadedOnce();
+                    lease.NotifySnapshot();
                 }
 
                 return;
@@ -5044,7 +5059,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             foreach (var lease in entry.Leases.ToArray())
             {
-                lease.NotifyLoadedOnce();
+                lease.NotifySnapshot();
             }
 
             PublishStatusContained();
@@ -5091,9 +5106,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public bool NotifiedLoaded { get; private set; }
 
-        public void NotifyLoadedOnce()
+        public void NotifySnapshot()
         {
-            if (IsDisposed || NotifiedLoaded)
+            if (IsDisposed)
             {
                 return;
             }

@@ -606,3 +606,9 @@ public interface ILiveSubsetLoader<TRow, TKey>
         Action<IReadOnlyList<TRow>> onSnapshot,
         Action<Exception> onError);
 }
+
+internal interface IColumnAwareSubsetLoader<TRow>
+    where TRow : notnull
+{
+    void SetColumnResolver(LiveColumnResolver<TRow> resolver);
+}

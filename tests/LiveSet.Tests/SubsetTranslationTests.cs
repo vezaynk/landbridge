@@ -120,6 +120,18 @@ public sealed partial class SubsetTranslationTests
         Assert.Equal(
             new LiveWhereString("task_title", LiveStringOperator.StartsWith, "pre", StringComparison.CurrentCulture),
             Translate(r => r.Title.StartsWith("pre"), resolver));
+        // Negated instance string call pushes NOT <match> (without IS NULL OR) so SQL NULLs stay out of the snapshot and don't throw NRE in C#.
+        Assert.Equal(
+            LiveWhereNode.Not(new LiveWhereString("category", LiveStringOperator.StartsWith, "pre", StringComparison.Ordinal)),
+            Translate(r => !r.Category!.StartsWith("pre", StringComparison.Ordinal), resolver));
+        // Instance `.Equals((string?)null)` broadens conservatively (null) rather than folding to false and hiding null-receiver NRE.
+        Assert.Null(Translate(r => r.Category!.Equals(null), resolver));
+        // Static `!string.Equals(r.Category, "x", OrdinalIgnoreCase)` DOES return true for null in C#, so it includes IS NULL OR NOT.
+        Assert.Equal(
+            LiveWhereNode.Or(
+                LiveWhereNode.IsNull("category"),
+                LiveWhereNode.Not(new LiveWhereString("category", LiveStringOperator.Equals, "x", StringComparison.OrdinalIgnoreCase))),
+            Translate(r => !string.Equals(r.Category, "x", StringComparison.OrdinalIgnoreCase), resolver));
         Assert.Equal(
             new LiveWhereString("task_title", LiveStringOperator.StartsWith, "pre", StringComparison.Ordinal),
             Translate(r => r.Title.StartsWith("pre", StringComparison.Ordinal), resolver));
@@ -290,6 +302,46 @@ public sealed partial class SubsetTranslationTests
         Assert.Null(broadenedSubset.Offset);
         // Only "beta" (Id=2) has Title.Length == 4 among ProjectId == 1! If server had truncated to Limit=1 first, "alpha" (Id=1) would have hidden "beta"!
         Assert.Equal([2], sub2.Items.Select(r => r.Id));
+        sub2.Dispose();
+
+        // String OrderBy + Limit: string sorting depends on DB collation vs Comparer<string>.Default, so OrderBy/Limit stay client-side!
+        using var sub3 = table
+            .Where(r => r.ProjectId == 1)
+            .OrderBy(r => r.Title)
+            .Limit(2)
+            .AsObservableCache();
+        var stringOrderSubset = Assert.Single(source.Default.ActiveSubsets);
+        Assert.Empty(stringOrderSubset.OrderBy);
+        Assert.Null(stringOrderSubset.Limit);
+        Assert.Equal(["alpha", "beta"], sub3.Items.Select(r => r.Title).Order());
+    }
+
+    [Fact]
+    public void NegatedInstanceStringPredicate_OmitsNullRowsFromSnapshot_WithoutFaultingTable()
+    {
+        var source = new InMemoryLiveSource<TaskRow, int>(r => r.Id);
+        source.Default.Reset([
+            new TaskRow(1, "null-cat", Category: null),
+            new TaskRow(2, "excluded", Category: "skip-me"),
+            new TaskRow(3, "kept", Category: "keep-me"),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<TaskRow, int>(r => r.Id, t => t
+            .InMemory(source)
+            .JsonContract(TaskRowJsonContext.Default.TaskRow)
+            .OnDemand());
+
+        using var sp = services.BuildServiceProvider();
+        using var scope = sp.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<TaskRow, int>>();
+
+        using var cache = table
+            .Where(r => !r.Category!.StartsWith("skip", StringComparison.Ordinal))
+            .AsObservableCache();
+
+        Assert.Null(table.Error);
+        Assert.Equal([3], cache.Items.Select(r => r.Id));
     }
 
     private static bool CustomClientPredicate(TaskRow row) => row.Title.Length > 2;

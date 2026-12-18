@@ -36,11 +36,13 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private readonly Dictionary<LiveSubset, SubsetSlot> _subsets = [];
     private readonly Dictionary<string, TRow> _materializedRows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _snapshotKeyRefs = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _liveKeys = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _deletedSinceSnapshot = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _deletedDuringLoads = new(StringComparer.Ordinal);
+    private readonly HashSet<SubsetSlot> _dirtySlots = new(ReferenceEqualityComparer.Instance);
     private readonly List<(string Key, ChangeOperation Op, bool HasRow, TRow? Row, bool HasPrevious, TRow? Previous)> _pendingChanges = [];
     private readonly CoordinatorTxIdTracker _txIds = new();
 
+    private LiveColumnResolver<TRow> _columnResolver = LiveColumnResolver<TRow>.Default;
+    private int _inFlightLoads;
     private ShapeStream? _stream;
     private IDisposable? _streamSubscription;
     private TaskCompletionSource _upToDateTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -79,6 +81,26 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     }
 
     public bool IsDeliveringOrSeen(ulong txid) => _txIds.IsStagedOrCommitted(txid);
+
+    internal int MaterializedRowCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _materializedRows.Count;
+            }
+        }
+    }
+
+    public void SetColumnResolver(LiveColumnResolver<TRow> resolver)
+    {
+        ArgumentNullException.ThrowIfNull(resolver);
+        lock (_gate)
+        {
+            _columnResolver = resolver;
+        }
+    }
 
     public async Task WaitForTxAsync(ulong token, TimeSpan timeout, CancellationToken cancellationToken)
     {
@@ -190,7 +212,10 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     {
                         slot = new SubsetSlot(subset, subsetParams);
                         _subsets[subset] = slot;
-                        slotToStart = slot;
+                        if (TryClaimSlotLoadLocked(slot))
+                        {
+                            slotToStart = slot;
+                        }
                     }
 
                     slot.Listeners.Add(listener);
@@ -237,15 +262,16 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     if (currentSlot.Listeners.Count == 0)
                     {
                         _subsets.Remove(subset);
+                        _dirtySlots.Remove(currentSlot);
                         currentSlot.IsReleased = true;
+                        currentSlot.RefreshPending = false;
                         cancelSlot = currentSlot.Cts;
                         ReleaseSlotKeysLocked(currentSlot);
                         if (_subsets.Count == 0)
                         {
-                            _liveKeys.Clear();
                             _materializedRows.Clear();
                             _snapshotKeyRefs.Clear();
-                            _deletedSinceSnapshot.Clear();
+                            _deletedDuringLoads.Clear();
                         }
                     }
                 }
@@ -314,67 +340,130 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         return sub;
     }
 
+    private bool TryClaimSlotLoadLocked(SubsetSlot slot)
+    {
+        if (slot.IsReleased)
+        {
+            return false;
+        }
+
+        if (slot.IsLoading)
+        {
+            slot.RefreshPending = true;
+            return false;
+        }
+
+        slot.IsLoading = true;
+        slot.RefreshPending = false;
+        _inFlightLoads++;
+        return true;
+    }
+
+    private void FinishSlotLoadLocked(SubsetSlot slot)
+    {
+        if (!slot.IsLoading)
+        {
+            return;
+        }
+
+        slot.IsLoading = false;
+        if (_inFlightLoads > 0 && --_inFlightLoads == 0)
+        {
+            _deletedDuringLoads.Clear();
+        }
+    }
+
     private async Task LoadSubsetSlotAsync(SubsetSlot slot)
     {
         var ct = slot.Cts.Token;
         try
         {
-            var stream = await WaitForStreamUpToDateAsync(ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested || slot.IsReleased)
+            while (true)
             {
-                return;
-            }
-
-            var snapshot = await stream.RequestSnapshotAsync(slot.Params, ct).ConfigureAwait(false);
-
-            Action<IReadOnlyList<TRow>>[]? callbacks = null;
-            IReadOnlyList<TRow>? rowsToDeliver = null;
-
-            lock (_deliveryGate)
-            {
-                lock (_gate)
+                var stream = await WaitForStreamUpToDateAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || slot.IsReleased)
                 {
-                    if (slot.IsReleased || ct.IsCancellationRequested)
+                    lock (_gate)
                     {
-                        return;
+                        FinishSlotLoadLocked(slot);
                     }
 
-                    var rows = new List<TRow>(snapshot.Data.Count);
-                    var nextKeys = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var change in snapshot.Data)
-                    {
-                        if (_deletedSinceSnapshot.Contains(change.Key))
-                        {
-                            continue;
-                        }
-
-                        if (_materializedRows.TryGetValue(change.Key, out var materialized))
-                        {
-                            nextKeys.Add(change.Key);
-                            rows.Add(materialized);
-                        }
-                        else if (TryDeserialize(change.Value, out var parsed))
-                        {
-                            _materializedRows[change.Key] = parsed;
-                            nextKeys.Add(change.Key);
-                            rows.Add(parsed);
-                        }
-                    }
-
-                    ReplaceSlotKeysLocked(slot, nextKeys);
-                    slot.HasLoaded = true;
-                    rowsToDeliver = rows;
-                    callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
+                    return;
                 }
 
-                foreach (var cb in callbacks)
+                var snapshot = await stream.RequestSnapshotAsync(slot.Params, ct).ConfigureAwait(false);
+
+                Action<IReadOnlyList<TRow>>[]? callbacks = null;
+                IReadOnlyList<TRow>? rowsToDeliver = null;
+                var loopAgain = false;
+
+                lock (_deliveryGate)
                 {
-                    cb(rowsToDeliver);
+                    lock (_gate)
+                    {
+                        if (slot.IsReleased || ct.IsCancellationRequested)
+                        {
+                            FinishSlotLoadLocked(slot);
+                            return;
+                        }
+
+                        var rows = new List<TRow>(snapshot.Data.Count);
+                        var nextKeys = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var change in snapshot.Data)
+                        {
+                            if (!slot.RefreshPending && _deletedDuringLoads.Contains(change.Key))
+                            {
+                                continue;
+                            }
+
+                            if (TryDeserialize(change.Value, out var parsed))
+                            {
+                                // Always prefer the fresh full row from the snapshot, claiming its ref-count below.
+                                _materializedRows[change.Key] = parsed;
+                                nextKeys.Add(change.Key);
+                                rows.Add(parsed);
+                            }
+                            else if (_materializedRows.TryGetValue(change.Key, out var materialized))
+                            {
+                                nextKeys.Add(change.Key);
+                                rows.Add(materialized);
+                            }
+                        }
+
+                        ReplaceSlotKeysLocked(slot, nextKeys);
+                        slot.HasLoaded = true;
+                        rowsToDeliver = rows;
+                        callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
+
+                        if (slot.RefreshPending && !slot.IsReleased)
+                        {
+                            slot.RefreshPending = false;
+                            loopAgain = true;
+                        }
+                        else
+                        {
+                            FinishSlotLoadLocked(slot);
+                        }
+                    }
+
+                    foreach (var cb in callbacks)
+                    {
+                        cb(rowsToDeliver);
+                    }
+                }
+
+                if (!loopAgain)
+                {
+                    return;
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || slot.IsReleased)
         {
+            lock (_gate)
+            {
+                FinishSlotLoadLocked(slot);
+            }
         }
 #pragma warning disable CA1031 // Reported to subset listeners on error.
         catch (Exception ex)
@@ -385,6 +474,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             {
                 lock (_gate)
                 {
+                    FinishSlotLoadLocked(slot);
                     if (!slot.IsReleased)
                     {
                         errorCallbacks = [.. slot.Listeners.Select(static l => l.OnError)];
@@ -441,6 +531,8 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
         if (isInjectedSubset)
         {
+            // Do NOT materialize rows here: LoadSubsetSlotAsync materializes and ref-counts rows atomically under
+            // ReplaceSlotKeysLocked only if the slot was not released while RequestSnapshotAsync was in flight.
             lock (_gate)
             {
                 foreach (var message in messages)
@@ -448,11 +540,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     if (message is ChangeMessage change)
                     {
                         _txIds.RecordPending(change);
-                        _deletedSinceSnapshot.Remove(change.Key);
-                        if (TryDeserialize(change.Value, out var row))
-                        {
-                            _materializedRows[change.Key] = row;
-                        }
+                        _deletedDuringLoads.Remove(change.Key);
                     }
                 }
 
@@ -466,6 +554,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         SyncBatch<TRow, TKey>? batchToDeliver = null;
         IObserver<SyncBatch<TRow, TKey>>[]? observers = null;
         TaskCompletionSource? signalUpToDate = null;
+        SubsetSlot[]? slotsToRefresh = null;
         var commitTxIds = false;
         var reexecute = false;
 
@@ -483,9 +572,15 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             break;
 
                         case ControlMessage { Control: ControlMessage.MustRefetch }:
+                            foreach (var slot in _subsets.Values)
+                            {
+                                slot.ElectricKeys.Clear();
+                            }
+
                             _materializedRows.Clear();
-                            _liveKeys.Clear();
-                            _deletedSinceSnapshot.Clear();
+                            _snapshotKeyRefs.Clear();
+                            _deletedDuringLoads.Clear();
+                            _dirtySlots.Clear();
                             _pendingChanges.Clear();
                             _txIds.ResetAll();
                             _streamUpToDate = false;
@@ -502,7 +597,25 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             if (_reexecutePending)
                             {
                                 _reexecutePending = false;
+                                _dirtySlots.Clear();
                                 reexecute = true;
+                            }
+                            else if (_dirtySlots.Count > 0)
+                            {
+                                List<SubsetSlot>? claimed = null;
+                                foreach (var dirty in _dirtySlots)
+                                {
+                                    if (!dirty.IsReleased && TryClaimSlotLoadLocked(dirty))
+                                    {
+                                        (claimed ??= []).Add(dirty);
+                                    }
+                                }
+
+                                _dirtySlots.Clear();
+                                if (claimed is not null)
+                                {
+                                    slotsToRefresh = [.. claimed];
+                                }
                             }
 
                             if (_pendingChanges.Count > 0)
@@ -547,6 +660,14 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         {
             LaunchDetached(ReexecuteActiveSubsetsAsync);
         }
+        else if (slotsToRefresh is not null)
+        {
+            foreach (var slot in slotsToRefresh)
+            {
+                var captured = slot;
+                LaunchDetached(() => LoadSubsetSlotAsync(captured));
+            }
+        }
 
         return ValueTask.CompletedTask;
     }
@@ -563,12 +684,35 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     return;
                 }
 
-                _deletedSinceSnapshot.Remove(key);
+                _deletedDuringLoads.Remove(key);
                 var hadPrevious = _materializedRows.TryGetValue(key, out var previous);
-                if (_subsets.Count > 0)
+                var retainedInAny = false;
+
+                foreach (var slot in _subsets.Values)
+                {
+                    if (slot.IsReleased)
+                    {
+                        continue;
+                    }
+
+                    if (slot.IsWindowed)
+                    {
+                        _dirtySlots.Add(slot);
+                    }
+                    else if (MatchesSlotWhereLocked(slot, row))
+                    {
+                        AddKeyToSlotLocked(slot, key);
+                        retainedInAny = true;
+                    }
+                    else
+                    {
+                        RemoveKeyFromSlotLocked(slot, key);
+                    }
+                }
+
+                if (retainedInAny || _snapshotKeyRefs.ContainsKey(key))
                 {
                     _materializedRows[key] = row;
-                    _liveKeys.Add(key);
                 }
 
                 _pendingChanges.Add((key, ChangeOperation.Insert, true, row, hadPrevious, previous));
@@ -580,6 +724,16 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 var existed = _materializedRows.TryGetValue(key, out var previous);
                 if (!existed && _changesOnlyOptions.Replica != Replica.Full)
                 {
+                    // Under Replica.Default, an unknown key may have just been updated to match an active Where or
+                    // enter a Limit/Offset window. Re-request snapshots for every active slot that lacks this key.
+                    foreach (var slot in _subsets.Values)
+                    {
+                        if (!slot.IsReleased && !slot.ElectricKeys.Contains(key))
+                        {
+                            _dirtySlots.Add(slot);
+                        }
+                    }
+
                     return;
                 }
 
@@ -596,14 +750,38 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     return;
                 }
 
-                _deletedSinceSnapshot.Remove(key);
-                if (existed || _subsets.Count > 0)
+                _deletedDuringLoads.Remove(key);
+                var retainedInAny = false;
+
+                foreach (var slot in _subsets.Values)
+                {
+                    if (slot.IsReleased)
+                    {
+                        continue;
+                    }
+
+                    if (slot.IsWindowed)
+                    {
+                        _dirtySlots.Add(slot);
+                    }
+                    else if (MatchesSlotWhereLocked(slot, row))
+                    {
+                        AddKeyToSlotLocked(slot, key);
+                        retainedInAny = true;
+                    }
+                    else
+                    {
+                        RemoveKeyFromSlotLocked(slot, key);
+                    }
+                }
+
+                if (retainedInAny || _snapshotKeyRefs.ContainsKey(key))
                 {
                     _materializedRows[key] = row;
-                    if (!existed)
-                    {
-                        _liveKeys.Add(key);
-                    }
+                }
+                else
+                {
+                    _materializedRows.Remove(key);
                 }
 
                 _pendingChanges.Add((key, ChangeOperation.Update, true, row, existed, previous));
@@ -612,9 +790,30 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
             case ChangeOperation.Delete:
             {
-                _liveKeys.Remove(key);
-                _deletedSinceSnapshot.Add(key);
-                if (_materializedRows.Remove(key, out var previous))
+                if (_inFlightLoads > 0)
+                {
+                    _deletedDuringLoads.Add(key);
+                }
+
+                var hadPrevious = _materializedRows.TryGetValue(key, out var previous);
+                foreach (var slot in _subsets.Values)
+                {
+                    if (slot.IsReleased)
+                    {
+                        continue;
+                    }
+
+                    var hadKey = slot.ElectricKeys.Contains(key);
+                    RemoveKeyFromSlotLocked(slot, key);
+                    if (slot.IsWindowed && hadKey)
+                    {
+                        // Backfill the next row into the Limit/Offset window.
+                        _dirtySlots.Add(slot);
+                    }
+                }
+
+                _materializedRows.Remove(key);
+                if (hadPrevious)
                 {
                     _pendingChanges.Add((key, ChangeOperation.Delete, false, default, true, previous));
                 }
@@ -625,6 +824,25 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                 break;
             }
+        }
+    }
+
+    private bool MatchesSlotWhereLocked(SubsetSlot slot, TRow row) =>
+        slot.Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, slot.Subset.Where, _columnResolver);
+
+    private void AddKeyToSlotLocked(SubsetSlot slot, string electricKey)
+    {
+        if (slot.ElectricKeys.Add(electricKey))
+        {
+            _snapshotKeyRefs[electricKey] = _snapshotKeyRefs.GetValueOrDefault(electricKey) + 1;
+        }
+    }
+
+    private void RemoveKeyFromSlotLocked(SubsetSlot slot, string electricKey)
+    {
+        if (slot.ElectricKeys.Remove(electricKey))
+        {
+            DecrementSnapshotKeyLocked(electricKey);
         }
     }
 
@@ -682,15 +900,21 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     private async Task ReexecuteActiveSubsetsAsync()
     {
-        SubsetSlot[] active;
+        List<SubsetSlot>? toRun = null;
         lock (_gate)
         {
-            active = [.. _subsets.Values];
+            foreach (var slot in _subsets.Values)
+            {
+                if (!slot.IsReleased && TryClaimSlotLoadLocked(slot))
+                {
+                    (toRun ??= []).Add(slot);
+                }
+            }
         }
 
-        foreach (var slot in active)
+        if (toRun is not null)
         {
-            if (!slot.IsReleased)
+            foreach (var slot in toRun)
             {
                 await LoadSubsetSlotAsync(slot).ConfigureAwait(false);
             }
@@ -699,19 +923,10 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     private List<TRow> BuildCachedRowsLocked(SubsetSlot slot)
     {
-        var result = new List<TRow>(slot.ElectricKeys.Count + _liveKeys.Count);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<TRow>(slot.ElectricKeys.Count);
         foreach (var k in slot.ElectricKeys)
         {
-            if (seen.Add(k) && _materializedRows.TryGetValue(k, out var row))
-            {
-                result.Add(row);
-            }
-        }
-
-        foreach (var k in _liveKeys)
-        {
-            if (seen.Add(k) && _materializedRows.TryGetValue(k, out var row))
+            if (_materializedRows.TryGetValue(k, out var row))
             {
                 result.Add(row);
             }
@@ -765,10 +980,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         else
         {
             _snapshotKeyRefs.Remove(electricKey);
-            if (!_liveKeys.Contains(electricKey))
-            {
-                _materializedRows.Remove(electricKey);
-            }
+            _materializedRows.Remove(electricKey);
         }
     }
 
@@ -899,11 +1111,17 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
         public SubsetParams Params { get; } = parameters;
 
+        public bool IsWindowed => Subset.Limit.HasValue || Subset.Offset is > 0;
+
         public List<SubsetListener> Listeners { get; } = [];
 
         public HashSet<string> ElectricKeys { get; set; } = new(StringComparer.Ordinal);
 
         public bool HasLoaded { get; set; }
+
+        public bool IsLoading { get; set; }
+
+        public bool RefreshPending { get; set; }
 
         public bool IsReleased { get; set; }
 
@@ -1151,6 +1369,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 internal sealed class ElectricOnDemandSync<TRow, TKey>(ElectricSubsetCoordinator<TRow, TKey> coordinator)
     : ILiveSync<TRow, TKey>,
       ILiveSubsetLoader<TRow, TKey>,
+      IColumnAwareSubsetLoader<TRow>,
       ITxFence<ulong>,
       ITxFenceDeliveryProbe<ulong>,
       IObservable<SyncBatch<TRow, TKey>>
@@ -1163,6 +1382,10 @@ internal sealed class ElectricOnDemandSync<TRow, TKey>(ElectricSubsetCoordinator
     private bool _disposed;
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    internal ElectricSubsetCoordinator<TRow, TKey> Coordinator => coordinator;
+
+    public void SetColumnResolver(LiveColumnResolver<TRow> resolver) => coordinator.SetColumnResolver(resolver);
 
     public bool IsTerminated
     {
@@ -1318,6 +1541,7 @@ internal sealed class ElectricProgressiveSync<TRow, TKey>(
     ElectricSubsetCoordinator<TRow, TKey> subsetCoordinator)
     : ILiveSync<TRow, TKey>,
       ILiveSubsetLoader<TRow, TKey>,
+      IColumnAwareSubsetLoader<TRow>,
       ITxFence<ulong>,
       ITxFenceDeliveryProbe<ulong>,
       IObservable<SyncBatch<TRow, TKey>>
@@ -1330,6 +1554,8 @@ internal sealed class ElectricProgressiveSync<TRow, TKey>(
     private bool _disposed;
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    public void SetColumnResolver(LiveColumnResolver<TRow> resolver) => subsetCoordinator.SetColumnResolver(resolver);
 
     public LiveSeed<TRow>? CreateSeed() => fullSync.CreateSeed();
 

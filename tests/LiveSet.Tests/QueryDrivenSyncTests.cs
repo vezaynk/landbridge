@@ -278,6 +278,41 @@ public sealed class QueryDrivenSyncTests
     }
 
     [Fact]
+    public void WindowedLimitAndOffset_BackfillOnDeleteAndSortDemotion_AndShiftCleanlyOnEarlierInsert()
+    {
+        using var host = Host.Create(t => t.OnDemand());
+        host.Todos.Default.Reset([
+            new Todo(1, "one", Value: 10),
+            new Todo(2, "two", Value: 8),
+            new Todo(3, "three", Value: 6),
+        ]);
+
+        using var scope = host.CreateScope();
+
+        // 1. OrderBy(Id).Limit(1) over [1, 2, 3] shows 1; deleting 1 backfills 2!
+        using var topById = scope.Todos.OrderBy(t => t.Id).Limit(1).AsObservableCache();
+        Assert.Equal([1], topById.Items.Select(t => t.Id));
+
+        host.Todos.Default.Delete(1);
+        Assert.Equal([2], topById.Items.Select(t => t.Id));
+
+        // 2. OrderByDescending(Value).Limit(1) over [2(val=8), 3(val=6)] shows 2; demoting 2's Value to 1 backfills 3!
+        using var topByVal = scope.Todos.OrderByDescending(t => t.Value).ThenBy(t => t.Id).Limit(1).AsObservableCache();
+        Assert.Equal([2], topByVal.Items.Select(t => t.Id));
+
+        host.Todos.Default.Upsert([new Todo(2, "two-demoted", Value: 1)]);
+        Assert.Equal([3], topByVal.Items.Select(t => t.Id));
+
+        // 3. Offset(1).Limit(1) ordered by Id over [2, 3] shows [3]; inserting 0 (which sorts BEFORE the Offset page!)
+        // shifts [0, 2, 3] at Offset(1).Limit(1) to [2] — never falsely showing [0]!
+        using var secondPage = scope.Todos.OrderBy(t => t.Id).Offset(1).Limit(1).AsObservableCache();
+        Assert.Equal([3], secondPage.Items.Select(t => t.Id));
+
+        host.Todos.Default.Upsert([new Todo(0, "zero-inserted-before-page", Value: 100)]);
+        Assert.Equal([2], secondPage.Items.Select(t => t.Id));
+    }
+
+    [Fact]
     public void LocalTable_RejectsOnDemandAndProgressiveAtRegistration()
     {
         var services1 = new ServiceCollection();

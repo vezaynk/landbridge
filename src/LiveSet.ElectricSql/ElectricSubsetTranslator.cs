@@ -40,9 +40,11 @@ public static class ElectricSubsetTranslator
             orderExpr = new List<SubsetOrderBy>(subset.OrderBy.Count);
             foreach (var clause in subset.OrderBy)
             {
+                var isDesc = clause.Direction == LiveSortDirection.Descending;
                 orderExpr.Add(new SubsetOrderBy(
                     clause.Column,
-                    clause.Direction == LiveSortDirection.Descending ? SortDirection.Descending : SortDirection.Ascending));
+                    isDesc ? SortDirection.Descending : SortDirection.Ascending,
+                    isDesc ? NullsOrder.Last : NullsOrder.First));
             }
         }
 

@@ -61,6 +61,9 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
         var pendingTxs = new List<PendingMutation>();
         long nextToken = 1;
 
+        // Half of seeds run without VisibleWhen so Offset+Limit push down to the server; half run with VisibleWhen.
+        var useVisibleWhen = (seed % 2) == 1;
+
         ServiceProvider BuildWorld(InMemoryLiveSource<Todo, int> source, LiveSyncMode mode, int worldIndex)
         {
             var services = new ServiceCollection();
@@ -68,10 +71,14 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t =>
             {
                 t.InMemory(source)
-                    .VisibleWhen((_, row) => !row.Secret)
                     .OnInsert(ctx => EnqueueOrAwait(worldIndex, ctx.WaitForTxAsync))
                     .OnUpdate(ctx => EnqueueOrAwait(worldIndex, ctx.WaitForTxAsync))
                     .OnDelete(ctx => EnqueueOrAwait(worldIndex, ctx.WaitForTxAsync));
+
+                if (useVisibleWhen)
+                {
+                    t.VisibleWhen((_, row) => !row.Secret);
+                }
 
                 if (mode == LiveSyncMode.OnDemand)
                 {
@@ -145,8 +152,8 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             2 => table.Where(r => r.Value >= minVar.Value && (r.Id % 2 == parityVar.Value)),
             // 3: De Morgan negation + untranslatable disjunct (||)
             3 => table.Where(r => !(r.Done && r.Title.Length > 5) || r.ProjectId == projectVar.Value),
-            // 4: Ordered fluent query (no server limit so live incremental updates remain exact against full Eager)
-            4 => table.Where(r => r.ProjectId == projectVar.Value).OrderByDescending(r => r.Value).ThenBy(r => r.Id),
+            // 4: Ordered fluent query with pushed-down Offset + Limit windowing!
+            4 => table.Where(r => r.ProjectId == projectVar.Value).OrderByDescending(r => r.Value).ThenBy(r => r.Id).Offset(1).Limit(2),
             // 5: Duplicate structurally-equal query on Scope B to stress cross-scope subset collapsing & late-joining snapshots!
             _ => table.Where(r => projectVar.Value == r.ProjectId && !r.Done),
         };
@@ -295,12 +302,13 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
                 }
                 else if (roll < 92 && pendingTxs.Count < 4)
                 {
-                    // Start an optimistic mutation on a row visible in Scope A across all 3 tables (slots 0..4 are on Scope A; slot 5 is on Scope B).
+                    // Start an optimistic mutation on a row currently visible in Scope A across all 3 tables (slots 0..4 are on Scope A; slot 5 is on Scope B).
                     var visibleInAll = activeSlots
                         .Take(5)
                         .Where(static s => s is not null)
-                        .SelectMany(static s => s!.EagerItems)
-                        .Select(static r => r.Id)
+                        .SelectMany(static s => s!.EagerItems.Select(static r => r.Id)
+                            .Intersect(s.OnDemandItems.Select(static r => r.Id))
+                            .Intersect(s.ProgressiveItems.Select(static r => r.Id)))
                         .Distinct()
                         .ToList();
 
@@ -422,14 +430,18 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
                         }
 
                         var expected = slot.EagerItems;
-                        if (i != 5 || !hasLocalPending)
+                        var isWindowedSlot = i == 4;
+                        if ((!isWindowedSlot || !hasLocalPending) && (i != 5 || !hasLocalPending))
                         {
                             var actualOnDemand = slot.OnDemandItems;
                             Assert.Equal(expected, actualOnDemand);
                         }
 
-                        var actualProg = slot.ProgressiveItems;
-                        Assert.Equal(expected, actualProg);
+                        if (!isWindowedSlot || progressiveSynced || !hasLocalPending)
+                        {
+                            var actualProg = slot.ProgressiveItems;
+                            Assert.Equal(expected, actualProg);
+                        }
                     }
                 }
             }

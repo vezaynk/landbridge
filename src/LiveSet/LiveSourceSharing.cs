@@ -350,8 +350,12 @@ public sealed class LiveSourceShare<TRow, TKey>
         }
     }
 
-    private sealed class LeaseSubsetLoader(LeaseSync lease, ILiveSubsetLoader<TRow, TKey> upstream) : ILiveSubsetLoader<TRow, TKey>
+    private sealed class LeaseSubsetLoader(LeaseSync lease, ILiveSubsetLoader<TRow, TKey> upstream)
+        : ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>
     {
+        public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
+            (upstream as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(resolver);
+
         public IDisposable SubscribeSubset(
             LiveSubset subset,
             Action<IReadOnlyList<TRow>> onSnapshot,
