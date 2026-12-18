@@ -5,6 +5,21 @@
   "tag-separator": "-",
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": true,
+  "changelog-sections": [
+    { "type": "feat", "section": "Features" },
+    { "type": "fix", "section": "Bug Fixes" },
+    { "type": "perf", "section": "Performance Improvements" },
+    { "type": "revert", "section": "Reverts" },
+    { "type": "liveset", "section": "LiveSet" },
+    { "type": "liveset.blazor", "section": "LiveSet.Blazor" },
+    { "type": "liveset.analyzers", "section": "LiveSet.Blazor" },
+    { "type": "liveset.browserstorage", "section": "LiveSet.BrowserStorage" },
+    { "type": "liveset.electricsql", "section": "LiveSet.ElectricSql" },
+    { "type": "liveset.fetch", "section": "LiveSet.Fetch" },
+    { "type": "electricsql", "section": "ElectricSql" },
+    { "type": "electricsql.aspnetcore", "section": "ElectricSql.AspNetCore" },
+    { "type": "electricsql.blazor", "section": "ElectricSql.Blazor" }
+  ],
   "packages": {
     ".": {
       "release-type": "simple",
