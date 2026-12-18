@@ -37,4 +37,7 @@
     <Project Path="samples/LiveSet.TodoMvc/LiveSet.TodoMvc.csproj" />
     <Project Path="samples/LiveSet.TodoMvc.Client/LiveSet.TodoMvc.Client.csproj" />
   </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/LiveSet.Benchmarks/LiveSet.Benchmarks.csproj" />
+  </Folder>
 </Solution>
