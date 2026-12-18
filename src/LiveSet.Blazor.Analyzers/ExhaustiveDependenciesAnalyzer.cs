@@ -107,17 +107,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static void CollectDependencies(IInvocationOperation invocation, WalkState state)
     {
-        var visitedAliasLocals = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
+        var activeLocals = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
         foreach (var arg in invocation.Arguments)
         {
             if (arg.ArgumentKind != ArgumentKind.DefaultValue && arg.Parameter?.Name is "dependencies" or "limit" or "table" or "rowKey")
             {
-                CollectDependencyPaths(arg.Value, state, visitedAliasLocals);
+                CollectDependencyPaths(arg.Value, state, activeLocals);
             }
         }
     }
 
-    private static void CollectDependencyPaths(IOperation? operation, WalkState state, HashSet<ILocalSymbol> visitedAliasLocals)
+    private static void CollectDependencyPaths(IOperation? operation, WalkState state, HashSet<ILocalSymbol> activeLocals)
     {
         var current = UnwrapValueConversions(operation);
         if (current is null || (current.ConstantValue.HasValue && current.ConstantValue.Value is null)) { return; }
@@ -125,44 +125,68 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         switch (current)
         {
             case ITupleOperation tuple:
-                foreach (var element in tuple.Elements) { CollectDependencyPaths(element, state, visitedAliasLocals); }
+                foreach (var element in tuple.Elements) { CollectDependencyPaths(element, state, activeLocals); }
                 return;
 
             case IAnonymousObjectCreationOperation anonymousObject:
                 foreach (var init in anonymousObject.Initializers)
                 {
-                    CollectDependencyPaths(init is ISimpleAssignmentOperation a ? a.Value : init, state, visitedAliasLocals);
+                    CollectDependencyPaths(init is ISimpleAssignmentOperation a ? a.Value : init, state, activeLocals);
                 }
                 return;
 
             case IObjectCreationOperation objectCreation when KnownSymbols.IsTupleConstruction(objectCreation.Type):
-                foreach (var arg in objectCreation.Arguments) { CollectDependencyPaths(arg.Value, state, visitedAliasLocals); }
+                foreach (var arg in objectCreation.Arguments) { CollectDependencyPaths(arg.Value, state, activeLocals); }
                 return;
 
             case IInvocationOperation tupleCreate when state.Known.IsTupleFactoryMethod(tupleCreate.TargetMethod):
-                foreach (var arg in tupleCreate.Arguments) { CollectDependencyPaths(arg.Value, state, visitedAliasLocals); }
+                foreach (var arg in tupleCreate.Arguments) { CollectDependencyPaths(arg.Value, state, activeLocals); }
                 return;
 
             case IConditionalAccessOperation conditionalAccess:
-                CollectDependencyPaths(conditionalAccess.WhenNotNull, state, visitedAliasLocals);
+                CollectDependencyPaths(conditionalAccess.WhenNotNull, state, activeLocals);
                 return;
 
             default:
                 if (TryExtractMemberChain(current, rootArgSyntax: null, scopeMethod: null, parameterSubstitutions: null, state, out var chain, out _))
                 {
-                    state.DependencyPaths.Add(new CapturePath(chain));
-                    if (chain.Length == 1 && chain[0] is ILocalSymbol depLocal && visitedAliasLocals.Add(depLocal) &&
-                        TryGetSingleDeclarationInitializer(depLocal, state, out var localRhs))
-                    {
-                        CollectDependencyPaths(localRhs, state, visitedAliasLocals);
-                    }
+                    AddDependencyChainWithLocalAliases(chain, state, activeLocals);
                     return;
                 }
 
                 var innerCandidates = new HashSet<CapturePath>();
                 CollectCandidateChainsInExpression(current, state, innerCandidates);
-                if (innerCandidates.Count == 1) { state.DependencyPaths.AddRange(innerCandidates); }
+                if (innerCandidates.Count == 1)
+                {
+                    foreach (var single in innerCandidates) { AddDependencyChainWithLocalAliases(single.Symbols, state, activeLocals); }
+                }
                 return;
+        }
+    }
+
+    private static void AddDependencyChainWithLocalAliases(ImmutableArray<ISymbol> chain, WalkState state, HashSet<ILocalSymbol> activeLocals)
+    {
+        state.DependencyPaths.Add(new CapturePath(chain));
+        if (chain.Length == 0 || chain[0] is not ILocalSymbol depLocal || !activeLocals.Add(depLocal) || activeLocals.Count > 8) { return; }
+
+        try
+        {
+            if (TryGetSingleDeclarationInitializer(depLocal, state, out var localRhs) && localRhs is not null)
+            {
+                if (chain.Length == 1)
+                {
+                    CollectDependencyPaths(localRhs, state, activeLocals);
+                }
+                else if (UnwrapValueConversions(localRhs) is { } unwrappedRhs &&
+                         TryExtractMemberChain(unwrappedRhs, rootArgSyntax: null, scopeMethod: null, parameterSubstitutions: null, state, out var aliasRootChain, out _))
+                {
+                    AddDependencyChainWithLocalAliases(ReplaceChainRoot(aliasRootChain, chain), state, activeLocals);
+                }
+            }
+        }
+        finally
+        {
+            activeLocals.Remove(depLocal);
         }
     }
 
@@ -479,7 +503,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 if (!string.Equals(id.Identifier.ValueText, member.Name, StringComparison.Ordinal)) { continue; }
                 model ??= state.GetSemanticModel(typeRef.SyntaxTree);
-                var op = model.GetOperation(id, ct);
+                var op = GetOperationForIdentifier(model, id, ct);
                 if (!MatchesDirectMember(op, member, out var onThis)) { continue; }
 
                 if (isReactiveVarMember &&
@@ -523,6 +547,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (op is ISymbolInitializerOperation initializer) { results.Add((initializer.Value, null)); return; }
         if (op is IVariableDeclaratorOperation { Initializer.Value: { } varInit }) { results.Add((varInit, null)); return; }
         foreach (var child in syntax.ChildNodes()) { CollectMemberDeclarationInitializers(child, model, results, ct); }
+    }
+
+    private static IOperation? GetOperationForIdentifier(SemanticModel model, IdentifierNameSyntax id, CancellationToken ct)
+    {
+        SyntaxNode target = id.Parent switch
+        {
+            MemberAccessExpressionSyntax ma when ma.Name == id => ma,
+            MemberBindingExpressionSyntax mb when mb.Name == id => mb,
+            _ => id,
+        };
+        return model.GetOperation(target, ct);
     }
 
     private static bool HasAnyWriteOrRefToSymbol(
@@ -700,13 +735,24 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         IConditionalAccessOperation? outermostConditional = null;
         HashSet<IParameterSymbol>? expandedParams = null;
         HashSet<ILocalSymbol>? expandedInnerLocals = null;
+        HashSet<IOperation>? visitedOps = null;
 
         while (current is not null)
         {
+            if (!(visitedOps ??= []).Add(current) || visitedOps.Count > 32) { return false; }
+
             switch (current)
             {
                 case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } when reversed.Count > 0:
                     current = null;
+                    break;
+
+                case IConditionalAccessOperation nestedCond:
+                    if (outermostConditional is null || nestedCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
+                    {
+                        outermostConditional = nestedCond;
+                    }
+                    current = UnwrapValueConversions(nestedCond.WhenNotNull);
                     break;
 
                 case ILocalReferenceOperation localRef:
@@ -766,7 +812,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (reversed.Count == 0) { return false; }
         reversed.Reverse();
         chain = reversed.ToImmutableArray();
-        if (outermostConditional is not null) { location = outermostConditional.Syntax.GetLocation(); }
+        if (outermostConditional is not null && outermostConditional.Syntax.Span.Contains(operation.Syntax.Span))
+        {
+            location = outermostConditional.Syntax.GetLocation();
+        }
         return true;
     }
 
@@ -777,14 +826,20 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (IsThisInstance(instance)) { return true; }
         if (instance is IConditionalAccessInstanceOperation condInstance && FindEnclosingConditionalAccess(condInstance) is { } enclosingCond)
         {
-            outermostConditional = enclosingCond;
+            if (outermostConditional is null || enclosingCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
+            {
+                outermostConditional = enclosingCond;
+            }
             next = UnwrapValueConversions(enclosingCond.Operation);
             return true;
         }
 
         if (instance is IConditionalAccessOperation nestedCond)
         {
-            outermostConditional = nestedCond;
+            if (outermostConditional is null || nestedCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
+            {
+                outermostConditional = nestedCond;
+            }
             next = UnwrapValueConversions(nestedCond.WhenNotNull);
             return next is not null;
         }
@@ -876,9 +931,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static IConditionalAccessOperation? FindEnclosingConditionalAccess(IConditionalAccessInstanceOperation condInstance)
     {
-        for (var parent = condInstance.Parent; parent is not null; parent = parent.Parent)
+        IOperation child = condInstance;
+        for (var parent = child.Parent; parent is not null; child = parent, parent = parent.Parent)
         {
-            if (parent is IConditionalAccessOperation conditionalAccess) { return conditionalAccess; }
+            if (parent is IConditionalAccessOperation conditionalAccess && conditionalAccess.WhenNotNull == child)
+            {
+                return conditionalAccess;
+            }
         }
 
         return null;

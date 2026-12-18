@@ -1469,6 +1469,139 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Contains("'ProjectId'", diagnostics[5].GetMessage(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task NestedConditionalAccessChains_ExtractFullPath_AndMatchDependencies()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class ChainNode
+            {
+                public ChainNode? Next { get; set; }
+                public int TagId { get; set; }
+            }
+
+            public sealed class NestedConditionalAccessComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public FilterState? OptionalFilter { get; set; }
+                [Parameter] public ChainNode? Node { get; set; }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Priority == ((OptionalFilter?.Nested)?.TagId ?? 0)));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Priority == (Node?.Next?.Next?.TagId ?? 0)));
+
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)),
+                        dependencies: OptionalFilter?.Nested?.TagId);
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.Priority == ((OptionalFilter?.Nested)?.TagId ?? 0)),
+                        dependencies: (OptionalFilter?.Nested)?.TagId);
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)),
+                        dependencies: OptionalFilter);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(3, diagnostics.Length);
+        Assert.Contains("'OptionalFilter.Nested.TagId'", diagnostics[0].GetMessage(), StringComparison.Ordinal);
+        Assert.Equal("OptionalFilter?.Nested?.TagId", GetHighlightedText(source, diagnostics[0]));
+        Assert.Contains("'OptionalFilter.Nested.TagId'", diagnostics[1].GetMessage(), StringComparison.Ordinal);
+        Assert.Equal("(OptionalFilter?.Nested)?.TagId", GetHighlightedText(source, diagnostics[1]));
+        Assert.Contains("'Node.Next.Next.TagId'", diagnostics[2].GetMessage(), StringComparison.Ordinal);
+        Assert.Equal("Node?.Next?.Next?.TagId", GetHighlightedText(source, diagnostics[2]));
+    }
+
+    [Fact]
+    public async Task QualifiedThisAndCastedThisStreamReassignments_InOnParametersSet_StaySilent()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class QualifiedStreamWriteComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+
+                private LiveStream<Todo, int> _thisQuery = default!;
+                private LiveStream<Todo, int> _castQuery = default!;
+                private LiveStream<Todo, int> AutoThisQuery { get; set; } = default!;
+                private readonly ReactiveVar<int> _thisReactive = new(0);
+                private LiveStream<Todo, int> _oneTimeThisQuery = default!;
+
+                protected override void OnInitialized()
+                {
+                    this._thisQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                    ((QualifiedStreamWriteComponent)this)._castQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                    this.AutoThisQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                    this._oneTimeThisQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                }
+
+                protected override void OnParametersSet()
+                {
+                    this._thisQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                    ((QualifiedStreamWriteComponent)this)._castQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                    this.AutoThisQuery = Todos.Where(t => t.ProjectId == ProjectId);
+                    this._thisReactive.Value = ProjectId;
+                }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _ = UseLiveQuery(() => _thisQuery);
+                    _ = UseLiveQuery(() => _castQuery);
+                    _ = UseLiveQuery(() => AutoThisQuery);
+                    _ = UseLiveQuery(() => Todos.Where(_thisReactive, static (t, id) => t.ProjectId == id));
+                    _ = UseLiveQuery(() => _oneTimeThisQuery);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        var diag = Assert.Single(diagnostics);
+        Assert.Contains("'ProjectId'", diag.GetMessage(), StringComparison.Ordinal);
+        Assert.Equal("_oneTimeThisQuery", GetHighlightedText(source, diag));
+    }
+
+    [Fact]
+    public async Task LocalRootAliasOnMultiSegmentDependencyPath_SatisfiesCapturedMemberChains()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class LocalAliasDependencyPathComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public FilterState FilterModel { get; set; } = new();
+                [Parameter] public FilterState? OptionalFilter { get; set; }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    var alias = FilterModel;
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId),
+                        dependencies: alias.CategoryId);
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId && t.Title == FilterModel.Search),
+                        dependencies: (alias.CategoryId, alias.Search));
+
+                    var nestedAlias = OptionalFilter?.Nested;
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)),
+                        dependencies: nestedAlias?.TagId);
+
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.Title == FilterModel.Search),
+                        dependencies: alias.CategoryId);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        var diag = Assert.Single(diagnostics);
+        Assert.Contains("'FilterModel.Search'", diag.GetMessage(), StringComparison.Ordinal);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
