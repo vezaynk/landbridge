@@ -258,7 +258,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
             else if (operation is IFieldReferenceOperation fieldRef &&
                      !fieldRef.Field.IsStatic && !fieldRef.Field.IsConst &&
-                     IsThisInstance(fieldRef.Instance) &&
+                     MayBeThisInstance(fieldRef.Instance, parameterSubstitutions) &&
                      !state.Known.HasInjectAttribute(fieldRef.Field) &&
                      state.Known.IsStoredStreamMemberType(fieldRef.Field.Type))
             {
@@ -266,7 +266,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
             else if (operation is IPropertyReferenceOperation propRef &&
                      !propRef.Property.IsStatic && !propRef.Property.IsIndexer && propRef.Arguments.IsEmpty &&
-                     IsThisInstance(propRef.Instance) &&
+                     MayBeThisInstance(propRef.Instance, parameterSubstitutions) &&
                      !state.Known.HasInjectAttributeWithOverrides(propRef.Property) &&
                      !KnownSymbols.IsComponentParameterSymbol(propRef.Property))
             {
@@ -307,7 +307,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             if (!IsPureWriteOrStatementCounter(operation) &&
                 !IsPrefixOfLargerMemberChain(operation) &&
-                TryExtractMemberChain(operation, rootArgSyntax, scopeMethod, parameterSubstitutions, state, out var chain, out var chainLocation) &&
+                TryExtractMemberChain(operation, rootArgSyntax, scopeMethod, parameterSubstitutions, state, out var chain, out var chainLocation, allowPartialThisReceiver: true) &&
                 !IsExemptChainWithLocalAliases(chain, state, depth: 0) &&
                 !IsSatisfiedByDependencies(chain, state, depth: 0) &&
                 state.ReportedPaths.Add(new CapturePath(chain)))
@@ -319,7 +319,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         {
             var resolved = innerCall.TargetMethod.ReducedFrom ?? innerCall.TargetMethod;
             var instance = innerCall.TargetMethod.ReducedFrom is not null ? null : innerCall.Instance;
-            if (ShouldInspectHelperMethod(resolved, instance, rootArgSyntax, scopeMethod))
+            if (ShouldInspectHelperMethod(resolved, instance, rootArgSyntax, scopeMethod, parameterSubstitutions))
             {
                 var subst = BuildParameterSubstitutions(innerCall, resolved, parameterSubstitutions, rootArgSyntax, scopeMethod, state);
                 TryAnalyzeReferencedMethod(resolved, innerCall, locationOverride ?? innerCall.Syntax.GetLocation(), subst, insideDeferredFactory, inlineDepth + 1, state);
@@ -329,7 +329,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         {
             var resolved = innerMethodRef.Method.ReducedFrom ?? innerMethodRef.Method;
             var instance = innerMethodRef.Method.ReducedFrom is not null ? null : innerMethodRef.Instance;
-            if (ShouldInspectHelperMethod(resolved, instance, rootArgSyntax, scopeMethod))
+            if (ShouldInspectHelperMethod(resolved, instance, rootArgSyntax, scopeMethod, parameterSubstitutions))
             {
                 TryAnalyzeReferencedMethod(resolved, innerMethodRef, locationOverride ?? innerMethodRef.Syntax.GetLocation(), calleeSubstitutions: null, insideDeferredFactory: true, inlineDepth + 1, state);
             }
@@ -341,7 +341,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    private static bool ShouldInspectHelperMethod(IMethodSymbol method, IOperation? instance, SyntaxNode? rootArgSyntax, IMethodSymbol? scopeMethod)
+    private static bool ShouldInspectHelperMethod(
+        IMethodSymbol method,
+        IOperation? instance,
+        SyntaxNode? rootArgSyntax,
+        IMethodSymbol? scopeMethod,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions)
     {
         var def = method.OriginalDefinition;
         if (def.IsImplicitlyDeclared || def.IsExtern || def.IsAbstract || BodyReferences(def).IsEmpty) { return false; }
@@ -349,7 +354,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return def.MethodKind == MethodKind.Ordinary &&
                def.ContainingType?.TypeKind != TypeKind.Interface &&
                IsNonOverridableMethod(def) &&
-               (def.IsStatic || IsThisInstance(instance));
+               (def.IsStatic || MayBeThisInstance(instance, parameterSubstitutions));
     }
 
     private static bool IsNonOverridableMethod(IMethodSymbol method) =>
@@ -370,7 +375,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         void TryBind(IParameterSymbol param, IOperation value)
         {
             var unwrapped = UnwrapValueConversions(value);
-            var canSubst = IsThisInstance(unwrapped) ||
+            var canSubst = MayBeThisInstance(unwrapped, outerSubstitutions) ||
                            (unwrapped is not null &&
                             TryExtractMemberChain(unwrapped, rootArgSyntax, scopeMethod, outerSubstitutions, state, out var chain, out _) &&
                             IsExemptChainWithLocalAliases(chain, state, depth: 0));
@@ -729,7 +734,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
         WalkState state,
         out ImmutableArray<ISymbol> chain,
-        out Location location)
+        out Location location,
+        bool allowPartialThisReceiver = false)
     {
         chain = default;
         location = operation.Syntax.GetLocation();
@@ -747,7 +753,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             switch (current)
             {
-                case not null when reversed.Count > 0 && IsThisInstance(current):
+                case not null when reversed.Count > 0 && MatchesThisReceiver(current, allowPartialThisReceiver, parameterSubstitutions):
                     current = null;
                     break;
 
@@ -800,12 +806,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
                 case IFieldReferenceOperation fieldRef when !fieldRef.Field.IsStatic && !fieldRef.Field.IsConst:
                     reversed.Add(fieldRef.Field);
-                    if (!TryAdvanceInstanceReceiver(fieldRef.Instance, ref outermostConditional, out current)) { return false; }
+                    if (!TryAdvanceInstanceReceiver(fieldRef.Instance, allowPartialThisReceiver, parameterSubstitutions, ref outermostConditional, out current)) { return false; }
                     break;
 
                 case IPropertyReferenceOperation propRef when !propRef.Property.IsStatic && !propRef.Property.IsIndexer && propRef.Arguments.IsEmpty:
                     reversed.Add(propRef.Property);
-                    if (!TryAdvanceInstanceReceiver(propRef.Instance, ref outermostConditional, out current)) { return false; }
+                    if (!TryAdvanceInstanceReceiver(propRef.Instance, allowPartialThisReceiver, parameterSubstitutions, ref outermostConditional, out current)) { return false; }
                     break;
 
                 default:
@@ -823,11 +829,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return true;
     }
 
-    private static bool TryAdvanceInstanceReceiver(IOperation? rawInstance, ref IConditionalAccessOperation? outermostConditional, out IOperation? next)
+    private static bool TryAdvanceInstanceReceiver(
+        IOperation? rawInstance,
+        bool allowPartialThisReceiver,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
+        ref IConditionalAccessOperation? outermostConditional,
+        out IOperation? next)
     {
         next = null;
         var instance = UnwrapValueConversions(rawInstance);
-        if (IsThisInstance(instance)) { return true; }
+        if (MatchesThisReceiver(instance, allowPartialThisReceiver, parameterSubstitutions)) { return true; }
         if (instance is IConditionalAccessInstanceOperation condInstance && FindEnclosingConditionalAccess(condInstance) is { } enclosingCond)
         {
             if (outermostConditional is null || enclosingCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
@@ -970,6 +981,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return property.OriginalDefinition;
     }
 
+    private static bool MatchesThisReceiver(
+        IOperation? operation,
+        bool allowPartialThisReceiver,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions) =>
+        allowPartialThisReceiver ? MayBeThisInstance(operation, parameterSubstitutions) : IsThisInstance(operation);
+
     private static bool IsThisInstance(IOperation? operation, int depth = 0) =>
         depth <= 8 && UnwrapValueConversions(operation) switch
         {
@@ -977,6 +994,27 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             IConditionalOperation cond => IsThisInstance(cond.WhenTrue, depth + 1) && IsThisInstance(cond.WhenFalse, depth + 1),
             ICoalesceOperation coalesce => IsThisInstance(coalesce.Value, depth + 1) && IsThisInstance(coalesce.WhenNull, depth + 1),
             ISwitchExpressionOperation sw => !sw.Arms.IsEmpty && sw.Arms.All(arm => IsThisInstance(arm.Value, depth + 1)),
+            _ => false,
+        };
+
+    private static bool MayBeThisInstance(
+        IOperation? operation,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions = null,
+        int depth = 0) =>
+        depth <= 8 && UnwrapValueConversions(operation) switch
+        {
+            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
+            IParameterReferenceOperation p when parameterSubstitutions is not null &&
+                parameterSubstitutions.TryGetValue(p.Parameter.OriginalDefinition, out var subst) =>
+                MayBeThisInstance(subst, parameterSubstitutions, depth + 1),
+            IConditionalOperation cond =>
+                (cond.Condition.ConstantValue is not { HasValue: true, Value: false } && MayBeThisInstance(cond.WhenTrue, parameterSubstitutions, depth + 1)) ||
+                (cond.Condition.ConstantValue is not { HasValue: true, Value: true } && MayBeThisInstance(cond.WhenFalse, parameterSubstitutions, depth + 1)),
+            ICoalesceOperation coalesce =>
+                MayBeThisInstance(coalesce.Value, parameterSubstitutions, depth + 1) ||
+                (!IsThisInstance(coalesce.Value, depth + 1) && coalesce.Value.ConstantValue is not { HasValue: true, Value: not null } && MayBeThisInstance(coalesce.WhenNull, parameterSubstitutions, depth + 1)),
+            ISwitchExpressionOperation sw => sw.Arms.Any(arm =>
+                arm.Guard?.ConstantValue is not { HasValue: true, Value: false } && MayBeThisInstance(arm.Value, parameterSubstitutions, depth + 1)),
             _ => false,
         };
 
