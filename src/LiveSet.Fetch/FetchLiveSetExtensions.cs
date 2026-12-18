@@ -17,8 +17,9 @@ public static class FetchLiveSetExtensions
 
     /// <summary>
     /// Pulls snapshots from <paramref name="fetch"/> (for example <c>HttpClient.GetFromJsonAsync</c>). Each pull is the
-    /// whole table; the table diffs it. Scopes in the same partition (<see cref="LiveContext.PartitionKey"/>: the same
-    /// user in the same context) share one pull; <see cref="Public{TRow, TKey}"/> is one pull for everyone.
+    /// whole table; the table diffs it. Scopes in the same partition (<see cref="LiveContext.PartitionKey"/>: matching
+    /// ordered authenticated identities and context values) share one pull; <see cref="Public{TRow, TKey}"/> is one pull
+    /// for everyone.
     /// </summary>
     /// <param name="builder">The table.</param>
     /// <param name="fetch">
