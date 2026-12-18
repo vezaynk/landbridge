@@ -213,7 +213,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         Location? locationOverride,
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
         int inlineDepth,
-        WalkState state)
+        WalkState state,
+        bool inTableWhereArg = false,
+        bool inTableWhereExpr = false)
     {
         if (operation is null) { return; }
         state.Context.CancellationToken.ThrowIfCancellationRequested();
@@ -226,9 +228,24 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             return;
         }
 
+        if (operation is IArgumentOperation arg &&
+            arg.Parent is IInvocationOperation { TargetMethod: { Name: "Where" } whereMethod } &&
+            state.Known.IsExpressionTreeType(arg.Parameter?.Type) &&
+            state.Known.IsLiveTableWhereHost(whereMethod.ContainingType))
+        {
+            inTableWhereArg = true;
+        }
+        else if (inTableWhereArg &&
+                 operation is IConversionOperation exprConv &&
+                 state.Known.IsExpressionTreeType(exprConv.Type) &&
+                 UnwrapParentheses(exprConv.Operand) is IAnonymousFunctionOperation)
+        {
+            inTableWhereExpr = true;
+        }
+
         if (operation is IAnonymousFunctionOperation anonymousFunc)
         {
-            WalkOperation(anonymousFunc.Body, rootArgSyntax, scopeMethod ?? anonymousFunc.Symbol, insideDeferredFactory: true, locationOverride, parameterSubstitutions, inlineDepth, state);
+            WalkOperation(anonymousFunc.Body, rootArgSyntax, scopeMethod ?? anonymousFunc.Symbol, insideDeferredFactory: true, locationOverride, parameterSubstitutions, inlineDepth, state, inTableWhereArg, inTableWhereExpr);
             return;
         }
 
@@ -253,12 +270,12 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     TryGetSingleDeclarationInitializer(localRef.Local, state, out var localInit) &&
                     localInit is not null)
                 {
-                    WalkOperation(localInit, rootArgSyntax: null, scopeMethod: null, insideDeferredFactory: false, locationOverride ?? localRef.Syntax.GetLocation(), parameterSubstitutions: null, inlineDepth + 1, state);
+                    WalkOperation(localInit, rootArgSyntax: null, scopeMethod: null, insideDeferredFactory: false, locationOverride ?? localRef.Syntax.GetLocation(), parameterSubstitutions: null, inlineDepth + 1, state, inTableWhereArg);
                 }
             }
             else if (operation is IFieldReferenceOperation fieldRef &&
                      !fieldRef.Field.IsStatic && !fieldRef.Field.IsConst &&
-                     MayBeThisInstance(fieldRef.Instance, state, parameterSubstitutions) &&
+                     CouldReceiverBeThis(fieldRef.Instance, state, parameterSubstitutions) &&
                      !state.Known.HasInjectAttribute(fieldRef.Field) &&
                      state.Known.IsStoredStreamMemberType(fieldRef.Field.Type))
             {
@@ -266,41 +283,44 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             }
             else if (operation is IPropertyReferenceOperation propRef &&
                      !propRef.Property.IsStatic && !propRef.Property.IsIndexer && propRef.Arguments.IsEmpty &&
-                     MayBeThisInstance(propRef.Instance, state, parameterSubstitutions) &&
-                     !state.Known.HasInjectAttributeWithOverrides(propRef.Property) &&
-                     !KnownSymbols.IsComponentParameterSymbol(propRef.Property))
+                     CouldReceiverBeThis(propRef.Instance, state, parameterSubstitutions))
             {
-                var propReportLocation = locationOverride ?? propRef.Syntax.GetLocation();
-                var canonicalProp = CanonicalizeMemberSymbol(propRef.Property);
+                var targetProp = ResolveInterfacePropertyOnEnclosingInstance(propRef.Property, state);
+                if (!state.Known.HasInjectAttributeWithOverrides(targetProp) && !KnownSymbols.IsComponentParameterSymbol(targetProp))
+                {
+                    var propReportLocation = locationOverride ?? propRef.Syntax.GetLocation();
+                    var canonicalProp = CanonicalizeMemberSymbol(targetProp);
 
-                if (KnownSymbols.IsAutoProperty(propRef.Property))
-                {
-                    if (!propRef.Property.IsVirtual && !propRef.Property.IsAbstract && !propRef.Property.IsOverride &&
-                        state.Known.IsStoredStreamMemberType(propRef.Property.Type))
+                    if (KnownSymbols.IsAutoProperty(targetProp))
                     {
-                        TryAnalyzeOneTimeInitializedStreamMember(canonicalProp, propReportLocation, inlineDepth + 1, state);
+                        if (!targetProp.IsVirtual && !targetProp.IsAbstract && !targetProp.IsOverride &&
+                            state.Known.IsStoredStreamMemberType(targetProp.Type))
+                        {
+                            TryAnalyzeOneTimeInitializedStreamMember(canonicalProp, propReportLocation, inlineDepth + 1, state);
+                        }
                     }
-                }
-                else if (propRef.Property.GetMethod is { IsAbstract: false, IsExtern: false } getter && IsNonOverridableMethod(getter))
-                {
-                    if (propRef.Property.SetMethod is null && !IsPrefixOfLargerMemberChain(propRef, state, parameterSubstitutions))
+                    else if (targetProp.GetMethod is { IsAbstract: false, IsExtern: false } getter && IsNonOverridableMethod(getter))
                     {
-                        var propChain = ImmutableArray.Create<ISymbol>(propRef.Property);
-                        if ((state.Known.EndsOnDirectOnlyExemptObject(propChain) || !IsSatisfiedByDependencies(propChain, state, depth: 0)) &&
+                        if (targetProp.SetMethod is null && !IsPrefixOfLargerMemberChain(propRef, state, parameterSubstitutions))
+                        {
+                            var propChain = ImmutableArray.Create<ISymbol>(targetProp);
+                            if ((state.Known.EndsOnDirectOnlyExemptObject(propChain) || !IsSatisfiedByDependencies(propChain, state, depth: 0)) &&
+                                state.VisitedMembers.Add(canonicalProp))
+                            {
+                                TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory, inlineDepth + 1, state);
+                            }
+                            foreach (var child in operation.ChildOperations)
+                            {
+                                WalkOperation(child, rootArgSyntax, scopeMethod, insideDeferredFactory, locationOverride, parameterSubstitutions, inlineDepth, state);
+                            }
+                            return;
+                        }
+
+                        if ((state.Known.ShouldInspectLocalInitializer(targetProp.Type) || CouldReceiverBeThis(propRef, state, parameterSubstitutions)) &&
                             state.VisitedMembers.Add(canonicalProp))
                         {
                             TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory, inlineDepth + 1, state);
                         }
-                        foreach (var child in operation.ChildOperations)
-                        {
-                            WalkOperation(child, rootArgSyntax, scopeMethod, insideDeferredFactory, locationOverride, parameterSubstitutions, inlineDepth, state);
-                        }
-                        return;
-                    }
-
-                    if (state.Known.ShouldInspectLocalInitializer(propRef.Property.Type) && state.VisitedMembers.Add(canonicalProp))
-                    {
-                        TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory, inlineDepth + 1, state);
                     }
                 }
             }
@@ -308,6 +328,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             if (!IsPureWriteOrStatementCounter(operation) &&
                 !IsPrefixOfLargerMemberChain(operation, state, parameterSubstitutions) &&
                 TryExtractMemberChain(operation, rootArgSyntax, scopeMethod, parameterSubstitutions, state, out var chain, out var chainLocation, allowPartialThisReceiver: true) &&
+                !IsReactiveVarValueInWhereExpression(chain, inTableWhereExpr, state) &&
                 !IsExemptChainWithLocalAliases(chain, state, depth: 0) &&
                 !IsSatisfiedByDependencies(chain, state, depth: 0) &&
                 state.ReportedPaths.Add(new CapturePath(chain)))
@@ -317,8 +338,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
         else if (operation is IInvocationOperation innerCall && inlineDepth < MaxInlineDepth)
         {
-            var resolved = innerCall.TargetMethod.ReducedFrom ?? innerCall.TargetMethod;
+            var rawResolved = innerCall.TargetMethod.ReducedFrom ?? innerCall.TargetMethod;
             var instance = innerCall.TargetMethod.ReducedFrom is not null ? null : innerCall.Instance;
+            var resolved = ResolveInterfaceMethodOnEnclosingInstance(rawResolved, instance, state, parameterSubstitutions);
             if (ShouldInspectHelperMethod(resolved, instance, rootArgSyntax, scopeMethod, state, parameterSubstitutions))
             {
                 var subst = BuildParameterSubstitutions(innerCall, resolved, parameterSubstitutions, rootArgSyntax, scopeMethod, state);
@@ -327,8 +349,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
         else if (operation is IMethodReferenceOperation innerMethodRef && inlineDepth < MaxInlineDepth)
         {
-            var resolved = innerMethodRef.Method.ReducedFrom ?? innerMethodRef.Method;
+            var rawResolved = innerMethodRef.Method.ReducedFrom ?? innerMethodRef.Method;
             var instance = innerMethodRef.Method.ReducedFrom is not null ? null : innerMethodRef.Instance;
+            var resolved = ResolveInterfaceMethodOnEnclosingInstance(rawResolved, instance, state, parameterSubstitutions);
             if (ShouldInspectHelperMethod(resolved, instance, rootArgSyntax, scopeMethod, state, parameterSubstitutions))
             {
                 TryAnalyzeReferencedMethod(resolved, innerMethodRef, locationOverride ?? innerMethodRef.Syntax.GetLocation(), calleeSubstitutions: null, insideDeferredFactory: true, inlineDepth + 1, state);
@@ -337,7 +360,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         foreach (var child in operation.ChildOperations)
         {
-            WalkOperation(child, rootArgSyntax, scopeMethod, insideDeferredFactory, locationOverride, parameterSubstitutions, inlineDepth, state);
+            WalkOperation(child, rootArgSyntax, scopeMethod, insideDeferredFactory, locationOverride, parameterSubstitutions, inlineDepth, state, inTableWhereArg, inTableWhereExpr);
         }
     }
 
@@ -355,7 +378,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return def.MethodKind == MethodKind.Ordinary &&
                def.ContainingType?.TypeKind != TypeKind.Interface &&
                IsNonOverridableMethod(def) &&
-               (def.IsStatic || MayBeThisInstance(instance, state, parameterSubstitutions));
+               (def.IsStatic || CouldReceiverBeThis(instance, state, parameterSubstitutions));
     }
 
     private static bool IsNonOverridableMethod(IMethodSymbol method) =>
@@ -376,7 +399,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         void TryBind(IParameterSymbol param, IOperation value)
         {
             var unwrapped = UnwrapValueConversions(value);
-            var canSubst = MayBeThisInstance(unwrapped, state, outerSubstitutions) ||
+            var canSubst = CouldReceiverBeThis(unwrapped, state, outerSubstitutions) ||
                            (unwrapped is not null &&
                             TryExtractMemberChain(unwrapped, rootArgSyntax, scopeMethod, outerSubstitutions, state, out var chain, out _) &&
                             IsExemptChainWithLocalAliases(chain, state, depth: 0));
@@ -458,18 +481,24 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    private static bool TryGetSingleDeclarationInitializer(ILocalSymbol local, WalkState state, out IOperation? initializer)
+    private static bool TryGetSingleDeclarationInitializer(ILocalSymbol local, WalkState state, out IOperation? initializer, int depth = 0)
     {
         initializer = null;
-        var ct = state.Context.CancellationToken;
-        if (local.IsRef || local.DeclaringSyntaxReferences.Length != 1 ||
-            local.DeclaringSyntaxReferences[0].GetSyntax(ct) is not VariableDeclaratorSyntax { Initializer: not null } declSyntax)
-        {
-            return false;
-        }
+        if (depth > 6 || local.IsRef || local.DeclaringSyntaxReferences.Length != 1) { return false; }
 
+        var ct = state.Context.CancellationToken;
+        var declSyntax = local.DeclaringSyntaxReferences[0].GetSyntax(ct);
         var model = state.GetSemanticModel(declSyntax.SyntaxTree);
-        if (model.GetOperation(declSyntax, ct) is not IVariableDeclaratorOperation { Initializer.Value: { } initOp }) { return false; }
+
+        var initOp = declSyntax switch
+        {
+            VariableDeclaratorSyntax { Initializer: not null } vd =>
+                (model.GetOperation(vd, ct) as IVariableDeclaratorOperation)?.Initializer?.Value,
+            SingleVariableDesignationSyntax designation =>
+                TryResolveDesignationInitializer(designation, model, state, depth, ct),
+            _ => null,
+        };
+        if (initOp is null) { return false; }
 
         SyntaxNode bodySyntax = declSyntax;
         while (bodySyntax.Parent is not null &&
@@ -484,9 +513,135 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return true;
     }
 
+    private static IOperation? TryResolveDesignationInitializer(
+        SingleVariableDesignationSyntax designation,
+        SemanticModel model,
+        WalkState state,
+        int depth,
+        CancellationToken ct)
+    {
+        var tupleIndices = new List<int>(capacity: 2);
+        SyntaxNode cur = designation;
+        while (cur.Parent is not null)
+        {
+            if (cur.Parent is ParenthesizedVariableDesignationSyntax pvd && cur is VariableDesignationSyntax vdChild)
+            {
+                var idx = pvd.Variables.IndexOf(vdChild);
+                if (idx < 0) { break; }
+                tupleIndices.Add(idx);
+                cur = pvd;
+            }
+            else if (cur.Parent is DeclarationExpressionSyntax or ParenthesizedExpressionSyntax)
+            {
+                cur = cur.Parent;
+            }
+            else if (cur.Parent is ArgumentSyntax arg && arg.Parent is TupleExpressionSyntax tupleExpr)
+            {
+                var idx = tupleExpr.Arguments.IndexOf(arg);
+                if (idx < 0) { break; }
+                tupleIndices.Add(idx);
+                cur = tupleExpr;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (tupleIndices.Count > 0 && cur.Parent is AssignmentExpressionSyntax assign && assign.Left == cur)
+        {
+            var rhs = model.GetOperation(assign.Right, ct);
+            for (var i = tupleIndices.Count - 1; i >= 0 && rhs is not null; i--)
+            {
+                rhs = ProjectSingleTupleElement(rhs, tupleIndices[i], state, depth);
+            }
+            return rhs;
+        }
+
+        var subpatternSteps = new List<SubpatternSyntax>();
+        SyntaxNode pCur = designation;
+        while (pCur.Parent is not null)
+        {
+            if (pCur.Parent is VarPatternSyntax or DeclarationPatternSyntax or ParenthesizedPatternSyntax or BinaryPatternSyntax or PositionalPatternClauseSyntax or PropertyPatternClauseSyntax or RecursivePatternSyntax)
+            {
+                pCur = pCur.Parent;
+            }
+            else if (pCur.Parent is SubpatternSyntax sub)
+            {
+                subpatternSteps.Add(sub);
+                pCur = sub;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        var patternRoot = pCur.Parent switch
+        {
+            IsPatternExpressionSyntax isPat when isPat.Pattern == pCur => model.GetOperation(isPat.Expression, ct),
+            SwitchExpressionArmSyntax arm when arm.Pattern == pCur && arm.Parent is SwitchExpressionSyntax swExpr => model.GetOperation(swExpr.GoverningExpression, ct),
+            CasePatternSwitchLabelSyntax lbl when lbl.Pattern == pCur && lbl.Parent is SwitchSectionSyntax { Parent: SwitchStatementSyntax swStmt } => model.GetOperation(swStmt.Expression, ct),
+            _ => null,
+        };
+        if (patternRoot is null) { return null; }
+
+        for (var i = subpatternSteps.Count - 1; i >= 0 && patternRoot is not null; i--)
+        {
+            var step = subpatternSteps[i];
+            if (step.Parent is PositionalPatternClauseSyntax posClause)
+            {
+                var idx = posClause.Subpatterns.IndexOf(step);
+                patternRoot = idx >= 0 ? ProjectSingleTupleElement(patternRoot, idx, state, depth) : null;
+            }
+            else if (step.Parent is PropertyPatternClauseSyntax && model.GetOperation(step, ct) is IPropertySubpatternOperation propSub)
+            {
+                patternRoot = propSub.Member;
+            }
+            else
+            {
+                return null;
+            }
+        }
+
+        return patternRoot;
+    }
+
+    private static IOperation? ProjectSingleTupleElement(IOperation? rhs, int idx, WalkState state, int depth)
+    {
+        var current = UnwrapValueConversions(rhs);
+        for (var hop = 0; hop < 4 && current is ILocalReferenceOperation { Local.IsConst: false } loc; hop++)
+        {
+            if (!TryGetSingleDeclarationInitializer(loc.Local, state, out var locInit, depth + 1)) { break; }
+            current = UnwrapValueConversions(locInit);
+        }
+
+        return current switch
+        {
+            ITupleOperation tupleOp when (uint)idx < (uint)tupleOp.Elements.Length => tupleOp.Elements[idx],
+            IObjectCreationOperation ctor when KnownSymbols.IsTupleConstruction(ctor.Type) && (uint)idx < (uint)ctor.Arguments.Length => ctor.Arguments[idx].Value,
+            IInvocationOperation create when state.Known.IsTupleFactoryMethod(create.TargetMethod) && (uint)idx < (uint)create.Arguments.Length => create.Arguments[idx].Value,
+            _ => null,
+        };
+    }
+
     private static void TryAnalyzeOneTimeInitializedStreamMember(ISymbol member, Location reportLocation, int inlineDepth, WalkState state)
     {
-        if (!state.VisitedMembers.Add(member) || member.ContainingType is not { } declaringType) { return; }
+        if (!state.VisitedMembers.Add(member) || !TryCollectOneTimeMemberWrites(member, state, depth: 0, out var oneTimeWrites)) { return; }
+        foreach (var (rhs, enclosingMethod) in oneTimeWrites)
+        {
+            WalkOperation(rhs, rootArgSyntax: null, enclosingMethod, insideDeferredFactory: true, reportLocation, parameterSubstitutions: null, inlineDepth, state);
+        }
+    }
+
+    private static bool TryCollectOneTimeMemberWrites(
+        ISymbol member,
+        WalkState state,
+        int depth,
+        out List<(IOperation Value, IMethodSymbol? EnclosingMethod)> oneTimeWrites)
+    {
+        oneTimeWrites = [];
+        if (depth > 8 || member.ContainingType is not { } declaringType) { return false; }
 
         var isReactiveVarMember = state.Known.IsReactiveVarType(KnownSymbols.GetSymbolType(member));
         var privatelyOwned = member switch
@@ -496,10 +651,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                                     (prop.SetMethod is null || prop.SetMethod.DeclaredAccessibility == Accessibility.Private),
             _ => false,
         };
-        if (!privatelyOwned) { return; }
+        if (!privatelyOwned) { return false; }
 
         var ct = state.Context.CancellationToken;
-        var oneTimeWrites = new List<(IOperation Value, IMethodSymbol? EnclosingMethod)>();
         foreach (var syntaxRef in member.DeclaringSyntaxReferences)
         {
             var syntax = syntaxRef.GetSyntax(ct);
@@ -514,13 +668,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 if (!string.Equals(id.Identifier.ValueText, member.Name, StringComparison.Ordinal)) { continue; }
                 model ??= state.GetSemanticModel(typeRef.SyntaxTree);
                 var op = GetOperationForIdentifier(model, id, ct);
-                if (!MatchesDirectMember(op, member, state, out var onThis)) { continue; }
+                if (!MatchesDirectMember(op, member, state, depth + 1, out var onThis)) { continue; }
 
                 if (isReactiveVarMember &&
                     UnwrapValueConversionsParent(op!) is IPropertyReferenceOperation { Property.Name: "Value" } valueProp &&
                     IsWriteOrRefOperation(valueProp, out _))
                 {
-                    return;
+                    return false;
                 }
 
                 if (!IsWriteOrRefOperation(op!, out var assignedRhs)) { continue; }
@@ -528,17 +682,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     model.GetEnclosingSymbol(id.SpanStart, ct) is not IMethodSymbol enclosingMethod ||
                     !IsOneTimeInitializationMethod(enclosingMethod, declaringType))
                 {
-                    return;
+                    return false;
                 }
 
                 oneTimeWrites.Add((assignedRhs, enclosingMethod.OriginalDefinition));
             }
         }
 
-        foreach (var (rhs, enclosingMethod) in oneTimeWrites)
-        {
-            WalkOperation(rhs, rootArgSyntax: null, enclosingMethod, insideDeferredFactory: true, reportLocation, parameterSubstitutions: null, inlineDepth, state);
-        }
+        return true;
     }
 
     private static bool IsOneTimeInitializationMethod(IMethodSymbol method, INamedTypeSymbol declaringType) =>
@@ -655,19 +806,19 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return op.SemanticModel?.GetEnclosingSymbol(op.Syntax.SpanStart) is IMethodSymbol m && (m.ReturnsByRef || m.ReturnsByRefReadonly);
     }
 
-    private static bool MatchesDirectMember(IOperation? op, ISymbol targetMember, WalkState state, out bool receiverIsThis)
+    private static bool MatchesDirectMember(IOperation? op, ISymbol targetMember, WalkState state, int depth, out bool receiverIsThis)
     {
         receiverIsThis = false;
         var unwrapped = UnwrapParentheses(op);
         if (unwrapped is IFieldReferenceOperation f && SymbolEqualityComparer.Default.Equals(f.Field.OriginalDefinition, targetMember))
         {
-            receiverIsThis = IsThisInstance(f.Instance, state);
+            receiverIsThis = IsThisInstance(f.Instance, state, depth: depth);
             return true;
         }
 
         if (unwrapped is IPropertyReferenceOperation p && AreEquivalentMemberSymbols(p.Property, targetMember))
         {
-            receiverIsThis = IsThisInstance(p.Instance, state);
+            receiverIsThis = IsThisInstance(p.Instance, state, depth: depth);
             return true;
         }
 
@@ -677,14 +828,43 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     private static bool IsLocalDirectlyInDependencies(ILocalSymbol local, List<CapturePath> dependencies) =>
         dependencies.Any(dep => dep.Symbols.Length == 1 && SymbolEqualityComparer.Default.Equals(dep.Symbols[0], local));
 
+    private static bool IsReactiveVarValueInWhereExpression(ImmutableArray<ISymbol> chain, bool inTableWhereExpr, WalkState state)
+    {
+        if (!inTableWhereExpr || chain.Length < 2 ||
+            chain[chain.Length - 1] is not IPropertySymbol { Name: "Value" } leafProp ||
+            !state.Known.IsReactiveVarType(leafProp.ContainingType))
+        {
+            return false;
+        }
+
+        var prefix = chain.RemoveAt(chain.Length - 1);
+        return !prefix.Any(s => s is IPropertySymbol { Name: "Value" } p && state.Known.IsReactiveVarType(p.ContainingType)) &&
+               IsExemptChainWithLocalAliases(prefix, state, depth: 0);
+    }
+
     private static bool IsExemptChainWithLocalAliases(ImmutableArray<ISymbol> chain, WalkState state, int depth) =>
         state.Known.IsExemptChain(chain) ||
+        (chain.Length == 1 && IsSingleSymbolDefinitelyThis(chain[0], state)) ||
         (depth < 6 && chain.Length > 0 && chain[0] is ILocalSymbol local &&
          TryGetSingleDeclarationInitializer(local, state, out var rhs) &&
          UnwrapValueConversions(rhs) is { } unwrappedRhs &&
-         ((chain.Length == 1 && IsThisInstance(unwrappedRhs, state)) ||
-          (TryExtractMemberChain(unwrappedRhs, rootArgSyntax: null, scopeMethod: null, parameterSubstitutions: null, state, out var aliasChain, out _) &&
-           IsExemptChainWithLocalAliases(ReplaceChainRoot(aliasChain, chain), state, depth + 1))));
+         TryExtractMemberChain(unwrappedRhs, rootArgSyntax: null, scopeMethod: null, parameterSubstitutions: null, state, out var aliasChain, out _) &&
+         IsExemptChainWithLocalAliases(ReplaceChainRoot(aliasChain, chain), state, depth + 1));
+
+    private static bool IsSingleSymbolDefinitelyThis(ISymbol symbol, WalkState state) => symbol switch
+    {
+        ILocalSymbol local => TryGetSingleDeclarationInitializer(local, state, out var rhs) && IsThisInstance(rhs, state),
+        IFieldSymbol { IsStatic: false, IsConst: false } field =>
+            !state.Known.HasInjectAttribute(field) && ClassifyOneTimeMemberThis(field.OriginalDefinition, state, depth: 0) == ThisKind.DefinitelyThis,
+        IPropertySymbol { IsStatic: false, IsIndexer: false } prop when
+            !state.Known.HasInjectAttributeWithOverrides(prop) && !KnownSymbols.IsComponentParameterSymbol(prop) =>
+            KnownSymbols.IsAutoProperty(prop)
+                ? !prop.IsVirtual && !prop.IsAbstract && !prop.IsOverride &&
+                  ClassifyOneTimeMemberThis(CanonicalizeMemberSymbol(prop), state, depth: 0) == ThisKind.DefinitelyThis
+                : prop.GetMethod is { IsAbstract: false, IsExtern: false } getter && IsNonOverridableMethod(getter) &&
+                  ClassifyCallableReturnsThis(getter.OriginalDefinition, state.RootInvocation, state, calleeSubst: null, depth: 0) == ThisKind.DefinitelyThis,
+        _ => false,
+    };
 
     private static bool IsSatisfiedByDependencies(ImmutableArray<ISymbol> capturedChain, WalkState state, int depth)
     {
@@ -748,6 +928,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         HashSet<IParameterSymbol>? expandedParams = null;
         HashSet<ILocalSymbol>? expandedInnerLocals = null;
         HashSet<IOperation>? visitedOps = null;
+        var terminatedAtThis = false;
 
         while (current is not null)
         {
@@ -756,6 +937,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             switch (current)
             {
                 case not null when reversed.Count > 0 && MatchesThisReceiver(current, allowPartialThisReceiver, state, parameterSubstitutions):
+                    terminatedAtThis = true;
                     current = null;
                     break;
 
@@ -808,12 +990,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
                 case IFieldReferenceOperation fieldRef when !fieldRef.Field.IsStatic && !fieldRef.Field.IsConst:
                     reversed.Add(fieldRef.Field);
-                    if (!TryAdvanceInstanceReceiver(fieldRef.Instance, allowPartialThisReceiver, state, parameterSubstitutions, ref outermostConditional, out current)) { return false; }
+                    if (!TryAdvanceInstanceReceiver(fieldRef.Instance, allowPartialThisReceiver, state, parameterSubstitutions, ref outermostConditional, out current, out var fieldAtThis)) { return false; }
+                    if (fieldAtThis) { terminatedAtThis = true; }
                     break;
 
                 case IPropertyReferenceOperation propRef when !propRef.Property.IsStatic && !propRef.Property.IsIndexer && propRef.Arguments.IsEmpty:
                     reversed.Add(propRef.Property);
-                    if (!TryAdvanceInstanceReceiver(propRef.Instance, allowPartialThisReceiver, state, parameterSubstitutions, ref outermostConditional, out current)) { return false; }
+                    if (!TryAdvanceInstanceReceiver(propRef.Instance, allowPartialThisReceiver, state, parameterSubstitutions, ref outermostConditional, out current, out var propAtThis)) { return false; }
+                    if (propAtThis) { terminatedAtThis = true; }
                     break;
 
                 default:
@@ -823,6 +1007,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (reversed.Count == 0) { return false; }
         reversed.Reverse();
+        if (terminatedAtThis && reversed[0] is IPropertySymbol ifaceProp)
+        {
+            reversed[0] = ResolveInterfacePropertyOnEnclosingInstance(ifaceProp, state);
+        }
         chain = reversed.ToImmutableArray();
         if (outermostConditional is not null && outermostConditional.Syntax.Span.Contains(operation.Syntax.Span))
         {
@@ -837,11 +1025,17 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         WalkState state,
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
         ref IConditionalAccessOperation? outermostConditional,
-        out IOperation? next)
+        out IOperation? next,
+        out bool terminatedAtThis)
     {
         next = null;
+        terminatedAtThis = false;
         var instance = UnwrapValueConversions(rawInstance);
-        if (MatchesThisReceiver(instance, allowPartialThisReceiver, state, parameterSubstitutions)) { return true; }
+        if (MatchesThisReceiver(instance, allowPartialThisReceiver, state, parameterSubstitutions))
+        {
+            terminatedAtThis = true;
+            return true;
+        }
         if (instance is IConditionalAccessInstanceOperation condInstance && FindEnclosingConditionalAccess(condInstance) is { } enclosingCond)
         {
             if (outermostConditional is null || enclosingCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
@@ -930,8 +1124,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     {
         var unwrapped = UnwrapValueConversions(operation);
         if (state is not null &&
-            unwrapped is ILocalReferenceOperation or IParameterReferenceOperation &&
-            MayBeThisInstance(unwrapped, state, parameterSubstitutions) &&
+            unwrapped is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IPropertyReferenceOperation &&
+            CouldReceiverBeThis(unwrapped, state, parameterSubstitutions) &&
             !IsThisInstance(unwrapped, state, parameterSubstitutions))
         {
             return false;
@@ -995,61 +1189,400 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return property.OriginalDefinition;
     }
 
+    private static IPropertySymbol ResolveInterfacePropertyOnEnclosingInstance(IPropertySymbol property, WalkState state) =>
+        property.ContainingType?.TypeKind == TypeKind.Interface &&
+        state.EnclosingInstanceType?.FindImplementationForInterfaceMember(property) is IPropertySymbol impl
+            ? impl
+            : property;
+
+    private static IMethodSymbol ResolveInterfaceMethodOnEnclosingInstance(
+        IMethodSymbol method,
+        IOperation? instance,
+        WalkState state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions) =>
+        method.ContainingType?.TypeKind == TypeKind.Interface &&
+        CouldReceiverBeThis(instance, state, parameterSubstitutions) &&
+        state.EnclosingInstanceType?.FindImplementationForInterfaceMember(method) is IMethodSymbol impl
+            ? impl
+            : method;
+
+    private enum ThisKind { DefinitelyNotThis, MaybeThis, DefinitelyThis }
+
+    private static ThisKind CombineThis(ThisKind left, ThisKind right) => left == right ? left : ThisKind.MaybeThis;
+
     private static bool MatchesThisReceiver(
         IOperation? operation,
         bool allowPartialThisReceiver,
         WalkState state,
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions) =>
         allowPartialThisReceiver
-            ? MayBeThisInstance(operation, state, parameterSubstitutions)
+            ? CouldReceiverBeThis(operation, state, parameterSubstitutions)
             : IsThisInstance(operation, state, parameterSubstitutions);
+
+    private static bool CouldReceiverBeThis(
+        IOperation? operation,
+        WalkState state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions = null,
+        int depth = 0) =>
+        ClassifyThis(operation, state, parameterSubstitutions, depth) != ThisKind.DefinitelyNotThis;
 
     private static bool IsThisInstance(
         IOperation? operation,
         WalkState? state = null,
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions = null,
         int depth = 0) =>
-        depth <= 8 && UnwrapValueConversions(operation) switch
-        {
-            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
-            ILocalReferenceOperation { Local.IsConst: false } l when state is not null &&
-                TryGetSingleDeclarationInitializer(l.Local, state, out var init) =>
-                IsThisInstance(init, state, parameterSubstitutions: null, depth + 1),
-            IParameterReferenceOperation p when parameterSubstitutions is not null &&
-                parameterSubstitutions.TryGetValue(p.Parameter.OriginalDefinition, out var subst) =>
-                IsThisInstance(subst, state, parameterSubstitutions, depth + 1),
-            IConditionalOperation cond => IsThisInstance(cond.WhenTrue, state, parameterSubstitutions, depth + 1) &&
-                                          IsThisInstance(cond.WhenFalse, state, parameterSubstitutions, depth + 1),
-            ICoalesceOperation coalesce => IsThisInstance(coalesce.Value, state, parameterSubstitutions, depth + 1) &&
-                                           IsThisInstance(coalesce.WhenNull, state, parameterSubstitutions, depth + 1),
-            ISwitchExpressionOperation sw => !sw.Arms.IsEmpty && sw.Arms.All(arm => IsThisInstance(arm.Value, state, parameterSubstitutions, depth + 1)),
-            _ => false,
-        };
+        ClassifyThis(operation, state, parameterSubstitutions, depth) == ThisKind.DefinitelyThis;
 
-    private static bool MayBeThisInstance(
-        IOperation? operation,
-        WalkState? state = null,
-        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions = null,
-        int depth = 0) =>
-        depth <= 8 && UnwrapValueConversions(operation) switch
+    private static bool MayTypeInhabitEnclosingInstance(ITypeSymbol? receiverType, INamedTypeSymbol? enclosingType)
+    {
+        if (receiverType is null || enclosingType is null || receiverType.TypeKind == TypeKind.Error ||
+            receiverType.SpecialType == SpecialType.System_Object)
         {
-            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
-            ILocalReferenceOperation { Local.IsConst: false } l when state is not null &&
-                TryGetSingleDeclarationInitializer(l.Local, state, out var init) =>
-                MayBeThisInstance(init, state, parameterSubstitutions: null, depth + 1),
-            IParameterReferenceOperation p when parameterSubstitutions is not null &&
-                parameterSubstitutions.TryGetValue(p.Parameter.OriginalDefinition, out var subst) =>
-                MayBeThisInstance(subst, state, parameterSubstitutions, depth + 1),
-            IConditionalOperation cond =>
-                (cond.Condition.ConstantValue is not { HasValue: true, Value: false } && MayBeThisInstance(cond.WhenTrue, state, parameterSubstitutions, depth + 1)) ||
-                (cond.Condition.ConstantValue is not { HasValue: true, Value: true } && MayBeThisInstance(cond.WhenFalse, state, parameterSubstitutions, depth + 1)),
-            ICoalesceOperation coalesce =>
-                MayBeThisInstance(coalesce.Value, state, parameterSubstitutions, depth + 1) ||
-                (!IsThisInstance(coalesce.Value, state, parameterSubstitutions, depth + 1) && coalesce.Value.ConstantValue is not { HasValue: true, Value: not null } && MayBeThisInstance(coalesce.WhenNull, state, parameterSubstitutions, depth + 1)),
-            ISwitchExpressionOperation sw => sw.Arms.Any(arm =>
-                arm.Guard?.ConstantValue is not { HasValue: true, Value: false } && MayBeThisInstance(arm.Value, state, parameterSubstitutions, depth + 1)),
-            _ => false,
+            return false;
+        }
+
+        if (receiverType is ITypeParameterSymbol tp)
+        {
+            return tp.ConstraintTypes.All(c => MayTypeInhabitEnclosingInstance(c, enclosingType) || c.SpecialType == SpecialType.System_Object);
+        }
+
+        if (receiverType is not INamedTypeSymbol namedReceiver) { return false; }
+        if (namedReceiver.TypeKind == TypeKind.Interface)
+        {
+            if (namedReceiver.ContainingNamespace?.ToDisplayString() is { } ns &&
+                (ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal)))
+            {
+                return false;
+            }
+
+            return !enclosingType.IsSealed ||
+                   enclosingType.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, namedReceiver.OriginalDefinition));
+        }
+
+        for (var current = enclosingType; current is not null; current = current.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, namedReceiver.OriginalDefinition)) { return true; }
+        }
+
+        if (!enclosingType.IsSealed)
+        {
+            for (var current = namedReceiver.BaseType; current is not null; current = current.BaseType)
+            {
+                if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, enclosingType.OriginalDefinition)) { return true; }
+            }
+        }
+
+        return false;
+    }
+
+    private static ThisKind ClassifyThis(
+        IOperation? operation,
+        WalkState? state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
+        int depth)
+    {
+        var unwrapped = UnwrapValueConversions(operation);
+        if (unwrapped is null || (unwrapped.ConstantValue.HasValue && unwrapped.ConstantValue.Value is null))
+        {
+            return ThisKind.DefinitelyNotThis;
+        }
+
+        if (unwrapped is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance })
+        {
+            return ThisKind.DefinitelyThis;
+        }
+
+        if (state is not null && !MayTypeInhabitEnclosingInstance(unwrapped.Type, state.EnclosingInstanceType))
+        {
+            return ThisKind.DefinitelyNotThis;
+        }
+
+        if (depth > 8) { return state is null ? ThisKind.DefinitelyNotThis : ThisKind.MaybeThis; }
+
+        return unwrapped switch
+        {
+            IObjectCreationOperation or ITypeParameterObjectCreationOperation or IDefaultValueOperation => ThisKind.DefinitelyNotThis,
+            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver } imp =>
+                FindPatternInputOperation(imp) is { } patIn ? ClassifyThis(patIn, state, parameterSubstitutions, depth + 1) : ThisKind.DefinitelyNotThis,
+            ILocalReferenceOperation { Local.IsConst: false } l when state is not null =>
+                TryGetSingleDeclarationInitializer(l.Local, state, out var init, depth + 1)
+                    ? ClassifyThis(init, state, parameterSubstitutions: null, depth + 1)
+                    : ThisKind.MaybeThis,
+            IParameterReferenceOperation p =>
+                parameterSubstitutions is not null && parameterSubstitutions.TryGetValue(p.Parameter.OriginalDefinition, out var subst)
+                    ? ClassifyThis(subst, state, parameterSubstitutions, depth + 1)
+                    : state is not null && state.Known.IsUnmutatedPrimaryConstructorParameter(p.Parameter)
+                        ? ThisKind.DefinitelyNotThis
+                        : (state is null ? ThisKind.DefinitelyNotThis : ThisKind.MaybeThis),
+            IPropertyReferenceOperation propRef when state is not null => ClassifyPropertyThis(propRef, state, parameterSubstitutions, depth + 1),
+            IFieldReferenceOperation fieldRef when state is not null => ClassifyFieldThis(fieldRef, state, parameterSubstitutions, depth + 1),
+            IInvocationOperation call when state is not null => ClassifyInvocationThis(call, state, parameterSubstitutions, depth + 1),
+            IConditionalOperation cond => cond.Condition.ConstantValue switch
+            {
+                { HasValue: true, Value: true } => ClassifyThis(cond.WhenTrue, state, parameterSubstitutions, depth + 1),
+                { HasValue: true, Value: false } => ClassifyThis(cond.WhenFalse, state, parameterSubstitutions, depth + 1),
+                _ => CombineThis(
+                    ClassifyThis(cond.WhenTrue, state, parameterSubstitutions, depth + 1),
+                    ClassifyThis(cond.WhenFalse, state, parameterSubstitutions, depth + 1)),
+            },
+            ICoalesceOperation coalesce => ClassifyCoalesceThis(coalesce, state, parameterSubstitutions, depth + 1),
+            ISwitchExpressionOperation sw => ClassifySwitchThis(sw, state, parameterSubstitutions, depth + 1),
+            _ => state is null ? ThisKind.DefinitelyNotThis : ThisKind.MaybeThis,
         };
+    }
+
+    private static ThisKind ClassifyCoalesceThis(
+        ICoalesceOperation coalesce,
+        WalkState? state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
+        int depth)
+    {
+        if (coalesce.Value.ConstantValue is { HasValue: true, Value: null })
+        {
+            return ClassifyThis(coalesce.WhenNull, state, parameterSubstitutions, depth);
+        }
+
+        var left = ClassifyThis(coalesce.Value, state, parameterSubstitutions, depth);
+        return left == ThisKind.DefinitelyThis || coalesce.Value.ConstantValue is { HasValue: true, Value: not null }
+            ? left
+            : CombineThis(left, ClassifyThis(coalesce.WhenNull, state, parameterSubstitutions, depth));
+    }
+
+    private static ThisKind ClassifySwitchThis(
+        ISwitchExpressionOperation sw,
+        WalkState? state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
+        int depth)
+    {
+        ThisKind? acc = null;
+        foreach (var arm in sw.Arms)
+        {
+            if (arm.Guard?.ConstantValue is { HasValue: true, Value: false }) { continue; }
+            var armKind = ClassifyThis(arm.Value, state, parameterSubstitutions, depth);
+            acc = acc is { } prev ? CombineThis(prev, armKind) : armKind;
+        }
+
+        return acc ?? (state is null ? ThisKind.DefinitelyNotThis : ThisKind.MaybeThis);
+    }
+
+    private static IOperation? FindPatternInputOperation(IInstanceReferenceOperation implicitRef)
+    {
+        var cur = implicitRef.Parent;
+        while (cur is IFieldReferenceOperation or IPropertyReferenceOperation or IParenthesizedOperation or IConversionOperation)
+        {
+            cur = cur.Parent;
+        }
+
+        if (cur is not IPropertySubpatternOperation propSub) { return null; }
+        var pat = propSub.Parent;
+        while (pat is IPatternOperation and not IPropertySubpatternOperation)
+        {
+            pat = pat.Parent;
+        }
+
+        return pat switch
+        {
+            IPropertySubpatternOperation outerSub => outerSub.Member,
+            IIsPatternOperation isPat => isPat.Value,
+            ISwitchExpressionArmOperation { Parent: ISwitchExpressionOperation swExpr } => swExpr.Value,
+            IPatternCaseClauseOperation { Parent: ISwitchCaseOperation { Parent: ISwitchOperation swStmt } } => swStmt.Value,
+            _ => null,
+        };
+    }
+
+    private static ThisKind ClassifyInvocationThis(
+        IInvocationOperation call,
+        WalkState state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? outerSubstitutions,
+        int depth)
+    {
+        if (depth > 8) { return ThisKind.MaybeThis; }
+        var rawResolved = call.TargetMethod.ReducedFrom ?? call.TargetMethod;
+        var instance = call.TargetMethod.ReducedFrom is not null ? null : call.Instance;
+        var receiverKind = rawResolved.IsStatic ? ThisKind.DefinitelyThis : ClassifyThis(instance, state, outerSubstitutions, depth + 1);
+        if (receiverKind == ThisKind.DefinitelyNotThis && !rawResolved.IsStatic) { return ThisKind.MaybeThis; }
+
+        var resolved = rawResolved.ContainingType?.TypeKind == TypeKind.Interface &&
+                       state.EnclosingInstanceType?.FindImplementationForInterfaceMember(rawResolved) is IMethodSymbol impl
+            ? impl
+            : rawResolved;
+        var def = resolved.OriginalDefinition;
+        if (def.IsImplicitlyDeclared || def.IsExtern || def.IsAbstract || def.ReturnsVoid || BodyReferences(def).IsEmpty ||
+            (def.MethodKind != MethodKind.LocalFunction && (def.MethodKind != MethodKind.Ordinary || def.ContainingType?.TypeKind == TypeKind.Interface || !IsNonOverridableMethod(def))))
+        {
+            return ThisKind.MaybeThis;
+        }
+
+        ImmutableDictionary<IParameterSymbol, IOperation>.Builder? substBuilder = null;
+        void BindArg(IParameterSymbol param, IOperation val)
+        {
+            if (param.RefKind == RefKind.None && !IsParameterMutatedInMethod(param, def, state))
+            {
+                substBuilder ??= ImmutableDictionary.CreateBuilder<IParameterSymbol, IOperation>(SymbolEqualityComparer.Default);
+                substBuilder[param] = UnwrapValueConversions(val) is IParameterReferenceOperation p &&
+                                      outerSubstitutions is not null &&
+                                      outerSubstitutions.TryGetValue(p.Parameter.OriginalDefinition, out var mapped)
+                    ? mapped
+                    : val;
+            }
+        }
+
+        if (call.TargetMethod.ReducedFrom is not null && call.Instance is { } extRecv && !def.Parameters.IsEmpty)
+        {
+            BindArg(def.Parameters[0], extRecv);
+        }
+
+        var offset = call.TargetMethod.ReducedFrom is not null ? 1 : 0;
+        foreach (var arg in call.Arguments)
+        {
+            if (arg.ArgumentKind != ArgumentKind.DefaultValue && arg.Parameter is { RefKind: RefKind.None } p &&
+                (uint)(p.Ordinal + offset) < (uint)def.Parameters.Length)
+            {
+                BindArg(def.Parameters[p.Ordinal + offset], arg.Value);
+            }
+        }
+
+        var bodyKind = ClassifyCallableReturnsThis(def, call, state, substBuilder?.ToImmutable(), depth + 1);
+        return receiverKind == ThisKind.MaybeThis && bodyKind == ThisKind.DefinitelyThis ? ThisKind.MaybeThis : bodyKind;
+    }
+
+    private static ThisKind ClassifyPropertyThis(
+        IPropertyReferenceOperation propRef,
+        WalkState state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
+        int depth)
+    {
+        if (depth > 8) { return ThisKind.MaybeThis; }
+        var prop = ResolveInterfacePropertyOnEnclosingInstance(propRef.Property, state);
+        if (prop.IsStatic || prop.IsIndexer || !propRef.Arguments.IsEmpty) { return ThisKind.MaybeThis; }
+        if (KnownSymbols.IsComponentParameterSymbol(prop) || state.Known.HasInjectAttributeWithOverrides(prop))
+        {
+            return ThisKind.DefinitelyNotThis;
+        }
+
+        var receiverKind = ClassifyThis(propRef.Instance, state, parameterSubstitutions, depth + 1);
+        if (receiverKind == ThisKind.DefinitelyNotThis) { return ThisKind.MaybeThis; }
+
+        ThisKind bodyKind;
+        if (KnownSymbols.IsAutoProperty(prop))
+        {
+            bodyKind = !prop.IsVirtual && !prop.IsAbstract && !prop.IsOverride
+                ? ClassifyOneTimeMemberThis(CanonicalizeMemberSymbol(prop), state, depth + 1)
+                : ThisKind.MaybeThis;
+        }
+        else
+        {
+            bodyKind = prop.GetMethod is { IsAbstract: false, IsExtern: false } getter && IsNonOverridableMethod(getter)
+                ? ClassifyCallableReturnsThis(getter.OriginalDefinition, propRef, state, calleeSubst: null, depth + 1)
+                : ThisKind.MaybeThis;
+        }
+
+        return receiverKind == ThisKind.MaybeThis && bodyKind == ThisKind.DefinitelyThis ? ThisKind.MaybeThis : bodyKind;
+    }
+
+    private static ThisKind ClassifyFieldThis(
+        IFieldReferenceOperation fieldRef,
+        WalkState state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
+        int depth)
+    {
+        if (depth > 8 || fieldRef.Field.IsStatic || fieldRef.Field.IsConst) { return ThisKind.MaybeThis; }
+        if (state.Known.HasInjectAttribute(fieldRef.Field)) { return ThisKind.DefinitelyNotThis; }
+
+        var receiverKind = ClassifyThis(fieldRef.Instance, state, parameterSubstitutions, depth + 1);
+        if (receiverKind == ThisKind.DefinitelyNotThis) { return ThisKind.MaybeThis; }
+
+        var bodyKind = ClassifyOneTimeMemberThis(fieldRef.Field.OriginalDefinition, state, depth + 1);
+        return receiverKind == ThisKind.MaybeThis && bodyKind == ThisKind.DefinitelyThis ? ThisKind.MaybeThis : bodyKind;
+    }
+
+    private static ThisKind ClassifyOneTimeMemberThis(ISymbol member, WalkState state, int depth)
+    {
+        if (depth > 8 || !TryCollectOneTimeMemberWrites(member, state, depth, out var writes) || writes.Count == 0)
+        {
+            return ThisKind.MaybeThis;
+        }
+
+        var hasNonNull = writes.Any(static w => w.Value.ConstantValue is not { HasValue: true, Value: null });
+        ThisKind? acc = null;
+        foreach (var (val, enclosing) in writes)
+        {
+            if (hasNonNull && enclosing is null && val.ConstantValue is { HasValue: true, Value: null }) { continue; }
+            var k = ClassifyThis(val, state, parameterSubstitutions: null, depth + 1);
+            acc = acc is { } prev ? CombineThis(prev, k) : k;
+        }
+
+        return acc ?? ThisKind.MaybeThis;
+    }
+
+    private static ThisKind ClassifyCallableReturnsThis(
+        IMethodSymbol def,
+        IOperation callSite,
+        WalkState state,
+        ImmutableDictionary<IParameterSymbol, IOperation>? calleeSubst,
+        int depth)
+    {
+        if (depth > 8) { return ThisKind.MaybeThis; }
+        var returns = new List<IOperation>(capacity: 2);
+        var hasYield = false;
+        if (def.MethodKind == MethodKind.LocalFunction)
+        {
+            if (FindEnclosingLocalFunctionOperation(callSite, def)?.Body is { } localBody)
+            {
+                CollectCallableReturnValues(localBody, returns, ref hasYield);
+            }
+        }
+        else
+        {
+            foreach (var syntaxRef in BodyReferences(def))
+            {
+                var syntax = syntaxRef.GetSyntax(state.Context.CancellationToken);
+                var model = state.GetSemanticModel(syntaxRef.SyntaxTree);
+                foreach (var bodyOp in GetOperationsForSyntax(syntax, model, state.Context.CancellationToken))
+                {
+                    if (bodyOp is IMethodBodyBaseOperation or IBlockOperation)
+                    {
+                        CollectCallableReturnValues(bodyOp, returns, ref hasYield);
+                    }
+                    else
+                    {
+                        returns.Add(bodyOp);
+                    }
+                }
+            }
+        }
+
+        if (hasYield || returns.Count == 0) { return ThisKind.MaybeThis; }
+        ThisKind? acc = null;
+        foreach (var rv in returns)
+        {
+            var k = ClassifyThis(rv, state, calleeSubst, depth + 1);
+            acc = acc is { } prev ? CombineThis(prev, k) : k;
+        }
+
+        return acc ?? ThisKind.MaybeThis;
+    }
+
+    private static void CollectCallableReturnValues(IOperation node, List<IOperation> returns, ref bool hasYield)
+    {
+        if (node is IAnonymousFunctionOperation or ILocalFunctionOperation) { return; }
+        if (node is IReturnOperation ret)
+        {
+            if (ret.Kind is OperationKind.YieldReturn or OperationKind.YieldBreak)
+            {
+                hasYield = true;
+                return;
+            }
+
+            if (ret.ReturnedValue is { } val) { returns.Add(val); }
+            return;
+        }
+
+        foreach (var child in node.ChildOperations)
+        {
+            CollectCallableReturnValues(child, returns, ref hasYield);
+        }
+    }
 
     private static IOperation? UnwrapValueConversions(IOperation? operation)
     {
@@ -1088,6 +1621,8 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public IInvocationOperation RootInvocation { get; } = rootInvocation;
         public KnownSymbols Known { get; } = known;
         public OperationAnalysisContext Context { get; } = context;
+        public INamedTypeSymbol? EnclosingInstanceType { get; } =
+            context.ContainingSymbol is { IsStatic: false, ContainingType: { } ct } ? ct : null;
         public List<CapturePath> DependencyPaths { get; } = [];
         public HashSet<CapturePath> ReportedPaths { get; } = [];
         public HashSet<IMethodSymbol> ActiveMethodStack { get; } = new(SymbolEqualityComparer.Default);
@@ -1130,6 +1665,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             "LiveSet.ILiveQuery", "LiveSet.ILiveQuery`1", "LiveSet.ILiveQuery`2", "LiveSet.ILiveValue`1",
             "LiveSet.LiveIndex`2", "LiveSet.LiveIndexMatch`2", "LiveSet.ILiveContext", "LiveSet.ILiveUser",
             "LiveSet.ReactiveVar`1", "LiveSet.LiveOrder`1", "System.IObservable`1",
+            "System.Linq.Expressions.Expression", "System.Linq.Expressions.Expression`1",
             "DynamicData.ISourceCache`2", "DynamicData.IObservableCache`2", "DynamicData.ISourceList`1", "DynamicData.IObservableList`1",
             "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1",
             "System.Collections.IComparer", "System.Collections.IEqualityComparer",
@@ -1166,6 +1702,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         private readonly INamedTypeSymbol? _injectAttribute = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.InjectAttribute");
         private readonly INamedTypeSymbol? _reactiveVar = compilation.GetTypeByMetadataName("LiveSet.ReactiveVar`1")?.OriginalDefinition;
+        private readonly INamedTypeSymbol? _expressionOfT = compilation.GetTypeByMetadataName("System.Linq.Expressions.Expression`1")?.OriginalDefinition;
+        private readonly INamedTypeSymbol? _liveQueryExtensions = compilation.GetTypeByMetadataName("LiveSet.LiveQueryExtensions");
+        private readonly INamedTypeSymbol? _liveTableQuery = compilation.GetTypeByMetadataName("LiveSet.LiveTableQuery`2")?.OriginalDefinition;
         private readonly INamedTypeSymbol? _cancellationToken = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
         private readonly INamedTypeSymbol? _eventCallback = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback");
         private readonly INamedTypeSymbol? _eventCallbackGeneric = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback`1")?.OriginalDefinition;
@@ -1205,6 +1744,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public bool IsReactiveVarType(ITypeSymbol? type) =>
             type is not null && type.TypeKind != TypeKind.Error && _reactiveVar is not null &&
             SymbolEqualityComparer.Default.Equals(UnwrapNullable(type).OriginalDefinition, _reactiveVar);
+
+        public bool IsExpressionTreeType(ITypeSymbol? type) =>
+            type is INamedTypeSymbol named && _expressionOfT is not null &&
+            SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, _expressionOfT);
+
+        public bool IsLiveTableWhereHost(INamedTypeSymbol? containingType) =>
+            containingType?.OriginalDefinition is { } original &&
+            ((_liveQueryExtensions is not null && SymbolEqualityComparer.Default.Equals(original, _liveQueryExtensions)) ||
+             (_liveTableQuery is not null && SymbolEqualityComparer.Default.Equals(original, _liveTableQuery)));
 
         public static bool IsTupleConstruction(ITypeSymbol? type) =>
             type is INamedTypeSymbol named &&
@@ -1318,13 +1866,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             _ => null,
         };
 
+        public bool IsUnmutatedPrimaryConstructorParameter(IParameterSymbol parameter) =>
+            _primaryCtorCache.GetOrAdd(parameter, IsUnmutatedPrimaryConstructorParameterCore);
+
         private bool IsIntrinsicRootExempt(ISymbol symbol) =>
             symbol.IsStatic || symbol switch
             {
                 ILocalSymbol local => local.IsConst,
                 IFieldSymbol field => field.IsConst || field.IsReadOnly || HasInjectAttribute(field),
                 IPropertySymbol property => HasInjectAttributeWithOverrides(property) || IsReadOnlyNonParameterAutoOrInitProperty(property),
-                IParameterSymbol parameter => _primaryCtorCache.GetOrAdd(parameter, IsUnmutatedPrimaryConstructorParameterCore),
+                IParameterSymbol parameter => IsUnmutatedPrimaryConstructorParameter(parameter),
                 _ => false,
             };
 

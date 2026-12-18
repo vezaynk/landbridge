@@ -51,8 +51,9 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
   `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence
   `search.Value`). `[Inject]` services, `readonly`/`const`/`static` members, comparers, callbacks, and reactive streams
   (`ILiveTable`, `LiveStream`, `LiveIndex`, `LiveIndexMatch`, `ILiveContext`, `ILiveUser`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
-  `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when subscribed directly, while
-  synchronous snapshot reads on them (`Value`, `IsSynced`, `PendingCount`, `Error`) still warn.
+  `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`, and `ReactiveVar<T>.Value` inside expression-backed
+  table `Where(...)` predicates) are exempt when subscribed reactively, while synchronous snapshot reads (`Value` in
+  `Filter` or stream delegates, `IsSynced`, `PendingCount`, `Error`) still warn.
   Scope: the analyzer traces single-assigned locals initialized at declaration, non-overridable computed property
   getters, private stream fields/auto-properties initialized only once (`OnInitialized`/`OnInitializedAsync`,
   constructors, field/property initializers), and direct calls or same-instance method groups to non-overridable/static
