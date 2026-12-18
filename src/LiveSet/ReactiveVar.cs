@@ -1,19 +1,32 @@
 using System.Reactive.Disposables;
+using System.Reactive.Linq;
 using System.Runtime.ExceptionServices;
 
 namespace LiveSet;
+
+/// <summary>Non-generic view of a <see cref="ReactiveVar{T}"/> for expression-tree parameter capture.</summary>
+internal interface IReactiveVar
+{
+    object? BoxedValue { get; }
+
+    IObservable<object?> BoxedChanges { get; }
+}
 
 /// <summary>
 /// A reactive value for query parameters (spec §7.2): settable (works with <c>@bind</c>), replays its current value on
 /// subscribe and emits on change, gated by an equality comparer.
 /// </summary>
-public sealed class ReactiveVar<T> : IObservable<T>, IDisposable
+public sealed class ReactiveVar<T> : IObservable<T>, IReactiveVar, IDisposable
 {
     private readonly IEqualityComparer<T> _comparer;
     private readonly Lock _gate = new();
     private readonly List<ObserverSlot> _observers = [];
     private T _value;
     private bool _disposed;
+
+    object? IReactiveVar.BoxedValue => Value;
+
+    IObservable<object?> IReactiveVar.BoxedChanges => this.Select(static v => (object?)v);
 
     /// <summary>Creates the variable with an initial value.</summary>
     public ReactiveVar(T initial, IEqualityComparer<T>? comparer = null)

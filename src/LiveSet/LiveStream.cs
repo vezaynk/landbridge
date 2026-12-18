@@ -10,24 +10,33 @@ namespace LiveSet;
 /// </summary>
 /// <typeparam name="T">The projected row or view type.</typeparam>
 /// <typeparam name="TKey">The row key type.</typeparam>
-public sealed class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
+public class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
     where T : notnull
     where TKey : notnull
 {
     /// <summary>Creates a stream over <paramref name="changes"/> backed by <paramref name="sources"/>.</summary>
     public LiveStream(IObservable<IChangeSet<T, TKey>> changes, params IReadOnlyList<ILiveStatus> sources)
+        : this(changes, sources, order: null)
+    {
+    }
+
+    internal LiveStream(IObservable<IChangeSet<T, TKey>> changes, IReadOnlyList<ILiveStatus> sources, IComparer<T>? order)
     {
         ArgumentNullException.ThrowIfNull(changes);
         ArgumentNullException.ThrowIfNull(sources);
         Changes = changes;
         Sources = sources;
+        Order = order;
     }
 
     /// <summary>The underlying change-set observable.</summary>
-    public IObservable<IChangeSet<T, TKey>> Changes { get; }
+    public IObservable<IChangeSet<T, TKey>> Changes { get; private protected init; }
 
-    /// <summary>The tables whose sync status and errors govern this query.</summary>
-    public IReadOnlyList<ILiveStatus> Sources { get; }
+    /// <summary>The tables (or per-query subset statuses) whose sync status and errors govern this query.</summary>
+    public IReadOnlyList<ILiveStatus> Sources { get; private protected init; }
+
+    /// <summary>Optional sort comparer declared on the query (for example via <c>OrderBy</c> / <c>ThenBy</c>).</summary>
+    public IComparer<T>? Order { get; private protected init; }
 
     /// <inheritdoc />
     public IDisposable Subscribe(IObserver<IChangeSet<T, TKey>> observer) => Changes.Subscribe(observer);

@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using DynamicData;
@@ -70,12 +71,12 @@ public static class LiveQueryExtensions
     // ---- stream entry points & single-key watch -----------------------------------------------------------------
 
     /// <summary>Starts a source-tracked query over <paramref name="table"/>'s effective rows.</summary>
-    public static LiveStream<TRow, TKey> Query<TRow, TKey>(this ILiveTable<TRow, TKey> table)
+    public static LiveTableQuery<TRow, TKey> Query<TRow, TKey>(this ILiveTable<TRow, TKey> table)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
-        return new LiveStream<TRow, TKey>(table.Connect(), [table]);
+        return new LiveTableQuery<TRow, TKey>(table);
     }
 
     /// <summary>Starts a source-tracked query over <paramref name="table"/>'s effective rows with optimistic metadata.</summary>
@@ -84,6 +85,40 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
+        if (table is ILiveSubsetTable<TRow, TKey> subsetTable && subsetTable.SyncMode != LiveSyncMode.Eager)
+        {
+            var status = new LiveTableQuery<TRow, TKey>.SubsetQueryStatus(subsetTable);
+            var stream = Observable.Create<IChangeSet<LiveItem<TRow>, TKey>>(observer =>
+            {
+                status.OnSubscriptionAdded();
+                var hold = subsetTable.HoldTable();
+                IDisposable? lease;
+                using (subsetTable.Scope.Enter())
+                {
+                    lease = subsetTable.AcquireSubsetUnderGate(
+                        LiveSubset.All,
+                        wherePredicate: null,
+                        onLoaded: status.MarkLoaded,
+                        onError: status.SetLocalError,
+                        out var loaded);
+                    if (loaded)
+                    {
+                        status.MarkLoaded();
+                    }
+                }
+
+                var sub = table.ConnectWithMetadata().Subscribe(observer);
+                return Disposable.Create(() =>
+                {
+                    sub.Dispose();
+                    lease.Dispose();
+                    hold.Dispose();
+                    status.OnSubscriptionRemoved();
+                });
+            });
+            return new LiveStream<LiveItem<TRow>, TKey>(stream, [status]);
+        }
+
         return new LiveStream<LiveItem<TRow>, TKey>(table.ConnectWithMetadata(), [table]);
     }
 
@@ -240,7 +275,9 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
-        return table.Connect().Watch(key, comparer);
+        return table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager }
+            ? table.Query().Changes.Watch(key, comparer)
+            : table.Connect().Watch(key, comparer);
     }
 
     // ---- LINQ-style Where / Select on change sets, streams and tables -------------------------------------------
@@ -299,7 +336,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Where(predicate), stream.Sources);
+        return new LiveStream<T, TKey>(stream.Changes.Where(predicate), stream.Sources, stream.Order);
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and a reactive parameter.</summary>
@@ -309,7 +346,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variable, predicate), stream.Sources);
+        return new LiveStream<T, TKey>(stream.Changes.Filter(variable, predicate), stream.Sources, stream.Order);
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and two reactive parameters.</summary>
@@ -321,7 +358,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources);
+        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources, stream.Order);
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and three reactive parameters.</summary>
@@ -333,8 +370,14 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources);
+        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources, stream.Order);
     }
+
+    /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> in memory by <paramref name="predicate"/>.</summary>
+    public static LiveStream<T, TKey> Filter<T, TKey>(this LiveStream<T, TKey> stream, Func<T, bool> predicate)
+        where T : notnull
+        where TKey : notnull =>
+        stream.Where(predicate);
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by a reactive parameter (<c>Filter</c> alias).</summary>
     public static LiveStream<T, TKey> Filter<T, TKey, TVar>(
@@ -342,6 +385,24 @@ public static class LiveQueryExtensions
         where T : notnull
         where TKey : notnull =>
         stream.Where(variable, predicate);
+
+    /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> in memory by two reactive parameters.</summary>
+    public static LiveStream<T, TKey> Filter<T, TKey, T1, T2>(
+        this LiveStream<T, TKey> stream,
+        (IObservable<T1> First, IObservable<T2> Second) variables,
+        Func<T, T1, T2, bool> predicate)
+        where T : notnull
+        where TKey : notnull =>
+        stream.Where(variables, predicate);
+
+    /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> in memory by three reactive parameters.</summary>
+    public static LiveStream<T, TKey> Filter<T, TKey, T1, T2, T3>(
+        this LiveStream<T, TKey> stream,
+        (IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables,
+        Func<T, T1, T2, T3, bool> predicate)
+        where T : notnull
+        where TKey : notnull =>
+        stream.Where(variables, predicate);
 
     /// <summary>Projects each row of <paramref name="stream"/> with <paramref name="selector"/>, keeping its key and tracked sources.</summary>
     public static LiveStream<TResult, TKey> Select<T, TKey, TResult>(
@@ -354,36 +415,184 @@ public static class LiveQueryExtensions
         return new LiveStream<TResult, TKey>(stream.Changes.Select(selector), stream.Sources);
     }
 
-    /// <summary>Starts a filtered <see cref="LiveStream{T, TKey}"/> over <paramref name="table"/>.</summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey>(this ILiveTable<TRow, TKey> table, Func<TRow, bool> predicate)
-        where TRow : notnull
-        where TKey : notnull =>
-        table.Query().Where(predicate);
+    // ---- Table-head Filter (in-memory delegate) vs Where (pushdown expression) ----------------------------------
 
-    /// <summary>Starts a reactive-filtered <see cref="LiveStream{T, TKey}"/> over <paramref name="table"/>.</summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, TVar>(
+    /// <summary>
+    /// Filters <paramref name="table"/> strictly in memory with a compiled C# delegate (supports any C# syntax; does not
+    /// push down a <c>Where</c> clause to the sync source).
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Filter<TRow, TKey>(this ILiveTable<TRow, TKey> table, Func<TRow, bool> predicate)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return new LiveTableQuery<TRow, TKey>(table, inMemoryFilter: predicate);
+    }
+
+    /// <summary>Filters <paramref name="table"/> strictly in memory by <paramref name="predicate"/> and a reactive parameter.</summary>
+    public static LiveTableQuery<TRow, TKey> Filter<TRow, TKey, TVar>(
         this ILiveTable<TRow, TKey> table, IObservable<TVar> variable, Func<TRow, TVar, bool> predicate)
         where TRow : notnull
-        where TKey : notnull =>
-        table.Query().Where(variable, predicate);
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(variable);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return new LiveTableQuery<TRow, TKey>(
+            table,
+            reactiveInMemoryFilter: variable.Select(v => (Func<TRow, bool>)(row => predicate(row, v))));
+    }
 
-    /// <summary>Starts a reactive-filtered <see cref="LiveStream{T, TKey}"/> over <paramref name="table"/> with two parameters.</summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, T1, T2>(
+    /// <summary>Filters <paramref name="table"/> strictly in memory by <paramref name="predicate"/> and two reactive parameters.</summary>
+    public static LiveTableQuery<TRow, TKey> Filter<TRow, TKey, T1, T2>(
         this ILiveTable<TRow, TKey> table,
         (IObservable<T1> First, IObservable<T2> Second) variables,
         Func<TRow, T1, T2, bool> predicate)
         where TRow : notnull
-        where TKey : notnull =>
-        table.Query().Where(variables, predicate);
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(variables.First);
+        ArgumentNullException.ThrowIfNull(variables.Second);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return new LiveTableQuery<TRow, TKey>(
+            table,
+            reactiveInMemoryFilter: variables.First.CombineLatest(variables.Second, (a, b) => (Func<TRow, bool>)(row => predicate(row, a, b))));
+    }
 
-    /// <summary>Starts a reactive-filtered <see cref="LiveStream{T, TKey}"/> over <paramref name="table"/> with three parameters.</summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, T1, T2, T3>(
+    /// <summary>Filters <paramref name="table"/> strictly in memory by <paramref name="predicate"/> and three reactive parameters.</summary>
+    public static LiveTableQuery<TRow, TKey> Filter<TRow, TKey, T1, T2, T3>(
         this ILiveTable<TRow, TKey> table,
         (IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables,
         Func<TRow, T1, T2, T3, bool> predicate)
         where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(variables.First);
+        ArgumentNullException.ThrowIfNull(variables.Second);
+        ArgumentNullException.ThrowIfNull(variables.Third);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return new LiveTableQuery<TRow, TKey>(
+            table,
+            reactiveInMemoryFilter: variables.First.CombineLatest(variables.Second, variables.Third, (a, b, c) => (Func<TRow, bool>)(row => predicate(row, a, b, c))));
+    }
+
+    /// <summary>
+    /// Starts a query over <paramref name="table"/> filtered by <paramref name="predicate"/>. Translatable fragments are
+    /// pushed down as a <see cref="LiveSubset"/> on <see cref="LiveSyncMode.OnDemand"/> and <see cref="LiveSyncMode.Progressive"/>
+    /// tables, captured <see cref="ReactiveVar{T}"/> values re-request subsets reactively, and the full predicate always runs in memory.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Where<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        Expression<Func<TRow, bool>> predicate)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return new LiveTableQuery<TRow, TKey>(table, where: PreparedPredicate<TRow>.From(predicate));
+    }
+
+    /// <summary>
+    /// Starts a reactive query over <paramref name="table"/> filtered by <paramref name="predicate"/> and <paramref name="variable"/>,
+    /// pushing translatable fragments down to <see cref="LiveSubset"/> and keeping previous rows displayed while a new subset loads.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Where<TRow, TKey, TVar>(
+        this ILiveTable<TRow, TKey> table,
+        IObservable<TVar> variable,
+        Expression<Func<TRow, TVar, bool>> predicate)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(variable);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return new LiveTableQuery<TRow, TKey>(table, where: PreparedPredicate<TRow>.From(variable, predicate));
+    }
+
+    /// <summary>
+    /// Starts a reactive query over <paramref name="table"/> filtered by <paramref name="predicate"/> and two reactive parameters.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Where<TRow, TKey, T1, T2>(
+        this ILiveTable<TRow, TKey> table,
+        (IObservable<T1> First, IObservable<T2> Second) variables,
+        Expression<Func<TRow, T1, T2, bool>> predicate)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return new LiveTableQuery<TRow, TKey>(table, where: PreparedPredicate<TRow>.From(variables, predicate));
+    }
+
+    /// <summary>
+    /// Starts a reactive query over <paramref name="table"/> filtered by <paramref name="predicate"/> and three reactive parameters.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Where<TRow, TKey, T1, T2, T3>(
+        this ILiveTable<TRow, TKey> table,
+        (IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables,
+        Expression<Func<TRow, T1, T2, T3, bool>> predicate)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return new LiveTableQuery<TRow, TKey>(table, where: PreparedPredicate<TRow>.From(variables, predicate));
+    }
+
+    /// <summary>Starts an ascending ordered query over <paramref name="table"/>.</summary>
+    public static LiveTableQuery<TRow, TKey> OrderBy<TRow, TKey, TProp>(
+        this ILiveTable<TRow, TKey> table,
+        Expression<Func<TRow, TProp>> keySelector,
+        IComparer<TProp>? comparer = null)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return table.Query().OrderBy(keySelector, comparer);
+    }
+
+    /// <summary>Starts a descending ordered query over <paramref name="table"/>.</summary>
+    public static LiveTableQuery<TRow, TKey> OrderByDescending<TRow, TKey, TProp>(
+        this ILiveTable<TRow, TKey> table,
+        Expression<Func<TRow, TProp>> keySelector,
+        IComparer<TProp>? comparer = null)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return table.Query().OrderByDescending(keySelector, comparer);
+    }
+
+    /// <summary>Starts a query over <paramref name="table"/> limited to <paramref name="count"/> rows.</summary>
+    public static LiveTableQuery<TRow, TKey> Limit<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return table.Query().Limit(count);
+    }
+
+    /// <summary>LINQ alias for <see cref="Limit{TRow, TKey}"/>.</summary>
+    public static LiveTableQuery<TRow, TKey> Take<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
+        where TRow : notnull
         where TKey : notnull =>
-        table.Query().Where(variables, predicate);
+        table.Limit(count);
+
+    /// <summary>Starts a query over <paramref name="table"/> skipping the first <paramref name="count"/> rows.</summary>
+    public static LiveTableQuery<TRow, TKey> Offset<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return table.Query().Offset(count);
+    }
+
+    /// <summary>LINQ alias for <see cref="Offset{TRow, TKey}"/>.</summary>
+    public static LiveTableQuery<TRow, TKey> Skip<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
+        where TRow : notnull
+        where TKey : notnull =>
+        table.Offset(count);
 
     /// <summary>Projects each row of <paramref name="table"/> into a <see cref="LiveStream{T, TKey}"/>.</summary>
     public static LiveStream<TResult, TKey> Select<TRow, TKey, TResult>(
@@ -557,6 +766,11 @@ public static class LiveQueryExtensions
     {
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
+        if (right is ILiveSubsetTable<TRight, TRightKey> { SyncMode: not LiveSyncMode.Eager })
+        {
+            return left.LeftJoin(right.Query(), foreignKeySelector, resultSelector);
+        }
+
         return new LiveStream<TResult, TLeftKey>(
             left.Changes.LeftJoin(right.Connect(), foreignKeySelector, resultSelector),
             LiveStream<TResult, TLeftKey>.MergeSources(left.Sources, [right]));
@@ -576,6 +790,11 @@ public static class LiveQueryExtensions
     {
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
+        if (right is ILiveSubsetTable<TRight, TRightKey> { SyncMode: not LiveSyncMode.Eager })
+        {
+            return left.LeftJoin(right.Query(), foreignKeySelector, resultSelector);
+        }
+
         return new LiveStream<TResult, TLeftKey>(
             left.Changes.LeftJoin(right.Connect(), foreignKeySelector, resultSelector),
             LiveStream<TResult, TLeftKey>.MergeSources(left.Sources, [right]));
@@ -659,6 +878,11 @@ public static class LiveQueryExtensions
     {
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
+        if (right is ILiveSubsetTable<TRight, TRightKey> { SyncMode: not LiveSyncMode.Eager })
+        {
+            return left.InnerJoin(right.Query(), foreignKeySelector, resultSelector);
+        }
+
         return new LiveStream<TResult, TLeftKey>(
             left.Changes.InnerJoin(right.Connect(), foreignKeySelector, resultSelector),
             LiveStream<TResult, TLeftKey>.MergeSources(left.Sources, [right]));
@@ -678,6 +902,11 @@ public static class LiveQueryExtensions
     {
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
+        if (right is ILiveSubsetTable<TRight, TRightKey> { SyncMode: not LiveSyncMode.Eager })
+        {
+            return left.InnerJoin(right.Query(), foreignKeySelector, resultSelector);
+        }
+
         return new LiveStream<TResult, TLeftKey>(
             left.Changes.InnerJoin(right.Connect(), foreignKeySelector, resultSelector),
             LiveStream<TResult, TLeftKey>.MergeSources(left.Sources, [right]));

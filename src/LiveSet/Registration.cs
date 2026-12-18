@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Reactive.Linq;
 using System.Text.Json.Serialization.Metadata;
@@ -35,7 +36,7 @@ public sealed class LiveSetBuilder
     /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
-    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
+    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         Func<TRow, TKey> keySelector,
         Action<LiveTableBuilder<TRow, TKey>> configure)
         where TRow : notnull
@@ -44,17 +45,26 @@ public sealed class LiveSetBuilder
         ArgumentNullException.ThrowIfNull(keySelector);
         ArgumentNullException.ThrowIfNull(configure);
         var builder = new LiveTableBuilder<TRow, TKey>(keySelector);
+        var allPublicProps = typeof(TRow).GetProperties(BindingFlags.Public | BindingFlags.Instance);
         builder.Options.ReadableProperties =
         [
-            .. typeof(TRow)
-                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                .Where(static p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0),
+            .. allPublicProps.Where(static p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0),
         ];
+        builder.Options.QueryProperties =
+        [
+            .. allPublicProps.Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
+        ];
+        builder.Options.DiscoveredKeyProperty = KeyPropertyProbe.TryDiscover(builder.Options.QueryProperties, keySelector);
         configure(builder);
         builder.RunAfterConfigure();
         if (builder.Options.SourceFactory is null)
         {
             throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} has no source. Call Source(...), or a connector's Shape(...).");
+        }
+
+        if (builder.Options.IsBuiltInLocalPersistence && builder.Options.SyncMode != LiveSyncMode.Eager)
+        {
+            throw new InvalidOperationException($"Local tables ({typeof(TRow).Name}) keep all rows in scope and do not support {builder.Options.SyncMode} subset sync.");
         }
 
         LiveSetRegistration.AddTable(Services, builder.Options);
@@ -219,6 +229,111 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(typeInfo);
         Options.PersistTypeInfo = typeInfo;
+        Options.RowTypeInfo ??= typeInfo;
+        return this;
+    }
+
+    /// <summary>
+    /// Supplies the <see cref="JsonTypeInfo{T}"/> contract used to resolve property names for query-driven subset pushdown
+    /// without enabling prerender seeding.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> JsonContract(JsonTypeInfo<TRow> typeInfo)
+    {
+        ArgumentNullException.ThrowIfNull(typeInfo);
+        Options.RowTypeInfo = typeInfo;
+        return this;
+    }
+
+    /// <summary>
+    /// Maps <paramref name="property"/> to an explicit application/connector column name for query-driven subset pushdown.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> Column<TProp>(Expression<Func<TRow, TProp>> property, string columnName)
+    {
+        ArgumentNullException.ThrowIfNull(property);
+        ArgumentException.ThrowIfNullOrWhiteSpace(columnName);
+        var body = LiveColumnResolver<TRow>.StripConvert(property.Body);
+        if (body is not MemberExpression { Member: PropertyInfo prop, Expression: { } target }
+            || LiveColumnResolver<TRow>.StripConvert(target) != property.Parameters[0])
+        {
+            throw new ArgumentException("Column mapping selector must access a direct public property of the row.", nameof(property));
+        }
+
+        (Options.ColumnMappings ??= new Dictionary<string, string>(StringComparer.Ordinal))[prop.Name] = columnName;
+        return this;
+    }
+
+    /// <summary>
+    /// Identifies the primary-key property on <typeparamref name="TRow"/> used for deterministic tie-breaking when pushing
+    /// <c>Limit</c>/<c>Offset</c> slices to a subset loader. Normally discovered automatically from the table's key selector.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> KeyColumn(Expression<Func<TRow, TKey>> keyProperty)
+    {
+        ArgumentNullException.ThrowIfNull(keyProperty);
+        var body = LiveColumnResolver<TRow>.StripConvert(keyProperty.Body);
+        if (body is not MemberExpression { Member: PropertyInfo prop, Expression: { } target }
+            || LiveColumnResolver<TRow>.StripConvert(target) != keyProperty.Parameters[0])
+        {
+            throw new ArgumentException("Key column selector must access a direct public property of the row.", nameof(keyProperty));
+        }
+
+        Options.ExplicitKeyProperty = prop;
+        Options.ExplicitKeyColumn = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Sets an explicit connector column name for the table's primary key when pushing <c>Limit</c>/<c>Offset</c> slices
+    /// to a subset loader. Ignored when <typeparamref name="TKey"/>'s ordering depends on database collation (such as <see cref="string"/>).
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> KeyColumn(string columnName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(columnName);
+        Options.ExplicitKeyColumn = columnName;
+        Options.ExplicitKeyProperty = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Configures query-driven on-demand sync (<see cref="LiveSyncMode.OnDemand"/>): the table starts empty, requests only
+    /// the subsets needed by active queries, and evicts unreferenced rows when queries are disposed.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> OnDemand(Action<LiveSubsetOptions>? configure = null)
+    {
+        Options.SyncMode = LiveSyncMode.OnDemand;
+        configure?.Invoke(Options.SubsetOptions);
+        return this;
+    }
+
+    /// <summary>
+    /// Configures query-driven on-demand sync (<see cref="LiveSyncMode.OnDemand"/>) with optional strict expression
+    /// translation (<see cref="LiveSubsetOptions.Strict"/>).
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> OnDemand(bool strict)
+    {
+        Options.SyncMode = LiveSyncMode.OnDemand;
+        Options.SubsetOptions.Strict = strict;
+        return this;
+    }
+
+    /// <summary>
+    /// Configures progressive sync (<see cref="LiveSyncMode.Progressive"/>): active queries load their subsets immediately
+    /// for a fast first paint while the full source syncs in the background, then transitions seamlessly to eager mode.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> Progressive(Action<LiveSubsetOptions>? configure = null)
+    {
+        Options.SyncMode = LiveSyncMode.Progressive;
+        configure?.Invoke(Options.SubsetOptions);
+        return this;
+    }
+
+    /// <summary>
+    /// Configures progressive sync (<see cref="LiveSyncMode.Progressive"/>) with optional strict expression translation
+    /// (<see cref="LiveSubsetOptions.Strict"/>).
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> Progressive(bool strict)
+    {
+        Options.SyncMode = LiveSyncMode.Progressive;
+        Options.SubsetOptions.Strict = strict;
         return this;
     }
 }
@@ -228,6 +343,8 @@ public sealed class LiveTableOptions<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
+    private LiveColumnResolver<TRow>? _columnResolver;
+
     internal LiveTableOptions(Func<TRow, TKey> keySelector) => KeySelector = keySelector;
 
     /// <summary>Extracts the key from a row.</summary>
@@ -259,6 +376,16 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     internal PropertyInfo[] ReadableProperties { get; set; } = [];
 
+    internal PropertyInfo[] QueryProperties { get; set; } = [];
+
+    internal PropertyInfo? DiscoveredKeyProperty { get; set; }
+
+    internal PropertyInfo? ExplicitKeyProperty { get; set; }
+
+    internal string? ExplicitKeyColumn { get; set; }
+
+    internal Dictionary<string, string>? ColumnMappings { get; set; }
+
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;
 
@@ -267,4 +394,44 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>JSON contract for prerender seeding, or <see langword="null"/> when seeding is off.</summary>
     public JsonTypeInfo<TRow>? PersistTypeInfo { get; internal set; }
+
+    /// <summary>JSON contract used for column-name resolution, or <see langword="null"/>.</summary>
+    public JsonTypeInfo<TRow>? RowTypeInfo { get; internal set; }
+
+    /// <summary>How the table syncs rows from its source (<see cref="LiveSyncMode.Eager"/> by default).</summary>
+    public LiveSyncMode SyncMode { get; internal set; } = LiveSyncMode.Eager;
+
+    /// <summary>Translation and strictness options for query-driven subset pushdown.</summary>
+    public LiveSubsetOptions SubsetOptions { get; } = new();
+
+    internal LiveColumnResolver<TRow> GetColumnResolver(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
+    {
+        var effectiveTypeInfo = RowTypeInfo ?? PersistTypeInfo ?? fallbackTypeInfo;
+        if (fallbackTypeInfo is null || effectiveTypeInfo == (RowTypeInfo ?? PersistTypeInfo))
+        {
+            return _columnResolver ??= new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo);
+        }
+
+        return new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo);
+    }
+
+    internal string? GetKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
+    {
+        if (!LiveSubsetTranslator.IsPushableOrderType(typeof(TKey)))
+        {
+            return null;
+        }
+
+        if (ExplicitKeyColumn is not null)
+        {
+            return ExplicitKeyColumn;
+        }
+
+        if ((ExplicitKeyProperty ?? DiscoveredKeyProperty) is { } keyProp)
+        {
+            return GetColumnResolver(fallbackTypeInfo).ResolveProperty(keyProp);
+        }
+
+        return null;
+    }
 }

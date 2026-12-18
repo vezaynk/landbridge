@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization.Metadata;
 using ElectricSql;
 
 namespace LiveSet.ElectricSql;
@@ -15,22 +16,32 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
     private readonly IElectricClient _client;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly Func<LiveContext, ShapeDefinition<TRow>>? _shapeFactory;
+    private readonly JsonTypeInfo<TRow>? _fixedTypeInfo;
     private readonly LiveSourceRef? _fixed;
     private readonly TimeProvider? _time;
+    private readonly LiveSyncMode _syncMode;
 
     /// <summary>A factory for a fixed shape.</summary>
     /// <param name="client">The Electric client (singleton).</param>
     /// <param name="keySelector">The table's key selector.</param>
     /// <param name="shape">The shape.</param>
     /// <param name="timeProvider">Clock for fence timeouts.</param>
-    public ElectricLiveSourceFactory(IElectricClient client, Func<TRow, TKey> keySelector, ShapeDefinition<TRow> shape, TimeProvider? timeProvider = null)
+    /// <param name="syncMode">How the table loads rows (<see cref="LiveSyncMode.Eager"/>, <see cref="LiveSyncMode.OnDemand"/>, or <see cref="LiveSyncMode.Progressive"/>).</param>
+    public ElectricLiveSourceFactory(
+        IElectricClient client,
+        Func<TRow, TKey> keySelector,
+        ShapeDefinition<TRow> shape,
+        TimeProvider? timeProvider = null,
+        LiveSyncMode syncMode = LiveSyncMode.Eager)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(keySelector);
         _client = client;
         _keySelector = keySelector;
         _time = timeProvider;
-        _fixed = ElectricSourceKey.Create<TRow, TKey>(shape, allowDynamicValues: true);
+        _syncMode = syncMode;
+        _fixedTypeInfo = shape.TypeInfo;
+        _fixed = ElectricSourceKey.Create<TRow, TKey>(NormalizeForKey(shape, syncMode), allowDynamicValues: true);
     }
 
     /// <summary>A factory for a request-dependent shape (spec §9.3).</summary>
@@ -39,11 +50,13 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
     /// <param name="shapeFactory">Builds the shape a context may read. Called on each context change; it must be pure and
     /// must not use dynamic <see cref="RequestValue"/>s.</param>
     /// <param name="timeProvider">Clock for fence timeouts.</param>
+    /// <param name="syncMode">How the table loads rows (<see cref="LiveSyncMode.Eager"/>, <see cref="LiveSyncMode.OnDemand"/>, or <see cref="LiveSyncMode.Progressive"/>).</param>
     public ElectricLiveSourceFactory(
         IElectricClient client,
         Func<TRow, TKey> keySelector,
         Func<LiveContext, ShapeDefinition<TRow>> shapeFactory,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        LiveSyncMode syncMode = LiveSyncMode.Eager)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(keySelector);
@@ -52,17 +65,39 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
         _keySelector = keySelector;
         _shapeFactory = shapeFactory;
         _time = timeProvider;
+        _syncMode = syncMode;
     }
 
     /// <inheritdoc />
     public bool IsRequestDependent => _shapeFactory is not null;
 
     /// <inheritdoc />
+    JsonTypeInfo<TRow>? ILiveSourceFactory<TRow, TKey>.RowTypeInfo
+    {
+        get
+        {
+            if (_fixedTypeInfo is not null)
+            {
+                return _fixedTypeInfo;
+            }
+
+            try
+            {
+                return _client.ResolveTypeInfo<TRow>();
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <inheritdoc />
     /// <exception cref="ArgumentException">The request's shape carries a dynamic <see cref="RequestValue"/>.</exception>
     public LiveSourceRef Resolve(LiveSourceRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return _fixed ?? ElectricSourceKey.For<TRow, TKey>(_shapeFactory!(request.Context));
+        return _fixed ?? ElectricSourceKey.For<TRow, TKey>(NormalizeForKey(_shapeFactory!(request.Context), _syncMode));
     }
 
     /// <inheritdoc />
@@ -83,8 +118,50 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
                 nameof(source));
         }
 
-        var sync = new ElectricLiveSync<TRow, TKey>(_client, shape, _keySelector, ToShapeSeed(source, shape, seed), _time);
-        return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+        switch (_syncMode)
+        {
+            case LiveSyncMode.OnDemand:
+            {
+                var typeInfo = _client.ResolveTypeInfo(shape.TypeInfo);
+                var coordinator = ElectricSubsetCoordinator<TRow, TKey>.GetOrCreate(
+                    _client, shape.Options, typeInfo, _keySelector, _time);
+                var sync = new ElectricOnDemandSync<TRow, TKey>(coordinator);
+                return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: null, subsetLoader: sync);
+            }
+
+            case LiveSyncMode.Progressive:
+            {
+                var typeInfo = _client.ResolveTypeInfo(shape.TypeInfo);
+                var fullShape = shape.Options.Log == LogMode.Full
+                    ? shape
+                    : new ShapeDefinition<TRow>(shape.Options with { Log = LogMode.Full }, typeInfo);
+                var fullSync = new ElectricLiveSync<TRow, TKey>(_client, fullShape, _keySelector, ToShapeSeed(source, fullShape, seed), _time);
+                var coordinator = ElectricSubsetCoordinator<TRow, TKey>.GetOrCreate(
+                    _client, shape.Options, typeInfo, _keySelector, _time);
+                var progSync = new ElectricProgressiveSync<TRow, TKey>(fullSync, coordinator);
+                return new LiveSource<TRow, TKey>(progSync, fence: progSync, createSeed: progSync.CreateSeed, subsetLoader: progSync);
+            }
+
+            default:
+            {
+                var sync = new ElectricLiveSync<TRow, TKey>(_client, shape, _keySelector, ToShapeSeed(source, shape, seed), _time);
+                return new LiveSource<TRow, TKey>(sync, fence: sync, createSeed: sync.CreateSeed);
+            }
+        }
+    }
+
+    private static ShapeDefinition<TRow> NormalizeForKey(ShapeDefinition<TRow> shape, LiveSyncMode syncMode)
+    {
+        if (shape.Options is null || syncMode != LiveSyncMode.OnDemand)
+        {
+            return shape;
+        }
+
+        return shape.Options.Log == LogMode.ChangesOnly && shape.Options.Offset is null && shape.Options.Handle is null
+            ? shape
+            : new ShapeDefinition<TRow>(
+                shape.Options with { Log = LogMode.ChangesOnly, Offset = null, Handle = null },
+                shape.TypeInfo);
     }
 
     /// <summary>The <see cref="ShapeSeed{TRow}"/> to resume from, or <see langword="null"/> to sync from scratch.</summary>

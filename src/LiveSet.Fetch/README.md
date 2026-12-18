@@ -22,6 +22,10 @@ builder.Services.AddLiveSet()
 - **Stale rows.** After the first snapshot, a failed poll keeps the rows and the loop (`KeepStaleOnPollError`, the
   default) and still fails whoever is awaiting that refetch. A failure before the first snapshot ends the source.
 - **Seeds.** A prerender seed shows immediately and is revalidated in the background (`RevalidateSeed`).
+- **Query-driven subsets (`.OnDemand()` and `.Progressive()`).** When configured with `.OnDemand()` or `.Progressive()`,
+  table-head `Where` / `OrderBy` / `Limit` / `Offset` queries populate `request.Subset` (`LiveSubset?`; `null` for full
+  pulls). Identical `(PartitionKey, LiveSubset)` pulls collapse across scopes with reference-counted lifetimes, poll on
+  `PollInterval` only while active, and refresh together on `RefetchAsync` / `RefreshAsync`.
 - **One poll per partition.** Scopes in the same partition share one pull. The partition is
   `LiveContext.PartitionKey`, which always starts with `user:`: `user:anonymous` when no identity is authenticated, or
   `user:` followed by every authenticated identity in `User.Identities` order (unauthenticated ones are skipped), joined

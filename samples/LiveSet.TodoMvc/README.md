@@ -18,7 +18,7 @@ The point of the sample is local reactivity, the same thing TanStack DB's local 
 | TanStack DB | Here |
 | --- | --- |
 | `createCollection(localOnlyCollectionOptions({ getKey }))` | `AddTable<Todo, Guid>(todo => todo.Id, t => t.Local())` (`LiveSet.TodoMvc.Client/TodoMvcServices.cs`) |
-| `useLiveQuery(q => q.from(...).where(...).orderBy(...))` | `UseReactiveVar(...)` + `UseLiveQuery(() => Todos.Where(filter, ...), order: Todo.Order)` in `TodoApp` |
+| `useLiveQuery(q => q.from(...).where(...).orderBy(...))` | `UseReactiveVar(...)` + `UseLiveQuery(() => Todos.Filter(filter, ...), order: Todo.Order)` in `TodoApp` |
 | `collection.insert / update / delete` | `Todos.Insert / Update / Delete`, optimistic |
 | `createTransaction` / multi-row optimistic batch | `Todos.Batch(b => ...)` for `ToggleAll` and `ClearCompleted` |
 
@@ -35,7 +35,7 @@ The point of the sample is local reactivity, the same thing TanStack DB's local 
   tabs) or `.SessionStorage(...)` (per tab) swaps it in, but browser storage can't be read while prerendering, so it
   also needs prerendering off for this page.
 - **Queries & batching** (`Pages/TodoApp.razor`): `UseLiveQuery(Todos, order: Todo.Order)` for the counter, toggle-all
-  and footer; and `UseLiveQuery(() => Todos.Where(filter, ...), order: Todo.Order)` for the routed view, driven inline
+  and footer; and `UseLiveQuery(() => Todos.Filter(filter, ...), order: Todo.Order)` for the routed view, driven inline
   by `UseReactiveVar(TodoFilterExtensions.FromRoute(Filter))`. Bulk operations (`ToggleAll`, `ClearCompleted`) run in a
   single atomic `Todos.Batch(...)` transaction. Changing the filter or any todo re-renders only what changed.
 - **Components.** `TodoItem` handles editing: double-click to edit, save on Enter or blur, Escape to discard, and an

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization.Metadata;
+
 namespace LiveSet;
 
 /// <summary>
@@ -28,11 +30,17 @@ public sealed class LiveSource<TRow, TKey> : IAsyncDisposable
     /// <param name="fence">An <c>ITxFence&lt;TTxToken&gt;</c> for the source's token type, or <see langword="null"/>.</param>
     /// <param name="createSeed">Captures the source's current rows and resume token (spec §8.3), or <see langword="null"/>
     /// when the source can't resume.</param>
-    public LiveSource(ILiveSync<TRow, TKey> sync, object? fence = null, Func<LiveSeed<TRow>?>? createSeed = null)
+    /// <param name="subsetLoader">Optional query-subset loader; defaults to <paramref name="sync"/> when it implements <see cref="ILiveSubsetLoader{TRow, TKey}"/>.</param>
+    public LiveSource(
+        ILiveSync<TRow, TKey> sync,
+        object? fence = null,
+        Func<LiveSeed<TRow>?>? createSeed = null,
+        ILiveSubsetLoader<TRow, TKey>? subsetLoader = null)
     {
         ArgumentNullException.ThrowIfNull(sync);
         Sync = sync;
         Fence = fence;
+        SubsetLoader = subsetLoader ?? (sync as ILiveSubsetLoader<TRow, TKey>);
         _createSeed = createSeed;
     }
 
@@ -41,6 +49,9 @@ public sealed class LiveSource<TRow, TKey> : IAsyncDisposable
 
     /// <summary>The fence (an <see cref="ITxFence{TTxToken}"/>), or <see langword="null"/> if the source has none.</summary>
     public object? Fence { get; }
+
+    /// <summary>The subset loader for <see cref="LiveSyncMode.OnDemand"/> and <see cref="LiveSyncMode.Progressive"/>, or <see langword="null"/>.</summary>
+    public ILiveSubsetLoader<TRow, TKey>? SubsetLoader { get; }
 
     /// <summary>
     /// Captures the rows and resume token the source is current to, or <see langword="null"/> if it is not synced or
@@ -62,6 +73,12 @@ public interface ILiveSourceFactory<TRow, TKey>
 {
     /// <summary>True when <see cref="Resolve"/> reads the request; false for a fixed source shared by every scope.</summary>
     bool IsRequestDependent { get; }
+
+    /// <summary>
+    /// Optional <see cref="JsonTypeInfo{T}"/> contract provided by the connector for resolving property names in pushed-down
+    /// query subsets when the table did not specify one explicitly.
+    /// </summary>
+    JsonTypeInfo<TRow>? RowTypeInfo => null;
 
     /// <summary>The source a request reads. Called on each context change; equal refs mean no switch (spec §4.4).</summary>
     LiveSourceRef Resolve(LiveSourceRequest request);

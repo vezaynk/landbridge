@@ -10,7 +10,7 @@
         order: RunnerFleetItem.ByLabelOrder);
     var activeSessions = UseLiveQuery(
         () => Db.Sessions
-            .Where(static s => s.DesiredState == "running")
+            .Filter(static s => s.DesiredState == "running")
             .Select(static s => new RunningSessionRef(s.Id, s.RunnerId)));
 
     var error = runners.Error ?? activeSessions.Error;

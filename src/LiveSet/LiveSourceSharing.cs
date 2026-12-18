@@ -67,6 +67,8 @@ public sealed class LiveSourceShare<TRow, TKey>
     {
         public bool IsRequestDependent => inner.IsRequestDependent;
 
+        public System.Text.Json.Serialization.Metadata.JsonTypeInfo<TRow>? RowTypeInfo => inner.RowTypeInfo;
+
         public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
 
         public void OnAccepted(LiveSourceRef source) => inner.OnAccepted(source);
@@ -151,7 +153,15 @@ public sealed class LiveSourceShare<TRow, TKey>
         public LiveSource<TRow, TKey> Lease(bool seeded)
         {
             _refs++;
-            return new LiveSource<TRow, TKey>(new LeaseSync(this, seeded), fence: Upstream.Fence, createSeed: Upstream.CreateSeed);
+            var leaseSync = new LeaseSync(this, seeded);
+            ILiveSubsetLoader<TRow, TKey>? leaseLoader = Upstream.SubsetLoader is { } upstreamLoader
+                ? new LeaseSubsetLoader(leaseSync, upstreamLoader)
+                : null;
+            return new LiveSource<TRow, TKey>(
+                leaseSync,
+                fence: Upstream.Fence,
+                createSeed: Upstream.CreateSeed,
+                subsetLoader: leaseLoader);
         }
 
         public void MarkTerminated()
@@ -274,6 +284,38 @@ public sealed class LiveSourceShare<TRow, TKey>
             });
         }
 
+        public IDisposable TrackLeaseResource(IDisposable resource)
+        {
+            var disposed = false;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    disposed = true;
+                }
+                else
+                {
+                    (_subscriptions ??= []).Add(resource);
+                }
+            }
+
+            if (disposed)
+            {
+                resource.Dispose();
+                return Disposable.Empty;
+            }
+
+            return Disposable.Create(() =>
+            {
+                lock (_gate)
+                {
+                    _subscriptions?.Remove(resource);
+                }
+
+                resource.Dispose();
+            });
+        }
+
         public ValueTask DisposeAsync()
         {
             List<IDisposable>? toDispose;
@@ -305,6 +347,54 @@ public sealed class LiveSourceShare<TRow, TKey>
 
             entry.Release();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class LeaseSubsetLoader(LeaseSync lease, ILiveSubsetLoader<TRow, TKey> upstream)
+        : ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>
+    {
+        public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
+            (upstream as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(resolver);
+
+        public IDisposable SubscribeSubset(
+            LiveSubset subset,
+            Action<IReadOnlyList<TRow>> onSnapshot,
+            Action<Exception> onError)
+        {
+            ArgumentNullException.ThrowIfNull(subset);
+            ArgumentNullException.ThrowIfNull(onSnapshot);
+            ArgumentNullException.ThrowIfNull(onError);
+            if (lease.IsTerminated)
+            {
+                onError(new ObjectDisposedException(nameof(LiveSource<TRow, TKey>)));
+                return Disposable.Empty;
+            }
+
+            var stopped = 0;
+            var handle = upstream.SubscribeSubset(
+                subset,
+                rows =>
+                {
+                    if (Volatile.Read(ref stopped) == 0)
+                    {
+                        onSnapshot(rows);
+                    }
+                },
+                err =>
+                {
+                    if (Volatile.Read(ref stopped) == 0)
+                    {
+                        onError(err);
+                    }
+                });
+
+            return lease.TrackLeaseResource(Disposable.Create(() =>
+            {
+                if (Interlocked.Exchange(ref stopped, 1) == 0)
+                {
+                    handle.Dispose();
+                }
+            }));
         }
     }
 

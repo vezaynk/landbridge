@@ -1,0 +1,1732 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Reactive.Disposables;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+using ElectricSql;
+
+namespace LiveSet.ElectricSql;
+
+/// <summary>
+/// Shared per-shape coordinator for <see cref="LiveSyncMode.OnDemand"/> (and Phase-1 <see cref="LiveSyncMode.Progressive"/>)
+/// Electric tables. Multiplexes one <see cref="LogMode.ChangesOnly"/> <see cref="ShapeStream"/> across scopes, collapses
+/// identical <see cref="LiveSubset"/> requests into one <see cref="ShapeStream.RequestSnapshotAsync"/> call, merges
+/// <see cref="Replica.Default"/> partial updates, evicts unreferenced subset rows, re-executes active subsets on 409 shape
+/// rotations, and preserves synchronous <see cref="ITxFence{TTxToken}"/> ordering.
+/// </summary>
+internal sealed class ElectricSubsetCoordinator<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private static readonly ConditionalWeakTable<IElectricClient, ConcurrentDictionary<(ShapeStreamOptions Options, object TypeInfo), object>> Coordinators = new();
+    private static readonly SyncBatch<TRow, TKey> ReadyEmptyBatch = new([], [], IsReset: true, IsSynced: true);
+
+    private readonly IElectricClient _client;
+    private readonly ShapeStreamOptions _changesOnlyOptions;
+    private readonly JsonTypeInfo<TRow> _typeInfo;
+    private readonly Func<TRow, TKey> _keySelector;
+    private readonly TimeProvider _time;
+
+    private readonly Lock _gate = new();
+    private readonly Lock _deliveryGate = new();
+    private readonly List<IObserver<SyncBatch<TRow, TKey>>> _batchObservers = [];
+    private readonly Dictionary<LiveSubset, SubsetSlot> _subsets = [];
+    private readonly Dictionary<string, TRow> _materializedRows = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _snapshotKeyRefs = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _deletedDuringLoads = new(StringComparer.Ordinal);
+    private readonly HashSet<SubsetSlot> _dirtySlots = new(ReferenceEqualityComparer.Instance);
+    private readonly List<(string Key, ChangeOperation Op, bool HasRow, TRow? Row, bool HasPrevious, TRow? Previous)> _pendingChanges = [];
+    private readonly CoordinatorTxIdTracker _txIds = new();
+
+    private LiveColumnResolver<TRow> _columnResolver = LiveColumnResolver<TRow>.Default;
+    private int _inFlightLoads;
+    private ShapeStream? _stream;
+    private IDisposable? _streamSubscription;
+    private TaskCompletionSource _upToDateTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool _streamUpToDate;
+    private bool _reexecutePending;
+    private Exception? _streamError;
+
+    private ElectricSubsetCoordinator(
+        IElectricClient client,
+        ShapeStreamOptions changesOnlyOptions,
+        JsonTypeInfo<TRow> typeInfo,
+        Func<TRow, TKey> keySelector,
+        TimeProvider time)
+    {
+        _client = client;
+        _changesOnlyOptions = changesOnlyOptions;
+        _typeInfo = typeInfo;
+        _keySelector = keySelector;
+        _time = time;
+    }
+
+    public static ElectricSubsetCoordinator<TRow, TKey> GetOrCreate(
+        IElectricClient client,
+        ShapeStreamOptions baseOptions,
+        JsonTypeInfo<TRow> typeInfo,
+        Func<TRow, TKey> keySelector,
+        TimeProvider? timeProvider)
+    {
+        var changesOnly = baseOptions.Log == LogMode.ChangesOnly
+            ? baseOptions
+            : baseOptions with { Log = LogMode.ChangesOnly, Offset = null, Handle = null };
+        var map = Coordinators.GetValue(client, static _ => new ConcurrentDictionary<(ShapeStreamOptions, object), object>());
+        return (ElectricSubsetCoordinator<TRow, TKey>)map.GetOrAdd(
+            (changesOnly, typeInfo),
+            _ => new ElectricSubsetCoordinator<TRow, TKey>(client, changesOnly, typeInfo, keySelector, timeProvider ?? TimeProvider.System));
+    }
+
+    public bool IsDeliveringOrSeen(ulong txid) => _txIds.IsStagedOrCommitted(txid);
+
+    internal int MaterializedRowCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _materializedRows.Count;
+            }
+        }
+    }
+
+    public void SetColumnResolver(LiveColumnResolver<TRow> resolver)
+    {
+        ArgumentNullException.ThrowIfNull(resolver);
+        lock (_gate)
+        {
+            _columnResolver = resolver;
+        }
+    }
+
+    public async Task WaitForTxAsync(ulong token, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        if (timeout != Timeout.InfiniteTimeSpan)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (timeout == Timeout.InfiniteTimeSpan)
+        {
+            await _txIds.WaitAsync(token, RetainStreamHandle, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        using var timeoutCts = new CancellationTokenSource(timeout, _time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        try
+        {
+            await _txIds.WaitAsync(token, RetainStreamHandle, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Transaction {token} was not synced into shape '{_changesOnlyOptions.Table}' within {timeout}.");
+        }
+    }
+
+    public IDisposable SubscribeBatches(IObserver<SyncBatch<TRow, TKey>> observer)
+    {
+        ArgumentNullException.ThrowIfNull(observer);
+        Exception? immediateError = null;
+        var replayReady = false;
+
+        lock (_deliveryGate)
+        {
+            lock (_gate)
+            {
+                EnsureStreamAttachedLocked();
+                if (_streamError is not null)
+                {
+                    immediateError = _streamError;
+                }
+                else
+                {
+                    _batchObservers.Add(observer);
+                    replayReady = _streamUpToDate;
+                }
+            }
+
+            if (immediateError is not null)
+            {
+                observer.OnError(immediateError);
+                return Disposable.Empty;
+            }
+
+            if (replayReady)
+            {
+                observer.OnNext(ReadyEmptyBatch);
+            }
+        }
+
+        return Disposable.Create(() =>
+        {
+            IDisposable? detach = null;
+            lock (_gate)
+            {
+                _batchObservers.Remove(observer);
+                detach = DetachStreamIfIdleLocked();
+            }
+
+            detach?.Dispose();
+        });
+    }
+
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError)
+    {
+        ArgumentNullException.ThrowIfNull(subset);
+        ArgumentNullException.ThrowIfNull(onSnapshot);
+        ArgumentNullException.ThrowIfNull(onError);
+
+        var (alwaysEmpty, subsetParams) = ElectricSubsetTranslator.Translate(subset);
+        if (alwaysEmpty)
+        {
+            onSnapshot([]);
+            return Disposable.Empty;
+        }
+
+        var listener = new SubsetListener(onSnapshot, onError);
+        SubsetSlot? slotToStart = null;
+        IReadOnlyList<TRow>? cachedRows = null;
+        Exception? immediateError = null;
+
+        lock (_deliveryGate)
+        {
+            SubsetSlot? slot = null;
+            lock (_gate)
+            {
+                EnsureStreamAttachedLocked();
+                if (_streamError is not null)
+                {
+                    immediateError = _streamError;
+                }
+                else
+                {
+                    if (!_subsets.TryGetValue(subset, out slot))
+                    {
+                        slot = new SubsetSlot(subset, subsetParams);
+                        _subsets[subset] = slot;
+                        if (TryClaimSlotLoadLocked(slot))
+                        {
+                            slotToStart = slot;
+                        }
+                    }
+
+                    slot.Listeners.Add(listener);
+                    if (slot.HasLoaded)
+                    {
+                        cachedRows = BuildCachedRowsLocked(slot);
+                    }
+                }
+            }
+
+            if (immediateError is not null)
+            {
+                onError(immediateError);
+                return Disposable.Empty;
+            }
+
+            if (cachedRows is not null)
+            {
+                onSnapshot(cachedRows);
+            }
+        }
+
+        if (slotToStart is not null)
+        {
+            LaunchDetached(() => LoadSubsetSlotAsync(slotToStart));
+        }
+
+        var targetSlot = slotToStart;
+        var released = 0;
+        return Disposable.Create(() =>
+        {
+            if (Interlocked.Exchange(ref released, 1) != 0)
+            {
+                return;
+            }
+
+            IDisposable? detach = null;
+            CancellationTokenSource? cancelSlot = null;
+            lock (_gate)
+            {
+                if (_subsets.TryGetValue(subset, out var currentSlot))
+                {
+                    currentSlot.Listeners.Remove(listener);
+                    if (currentSlot.Listeners.Count == 0)
+                    {
+                        _subsets.Remove(subset);
+                        _dirtySlots.Remove(currentSlot);
+                        currentSlot.IsReleased = true;
+                        currentSlot.RefreshPending = false;
+                        cancelSlot = currentSlot.Cts;
+                        ReleaseSlotKeysLocked(currentSlot);
+                        if (_subsets.Count == 0)
+                        {
+                            _materializedRows.Clear();
+                            _snapshotKeyRefs.Clear();
+                            _deletedDuringLoads.Clear();
+                        }
+                    }
+                }
+                else if (targetSlot is not null)
+                {
+                    targetSlot.Listeners.Remove(listener);
+                }
+
+                detach = DetachStreamIfIdleLocked();
+            }
+
+            if (cancelSlot is not null)
+            {
+                try
+                {
+                    cancelSlot.Cancel();
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            detach?.Dispose();
+        });
+    }
+
+    private IDisposable RetainStreamHandle()
+    {
+        lock (_gate)
+        {
+            EnsureStreamAttachedLocked();
+        }
+
+        var nop = new NopBatchObserver();
+        return SubscribeBatches(nop);
+    }
+
+    private void EnsureStreamAttachedLocked()
+    {
+        if (_streamSubscription is not null && _stream is not null && _stream.Error is null && !_stream.Completion.IsCompleted)
+        {
+            return;
+        }
+
+        _streamSubscription?.Dispose();
+        _streamSubscription = null;
+        _streamError = null;
+        _streamUpToDate = false;
+        _upToDateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _txIds.ResetError();
+
+        var stream = _client.GetShapeStream(_changesOnlyOptions);
+        _stream = stream;
+        _streamSubscription = stream.Subscribe(OnMessagesAsync, OnStreamError, OnStreamCompleted);
+    }
+
+    private IDisposable? DetachStreamIfIdleLocked()
+    {
+        if (_batchObservers.Count > 0 || _subsets.Count > 0 || _streamSubscription is null)
+        {
+            return null;
+        }
+
+        var sub = _streamSubscription;
+        _streamSubscription = null;
+        return sub;
+    }
+
+    private bool TryClaimSlotLoadLocked(SubsetSlot slot)
+    {
+        if (slot.IsReleased)
+        {
+            return false;
+        }
+
+        if (slot.IsLoading)
+        {
+            slot.RefreshPending = true;
+            return false;
+        }
+
+        slot.IsLoading = true;
+        slot.RefreshPending = false;
+        _inFlightLoads++;
+        return true;
+    }
+
+    private void FinishSlotLoadLocked(SubsetSlot slot)
+    {
+        if (!slot.IsLoading)
+        {
+            return;
+        }
+
+        slot.IsLoading = false;
+        if (_inFlightLoads > 0 && --_inFlightLoads == 0)
+        {
+            _deletedDuringLoads.Clear();
+        }
+    }
+
+    private async Task LoadSubsetSlotAsync(SubsetSlot slot)
+    {
+        var ct = slot.Cts.Token;
+        try
+        {
+            while (true)
+            {
+                var stream = await WaitForStreamUpToDateAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || slot.IsReleased)
+                {
+                    lock (_gate)
+                    {
+                        FinishSlotLoadLocked(slot);
+                    }
+
+                    return;
+                }
+
+                var snapshot = await stream.RequestSnapshotAsync(slot.Params, ct).ConfigureAwait(false);
+
+                Action<IReadOnlyList<TRow>>[]? callbacks = null;
+                IReadOnlyList<TRow>? rowsToDeliver = null;
+                var loopAgain = false;
+
+                lock (_deliveryGate)
+                {
+                    lock (_gate)
+                    {
+                        if (slot.IsReleased || ct.IsCancellationRequested)
+                        {
+                            FinishSlotLoadLocked(slot);
+                            return;
+                        }
+
+                        var rows = new List<TRow>(snapshot.Data.Count);
+                        var nextKeys = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var change in snapshot.Data)
+                        {
+                            if (!slot.RefreshPending && _deletedDuringLoads.Contains(change.Key))
+                            {
+                                continue;
+                            }
+
+                            if (TryDeserialize(change.Value, out var parsed))
+                            {
+                                // Always prefer the fresh full row from the snapshot, claiming its ref-count below.
+                                _materializedRows[change.Key] = parsed;
+                                nextKeys.Add(change.Key);
+                                rows.Add(parsed);
+                            }
+                            else if (_materializedRows.TryGetValue(change.Key, out var materialized))
+                            {
+                                nextKeys.Add(change.Key);
+                                rows.Add(materialized);
+                            }
+                        }
+
+                        ReplaceSlotKeysLocked(slot, nextKeys);
+                        slot.HasLoaded = true;
+                        rowsToDeliver = rows;
+                        callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
+
+                        if (slot.RefreshPending && !slot.IsReleased)
+                        {
+                            slot.RefreshPending = false;
+                            loopAgain = true;
+                        }
+                        else
+                        {
+                            FinishSlotLoadLocked(slot);
+                        }
+                    }
+
+                    foreach (var cb in callbacks)
+                    {
+                        cb(rowsToDeliver);
+                    }
+                }
+
+                if (!loopAgain)
+                {
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || slot.IsReleased)
+        {
+            lock (_gate)
+            {
+                FinishSlotLoadLocked(slot);
+            }
+        }
+#pragma warning disable CA1031 // Reported to subset listeners on error.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            Action<Exception>[]? errorCallbacks = null;
+            lock (_deliveryGate)
+            {
+                lock (_gate)
+                {
+                    FinishSlotLoadLocked(slot);
+                    if (!slot.IsReleased)
+                    {
+                        errorCallbacks = [.. slot.Listeners.Select(static l => l.OnError)];
+                    }
+                }
+
+                if (errorCallbacks is not null)
+                {
+                    foreach (var cb in errorCallbacks)
+                    {
+                        cb(ex);
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task<ShapeStream> WaitForStreamUpToDateAsync(CancellationToken ct)
+    {
+        ShapeStream stream;
+        Task wait;
+        lock (_gate)
+        {
+            EnsureStreamAttachedLocked();
+            if (_streamError is not null)
+            {
+                ExceptionDispatchInfo.Capture(_streamError).Throw();
+            }
+
+            stream = _stream!;
+            if (_streamUpToDate)
+            {
+                return stream;
+            }
+
+            wait = _upToDateTcs.Task;
+        }
+
+        await wait.WaitAsync(ct).ConfigureAwait(false);
+        return stream;
+    }
+
+    private ValueTask OnMessagesAsync(IReadOnlyList<ShapeMessage> messages, CancellationToken cancellationToken)
+    {
+        var isInjectedSubset = false;
+        for (var i = 0; i < messages.Count; i++)
+        {
+            if (messages[i] is ControlMessage { Control: ControlMessage.SubsetEnd })
+            {
+                isInjectedSubset = true;
+                break;
+            }
+        }
+
+        if (isInjectedSubset)
+        {
+            // Do NOT materialize rows here: LoadSubsetSlotAsync materializes and ref-counts rows atomically under
+            // ReplaceSlotKeysLocked only if the slot was not released while RequestSnapshotAsync was in flight.
+            lock (_deliveryGate)
+            {
+                lock (_gate)
+                {
+                    foreach (var message in messages)
+                    {
+                        if (message is ChangeMessage change)
+                        {
+                            _txIds.RecordPending(change);
+                            _deletedDuringLoads.Remove(change.Key);
+                        }
+                    }
+
+                    _txIds.Stage();
+                }
+
+                _txIds.CommitBatch();
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        SyncBatch<TRow, TKey>? batchToDeliver = null;
+        IObserver<SyncBatch<TRow, TKey>>[]? observers = null;
+        TaskCompletionSource? signalUpToDate = null;
+        SubsetSlot[]? slotsToRefresh = null;
+        var commitTxIds = false;
+        var reexecute = false;
+
+        lock (_deliveryGate)
+        {
+            lock (_gate)
+            {
+                foreach (var message in messages)
+                {
+                    switch (message)
+                    {
+                        case ChangeMessage change:
+                            _txIds.RecordPending(change);
+                            ApplyLiveChangeLocked(change);
+                            break;
+
+                        case ControlMessage { Control: ControlMessage.MustRefetch }:
+                            foreach (var slot in _subsets.Values)
+                            {
+                                slot.ElectricKeys.Clear();
+                            }
+
+                            _materializedRows.Clear();
+                            _snapshotKeyRefs.Clear();
+                            _deletedDuringLoads.Clear();
+                            _dirtySlots.Clear();
+                            _pendingChanges.Clear();
+                            _txIds.ResetAll();
+                            _streamUpToDate = false;
+                            _upToDateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            _reexecutePending = _subsets.Count > 0;
+                            break;
+
+                        case ControlMessage { Control: ControlMessage.UpToDate }:
+                            var firstUpToDate = !_streamUpToDate;
+                            _streamUpToDate = true;
+                            signalUpToDate = _upToDateTcs;
+                            commitTxIds = true;
+
+                            if (_reexecutePending)
+                            {
+                                _reexecutePending = false;
+                                _dirtySlots.Clear();
+                                reexecute = true;
+                            }
+                            else if (_dirtySlots.Count > 0)
+                            {
+                                List<SubsetSlot>? claimed = null;
+                                foreach (var dirty in _dirtySlots)
+                                {
+                                    if (!dirty.IsReleased && TryClaimSlotLoadLocked(dirty))
+                                    {
+                                        (claimed ??= []).Add(dirty);
+                                    }
+                                }
+
+                                _dirtySlots.Clear();
+                                if (claimed is not null)
+                                {
+                                    slotsToRefresh = [.. claimed];
+                                }
+                            }
+
+                            if (_pendingChanges.Count > 0)
+                            {
+                                batchToDeliver = BuildLiveBatchLocked();
+                                observers = [.. _batchObservers];
+                            }
+                            else if (firstUpToDate)
+                            {
+                                batchToDeliver = ReadyEmptyBatch;
+                                observers = [.. _batchObservers];
+                            }
+
+                            _txIds.Stage();
+                            break;
+                    }
+                }
+            }
+
+            signalUpToDate?.TrySetResult();
+
+            try
+            {
+                if (batchToDeliver is not null && observers is { Length: > 0 })
+                {
+                    foreach (var obs in observers)
+                    {
+                        obs.OnNext(batchToDeliver);
+                    }
+                }
+            }
+            finally
+            {
+                if (commitTxIds)
+                {
+                    _txIds.CommitBatch();
+                }
+            }
+        }
+
+        if (reexecute)
+        {
+            LaunchDetached(ReexecuteActiveSubsetsAsync);
+        }
+        else if (slotsToRefresh is not null)
+        {
+            foreach (var slot in slotsToRefresh)
+            {
+                var captured = slot;
+                LaunchDetached(() => LoadSubsetSlotAsync(captured));
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private void ApplyLiveChangeLocked(ChangeMessage change)
+    {
+        var key = change.Key;
+        switch (change.Operation)
+        {
+            case ChangeOperation.Insert:
+            {
+                if (!TryDeserialize(change.Value, out var row))
+                {
+                    return;
+                }
+
+                _deletedDuringLoads.Remove(key);
+                var hadPrevious = _materializedRows.TryGetValue(key, out var previous);
+                var retainedInAny = false;
+
+                foreach (var slot in _subsets.Values)
+                {
+                    if (slot.IsReleased)
+                    {
+                        continue;
+                    }
+
+                    if (slot.IsWindowed)
+                    {
+                        _dirtySlots.Add(slot);
+                    }
+                    else if (MatchesSlotWhereLocked(slot, row))
+                    {
+                        AddKeyToSlotLocked(slot, key);
+                        retainedInAny = true;
+                    }
+                    else
+                    {
+                        RemoveKeyFromSlotLocked(slot, key);
+                    }
+                }
+
+                if (retainedInAny || _snapshotKeyRefs.ContainsKey(key))
+                {
+                    _materializedRows[key] = row;
+                }
+
+                _pendingChanges.Add((key, ChangeOperation.Insert, true, row, hadPrevious, previous));
+                break;
+            }
+
+            case ChangeOperation.Update:
+            {
+                var existed = _materializedRows.TryGetValue(key, out var previous);
+                if (!existed && _changesOnlyOptions.Replica != Replica.Full)
+                {
+                    // Under Replica.Default, an unknown key may have just been updated to match an active Where or
+                    // enter a Limit/Offset window. Re-request snapshots for every active slot that lacks this key.
+                    foreach (var slot in _subsets.Values)
+                    {
+                        if (!slot.IsReleased && !slot.ElectricKeys.Contains(key))
+                        {
+                            _dirtySlots.Add(slot);
+                        }
+                    }
+
+                    return;
+                }
+
+                TRow? row;
+                if (existed)
+                {
+                    if (!TryMerge(previous!, change.Value, out row))
+                    {
+                        return;
+                    }
+                }
+                else if (!TryDeserialize(change.Value, out row))
+                {
+                    return;
+                }
+
+                _deletedDuringLoads.Remove(key);
+                var retainedInAny = false;
+
+                foreach (var slot in _subsets.Values)
+                {
+                    if (slot.IsReleased)
+                    {
+                        continue;
+                    }
+
+                    if (slot.IsWindowed)
+                    {
+                        _dirtySlots.Add(slot);
+                    }
+                    else if (MatchesSlotWhereLocked(slot, row))
+                    {
+                        AddKeyToSlotLocked(slot, key);
+                        retainedInAny = true;
+                    }
+                    else
+                    {
+                        RemoveKeyFromSlotLocked(slot, key);
+                    }
+                }
+
+                if (retainedInAny || _snapshotKeyRefs.ContainsKey(key))
+                {
+                    _materializedRows[key] = row;
+                }
+                else
+                {
+                    _materializedRows.Remove(key);
+                }
+
+                _pendingChanges.Add((key, ChangeOperation.Update, true, row, existed, previous));
+                break;
+            }
+
+            case ChangeOperation.Delete:
+            {
+                if (_inFlightLoads > 0)
+                {
+                    _deletedDuringLoads.Add(key);
+                }
+
+                var hadPrevious = _materializedRows.TryGetValue(key, out var previous);
+                foreach (var slot in _subsets.Values)
+                {
+                    if (slot.IsReleased)
+                    {
+                        continue;
+                    }
+
+                    RemoveKeyFromSlotLocked(slot, key);
+                    if (slot.IsWindowed)
+                    {
+                        // Backfill or shift the Limit/Offset window (including when a row before an Offset page is deleted).
+                        _dirtySlots.Add(slot);
+                    }
+                }
+
+                _materializedRows.Remove(key);
+                if (hadPrevious)
+                {
+                    _pendingChanges.Add((key, ChangeOperation.Delete, false, default, true, previous));
+                }
+                else if (_changesOnlyOptions.Replica == Replica.Full && TryDeserialize(change.Value, out var fullDeleted))
+                {
+                    _pendingChanges.Add((key, ChangeOperation.Delete, false, default, true, fullDeleted));
+                }
+
+                break;
+            }
+        }
+    }
+
+    private bool MatchesSlotWhereLocked(SubsetSlot slot, TRow row) =>
+        slot.Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, slot.Subset.Where, _columnResolver);
+
+    private void AddKeyToSlotLocked(SubsetSlot slot, string electricKey)
+    {
+        if (slot.ElectricKeys.Add(electricKey))
+        {
+            _snapshotKeyRefs[electricKey] = _snapshotKeyRefs.GetValueOrDefault(electricKey) + 1;
+        }
+    }
+
+    private void RemoveKeyFromSlotLocked(SubsetSlot slot, string electricKey)
+    {
+        if (slot.ElectricKeys.Remove(electricKey))
+        {
+            DecrementSnapshotKeyLocked(electricKey);
+        }
+    }
+
+    private SyncBatch<TRow, TKey> BuildLiveBatchLocked()
+    {
+        var touched = new Dictionary<string, (bool HasBefore, TRow? FirstBefore, bool HasAfter, TRow? LatestAfter, bool Deleted)>(StringComparer.Ordinal);
+        foreach (var (eKey, op, hasRow, row, hasPrevious, previous) in _pendingChanges)
+        {
+            if (!touched.TryGetValue(eKey, out var entry))
+            {
+                entry = (hasPrevious, previous, false, default, false);
+            }
+
+            entry = op == ChangeOperation.Delete
+                ? (entry.HasBefore, entry.FirstBefore, false, default, true)
+                : (entry.HasBefore, entry.FirstBefore, hasRow, row, false);
+            touched[eKey] = entry;
+        }
+
+        _pendingChanges.Clear();
+
+        var keyComparer = EqualityComparer<TKey>.Default;
+        var upserts = new Dictionary<TKey, TRow>(keyComparer);
+        var deletes = new HashSet<TKey>(keyComparer);
+
+        foreach (var (_, state) in touched)
+        {
+            if (!state.Deleted && state.HasAfter)
+            {
+                var afterRow = state.LatestAfter!;
+                var k = _keySelector(afterRow);
+                upserts[k] = afterRow;
+                if (state.HasBefore)
+                {
+                    var oldKey = _keySelector(state.FirstBefore!);
+                    if (!keyComparer.Equals(oldKey, k))
+                    {
+                        deletes.Add(oldKey);
+                    }
+                }
+            }
+            else if (state.HasBefore)
+            {
+                deletes.Add(_keySelector(state.FirstBefore!));
+            }
+        }
+
+        if (deletes.Count > 0)
+        {
+            deletes.ExceptWith(upserts.Keys);
+        }
+
+        return new SyncBatch<TRow, TKey>([.. upserts.Values], [.. deletes], IsReset: false, IsSynced: _streamUpToDate);
+    }
+
+    private async Task ReexecuteActiveSubsetsAsync()
+    {
+        List<SubsetSlot>? toRun = null;
+        lock (_gate)
+        {
+            foreach (var slot in _subsets.Values)
+            {
+                if (!slot.IsReleased && TryClaimSlotLoadLocked(slot))
+                {
+                    (toRun ??= []).Add(slot);
+                }
+            }
+        }
+
+        if (toRun is not null)
+        {
+            foreach (var slot in toRun)
+            {
+                await LoadSubsetSlotAsync(slot).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private List<TRow> BuildCachedRowsLocked(SubsetSlot slot)
+    {
+        var result = new List<TRow>(slot.ElectricKeys.Count);
+        foreach (var k in slot.ElectricKeys)
+        {
+            if (_materializedRows.TryGetValue(k, out var row))
+            {
+                result.Add(row);
+            }
+        }
+
+        return result;
+    }
+
+    private void ReplaceSlotKeysLocked(SubsetSlot slot, HashSet<string> nextKeys)
+    {
+        foreach (var added in nextKeys)
+        {
+            if (!slot.ElectricKeys.Contains(added))
+            {
+                _snapshotKeyRefs[added] = _snapshotKeyRefs.GetValueOrDefault(added) + 1;
+            }
+        }
+
+        foreach (var old in slot.ElectricKeys)
+        {
+            if (!nextKeys.Contains(old))
+            {
+                DecrementSnapshotKeyLocked(old);
+            }
+        }
+
+        slot.ElectricKeys = nextKeys;
+    }
+
+    private void ReleaseSlotKeysLocked(SubsetSlot slot)
+    {
+        foreach (var key in slot.ElectricKeys)
+        {
+            DecrementSnapshotKeyLocked(key);
+        }
+
+        slot.ElectricKeys.Clear();
+    }
+
+    private void DecrementSnapshotKeyLocked(string electricKey)
+    {
+        if (!_snapshotKeyRefs.TryGetValue(electricKey, out var count))
+        {
+            return;
+        }
+
+        if (count > 1)
+        {
+            _snapshotKeyRefs[electricKey] = count - 1;
+        }
+        else
+        {
+            _snapshotKeyRefs.Remove(electricKey);
+            _materializedRows.Remove(electricKey);
+        }
+    }
+
+    private bool TryDeserialize(JsonObject value, out TRow row)
+    {
+        try
+        {
+            if (value.Deserialize(_typeInfo) is { } parsed)
+            {
+                row = parsed;
+                return true;
+            }
+        }
+#pragma warning disable CA1031 // Skip malformed rows as Shape<TRow> does.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+
+        row = default!;
+        return false;
+    }
+
+    private bool TryMerge(TRow existing, JsonObject delta, out TRow mergedRow)
+    {
+        try
+        {
+            if (JsonSerializer.SerializeToNode(existing, _typeInfo) is JsonObject node)
+            {
+                foreach (var (column, val) in delta)
+                {
+                    node[column] = val?.DeepClone();
+                }
+
+                return TryDeserialize(node, out mergedRow);
+            }
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+
+        return TryDeserialize(delta, out mergedRow);
+    }
+
+    private void OnStreamError(Exception error)
+    {
+        IObserver<SyncBatch<TRow, TKey>>[] batchObs;
+        Action<Exception>[] subsetErrors;
+        TaskCompletionSource upToDate;
+
+        lock (_deliveryGate)
+        {
+            lock (_gate)
+            {
+                _streamError = error;
+                _streamUpToDate = false;
+                _streamSubscription = null;
+                upToDate = _upToDateTcs;
+                batchObs = [.. _batchObservers];
+                _batchObservers.Clear();
+                subsetErrors = [.. _subsets.Values.Where(static s => !s.HasLoaded).SelectMany(static s => s.Listeners).Select(static l => l.OnError)];
+                _subsets.Clear();
+            }
+
+            upToDate.TrySetException(error);
+            _txIds.Fail(error);
+
+            foreach (var cb in subsetErrors)
+            {
+                cb(error);
+            }
+
+            foreach (var obs in batchObs)
+            {
+                obs.OnError(error);
+            }
+        }
+    }
+
+    private void OnStreamCompleted()
+    {
+        IObserver<SyncBatch<TRow, TKey>>[] batchObs;
+        TaskCompletionSource upToDate;
+
+        lock (_deliveryGate)
+        {
+            lock (_gate)
+            {
+                _streamUpToDate = false;
+                _streamSubscription = null;
+                upToDate = _upToDateTcs;
+                batchObs = [.. _batchObservers];
+                _batchObservers.Clear();
+            }
+
+            upToDate.TrySetException(new InvalidOperationException("The shape stream completed before it was up to date."));
+            _txIds.Complete();
+
+            foreach (var obs in batchObs)
+            {
+                obs.OnCompleted();
+            }
+        }
+    }
+
+    private static void LaunchDetached(Func<Task> work)
+    {
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            _ = Task.Run(work);
+        }
+        else
+        {
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = Task.Run(work);
+            }
+        }
+    }
+
+    private sealed record SubsetListener(Action<IReadOnlyList<TRow>> OnSnapshot, Action<Exception> OnError);
+
+    private sealed class SubsetSlot(LiveSubset subset, SubsetParams parameters)
+    {
+        public LiveSubset Subset { get; } = subset;
+
+        public SubsetParams Params { get; } = parameters;
+
+        public bool IsWindowed => Subset.Limit.HasValue || Subset.Offset is > 0;
+
+        public List<SubsetListener> Listeners { get; } = [];
+
+        public HashSet<string> ElectricKeys { get; set; } = new(StringComparer.Ordinal);
+
+        public bool HasLoaded { get; set; }
+
+        public bool IsLoading { get; set; }
+
+        public bool RefreshPending { get; set; }
+
+        public bool IsReleased { get; set; }
+
+        public CancellationTokenSource Cts { get; } = new();
+    }
+
+    private sealed class NopBatchObserver : IObserver<SyncBatch<TRow, TKey>>
+    {
+        public void OnNext(SyncBatch<TRow, TKey> value)
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
+    }
+
+    private sealed class CoordinatorTxIdTracker
+    {
+        private const int MaxRememberedTxIds = 256;
+
+        private readonly Lock _gate = new();
+        private readonly Queue<ulong> _ring = new(MaxRememberedTxIds);
+        private readonly HashSet<ulong> _seen = [];
+        private readonly HashSet<ulong> _pending = [];
+        private readonly List<ulong> _staged = [];
+        private readonly List<(ulong TxId, TaskCompletionSource Tcs)> _waiters = [];
+        private Exception? _error;
+
+        public void ResetError()
+        {
+            lock (_gate)
+            {
+                _error = null;
+            }
+        }
+
+        public void ResetAll()
+        {
+            lock (_gate)
+            {
+                _pending.Clear();
+                _staged.Clear();
+                _seen.Clear();
+                _ring.Clear();
+            }
+        }
+
+        public void RecordPending(ChangeMessage change)
+        {
+            if (change.Headers["txids"] is not JsonArray array || array.Count == 0)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                foreach (var item in array)
+                {
+                    if (TryReadU64(item, out var txid))
+                    {
+                        _pending.Add(txid);
+                    }
+                }
+            }
+        }
+
+        public void Stage()
+        {
+            lock (_gate)
+            {
+                _staged.AddRange(_pending);
+                _pending.Clear();
+            }
+        }
+
+        public bool IsStagedOrCommitted(ulong txid)
+        {
+            lock (_gate)
+            {
+                return _seen.Contains(txid) || _staged.Contains(txid);
+            }
+        }
+
+        public void CommitBatch()
+        {
+            List<TaskCompletionSource>? ready = null;
+            lock (_gate)
+            {
+                foreach (var txid in _staged)
+                {
+                    RememberLocked(txid);
+                }
+
+                foreach (var txid in _pending)
+                {
+                    RememberLocked(txid);
+                }
+
+                _staged.Clear();
+                _pending.Clear();
+
+                for (var i = _waiters.Count - 1; i >= 0; i--)
+                {
+                    if (_seen.Contains(_waiters[i].TxId))
+                    {
+                        (ready ??= []).Add(_waiters[i].Tcs);
+                        _waiters.RemoveAt(i);
+                    }
+                }
+            }
+
+            if (ready is not null)
+            {
+                foreach (var tcs in ready)
+                {
+                    tcs.TrySetResult();
+                }
+            }
+        }
+
+        public void Fail(Exception error)
+        {
+            TaskCompletionSource[] waiters;
+            lock (_gate)
+            {
+                _error = error;
+                waiters = [.. _waiters.Select(static w => w.Tcs)];
+                _waiters.Clear();
+            }
+
+            foreach (var tcs in waiters)
+            {
+                tcs.TrySetException(error);
+            }
+        }
+
+        public void Complete() =>
+            Fail(new InvalidOperationException("The shape stream stopped before the awaited transaction id arrived."));
+
+        public async Task WaitAsync(ulong txid, Func<IDisposable> retain, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            TaskCompletionSource tcs;
+            (ulong TxId, TaskCompletionSource Tcs) entry;
+
+            lock (_gate)
+            {
+                if (_error is not null)
+                {
+                    ExceptionDispatchInfo.Capture(_error).Throw();
+                }
+
+                if (_seen.Contains(txid))
+                {
+                    return;
+                }
+
+                tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                entry = (txid, tcs);
+                _waiters.Add(entry);
+            }
+
+            using var hold = retain();
+            lock (_gate)
+            {
+                if (_error is not null)
+                {
+                    _waiters.Remove(entry);
+                    ExceptionDispatchInfo.Capture(_error).Throw();
+                }
+
+                if (_seen.Contains(txid))
+                {
+                    _waiters.Remove(entry);
+                    return;
+                }
+            }
+
+            using var reg = ct.Register(() =>
+            {
+                bool removed;
+                lock (_gate)
+                {
+                    removed = _waiters.Remove(entry);
+                }
+
+                if (removed)
+                {
+                    tcs.TrySetCanceled(ct);
+                }
+            });
+
+            await tcs.Task.ConfigureAwait(false);
+        }
+
+        private void RememberLocked(ulong txid)
+        {
+            if (!_seen.Add(txid))
+            {
+                return;
+            }
+
+            if (_ring.Count >= MaxRememberedTxIds)
+            {
+                var oldest = _ring.Dequeue();
+                _seen.Remove(oldest);
+            }
+
+            _ring.Enqueue(txid);
+        }
+
+        private static bool TryReadU64(JsonNode? node, out ulong value)
+        {
+            if (node is JsonValue v)
+            {
+                if (v.TryGetValue<ulong>(out value))
+                {
+                    return true;
+                }
+
+                if (v.TryGetValue<long>(out var signed) && signed >= 0)
+                {
+                    value = (ulong)signed;
+                    return true;
+                }
+
+                if (v.TryGetValue<string>(out var text) && ulong.TryParse(text, CultureInfo.InvariantCulture, out value))
+                {
+                    return true;
+                }
+            }
+
+            value = 0;
+            return false;
+        }
+    }
+}
+
+/// <summary>Per-scope <see cref="ILiveSync{TRow, TKey}"/> view over a shared <see cref="ElectricSubsetCoordinator{TRow, TKey}"/>.</summary>
+internal sealed class ElectricOnDemandSync<TRow, TKey>(ElectricSubsetCoordinator<TRow, TKey> coordinator)
+    : ILiveSync<TRow, TKey>,
+      ILiveSubsetLoader<TRow, TKey>,
+      IColumnAwareSubsetLoader<TRow>,
+      ITxFence<ulong>,
+      ITxFenceDeliveryProbe<ulong>,
+      IObservable<SyncBatch<TRow, TKey>>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly Lock _gate = new();
+    private readonly List<(IDisposable Sub, IObserver<SyncBatch<TRow, TKey>> Observer)> _subscriptions = [];
+    private readonly List<IDisposable> _subsetHandles = [];
+    private bool _disposed;
+
+    public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    internal ElectricSubsetCoordinator<TRow, TKey> Coordinator => coordinator;
+
+    public void SetColumnResolver(LiveColumnResolver<TRow> resolver) => coordinator.SetColumnResolver(resolver);
+
+    public bool IsTerminated
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
+    {
+        ArgumentNullException.ThrowIfNull(observer);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                observer.OnError(new ObjectDisposedException(nameof(ElectricOnDemandSync<TRow, TKey>)));
+                return Disposable.Empty;
+            }
+        }
+
+        var sub = coordinator.SubscribeBatches(observer);
+        var entry = (sub, observer);
+        var disposedDuring = false;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                disposedDuring = true;
+            }
+            else
+            {
+                _subscriptions.Add(entry);
+            }
+        }
+
+        if (disposedDuring)
+        {
+            sub.Dispose();
+            return Disposable.Empty;
+        }
+
+        return Disposable.Create(() =>
+        {
+            lock (_gate)
+            {
+                _subscriptions.Remove(entry);
+            }
+
+            sub.Dispose();
+        });
+    }
+
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                onError(new ObjectDisposedException(nameof(ElectricOnDemandSync<TRow, TKey>)));
+                return Disposable.Empty;
+            }
+        }
+
+        var handle = coordinator.SubscribeSubset(subset, onSnapshot, onError);
+        var disposedDuring = false;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                disposedDuring = true;
+            }
+            else
+            {
+                _subsetHandles.Add(handle);
+            }
+        }
+
+        if (disposedDuring)
+        {
+            handle.Dispose();
+            return Disposable.Empty;
+        }
+
+        return Disposable.Create(() =>
+        {
+            lock (_gate)
+            {
+                _subsetHandles.Remove(handle);
+            }
+
+            handle.Dispose();
+        });
+    }
+
+    public Task WaitForTxAsync(ulong token, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        coordinator.WaitForTxAsync(token, timeout, cancellationToken);
+
+    public bool IsDeliveringOrSeen(ulong token) => coordinator.IsDeliveringOrSeen(token);
+
+    public ValueTask DisposeAsync()
+    {
+        (IDisposable Sub, IObserver<SyncBatch<TRow, TKey>> Observer)[] subs;
+        IDisposable[] handles;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            _disposed = true;
+            subs = [.. _subscriptions];
+            _subscriptions.Clear();
+            handles = [.. _subsetHandles];
+            _subsetHandles.Clear();
+        }
+
+        foreach (var h in handles)
+        {
+            h.Dispose();
+        }
+
+        foreach (var (sub, obs) in subs)
+        {
+            sub.Dispose();
+            try
+            {
+                obs.OnCompleted();
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Progressive Electric sync: serves fast initial query subsets from <see cref="ElectricSubsetCoordinator{TRow, TKey}"/>
+/// (<see cref="LogMode.ChangesOnly"/>) while syncing the full <see cref="LogMode.Full"/> shape in the background via
+/// <see cref="ElectricLiveSync{TRow, TKey}"/>, transitioning permanently to the full shape once it catches up.
+/// </summary>
+internal sealed class ElectricProgressiveSync<TRow, TKey>(
+    ElectricLiveSync<TRow, TKey> fullSync,
+    ElectricSubsetCoordinator<TRow, TKey> subsetCoordinator)
+    : ILiveSync<TRow, TKey>,
+      ILiveSubsetLoader<TRow, TKey>,
+      IColumnAwareSubsetLoader<TRow>,
+      ITxFence<ulong>,
+      ITxFenceDeliveryProbe<ulong>,
+      IObservable<SyncBatch<TRow, TKey>>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly Lock _gate = new();
+    private readonly List<IDisposable> _subsetHandles = [];
+    private volatile bool _fullSynced;
+    private bool _disposed;
+
+    public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    public void SetColumnResolver(LiveColumnResolver<TRow> resolver) => subsetCoordinator.SetColumnResolver(resolver);
+
+    public LiveSeed<TRow>? CreateSeed() => fullSync.CreateSeed();
+
+    public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
+    {
+        ArgumentNullException.ThrowIfNull(observer);
+        var gate = new Lock();
+        var fullLanded = false;
+        IDisposable? changesOnlySub = null;
+
+        // Subscribe full shape first: if warm in IElectricClient cache, it replays IsSynced=true synchronously here,
+        // setting fullLanded = true so no ChangesOnly stream is opened at all!
+        var fullSub = fullSync.Batches.Subscribe(
+            batch =>
+            {
+                IDisposable? releaseChanges = null;
+                lock (gate)
+                {
+                    if (batch.IsSynced)
+                    {
+                        fullLanded = true;
+                        _fullSynced = true;
+                        releaseChanges = changesOnlySub;
+                        changesOnlySub = null;
+                    }
+                }
+
+                releaseChanges?.Dispose();
+                observer.OnNext(batch);
+            },
+            observer.OnError,
+            observer.OnCompleted);
+
+        lock (gate)
+        {
+            if (!fullLanded)
+            {
+                changesOnlySub = subsetCoordinator.SubscribeBatches(new ChangesOnlyForwarder(gate, () => fullLanded, observer));
+            }
+        }
+
+        return Disposable.Create(() =>
+        {
+            IDisposable? cSub;
+            lock (gate)
+            {
+                cSub = changesOnlySub;
+                changesOnlySub = null;
+            }
+
+            cSub?.Dispose();
+            fullSub.Dispose();
+        });
+    }
+
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError)
+    {
+        if (_fullSynced)
+        {
+            return Disposable.Empty;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || _fullSynced)
+            {
+                return Disposable.Empty;
+            }
+        }
+
+        var handle = subsetCoordinator.SubscribeSubset(subset, onSnapshot, onError);
+        var disposedDuring = false;
+        lock (_gate)
+        {
+            if (_disposed || _fullSynced)
+            {
+                disposedDuring = true;
+            }
+            else
+            {
+                _subsetHandles.Add(handle);
+            }
+        }
+
+        if (disposedDuring)
+        {
+            handle.Dispose();
+            return Disposable.Empty;
+        }
+
+        return Disposable.Create(() =>
+        {
+            lock (_gate)
+            {
+                _subsetHandles.Remove(handle);
+            }
+
+            handle.Dispose();
+        });
+    }
+
+    public Task WaitForTxAsync(ulong token, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        _fullSynced
+            ? fullSync.WaitForTxAsync(token, timeout, cancellationToken)
+            : Task.WhenAny(
+                fullSync.WaitForTxAsync(token, timeout, cancellationToken),
+                subsetCoordinator.WaitForTxAsync(token, timeout, cancellationToken)).Unwrap();
+
+    public bool IsDeliveringOrSeen(ulong token) =>
+        fullSync.IsDeliveringOrSeen(token) || (!_fullSynced && subsetCoordinator.IsDeliveringOrSeen(token));
+
+    public ValueTask DisposeAsync()
+    {
+        IDisposable[] handles;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            _disposed = true;
+            handles = [.. _subsetHandles];
+            _subsetHandles.Clear();
+        }
+
+        foreach (var h in handles)
+        {
+            h.Dispose();
+        }
+
+        return fullSync.DisposeAsync();
+    }
+
+    private sealed class ChangesOnlyForwarder(
+        Lock gate,
+        Func<bool> isFullLanded,
+        IObserver<SyncBatch<TRow, TKey>> inner) : IObserver<SyncBatch<TRow, TKey>>
+    {
+        public void OnNext(SyncBatch<TRow, TKey> value)
+        {
+            // Forward only incremental live delta batches before full sync lands (skip the initial empty reset).
+            if (value.IsReset)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                if (isFullLanded())
+                {
+                    return;
+                }
+
+                inner.OnNext(value with { IsSynced = false });
+            }
+        }
+
+        public void OnError(Exception error)
+        {
+            // Full shape stream governs fatal errors in Progressive mode unless full hasn't landed and also fails.
+        }
+
+        public void OnCompleted()
+        {
+        }
+    }
+}

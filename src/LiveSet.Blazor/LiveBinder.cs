@@ -85,7 +85,16 @@ public sealed class LiveBinder : IDisposable
         return Bind<LiveQueryBinding<TRow, TKey>>(
             SlotKey(key, callerFile, callerLine),
             bindingDeps,
-            () => new LiveQueryBinding<TRow, TKey>(table.Connect, [table], order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit));
+            () =>
+            {
+                if (table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager })
+                {
+                    var q = order is null && limit is { } max ? table.Limit(max) : table.Query();
+                    return new LiveQueryBinding<TRow, TKey>(() => q.Changes, q.Sources, order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
+                }
+
+                return new LiveQueryBinding<TRow, TKey>(table.Connect, [table], order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
+            });
     }
 
     /// <summary>
@@ -113,7 +122,7 @@ public sealed class LiveBinder : IDisposable
             () =>
             {
                 var stream = query() ?? throw new InvalidOperationException("The query factory returned null.");
-                return new LiveQueryBinding<TView, TKey>(() => stream.Changes, stream.Sources, order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
+                return new LiveQueryBinding<TView, TKey>(() => stream.Changes, stream.Sources, order ?? stream.Order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
             });
     }
 

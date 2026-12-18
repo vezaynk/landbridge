@@ -164,6 +164,12 @@ public interface ITxFence<in TTxToken>
     // Completes after the batch containing the token has been delivered (and so posted to every reading table's gate).
     Task WaitForTxAsync(TTxToken token, TimeSpan timeout, CancellationToken cancellationToken = default);
 }
+
+public interface ILiveSubsetLoader<TRow, TKey> where TRow : notnull where TKey : notnull
+{
+    // Subscribes to a normalized query subset (Where, OrderBy, Limit, Offset) for OnDemand and Progressive sync modes.
+    IDisposable SubscribeSubset(LiveSubset subset, Action<IReadOnlyList<TRow>> onSnapshot, Action<Exception> onError);
+}
 ```
 
 Rules:
@@ -355,14 +361,24 @@ source.Filter((status, owner), (row, s, o) => row.Status == s && row.OwnerId == 
 
 implemented on DynamicData's `Filter(IObservable<Func<T, bool>>)`.
 
-### 7.3 LINQ operators, `LiveStream`, `LiveOrder` and Joins
+### 7.3 LINQ operators, `Filter` vs `Where`, `LiveTableQuery`, `LiveStream`, `LiveOrder` and Joins
 
-`LiveStream<T, TKey>` wraps `IObservable<IChangeSet<T, TKey>>` while carrying `IReadOnlyList<ILiveStatus> Sources` across
-query operators so `UseLiveQuery` automatically infers which tables' loading and error status to track.
+`LiveStream<T, TKey>` wraps `IObservable<IChangeSet<T, TKey>>` while carrying `IReadOnlyList<ILiveStatus> Sources` (and optional `IComparer<T>? Order`) across
+query operators so `UseLiveQuery` automatically infers which tables or subset loads govern loading, error status, and ordering.
 
-- **Filtering, projection, ordering, and single-row watch:**
-  - `Where` (static predicate or with 1–3 `IObservable<TVar>` / `ReactiveVar<T>` parameters) and `Select` on tables,
-    `LiveStream<T, TKey>`, and raw DynamicData change sets.
+- **Table-head `Filter` (in-memory delegate) vs `Where` (expression pushdown + in-memory filter):**
+  - Because C# cannot disambiguate `Func<TRow, bool>` and `Expression<Func<TRow, bool>>` overloads for lambdas on the same receiver, `ILiveTable<TRow, TKey>` splits them cleanly by name:
+    - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.
+    - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, and automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), and **always** evaluates the full C# predicate in memory as well.
+    - Past the table head (on `LiveStream<T, TKey>` and `IObservable<IChangeSet<T, TKey>>`), both `Where(Func<T, bool>)` and `Filter(Func<T, bool>)` remain pure in-memory operators.
+  - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
+  - **Conservative translation rule:** expression translation never narrows. Untranslatable conjuncts inside `&&` are dropped from the pushed-down `LiveSubset.Where` (broadening the server request while the full C# predicate filters in memory); untranslatable disjuncts inside `||` (including De Morgan negations `!(A && Untranslated)`) broaden that branch to unconditional (`null`), with optional diagnostics via `LiveSubsetOptions.OnUntranslated` or hard failure via `.OnDemand(strict: true)`. Server `Limit`/`Offset` is pushed down only when every `Where` and `OrderBy` clause translated faithfully without broadening.
+  - **Sync modes (`LiveSyncMode`):**
+    - `Eager` (default): syncs the full shape/source upfront and evaluates queries in memory.
+    - `.OnDemand(...)`: starts empty, collapses identical active `LiveSubset` requests across queries and scopes, reference-counts retained rows and evicts unreferenced rows on query disposal (preserving pending optimistic overlays and `VisibleWhen`), and performs **stale-while-revalidate** reactive parameter transitions (keeping the previous subset's rows displayed with zero empty flicker until the new subset's snapshot lands).
+    - `.Progressive(...)`: loads requested query subsets immediately for fast first paint while syncing the full source in the background, then releases subset handles and transitions permanently to eager without row flicker.
+- **Projection, single-row watch, and ordering:**
+  - `Select` on tables, `LiveStream<T, TKey>`, and raw DynamicData change sets.
   - `Watch(key)` returns `IObservable<Optional<TRow>>` for one key (replaying the current `Optional` immediately and
     suppressing unchanged updates).
   - `LiveOrder.By` / `ByDescending` / `ThenBy` / `ThenByDescending` / `Reverse` constructs AOT-safe `IComparer<T>` chains.
@@ -420,10 +436,7 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
   stays subscribed for its next value). A selector that throws for a row puts it in no group and fails the queries on
   that index with the exception, as a throwing `Where` predicate fails its query; the table's own `Error` is not set,
   and new queries work again once the row changes or leaves. A query whose subscriber throws ends alone.
-- **Toward #409.** `ByProject.Is(x)` is an equality condition on a known value with a parameter, the shape the
-  query-driven sync design needs to send a condition to the source. `Where(t => t.ProjectId == p)` does not pick an
-  index automatically yet; TanStack does this by inspecting its query expressions, which needs the expression-based
-  `Where` in issue #409. Range and ordered indexes are not provided.
+- **Relationship to expression `Where`.** `ByProject.Is(x)` groups in-memory rows in O(1) across hundreds of concurrent per-key queries on large eager/progressive tables, whereas `table.Where(t => t.ProjectId == p)` pushes the filter down to `.OnDemand()` / `.Progressive()` connectors via `LiveSubset`. Automatic routing of expression `Where` onto a registered `LiveIndex` and range/ordered indexes remain future optimizations.
 
 ## 8. Blazor (`LiveSet.Blazor`)
 
@@ -461,9 +474,11 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   the table's comparer still governs the table itself (`Connect()`, resets, the handoff).
 - Loading is tracked automatically on the `ILiveTable` and `LiveStream` overloads (via `LiveStream.Sources`) and
   explicitly on the raw `IChangeSet` `waitFor` overload (on the raw `IChangeSet` overload without `waitFor`, `IsLoading`
-  is `false`). `IsLoading` stays `true` until every tracked table reports `IsSynced`, driven by their status streams so
-  it clears for empty tables too, and latches `false` once synced so an identity switch doesn't flash a loading state;
-  use `ObserveStatus` for live status.
+  is `false`). On `OnDemand` and Phase-1 `Progressive` tables, each `LiveTableQuery` supplies its own per-query
+  `ILiveStatus` in `Sources`, so `IsLoading` stays `true` on initial mount until *that query's* subset snapshot has landed
+  (even if another subset on the same table already loaded), and stays `false` during stale-while-revalidate reactive
+  parameter changes. When `order` is omitted on `UseLiveQuery`, it automatically inherits `LiveStream.Order` from fluent
+  `OrderBy` / `ThenBy` clauses.
 - `UseLiveRow` binds a single key via `Watch(key)` and exposes `Value`, `HasValue`, `IsLoading` and `Error`.
 - `TrackMutation` observes `LiveTransaction.IsPersisted` without `async void`, surfacing the latest fault in
   `MutationError` (cleared by newer settled mutations or `ClearMutationError()`).
@@ -665,6 +680,17 @@ Not needed: an eviction signal. A table disposes its source as soon as it is no 
 `Shape` (with its rows) cached for its idle window, so reconnecting rebuilds from the shape's current rows without a
 network fetch.
 
+### 9.5.1 Query-driven Electric subsets (`.OnDemand()` and `.Progressive()`)
+
+- **`.OnDemand()`** opens one shared `LogMode.ChangesOnly` `ShapeStream` per shape (`ElectricSubsetCoordinator`),
+  translates each `LiveSubset` into parameterized SQL (`SubsetExpression`, `SubsetOrderBy`, `Limit`, `Offset`, using
+  `PgArray.Literal` for `= ANY($n)` and 3-valued null-safe `!=`), collapses identical subset requests across queries and
+  scopes into a single `ShapeStream.RequestSnapshotAsync` call, merges `Replica.Default` partial live updates into
+  retained rows, re-executes active subsets automatically on 409 `must-refetch` rotations, and preserves synchronous
+  `ITxFence<ulong>` ordering.
+- **`.Progressive()`** serves fast initial query subsets through the `ChangesOnly` coordinator while syncing the full
+  `LogMode.Full` shape in the background via `ElectricLiveSync`, detaching the `ChangesOnly` coordinator permanently once
+  the full shape catches up.
 ### 9.6 Local sources (`LiveSet`, `LiveSet.BrowserStorage`)
 
 TanStack DB's `localOnlyCollectionOptions` and `localStorageCollectionOptions` are connectors like any other; so are
@@ -744,11 +770,14 @@ reaches the next poll. A prerender seed only hydrates the table it was handed to
 fetched, so a seed (which the browser supplies) never reaches another scope. If the pull's first fetch fails, a table
 holding its own seed keeps it (with `KeepStaleOnPollError`), and only the tables with nothing get the error; the pull
 keeps running. Each table still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
+In `.OnDemand()` and `.Progressive()` modes, `FetchRequest.Subset` carries the normalized `LiveSubset` (`null` for full
+pulls); identical `(PartitionKey, LiveSubset)` pulls are reference-counted and shared across scopes, polled on
+`PollInterval` only while active, and refreshed together on `RefetchAsync` / `RefreshAsync`.
 
 ## 10. Non-goals for v1
 
 - Manual (`autoCommit: false`) transactions held in `Pending` before an explicit commit (v1.1; §6.3 keeps the rollback rule ready).
-- On-demand subset sync (`RequestSnapshotAsync` pushdown).
+- Query-driven sync follow-ups: range/pagination delta-window fetching, batched foreign-key `IN (...)` pushdown across joins, and custom query rewrite interceptors.
 - SQLite WASM local persistence, and pending mutations that survive a reload (a durable outbox).
 - Browser visibility pausing in `LiveSet.Blazor` (`LiveSet.ElectricSql`'s `BrowserVisibility` /
   `AddElectricBrowserVisibility()` and `ElectricSql`'s `IRuntimeVisibility` hook pause Electric streams in hidden
