@@ -344,5 +344,70 @@ public sealed partial class SubsetTranslationTests
         Assert.Equal([3], cache.Items.Select(r => r.Id));
     }
 
+    [Fact]
+    public void FloatingPointOrderBy_WithholdsOrderByAndLimitFromPushdown_SoNaNFirstPageMatchesEager()
+    {
+        FloatScoreRow[] seed =
+        [
+            new(2, "finite", Score: 1.0, FloatScore: 1.0f, NullableScore: 1.0),
+            new(1, "nan", Score: double.NaN, FloatScore: float.NaN, NullableScore: double.NaN),
+            new(3, "null-opt", Score: 2.0, FloatScore: 2.0f, NullableScore: null),
+        ];
+
+        var odSrc = new InMemoryLiveSource<FloatScoreRow, int>(r => r.Id);
+        var eagerSrc = new InMemoryLiveSource<FloatScoreRow, int>(r => r.Id);
+        odSrc.Default.Reset(seed);
+        eagerSrc.Default.Reset(seed);
+
+        var odServices = new ServiceCollection();
+        odServices.AddLiveSet().AddTable<FloatScoreRow, int>(r => r.Id, t => t.InMemory(odSrc).OnDemand());
+        var eagerServices = new ServiceCollection();
+        eagerServices.AddLiveSet().AddTable<FloatScoreRow, int>(r => r.Id, t => t.InMemory(eagerSrc));
+
+        using var odSp = odServices.BuildServiceProvider();
+        using var eagerSp = eagerServices.BuildServiceProvider();
+        using var odScope = odSp.CreateScope();
+        using var eagerScope = eagerSp.CreateScope();
+        var odTable = odScope.ServiceProvider.GetRequiredService<ILiveTable<FloatScoreRow, int>>();
+        var eagerTable = eagerScope.ServiceProvider.GetRequiredService<ILiveTable<FloatScoreRow, int>>();
+
+        // 1. double OrderBy + Limit(1): NaN sorts before 1.0 in Comparer<double>.Default (opposite of Postgres),
+        // so OrderBy and Limit stay client-side and OnDemand picks Id=1 matching Eager!
+        using (var odDouble = odTable.OrderBy(r => r.Score).Limit(1).AsObservableCache())
+        using (var eagerDouble = eagerTable.OrderBy(r => r.Score).Limit(1).AsObservableCache())
+        {
+            var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
+            Assert.Empty(pushed.OrderBy);
+            Assert.Null(pushed.Limit);
+            Assert.Equal([1], eagerDouble.Items.Select(r => r.Id));
+            Assert.Equal([1], odDouble.Items.Select(r => r.Id));
+        }
+
+        // 2. float OrderBy + Limit(1): also withheld from pushdown and picks Id=1!
+        using (var odFloat = odTable.OrderBy(r => r.FloatScore).Limit(1).AsObservableCache())
+        using (var eagerFloat = eagerTable.OrderBy(r => r.FloatScore).Limit(1).AsObservableCache())
+        {
+            var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
+            Assert.Empty(pushed.OrderBy);
+            Assert.Null(pushed.Limit);
+            Assert.Equal([1], eagerFloat.Items.Select(r => r.Id));
+            Assert.Equal([1], odFloat.Items.Select(r => r.Id));
+        }
+
+        // 3. Nullable double? OrderBy + Offset(1).Limit(1): [null (Id=3), NaN (Id=1), 1.0 (Id=2)] -> Offset(1).Limit(1) picks Id=1!
+        using (var odNullable = odTable.OrderBy(r => r.NullableScore).Offset(1).Limit(1).AsObservableCache())
+        using (var eagerNullable = eagerTable.OrderBy(r => r.NullableScore).Offset(1).Limit(1).AsObservableCache())
+        {
+            var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
+            Assert.Empty(pushed.OrderBy);
+            Assert.Null(pushed.Limit);
+            Assert.Null(pushed.Offset);
+            Assert.Equal([1], eagerNullable.Items.Select(r => r.Id));
+            Assert.Equal([1], odNullable.Items.Select(r => r.Id));
+        }
+    }
+
+    public sealed record FloatScoreRow(int Id, string Label, double Score, float FloatScore, double? NullableScore);
+
     private static bool CustomClientPredicate(TaskRow row) => row.Title.Length > 2;
 }

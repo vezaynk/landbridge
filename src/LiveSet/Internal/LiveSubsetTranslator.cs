@@ -448,6 +448,8 @@ internal static class LiveSubsetTranslator
             return false;
         }
 
+        // Note: IEEE 754 float/double are excluded because Comparer<float/double>.Default sorts NaN before -Infinity,
+        // whereas SQL/Postgres sorts NaN after +Infinity.
         return underlying == typeof(bool)
             || underlying == typeof(byte)
             || underlying == typeof(sbyte)
@@ -457,8 +459,6 @@ internal static class LiveSubsetTranslator
             || underlying == typeof(uint)
             || underlying == typeof(long)
             || underlying == typeof(ulong)
-            || underlying == typeof(float)
-            || underlying == typeof(double)
             || underlying == typeof(decimal)
             || underlying == typeof(Guid)
             || underlying == typeof(DateTime)

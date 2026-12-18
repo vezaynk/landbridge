@@ -425,16 +425,6 @@ internal static class KeyPropertyProbe
             return (ulong)seed;
         }
 
-        if (keyType == typeof(float))
-        {
-            return (float)seed;
-        }
-
-        if (keyType == typeof(double))
-        {
-            return (double)seed;
-        }
-
         if (keyType == typeof(decimal))
         {
             return (decimal)seed;
