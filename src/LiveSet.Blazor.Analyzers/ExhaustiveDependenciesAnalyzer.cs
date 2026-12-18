@@ -286,10 +286,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                     if (propRef.Property.SetMethod is null && !IsPrefixOfLargerMemberChain(propRef))
                     {
                         var propChain = ImmutableArray.Create<ISymbol>(propRef.Property);
-                        if (!state.Known.EndsOnDirectOnlyExemptObject(propChain) && IsSatisfiedByDependencies(propChain, state, depth: 0)) { return; }
-                        if (state.VisitedMembers.Add(canonicalProp))
+                        if ((state.Known.EndsOnDirectOnlyExemptObject(propChain) || !IsSatisfiedByDependencies(propChain, state, depth: 0)) &&
+                            state.VisitedMembers.Add(canonicalProp))
                         {
                             TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory, inlineDepth + 1, state);
+                        }
+                        foreach (var child in operation.ChildOperations)
+                        {
+                            WalkOperation(child, rootArgSyntax, scopeMethod, insideDeferredFactory, locationOverride, parameterSubstitutions, inlineDepth, state);
                         }
                         return;
                     }
@@ -743,7 +747,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
             switch (current)
             {
-                case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } when reversed.Count > 0:
+                case not null when reversed.Count > 0 && IsThisInstance(current):
                     current = null;
                     break;
 
@@ -966,8 +970,15 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         return property.OriginalDefinition;
     }
 
-    private static bool IsThisInstance(IOperation? operation) =>
-        UnwrapValueConversions(operation) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance };
+    private static bool IsThisInstance(IOperation? operation, int depth = 0) =>
+        depth <= 8 && UnwrapValueConversions(operation) switch
+        {
+            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
+            IConditionalOperation cond => IsThisInstance(cond.WhenTrue, depth + 1) && IsThisInstance(cond.WhenFalse, depth + 1),
+            ICoalesceOperation coalesce => IsThisInstance(coalesce.Value, depth + 1) && IsThisInstance(coalesce.WhenNull, depth + 1),
+            ISwitchExpressionOperation sw => !sw.Arms.IsEmpty && sw.Arms.All(arm => IsThisInstance(arm.Value, depth + 1)),
+            _ => false,
+        };
 
     private static IOperation? UnwrapValueConversions(IOperation? operation)
     {

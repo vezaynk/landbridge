@@ -1602,6 +1602,70 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Contains("'FilterModel.Search'", diag.GetMessage(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ConditionalAndSwitchThisReceivers_ReportMemberAndCondition_WhileMixedReceiversReportNonThisArms()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class ConditionalThisReceiverComponent : LiveComponentBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public bool Flag { get; set; }
+                [Parameter] public int Mode { get; set; }
+                [Parameter] public string Search { get; set; } = "";
+                [Parameter] public ConditionalThisReceiverComponent OtherComp { get; set; } = default!;
+                [Parameter] public FilterState FilterModel { get; set; } = new();
+                [Parameter] public FilterState OtherFilter { get; set; } = new();
+
+                private string ComputedSearch => Search;
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    // 1. All-'this' conditional/switch receivers continue member extraction from 'this' AND inspect condition
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: Flag);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: Search);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: (Flag, Search));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Mode switch { 0 => this, _ => this }).Search), dependencies: Mode);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).ComputedSearch), dependencies: Search);
+
+                    // 2. Mixed receivers report condition and each non-'this' arm
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.CategoryId == (Flag ? FilterModel : OtherFilter).CategoryId));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(11, diagnostics.Length);
+
+        // Query 1: 'Search' (starts at '(') and 'Flag' (starts at 'Flag')
+        Assert.Equal(["(Flag ? this : this).Search", "Flag"], [GetHighlightedText(source, diagnostics[0]), GetHighlightedText(source, diagnostics[1])]);
+        Assert.Contains("'Search'", diagnostics[0].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Flag'", diagnostics[1].GetMessage(), StringComparison.Ordinal);
+
+        // Query 2 (dependencies: Flag): 'Search'
+        Assert.Contains("'Search'", diagnostics[2].GetMessage(), StringComparison.Ordinal);
+
+        // Query 3 (dependencies: Search): 'Flag'
+        Assert.Contains("'Flag'", diagnostics[3].GetMessage(), StringComparison.Ordinal);
+
+        // Query 5 (switch all-this, dependencies: Mode): 'Search'
+        Assert.Contains("'Search'", diagnostics[4].GetMessage(), StringComparison.Ordinal);
+
+        // Query 6 (ComputedSearch, dependencies: Search): 'Flag'
+        Assert.Contains("'Flag'", diagnostics[5].GetMessage(), StringComparison.Ordinal);
+
+        // Query 7 (mixed this/OtherComp): 'Flag' and 'OtherComp'
+        Assert.Contains("'Flag'", diagnostics[6].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'OtherComp'", diagnostics[7].GetMessage(), StringComparison.Ordinal);
+
+        // Query 8 (mixed FilterModel/OtherFilter): 'Flag', 'FilterModel', 'OtherFilter'
+        Assert.Contains("'Flag'", diagnostics[8].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'FilterModel'", diagnostics[9].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'OtherFilter'", diagnostics[10].GetMessage(), StringComparison.Ordinal);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
