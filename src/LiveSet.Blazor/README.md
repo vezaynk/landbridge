@@ -43,6 +43,21 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 - `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
+- **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
+  `UseLiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue`
+  (`value`, `initial`) and warns
+  when an argument captures an untracked parameter, mutable field/property or local without wrapping it in
+  `UseReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
+  `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence
+  `search.Value`). `[Inject]` services, `readonly`/`const`/`static` members, comparers, callbacks, and reactive streams
+  (`ILiveTable`, `LiveStream`, `LiveIndex`, `LiveIndexMatch`, `ILiveContext`, `ILiveUser`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
+  `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when subscribed directly, while
+  synchronous snapshot reads on them (`Value`, `IsSynced`, `PendingCount`, `Error`) still warn.
+  Scope: the analyzer traces single-assigned locals initialized at declaration, non-overridable computed property
+  getters, private stream fields/auto-properties initialized only once (`OnInitialized`/`OnInitializedAsync`,
+  constructors, field/property initializers), and direct calls or same-instance method groups to non-overridable/static
+  helpers in source; it stays silent on multi-assigned or reassigned streams, virtual/interface calls, and arbitrary
+  delegates to avoid false positives (details in the `ExhaustiveDependenciesAnalyzer` doc comment).
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
   `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every
