@@ -1,8 +1,32 @@
 using System.Runtime.CompilerServices;
+using DynamicData.Kernel;
 using LiveSet;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Fetch;
+
+/// <summary>
+/// Collects direct incremental writes (upserts and deletes) applied to a <c>.Fetch</c> table's synced store
+/// (TanStack DB's <c>collection.utils.writeBatch</c>).
+/// </summary>
+/// <typeparam name="TRow">The row type.</typeparam>
+/// <typeparam name="TKey">The row key type.</typeparam>
+public interface ILiveFetchWriteBatch<TRow, in TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    /// <summary>Upserts <paramref name="row"/> into the synced store.</summary>
+    void Upsert(TRow row);
+
+    /// <summary>Upserts <paramref name="rows"/> into the synced store.</summary>
+    void UpsertRange(IEnumerable<TRow> rows);
+
+    /// <summary>Deletes <paramref name="key"/> from the synced store.</summary>
+    void Delete(TKey key);
+
+    /// <summary>Deletes <paramref name="keys"/> from the synced store.</summary>
+    void DeleteRange(IEnumerable<TKey> keys);
+}
 
 /// <summary>
 /// Pull sources (TanStack DB's <c>queryCollectionOptions</c>). The table refetches after a mutation handler unless
@@ -28,9 +52,11 @@ public static class FetchLiveSetExtensions
     /// </param>
     /// <param name="configure">Polling, stale-on-error and seed revalidation. Optional.</param>
     /// <param name="refetchAfterMutations">
-    /// When <see langword="true"/> (default), each insert, update, delete and batch handler refetches after it returns,
-    /// so the optimistic row is dropped only once the pulled rows are applied. Pass <see langword="false"/> when the
-    /// handler refetches itself, or when it does not need to.
+    /// When <see langword="true"/> (default), each insert, update, delete and batch handler that did not apply a direct
+    /// synced write (<c>WriteUpsert</c>, <c>WriteDelete</c>, <c>WriteBatch</c>) refetches after it returns, so the
+    /// optimistic row is dropped only once the pulled rows are applied. Handlers that call <c>WriteUpsert</c>,
+    /// <c>WriteDelete</c> or <c>WriteBatch</c> automatically skip this post-handler refetch. Pass <see langword="false"/>
+    /// when a handler neither applies direct writes nor needs an automatic refetch.
     /// </param>
     public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
@@ -66,7 +92,8 @@ public static class FetchLiveSetExtensions
                 time,
                 mode,
                 state.Partitions,
-                syncMode));
+                syncMode,
+                builder.Options.GetColumnResolver()));
         };
         builder.Source(factory);
         if (refetchAfterMutations)
@@ -162,6 +189,322 @@ public static class FetchLiveSetExtensions
         return context.WaitForTxAsync(table, FetchRefresh.Now, cancellationToken);
     }
 
+    /// <summary>
+    /// Directly upserts <paramref name="row"/> into this <c>.Fetch</c> table's synced store (for example from a REST
+    /// <c>200 OK</c> / <c>201 Created</c> or GraphQL mutation payload), retires the active transaction's optimistic
+    /// overlay in the same scope turn, and skips the automatic post-handler refetch even when
+    /// <c>refetchAfterMutations</c> is <see langword="true"/> (TanStack DB's <c>writeUpsert</c>).
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteUpsert<TRow, TKey>(this MutationContext<TRow, TKey> context, TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(row);
+        context.WriteBatch(b => b.Upsert(row));
+    }
+
+    /// <summary>
+    /// Directly deletes <paramref name="key"/> from this <c>.Fetch</c> table's synced store, retires the active
+    /// transaction's optimistic overlay in the same scope turn, and skips the automatic post-handler refetch even when
+    /// <c>refetchAfterMutations</c> is <see langword="true"/> (TanStack DB's <c>writeDelete</c>).
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteDelete<TRow, TKey>(this MutationContext<TRow, TKey> context, TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(key);
+        context.WriteBatch(b => b.Delete(key));
+    }
+
+    /// <summary>
+    /// Applies a batch of direct upserts and deletes to this <c>.Fetch</c> table's synced store atomically, retires
+    /// the active transaction's optimistic overlay for the written keys in the same scope turn, and skips the automatic
+    /// post-handler refetch even when <c>refetchAfterMutations</c> is <see langword="true"/> (TanStack DB's <c>writeBatch</c>).
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteBatch<TRow, TKey>(
+        this MutationContext<TRow, TKey> context,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(write);
+        Func<TimeSpan, CancellationToken, Task>? refresh;
+        if (context.Participant is LiveTable<TRow, TKey> live)
+        {
+            refresh = ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional.Some(context.Key), write);
+        }
+        else
+        {
+            refresh = ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write, createRefreshWaiter: true);
+        }
+
+        context.HasDirectSourceWrite = true;
+        if (refresh is not null)
+        {
+            context.AddDirectWriteRefresh(refresh);
+        }
+    }
+
+    /// <inheritdoc cref="WriteUpsert{TRow, TKey}(MutationContext{TRow, TKey}, TRow)"/>
+    public static void WriteUpsert<TRow, TKey>(this BatchMutationContext<TRow, TKey> context, TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(row);
+        context.WriteBatch(b => b.Upsert(row));
+    }
+
+    /// <inheritdoc cref="WriteDelete{TRow, TKey}(MutationContext{TRow, TKey}, TKey)"/>
+    public static void WriteDelete<TRow, TKey>(this BatchMutationContext<TRow, TKey> context, TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(key);
+        context.WriteBatch(b => b.Delete(key));
+    }
+
+    /// <inheritdoc cref="WriteBatch{TRow, TKey}(MutationContext{TRow, TKey}, Action{ILiveFetchWriteBatch{TRow, TKey}})"/>
+    public static void WriteBatch<TRow, TKey>(
+        this BatchMutationContext<TRow, TKey> context,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(write);
+        Func<TimeSpan, CancellationToken, Task>? refresh;
+        if (context.Participant is LiveTable<TRow, TKey> live)
+        {
+            refresh = ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional<TKey>.None, write);
+        }
+        else
+        {
+            refresh = ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write, createRefreshWaiter: true);
+        }
+
+        context.HasDirectSourceWrite = true;
+        if (refresh is not null)
+        {
+            context.AddDirectWriteRefresh(refresh);
+        }
+    }
+
+    /// <summary>
+    /// Directly upserts <paramref name="row"/> into <paramref name="table"/>'s <c>.Fetch</c> synced store from inside a
+    /// multi-table transaction and retires <paramref name="table"/>'s optimistic overlay for that key in the same scope turn.
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteUpsert<TRow, TKey>(
+        this LiveTransactionContext context,
+        ILiveTable<TRow, TKey> table,
+        TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(row);
+        context.WriteBatch(table, b => b.Upsert(row));
+    }
+
+    /// <summary>
+    /// Directly deletes <paramref name="key"/> from <paramref name="table"/>'s <c>.Fetch</c> synced store from inside a
+    /// multi-table transaction and retires <paramref name="table"/>'s optimistic overlay for that key in the same scope turn.
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteDelete<TRow, TKey>(
+        this LiveTransactionContext context,
+        ILiveTable<TRow, TKey> table,
+        TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(key);
+        context.WriteBatch(table, b => b.Delete(key));
+    }
+
+    /// <summary>
+    /// Applies a batch of direct upserts and deletes to <paramref name="table"/>'s <c>.Fetch</c> synced store atomically
+    /// from inside a multi-table transaction and retires <paramref name="table"/>'s optimistic overlay for the written keys
+    /// in the same scope turn.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteBatch<TRow, TKey>(
+        this LiveTransactionContext context,
+        ILiveTable<TRow, TKey> table,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(write);
+        if (table is not LiveTable<TRow, TKey> live)
+        {
+            throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
+        }
+
+        var refresh = ExecuteOnLiveTable(live, context.Transaction, context.OriginContext, Optional<TKey>.None, write);
+        if (refresh is not null)
+        {
+            context.AddPostPersistRefresh(ct => refresh(TimeSpan.FromSeconds(30), ct));
+        }
+    }
+
+    /// <summary>
+    /// Directly upserts <paramref name="row"/> into <paramref name="table"/>'s <c>.Fetch</c> synced store (for example from
+    /// a single-entity GraphQL <c>node(id)</c> query or a push notification), protecting the key against stale in-flight polls.
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteUpsert<TRow, TKey>(this ILiveTable<TRow, TKey> table, TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(row);
+        table.WriteBatch(b => b.Upsert(row));
+    }
+
+    /// <summary>
+    /// Directly deletes <paramref name="key"/> from <paramref name="table"/>'s <c>.Fetch</c> synced store (for example from
+    /// a push notification), protecting the key against stale in-flight polls.
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteDelete<TRow, TKey>(this ILiveTable<TRow, TKey> table, TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(key);
+        table.WriteBatch(b => b.Delete(key));
+    }
+
+    /// <summary>
+    /// Applies a batch of direct upserts and deletes to <paramref name="table"/>'s <c>.Fetch</c> synced store atomically
+    /// (for example fanning out a multi-entity response or push payload), protecting written keys against stale in-flight polls.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteBatch<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(write);
+        if (table is not LiveTable<TRow, TKey> live)
+        {
+            throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
+        }
+
+        ExecuteOnLiveTable(live, transaction: null, originContext: null, Optional<TKey>.None, write);
+    }
+
+    private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnLiveTable<TRow, TKey>(
+        LiveTable<TRow, TKey> live,
+        LiveTransaction? transaction,
+        LiveContext? originContext,
+        Optional<TKey> contextKey,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        long writeSeq = 0;
+        var refresh = live.ExecuteDirectSourceWrite<IFetchWriteTarget<TRow, TKey>, FetchWriteBatchCollector<TRow, TKey>, Func<TimeSpan, CancellationToken, Task>>(
+            transaction,
+            originContext,
+            contextKey,
+            resolveTarget: static fence => ResolveFetchWriteTarget<TRow, TKey>(fence),
+            collectOutsideGate: target =>
+            {
+                var collector = new FetchWriteBatchCollector<TRow, TKey>(target.KeySelector);
+                write(collector);
+                return collector.Count == 0
+                    ? ((FetchWriteBatchCollector<TRow, TKey>, HashSet<TKey>, HashSet<TKey>)?)null
+                    : (collector, collector.TouchedKeys, collector.BuildUpsertedKeySet());
+            },
+            prepareDelivery: (target, _) =>
+            {
+                writeSeq = FetchRefresh.NextStart();
+                var seq = writeSeq;
+                return () => target.IsDirectWriteDeliveredOrSeen(seq);
+            },
+            deliver: (target, collector) =>
+                target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap, createRefreshWaiter: transaction is not null));
+
+        return refresh is null
+            ? null
+            : (fallbackTimeout, ct) => live.AwaitDirectWriteRefreshAsync(refresh, fallbackTimeout, ct);
+    }
+
+    private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnDetachedFence<TRow, TKey>(
+        object? fence,
+        Action<Func<bool>>? registerFenceProbe,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write,
+        bool createRefreshWaiter = false)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        var target = ResolveFetchWriteTarget<TRow, TKey>(fence);
+        var collector = new FetchWriteBatchCollector<TRow, TKey>(target.KeySelector);
+        write(collector);
+        if (collector.Count == 0)
+        {
+            return null;
+        }
+
+        var writeSeq = FetchRefresh.NextStart();
+        registerFenceProbe?.Invoke(() => target.IsDirectWriteDeliveredOrSeen(writeSeq));
+        return target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap, createRefreshWaiter);
+    }
+
+    private static IFetchWriteTarget<TRow, TKey> ResolveFetchWriteTarget<TRow, TKey>(object? fence)
+        where TRow : notnull
+        where TKey : notnull =>
+        fence as IFetchWriteTarget<TRow, TKey>
+        ?? throw new InvalidOperationException(
+            $"Direct synced writes (WriteUpsert, WriteDelete, WriteBatch) require a LiveSet.Fetch table; the source for {typeof(TRow).Name} does not support Fetch direct writes.");
+
     private static void WrapHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder)
         where TRow : notnull
         where TKey : notnull
@@ -171,7 +514,10 @@ public static class FetchLiveSetExtensions
             builder.OnInsert(async ctx =>
             {
                 await (insert(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -180,7 +526,10 @@ public static class FetchLiveSetExtensions
             builder.OnUpdate(async ctx =>
             {
                 await (update(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -189,7 +538,10 @@ public static class FetchLiveSetExtensions
             builder.OnDelete(async ctx =>
             {
                 await (delete(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -198,7 +550,10 @@ public static class FetchLiveSetExtensions
             builder.OnBatch(async ctx =>
             {
                 await (batch(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
-                await ctx.RefetchAsync().ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await ctx.RefetchAsync().ConfigureAwait(false);
+                }
             });
         }
     }
@@ -210,5 +565,86 @@ public static class FetchLiveSetExtensions
         public LiveSourceShare<TRow, TKey> Sharing { get; } = sharing;
 
         public FetchPartitions Partitions { get; } = partitions;
+    }
+
+    private sealed class FetchWriteBatchCollector<TRow, TKey>(Func<TRow, TKey> keySelector) : ILiveFetchWriteBatch<TRow, TKey>
+        where TRow : notnull
+        where TKey : notnull
+    {
+        private readonly List<TKey> _order = [];
+
+        public Dictionary<TKey, (bool HasRow, TRow? Row)> ChangeMap { get; } = new(EqualityComparer<TKey>.Default);
+
+        public HashSet<TKey> TouchedKeys { get; } = new(EqualityComparer<TKey>.Default);
+
+        public int Count => ChangeMap.Count;
+
+        public void Upsert(TRow row)
+        {
+            ArgumentNullException.ThrowIfNull(row);
+            var key = keySelector(row);
+            ArgumentNullException.ThrowIfNull(key);
+            if (TouchedKeys.Add(key))
+            {
+                _order.Add(key);
+            }
+
+            ChangeMap[key] = (true, row);
+        }
+
+        public void UpsertRange(IEnumerable<TRow> rows)
+        {
+            ArgumentNullException.ThrowIfNull(rows);
+            foreach (var row in rows)
+            {
+                Upsert(row);
+            }
+        }
+
+        public void Delete(TKey key)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+            if (TouchedKeys.Add(key))
+            {
+                _order.Add(key);
+            }
+
+            ChangeMap[key] = (false, default);
+        }
+
+        public void DeleteRange(IEnumerable<TKey> keys)
+        {
+            ArgumentNullException.ThrowIfNull(keys);
+            foreach (var key in keys)
+            {
+                Delete(key);
+            }
+        }
+
+        public List<FetchDirectWriteChange<TRow, TKey>> BuildOrderedChanges()
+        {
+            var result = new List<FetchDirectWriteChange<TRow, TKey>>(_order.Count);
+            foreach (var key in _order)
+            {
+                var (hasRow, row) = ChangeMap[key];
+                result.Add(new FetchDirectWriteChange<TRow, TKey>(key, hasRow, row));
+            }
+
+            return result;
+        }
+
+        public HashSet<TKey> BuildUpsertedKeySet()
+        {
+            var set = new HashSet<TKey>(EqualityComparer<TKey>.Default);
+            foreach (var (key, (hasRow, _)) in ChangeMap)
+            {
+                if (hasRow)
+                {
+                    set.Add(key);
+                }
+            }
+
+            return set;
+        }
     }
 }

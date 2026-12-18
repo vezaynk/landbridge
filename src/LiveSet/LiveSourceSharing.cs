@@ -351,10 +351,15 @@ public sealed class LiveSourceShare<TRow, TKey>
     }
 
     private sealed class LeaseSubsetLoader(LeaseSync lease, ILiveSubsetLoader<TRow, TKey> upstream)
-        : ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>
+        : ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>, IPreSyncSubsetLoader<TRow>
     {
         public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
             (upstream as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(resolver);
+
+        public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset) =>
+            !lease.IsTerminated && upstream is IPreSyncSubsetLoader<TRow> pre
+                ? pre.TryGetPreSyncRows(subset)
+                : null;
 
         public IDisposable SubscribeSubset(
             LiveSubset subset,

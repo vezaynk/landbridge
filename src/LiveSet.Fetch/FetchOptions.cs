@@ -10,7 +10,7 @@ public readonly record struct FetchRefresh
 {
     private static long _next;
 
-    private FetchRefresh(long minStart) => MinStart = minStart;
+    internal FetchRefresh(long minStart) => MinStart = minStart;
 
     /// <summary>The minimum fetch-start sequence that satisfies this token. A start at or after it counts.</summary>
     internal long MinStart { get; }

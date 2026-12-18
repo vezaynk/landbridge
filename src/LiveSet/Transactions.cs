@@ -182,6 +182,40 @@ public sealed class MutationContext<TRow, TKey>
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
 
+    internal object? Fence => _fence;
+
+    internal bool HasDirectSourceWrite { get; set; }
+
+    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
+
+    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
+    {
+        if (PendingDirectWriteRefresh is not { } existing)
+        {
+            PendingDirectWriteRefresh = refresh;
+            return;
+        }
+
+        PendingDirectWriteRefresh = async (timeout, ct) =>
+        {
+            await existing(timeout, ct).ConfigureAwait(false);
+            await refresh(timeout, ct).ConfigureAwait(false);
+        };
+    }
+
+    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
+    {
+        var refresh = PendingDirectWriteRefresh;
+        PendingDirectWriteRefresh = null;
+        if (refresh is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
+        return refresh(_fenceTimeout, effectiveToken);
+    }
+
     /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
     internal ILiveTransactionParticipant? Participant { get; init; }
 

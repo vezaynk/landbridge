@@ -799,6 +799,136 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             $"The LiveSet table for {typeof(TRow).Name} source ended before the fence token was delivered.");
     }
 
+    /// <summary>
+    /// Resolves the current source's fence (attaching or reconnecting once if terminated), runs <paramref name="collectOutsideGate"/>
+    /// outside the scope's gate so user staging callbacks hold no internal locks, registers a per-entry delivery probe for
+    /// <paramref name="transaction"/>, runs <paramref name="deliver"/> outside the scope's gate while holding the attachment,
+    /// and drains the scope's gate before returning so any posted batch is already applied.
+    /// </summary>
+    internal TResult? ExecuteDirectSourceWrite<TTarget, TBatch, TResult>(
+        LiveTransaction? transaction,
+        LiveContext? originContext,
+        Optional<TKey> contextKey,
+        Func<object?, TTarget> resolveTarget,
+        Func<TTarget, (TBatch Batch, HashSet<TKey> TouchedKeys, HashSet<TKey> UpsertedKeys)?> collectOutsideGate,
+        Func<TTarget, TBatch, Func<bool>> prepareDelivery,
+        Func<TTarget, TBatch, TResult?> deliver)
+    {
+        if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+        {
+            throw transaction.AbortError ?? new LiveContextChangedException();
+        }
+
+        using (_scope.Enter())
+        {
+            ValidateDirectWriteStateUnderGate(transaction, originContext);
+            if (IsCurrent(_attachment) && _attachment!.IsTerminated)
+            {
+                _reconnectTerminated = true;
+            }
+        }
+
+        using var hold = Hold();
+        TTarget target;
+        Attachment expectedAttachment;
+        using (_scope.Enter())
+        {
+            ValidateDirectWriteStateUnderGate(transaction, originContext);
+            expectedAttachment = RequireLiveAttachmentUnderGate();
+            target = resolveTarget(expectedAttachment.Created.Fence);
+        }
+
+        var collected = collectOutsideGate(target);
+        if (collected is not { } c)
+        {
+            return default;
+        }
+
+        List<TKey>? extraRecomputeKeys = null;
+        using (_scope.Enter())
+        {
+            ValidateDirectWriteStateUnderGate(transaction, originContext);
+            var currentAttachment = RequireLiveAttachmentUnderGate();
+            if (!ReferenceEquals(currentAttachment, expectedAttachment))
+            {
+                target = resolveTarget(currentAttachment.Created.Fence);
+            }
+
+            var probe = prepareDelivery(target, c.Batch);
+            if (transaction is not null)
+            {
+                extraRecomputeKeys = AddDirectWriteProbeUnderGate(transaction, c.TouchedKeys, c.UpsertedKeys, contextKey, probe);
+            }
+        }
+
+        var result = deliver(target, c.Batch);
+
+        using (_scope.Enter())
+        {
+            if (transaction is not null && extraRecomputeKeys is { Count: > 0 })
+            {
+                Recompute(extraRecomputeKeys);
+            }
+        }
+
+        return result;
+    }
+
+    internal async Task AwaitDirectWriteRefreshAsync(
+        Func<TimeSpan, CancellationToken, Task> refresh,
+        TimeSpan fallbackTimeout,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan timeout;
+        using (_scope.Enter())
+        {
+            timeout = _life == TableLife.Live ? _options.FenceTimeout : fallbackTimeout;
+        }
+
+        await refresh(timeout, cancellationToken).ConfigureAwait(false);
+        using (_scope.Enter())
+        {
+        }
+    }
+
+    private void ValidateDirectWriteStateUnderGate(LiveTransaction? transaction, LiveContext? originContext)
+    {
+        ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+        if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+        {
+            throw transaction.AbortError ?? new LiveContextChangedException();
+        }
+
+        if (originContext is not null && _resolved is not null)
+        {
+            var originResolved = _registration.Factory.Resolve(new LiveSourceRequest(originContext));
+            if (!_resolved.Equals(originResolved))
+            {
+                throw new LiveContextChangedException();
+            }
+        }
+    }
+
+    private Attachment RequireLiveAttachmentUnderGate()
+    {
+        var attachment = IsCurrent(_attachment) ? _attachment : null;
+        if (attachment is null)
+        {
+            throw new InvalidOperationException(
+                $"The LiveSet table for {typeof(TRow).Name} has no source (the context is not known yet, or attaching failed: see Error).",
+                _contextError ?? _attachError);
+        }
+
+        if (attachment.IsTerminated)
+        {
+            throw new InvalidOperationException(
+                $"The LiveSet table for {typeof(TRow).Name} source has ended.",
+                _attachError ?? attachment.Error);
+        }
+
+        return attachment;
+    }
+
     private void SignalEndedWaitsUnderGate(Attachment? target, Exception? error)
     {
         if (_endedWaits is null)
@@ -1162,6 +1292,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             _options.FenceTimeout,
             cancellationToken)
         {
+            Context = stagedContext,
             BeforeLocalPublish = () => BeginLocalHandoff(transaction),
             RegisterFenceProbe = p => AddFenceProbe(transaction, p),
             Participant = this,
@@ -1190,7 +1321,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             return;
         }
 
-        if (task.IsCompletedSuccessfully)
+        if (task.IsCompletedSuccessfully && context.PendingDirectWriteRefresh is null)
         {
             CompleteTransaction(transaction, finishTransaction: true);
             extraHold?.Dispose();
@@ -1198,15 +1329,24 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
         else
         {
-            _ = AwaitBatchAsync(transaction, task, extraHold, batchCts);
+            _ = AwaitBatchAsync(transaction, task, context, extraHold, batchCts);
         }
     }
 
-    private async Task AwaitBatchAsync(LiveTransaction transaction, Task task, IDisposable? extraHold, CancellationTokenSource batchCts)
+    private async Task AwaitBatchAsync(
+        LiveTransaction transaction,
+        Task task,
+        BatchMutationContext<TRow, TKey> context,
+        IDisposable? extraHold,
+        CancellationTokenSource batchCts)
     {
         try
         {
             await task.ConfigureAwait(false);
+            if (context.PendingDirectWriteRefresh is not null)
+            {
+                await context.ConsumeDirectWriteRefreshAsync().ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
@@ -1230,7 +1370,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         if (_options.OnBatch is { } onBatch)
         {
-            return onBatch(context) ?? Task.CompletedTask;
+            return RunOnBatchHandlerAsync(onBatch, context, cancellationToken);
         }
 
         var hasAnyItemHandler = false;
@@ -1250,6 +1390,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
 
         return !hasAnyItemHandler ? Task.CompletedTask : RunSequentialItemHandlersAsync(context, cancellationToken);
+
+        static async Task RunOnBatchHandlerAsync(
+            Func<BatchMutationContext<TRow, TKey>, Task> handler,
+            BatchMutationContext<TRow, TKey> ctx,
+            CancellationToken ct)
+        {
+            var batchTask = handler(ctx);
+            if (batchTask is not null)
+            {
+                await batchTask.ConfigureAwait(false);
+            }
+
+            if (ctx.PendingDirectWriteRefresh is not null)
+            {
+                await ctx.ConsumeDirectWriteRefreshAsync(ct).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task RunSequentialItemHandlersAsync(BatchMutationContext<TRow, TKey> batch, CancellationToken cancellationToken)
@@ -1285,6 +1442,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 cancellationToken)
             {
                 Change = mutation.Change,
+                Context = batch.Context,
                 BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
                 RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
                 Participant = this,
@@ -1293,6 +1451,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             if (task is not null)
             {
                 await task.ConfigureAwait(false);
+            }
+
+            if (itemCtx.PendingDirectWriteRefresh is not null)
+            {
+                await itemCtx.ConsumeDirectWriteRefreshAsync(cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -1573,21 +1736,25 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             return;
         }
 
-        if (task.IsCompletedSuccessfully)
+        if (task.IsCompletedSuccessfully && context.PendingDirectWriteRefresh is null)
         {
             Complete(entry);
         }
         else
         {
-            _ = AwaitAsync(entry, task);
+            _ = AwaitAsync(entry, task, context);
         }
     }
 
-    private async Task AwaitAsync(TxEntry entry, Task task)
+    private async Task AwaitAsync(TxEntry entry, Task task, MutationContext<TRow, TKey> context)
     {
         try
         {
             await task.ConfigureAwait(false);
+            if (context.PendingDirectWriteRefresh is not null)
+            {
+                await context.ConsumeDirectWriteRefreshAsync().ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
@@ -1796,6 +1963,82 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         return true;
     }
 
+    private bool IsEntryFenceSatisfiedUnderGate(TxEntry entry) =>
+        IsFenceSatisfiedUnderGate(entry.Transaction) || entry.DirectWriteProbe?.Invoke() == true;
+
+    private List<TKey>? AddDirectWriteProbeUnderGate(
+        LiveTransaction transaction,
+        HashSet<TKey> touchedKeys,
+        HashSet<TKey> upsertedKeys,
+        Optional<TKey> contextKey,
+        Func<bool> probe)
+    {
+        if (!_byTransaction.TryGetValue(transaction, out var entries))
+        {
+            return null;
+        }
+
+        List<TKey>? extraRecomputeKeys = null;
+        var entryKeys = new HashSet<TKey>(_keyComparer);
+        var probedReplacedEntries = 0;
+        foreach (var entry in entries)
+        {
+            entryKeys.Add(entry.Key);
+            var matchedTouched = touchedKeys.Contains(entry.Key);
+            var matchedContext = !matchedTouched && contextKey.HasValue && _keyComparer.Equals(entry.Key, contextKey.Value);
+            if (matchedTouched || matchedContext)
+            {
+                entry.DirectWriteProbe = probe;
+                if (!upsertedKeys.Contains(entry.Key))
+                {
+                    (extraRecomputeKeys ??= []).Add(entry.Key);
+                    if (entry.Kind == MutationKind.Insert || matchedContext)
+                    {
+                        probedReplacedEntries++;
+                    }
+                }
+            }
+        }
+
+        // Pair server-reassigned upserts (keys not among the transaction's staged keys) one-for-one in order with
+        // unsettled optimistic Insert entries on this table so temporary client IDs retire in the same turn even in
+        // OnBatch and multi-table Execute, subtracting any inserts/context entries already retired in this batch via
+        // Delete(tempKey) or contextKey so untouched sibling inserts stay optimistic.
+        var unmatchedUpserts = 0;
+        foreach (var upsertedKey in upsertedKeys)
+        {
+            if (!entryKeys.Contains(upsertedKey))
+            {
+                unmatchedUpserts++;
+            }
+        }
+
+        unmatchedUpserts = Math.Max(0, unmatchedUpserts - probedReplacedEntries);
+
+        if (unmatchedUpserts > 0)
+        {
+            foreach (var entry in entries)
+            {
+                if (unmatchedUpserts == 0)
+                {
+                    break;
+                }
+
+                if (entry.Kind == MutationKind.Insert
+                    && !entry.IsCompletedOverlay
+                    && entry.DirectWriteProbe is null
+                    && !touchedKeys.Contains(entry.Key))
+                {
+                    entry.DirectWriteProbe = probe;
+                    (extraRecomputeKeys ??= []).Add(entry.Key);
+                    unmatchedUpserts--;
+                }
+            }
+        }
+
+        return extraRecomputeKeys;
+    }
+
     private bool CompleteEntriesForTransaction(LiveTransaction transaction, out List<TKey> keys)
     {
         var fenceSatisfied = IsFenceSatisfiedUnderGate(transaction);
@@ -1812,8 +2055,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         keys = new List<TKey>(entries.Count);
         foreach (var entry in entries)
         {
+            var entryFenceSatisfied = fenceSatisfied || entry.DirectWriteProbe?.Invoke() == true;
+            entry.DirectWriteProbe = null;
             entry.IsCompletedOverlay = true;
-            if (fenceSatisfied &&
+            if (entryFenceSatisfied &&
                 entry.Kind == MutationKind.Delete &&
                 attachment is not null &&
                 !attachment.Rows.ContainsKey(entry.Key))
@@ -2238,7 +2483,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     var covered = list[k];
                     if (!covered.IsCompletedOverlay &&
                         !_retiringTransactions.Contains(covered.Transaction) &&
-                        !IsFenceSatisfiedUnderGate(covered.Transaction))
+                        !IsEntryFenceSatisfiedUnderGate(covered))
                     {
                         optimistic = true;
                         break;
@@ -2255,7 +2500,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
                           _retiringTransactions.Contains(entry.Transaction) ||
-                          IsFenceSatisfiedUnderGate(entry.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(entry);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replacedSyncedRow && !retainTombstone)
             {
@@ -3653,6 +3898,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public bool EchoObserved { get; set; }
 
         public bool IsCompletedOverlay { get; set; }
+
+        public Func<bool>? DirectWriteProbe { get; set; }
     }
 
     private sealed class OwnPropDiff(PropertyInfo property, object? preValue, object? expectedValue)
@@ -3724,7 +3971,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
                           _retiringTransactions.Contains(entry.Transaction) ||
-                          IsFenceSatisfiedUnderGate(entry.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(entry);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replaced && !retainTombstone)
             {
@@ -3777,7 +4024,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 return false;
             }
 
-            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsEntryFenceSatisfiedUnderGate(entry))
             {
                 continue;
             }
@@ -3926,7 +4173,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
                           _retiringTransactions.Contains(entry.Transaction) ||
-                          IsFenceSatisfiedUnderGate(entry.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(entry);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replacedSyncedRow && !retainTombstone)
             {
@@ -4245,7 +4492,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var candidate = list[i];
             var settled = candidate.IsCompletedOverlay ||
                           _retiringTransactions.Contains(candidate.Transaction) ||
-                          IsFenceSatisfiedUnderGate(candidate.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(candidate);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (candidate.Kind != MutationKind.Update)
             {
@@ -4273,7 +4520,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         {
                             var nextSettled = next.IsCompletedOverlay ||
                                               _retiringTransactions.Contains(next.Transaction) ||
-                                              IsFenceSatisfiedUnderGate(next.Transaction);
+                                              IsEntryFenceSatisfiedUnderGate(next);
                             if (!nextSettled || HasActiveTombstoneUnderGate(list, k))
                             {
                                 break;
@@ -4306,7 +4553,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             {
                 var settled = candidate.IsCompletedOverlay ||
                               _retiringTransactions.Contains(candidate.Transaction) ||
-                              IsFenceSatisfiedUnderGate(candidate.Transaction);
+                              IsEntryFenceSatisfiedUnderGate(candidate);
                 if (!settled || HasActiveTombstoneUnderGate(list, i))
                 {
                     break;
@@ -4550,66 +4797,145 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             if (UsesSubsets && !IsEagerSynced && !batch.IsReset)
             {
                 // Incremental live changes while operating on subsets: filter upserts against active subsets (or active
-                // optimistic transactions awaiting echo), updating subset retention and evicting rows moved out of all subsets.
+                // optimistic transactions awaiting echo), respecting Limit / Offset windowing and evicting unretained rows.
                 var resolver = table._options.GetColumnResolver(table._registration.Factory.RowTypeInfo);
-                var staged = new Dictionary<TKey, (TRow? Row, bool Retained)>(table._keyComparer);
+                var upsertsByKey = new Dictionary<TKey, TRow>(table._keyComparer);
                 foreach (var row in batch.Upserts)
                 {
-                    var key = keySelector(row);
-                    var matchedAny = false;
-                    foreach (var entry in ActiveSubsets.Values)
+                    upsertsByKey[keySelector(row)] = row;
+                }
+
+                var deleteSet = batch.Deletes.Count > 0
+                    ? new HashSet<TKey>(batch.Deletes, table._keyComparer)
+                    : null;
+                var possiblyEvicted = new HashSet<TKey>(table._keyComparer);
+
+                foreach (var entry in ActiveSubsets.Values)
+                {
+                    if (deleteSet is not null)
                     {
-                        var isWindowed = entry.Subset.Limit.HasValue || entry.Subset.Offset is > 0;
-                        if (entry.MatchesLiveRow(row, resolver))
+                        foreach (var delKey in batch.Deletes)
                         {
-                            if (!isWindowed)
+                            if (entry.RetainedKeys.Remove(delKey))
                             {
-                                entry.RetainedKeys.Add(key);
-                                matchedAny = true;
+                                possiblyEvicted.Add(delKey);
                             }
-                            else if (entry.RetainedKeys.Contains(key))
-                            {
-                                // Keep already-retained window row updated in place; window membership additions/shifts
-                                // arrive via the refreshed subset snapshot so Offset/Limit pages never drift.
-                                matchedAny = true;
-                            }
-                        }
-                        else
-                        {
-                            entry.RetainedKeys.Remove(key);
                         }
                     }
 
-                    var retain = matchedAny || IsRetainedByAnySubset(key) || table._transactions.ContainsKey(key);
-                    staged[key] = (row, retain);
+                    if (entry.Subset.Offset is > 0)
+                    {
+                        // Offset-paged subsets rely on server-applied Offset; update, restore, or evict keys known to belong
+                        // to this server page so out-of-window rows never displace real page rows.
+                        foreach (var (key, row) in upsertsByKey)
+                        {
+                            if (entry.MatchesLiveRow(row, resolver))
+                            {
+                                if (entry.ServerPageKeys.Contains(key))
+                                {
+                                    entry.RetainedKeys.Add(key);
+                                }
+                            }
+                            else if (entry.RetainedKeys.Remove(key))
+                            {
+                                possiblyEvicted.Add(key);
+                            }
+                        }
+                    }
+                    else if (entry.Subset.Limit is not null)
+                    {
+                        var candidates = new Dictionary<TKey, TRow>(table._keyComparer);
+                        foreach (var retainedKey in entry.RetainedKeys)
+                        {
+                            if (deleteSet?.Contains(retainedKey) == true)
+                            {
+                                continue;
+                            }
+
+                            if (upsertsByKey.TryGetValue(retainedKey, out var updatedRow))
+                            {
+                                candidates[retainedKey] = updatedRow;
+                            }
+                            else if (Rows.TryGetValue(retainedKey, out var existingRow))
+                            {
+                                candidates[retainedKey] = existingRow;
+                            }
+                        }
+
+                        foreach (var (key, row) in upsertsByKey)
+                        {
+                            candidates[key] = row;
+                        }
+
+                        var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver);
+                        var nextRetained = new HashSet<TKey>(table._keyComparer);
+                        foreach (var row in windowed)
+                        {
+                            nextRetained.Add(keySelector(row));
+                        }
+
+                        foreach (var oldKey in entry.RetainedKeys)
+                        {
+                            if (!nextRetained.Contains(oldKey))
+                            {
+                                possiblyEvicted.Add(oldKey);
+                            }
+                        }
+
+                        entry.RetainedKeys = nextRetained;
+                    }
+                    else
+                    {
+                        foreach (var (key, row) in upsertsByKey)
+                        {
+                            if (entry.MatchesLiveRow(row, resolver))
+                            {
+                                entry.RetainedKeys.Add(key);
+                            }
+                            else if (entry.RetainedKeys.Remove(key))
+                            {
+                                possiblyEvicted.Add(key);
+                            }
+                        }
+                    }
                 }
 
-                foreach (var (key, item) in staged)
+                foreach (var (key, row) in upsertsByKey)
                 {
-                    if (item.Retained)
+                    var retain = IsRetainedByAnySubset(key) || table._transactions.ContainsKey(key);
+                    if (retain)
                     {
-                        if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, item.Row!))
+                        possiblyEvicted.Remove(key);
+                        if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
                         {
-                            Rows[key] = item.Row!;
+                            Rows[key] = row;
                             changed.Add(key);
                         }
                     }
                     else if (Rows.Remove(key))
                     {
+                        possiblyEvicted.Remove(key);
                         changed.Add(key);
                     }
                 }
 
-                foreach (var key in batch.Deletes)
+                if (deleteSet is not null)
                 {
-                    foreach (var entry in ActiveSubsets.Values)
+                    foreach (var delKey in batch.Deletes)
                     {
-                        entry.RetainedKeys.Remove(key);
+                        possiblyEvicted.Remove(delKey);
+                        if (Rows.Remove(delKey))
+                        {
+                            changed.Add(delKey);
+                        }
                     }
+                }
 
-                    if (Rows.Remove(key))
+                foreach (var evictedKey in possiblyEvicted)
+                {
+                    if (!IsRetainedByAnySubset(evictedKey) && !table._transactions.ContainsKey(evictedKey) && Rows.Remove(evictedKey))
                     {
-                        changed.Add(key);
+                        changed.Add(evictedKey);
                     }
                 }
 
@@ -4923,6 +5249,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             else
             {
                 entry.UpstreamHandle = handle;
+                ApplyPreSyncSubsetRowsUnderGate(attachment, entry, loader);
             }
         }
         catch (Exception ex)
@@ -4930,6 +5257,37 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             entry.LoadError = ex;
             SetLocalError(ex);
             lease.NotifyError(ex);
+        }
+    }
+
+    private void ApplyPreSyncSubsetRowsUnderGate(Attachment attachment, ActiveSubsetEntry entry, ILiveSubsetLoader<TRow, TKey> loader)
+    {
+        if (entry.HasLoaded
+            || entry.IsReleased
+            || attachment.IsDisposed
+            || attachment.IsTerminated
+            || attachment.IsEagerSynced
+            || loader is not IPreSyncSubsetLoader<TRow> preSync
+            || preSync.TryGetPreSyncRows(entry.Subset) is not { Count: > 0 } preRows)
+        {
+            return;
+        }
+
+        List<TKey>? changed = null;
+        foreach (var row in preRows)
+        {
+            var key = _options.KeySelector(row);
+            entry.RetainedKeys.Add(key);
+            if (!attachment.Rows.TryGetValue(key, out var current) || !_options.Comparer.Equals(current, row))
+            {
+                attachment.Rows[key] = row;
+                (changed ??= []).Add(key);
+            }
+        }
+
+        if (changed is { Count: > 0 } && ReferenceEquals(attachment, _attachment) && IsCurrent(attachment))
+        {
+            Recompute(changed);
         }
     }
 
@@ -5039,6 +5397,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                 var previousKeys = entry.RetainedKeys;
                 entry.RetainedKeys = nextKeys;
+                entry.ServerPageKeys = new HashSet<TKey>(nextKeys, _keyComparer);
 
                 foreach (var (key, row) in staged)
                 {
@@ -5253,6 +5612,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public List<TableSubsetLease> Leases { get; } = [];
 
         public HashSet<TKey> RetainedKeys { get; set; } = new(keyComparer);
+
+        public HashSet<TKey> ServerPageKeys { get; set; } = new(keyComparer);
 
         public IDisposable? UpstreamHandle { get; set; }
 

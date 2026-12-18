@@ -88,12 +88,49 @@ public sealed class BatchMutationContext<TRow, TKey>
     /// <summary>The principal the batch was made as.</summary>
     public ClaimsPrincipal User { get; }
 
+    /// <summary>The context snapshot the batch was made under, when available.</summary>
+    public LiveContext? Context { get; init; }
+
     /// <summary>Cancelled when the scope is disposed or the transaction is aborted by a context change.</summary>
     public CancellationToken CancellationToken { get; }
 
     internal Action? BeforeLocalPublish { get; init; }
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
+
+    internal object? Fence => _fence;
+
+    internal bool HasDirectSourceWrite { get; set; }
+
+    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
+
+    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
+    {
+        if (PendingDirectWriteRefresh is not { } existing)
+        {
+            PendingDirectWriteRefresh = refresh;
+            return;
+        }
+
+        PendingDirectWriteRefresh = async (timeout, ct) =>
+        {
+            await existing(timeout, ct).ConfigureAwait(false);
+            await refresh(timeout, ct).ConfigureAwait(false);
+        };
+    }
+
+    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
+    {
+        var refresh = PendingDirectWriteRefresh;
+        PendingDirectWriteRefresh = null;
+        if (refresh is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        var effective = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
+        return refresh(_fenceTimeout, effective);
+    }
 
     /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
     internal ILiveTransactionParticipant? Participant { get; init; }
@@ -201,6 +238,32 @@ public sealed class LiveTransactionContext
 
     /// <summary>Cancelled when the scope is disposed or any participating table aborts the transaction.</summary>
     public CancellationToken CancellationToken { get; }
+
+    internal LiveContext? OriginContext { get; init; }
+
+    private List<Func<CancellationToken, Task>>? _postPersistRefreshes;
+
+    internal bool HasPostPersistRefreshes => _postPersistRefreshes is { Count: > 0 };
+
+    internal void AddPostPersistRefresh(Func<CancellationToken, Task> refresh)
+    {
+        (_postPersistRefreshes ??= []).Add(refresh);
+    }
+
+    internal async Task AwaitPostPersistRefreshesAsync()
+    {
+        var refreshes = _postPersistRefreshes;
+        _postPersistRefreshes = null;
+        if (refreshes is not { Count: > 0 })
+        {
+            return;
+        }
+
+        for (var i = 0; i < refreshes.Count; i++)
+        {
+            await refreshes[i](CancellationToken).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Returns the staged mutations for <paramref name="table"/> (empty if <paramref name="table"/> was not mutated).</summary>
     public IReadOnlyList<TableMutation<TRow, TKey>> MutationsFor<TRow, TKey>(ILiveTable<TRow, TKey> table)
@@ -680,8 +743,12 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
             return transaction;
         }
 
-        capturedUser ??= ResolveCurrentUser();
-        var context = new LiveTransactionContext(transaction, services, capturedUser, mutationsByTable, abortCts.Token);
+        capturedContext ??= ResolveCurrentContext();
+        capturedUser ??= capturedContext?.User ?? Anonymous;
+        var context = new LiveTransactionContext(transaction, services, capturedUser, mutationsByTable, abortCts.Token)
+        {
+            OriginContext = capturedContext,
+        };
 
         Task persistTask;
         try
@@ -699,14 +766,14 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
             return transaction;
         }
 
-        if (persistTask.IsCompletedSuccessfully)
+        if (persistTask.IsCompletedSuccessfully && !context.HasPostPersistRefreshes)
         {
             CompleteAll(stagedParticipants, transaction);
             abortCts.Dispose();
         }
         else
         {
-            _ = AwaitMultiTableAsync(stagedParticipants, transaction, persistTask, abortCts);
+            _ = AwaitMultiTableAsync(stagedParticipants, transaction, persistTask, context, abortCts);
         }
 
         return transaction;
@@ -729,14 +796,14 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         }
     }
 
-    private ClaimsPrincipal ResolveCurrentUser()
+    private LiveContext? ResolveCurrentContext()
     {
         LiveContext? found = null;
         using (liveContext.Context.Subscribe(c => found = c, _ => { }))
         {
         }
 
-        return found?.User ?? Anonymous;
+        return found;
     }
 
     private static Task PersistAllParticipantsDefaultAsync(
@@ -829,11 +896,16 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         List<ILiveTransactionParticipant> participants,
         LiveTransaction transaction,
         Task persistTask,
+        LiveTransactionContext context,
         CancellationTokenSource abortCts)
     {
         try
         {
             await persistTask.ConfigureAwait(false);
+            if (context.HasPostPersistRefreshes)
+            {
+                await context.AwaitPostPersistRefreshesAsync().ConfigureAwait(false);
+            }
         }
 #pragma warning disable CA1031 // Handler exceptions roll back all participants and fault IsPersisted.
         catch (Exception ex)

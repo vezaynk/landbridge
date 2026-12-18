@@ -29,6 +29,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly FetchShareMode _mode;
     private readonly FetchPartitions _partitions;
     private readonly LiveSyncMode _syncMode;
+    private readonly LiveColumnResolver<TRow> _columnResolver;
 
     public FetchLiveSource(
         IServiceProvider services,
@@ -38,7 +39,8 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         TimeProvider time,
         FetchShareMode mode,
         FetchPartitions partitions,
-        LiveSyncMode syncMode = LiveSyncMode.Eager)
+        LiveSyncMode syncMode = LiveSyncMode.Eager,
+        LiveColumnResolver<TRow>? columnResolver = null)
     {
         _partitions = partitions;
         _services = services;
@@ -48,6 +50,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         _time = time;
         _mode = mode;
         _syncMode = syncMode;
+        _columnResolver = columnResolver ?? LiveColumnResolver<TRow>.Default;
     }
 
     public bool IsRequestDependent => !_mode.IsPublic;
@@ -117,14 +120,14 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
             if (_syncMode == LiveSyncMode.OnDemand)
             {
-                var onDemandSync = new FetchOnDemandSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time);
+                var onDemandSync = new FetchOnDemandSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, _columnResolver);
                 owned = null;
                 return new LiveSource<TRow, TKey>(onDemandSync, fence: onDemandSync, createSeed: null, subsetLoader: onDemandSync);
             }
 
             if (_syncMode == LiveSyncMode.Progressive)
             {
-                var progressiveSync = new FetchProgressiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed);
+                var progressiveSync = new FetchProgressiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed, _columnResolver);
                 owned = null;
                 return new LiveSource<TRow, TKey>(progressiveSync, fence: progressiveSync, createSeed: progressiveSync.CreateSeed, subsetLoader: progressiveSync);
             }
@@ -343,10 +346,36 @@ internal sealed class FetchShareMode
     public bool IsPublic { get; set; }
 }
 
-internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<FetchRefresh>, ITxFenceDeliveryProbe<FetchRefresh>, IObservable<SyncBatch<TRow, TKey>>
+internal readonly record struct FetchDirectWriteChange<TRow, TKey>(TKey Key, bool HasRow, TRow? Row)
+    where TRow : notnull
+    where TKey : notnull;
+
+internal interface IFetchWriteTarget<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
+    Func<TRow, TKey> KeySelector { get; }
+
+    bool IsDirectWriteDeliveredOrSeen(long writeSeq);
+
+    Func<TimeSpan, CancellationToken, Task>? ApplyDirectWrite(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap,
+        bool createRefreshWaiter = false);
+}
+
+internal sealed class FetchLiveSync<TRow, TKey>
+    : ILiveSync<TRow, TKey>,
+      ITxFence<FetchRefresh>,
+      ITxFenceDeliveryProbe<FetchRefresh>,
+      IFetchWriteTarget<TRow, TKey>,
+      IObservable<SyncBatch<TRow, TKey>>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly record struct DirectWriteOverride(long WriteSeq, bool HasRow, TRow? Row);
+
     private readonly Lock _gate = new();
     private readonly Lock _delivery = new();
     private readonly AsyncServiceScope? _scope;
@@ -356,16 +385,27 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private readonly Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> _fetch;
     private readonly LiveFetchOptions _options;
     private readonly TimeProvider _time;
+    private readonly Func<List<TRow>, List<TRow>>? _windowSnapshot;
+    private readonly bool _isOffsetPage;
+    private readonly int? _subsetLimit;
+    private readonly Func<TRow, TRow, bool>? _didSortKeyWorsen;
+    private readonly Func<TRow, TRow, bool>? _didSortKeyChange;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly List<IObserver<SyncBatch<TRow, TKey>>> _observers = [];
     private readonly List<(long MinStart, TaskCompletionSource Tcs)> _waiters = [];
+    private readonly Dictionary<TKey, DirectWriteOverride> _directWrites = new(EqualityComparer<TKey>.Default);
     private readonly bool _seeded;
 
     private IReadOnlyList<TRow>? _currentRows;
+    private HashSet<TKey>? _knownOffsetPageKeys;
+    private bool _lastServerPageFull;
     private string? _resumeToken;
     private bool _hasSyncedOnce;
     private long _lastCompleted;
     private long _deliveringStart;
+    private long _reservedNextStart;
+    private long _lastDirectWriteSeq;
+    private long _deliveringDirectWriteSeq;
     private long _pendingMin;
     private TaskCompletionSource<bool>? _wake;
     private Exception? _terminated;
@@ -385,7 +425,12 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
-        LiveSeed<TRow>? seed)
+        LiveSeed<TRow>? seed,
+        Func<List<TRow>, List<TRow>>? windowSnapshot = null,
+        bool isOffsetPage = false,
+        int? subsetLimit = null,
+        Func<TRow, TRow, bool>? didSortKeyWorsen = null,
+        Func<TRow, TRow, bool>? didSortKeyChange = null)
     {
         _request = request;
         _scope = scope;
@@ -394,6 +439,11 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         _fetch = fetch;
         _options = options;
         _time = time;
+        _windowSnapshot = windowSnapshot;
+        _isOffsetPage = isOffsetPage;
+        _subsetLimit = subsetLimit;
+        _didSortKeyWorsen = didSortKeyWorsen;
+        _didSortKeyChange = didSortKeyChange;
         // The seed's rows are the seeding scope's own prerender state, often supplied by the browser: the seeding table
         // starts from them (its lease reports them synced), and this sync, which other scopes may share, publishes only rows
         // it fetched. A seed whose ResumeToken was stripped (e.g. VisibleWhen) must still fetch; otherwise it times the
@@ -404,6 +454,8 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     }
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    public Func<TRow, TKey> KeySelector => _keySelector;
 
     public bool HasSyncedOnce
     {
@@ -424,6 +476,25 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             {
                 return _terminated is not null || _disposed;
             }
+        }
+    }
+
+    public bool IsDisposed
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    public bool HasPendingRefreshFor(long minStart)
+    {
+        lock (_gate)
+        {
+            return !_disposed && _terminated is null && _pendingMin >= minStart && _lastCompleted < minStart;
         }
     }
 
@@ -453,6 +524,315 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         {
             return token.MinStart > 0 && (_lastCompleted >= token.MinStart || _deliveringStart >= token.MinStart);
         }
+    }
+
+    public bool IsDirectWriteDeliveredOrSeen(long writeSeq)
+    {
+        lock (_gate)
+        {
+            return writeSeq > 0 && (_lastDirectWriteSeq >= writeSeq || _deliveringDirectWriteSeq >= writeSeq);
+        }
+    }
+
+    internal IReadOnlyList<TRow>? GetPreSyncDirectUpserts()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _terminated is not null || _hasSyncedOnce || _directWrites.Count == 0)
+            {
+                return null;
+            }
+
+            List<TRow>? rows = null;
+            foreach (var (_, ov) in _directWrites)
+            {
+                if (ov.HasRow)
+                {
+                    (rows ??= []).Add(ov.Row!);
+                }
+            }
+
+            if (rows is null || rows.Count == 0)
+            {
+                return null;
+            }
+
+            return _windowSnapshot is not null ? _windowSnapshot(rows) : rows;
+        }
+    }
+
+    public Func<TimeSpan, CancellationToken, Task>? ApplyDirectWrite(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap,
+        bool createRefreshWaiter = false)
+    {
+        if (orderedChanges.Count == 0)
+        {
+            return null;
+        }
+
+        List<TRow>? upserts = null;
+        List<TKey>? deletes = null;
+        foreach (var change in orderedChanges)
+        {
+            if (change.HasRow)
+            {
+                (upserts ??= []).Add(change.Row!);
+            }
+            else
+            {
+                (deletes ??= []).Add(change.Key);
+            }
+        }
+
+        lock (_delivery)
+        {
+            IObserver<SyncBatch<TRow, TKey>>[] observers;
+            bool isSynced;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                if (_terminated is { } err)
+                {
+                    throw new InvalidOperationException("The Fetch source has terminated.", err);
+                }
+
+                foreach (var change in orderedChanges)
+                {
+                    _directWrites[change.Key] = new DirectWriteOverride(writeSeq, change.HasRow, change.Row);
+                }
+
+                if (_hasSyncedOnce && _currentRows is not null)
+                {
+                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
+                }
+
+                isSynced = _hasSyncedOnce;
+                _deliveringDirectWriteSeq = writeSeq;
+                observers = [.. _observers];
+            }
+
+            try
+            {
+                var batch = new SyncBatch<TRow, TKey>(upserts ?? [], deletes ?? [], IsReset: false, IsSynced: isSynced);
+                SyncBatch<TRow, TKey>? seededBatch = null;
+                foreach (var observer in observers)
+                {
+                    if (!isSynced && observer is ILeaseSubscriber { HoldsSeed: true })
+                    {
+                        observer.OnNext(seededBatch ??= batch with { IsSynced = true });
+                    }
+                    else
+                    {
+                        observer.OnNext(batch);
+                    }
+                }
+
+                lock (_gate)
+                {
+                    if (_lastDirectWriteSeq < writeSeq)
+                    {
+                        _lastDirectWriteSeq = writeSeq;
+                    }
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (_deliveringDirectWriteSeq == writeSeq)
+                    {
+                        _deliveringDirectWriteSeq = 0;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    internal bool RecordDirectWriteOverrideQuietly(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap)
+    {
+        if (orderedChanges.Count == 0)
+        {
+            return false;
+        }
+
+        var needsRefresh = false;
+        TaskCompletionSource<bool>? wake = null;
+        lock (_delivery)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _terminated is not null)
+                {
+                    return false;
+                }
+
+                foreach (var change in orderedChanges)
+                {
+                    _directWrites[change.Key] = new DirectWriteOverride(writeSeq, change.HasRow, change.Row);
+                }
+
+                if (_hasSyncedOnce && _currentRows is not null)
+                {
+                    var mayHaveTruncatedServerRows = _subsetLimit is { } lim
+                        && (_lastServerPageFull || _currentRows.Count >= lim);
+                    var sortKeyWorsened = false;
+                    if (mayHaveTruncatedServerRows && _didSortKeyWorsen is { } checkWorsened)
+                    {
+                        foreach (var existing in _currentRows)
+                        {
+                            if (changeMap.TryGetValue(_keySelector(existing), out var ch)
+                                && ch.HasRow
+                                && checkWorsened(existing, ch.Row!))
+                            {
+                                sortKeyWorsened = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
+                    var shrankBelowLimit = mayHaveTruncatedServerRows && _currentRows.Count < _subsetLimit!.Value;
+                    if (shrankBelowLimit || sortKeyWorsened)
+                    {
+                        needsRefresh = true;
+                        if (_pendingMin < writeSeq)
+                        {
+                            _pendingMin = writeSeq;
+                        }
+
+                        wake = _wake;
+                    }
+                }
+                else if (!_hasSyncedOnce && _subsetLimit is not null)
+                {
+                    needsRefresh = true;
+                    if (_pendingMin < writeSeq)
+                    {
+                        _pendingMin = writeSeq;
+                    }
+
+                    wake = _wake;
+                }
+
+                if (_lastDirectWriteSeq < writeSeq)
+                {
+                    _lastDirectWriteSeq = writeSeq;
+                }
+            }
+        }
+
+        wake?.TrySetResult(true);
+        return needsRefresh;
+    }
+
+    internal bool RecordDirectWriteOverrideForOffsetPageQuietly(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Func<TRow, bool> matchesWhere)
+    {
+        if (orderedChanges.Count == 0)
+        {
+            return false;
+        }
+
+        var needsRefresh = false;
+        TaskCompletionSource<bool>? wake = null;
+        lock (_delivery)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _terminated is not null)
+                {
+                    return false;
+                }
+
+                Dictionary<TKey, TRow>? currentByKey = null;
+                if (_hasSyncedOnce && _currentRows is not null)
+                {
+                    currentByKey = new Dictionary<TKey, TRow>(_currentRows.Count, EqualityComparer<TKey>.Default);
+                    foreach (var existing in _currentRows)
+                    {
+                        currentByKey[_keySelector(existing)] = existing;
+                    }
+                }
+
+                var hasWindowAffectingChange = false;
+                List<FetchDirectWriteChange<TRow, TKey>>? pageOrdered = null;
+                Dictionary<TKey, (bool HasRow, TRow? Row)>? pageMap = null;
+                foreach (var change in orderedChanges)
+                {
+                    TRow? existingRow = default;
+                    var inCurrent = currentByKey is not null && currentByKey.TryGetValue(change.Key, out existingRow);
+                    var knownOnPage = inCurrent || (_knownOffsetPageKeys is not null && _knownOffsetPageKeys.Contains(change.Key));
+                    if (!change.HasRow)
+                    {
+                        _directWrites[change.Key] = new DirectWriteOverride(writeSeq, false, default);
+                        (pageOrdered ??= []).Add(new FetchDirectWriteChange<TRow, TKey>(change.Key, false, default));
+                        (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (false, default);
+                        hasWindowAffectingChange = true;
+                    }
+                    else if (!matchesWhere(change.Row!))
+                    {
+                        _directWrites[change.Key] = new DirectWriteOverride(writeSeq, false, default);
+                        (pageOrdered ??= []).Add(new FetchDirectWriteChange<TRow, TKey>(change.Key, false, default));
+                        (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (false, default);
+                        if (knownOnPage || !_hasSyncedOnce)
+                        {
+                            hasWindowAffectingChange = true;
+                        }
+                    }
+                    else
+                    {
+                        _directWrites[change.Key] = new DirectWriteOverride(writeSeq, true, change.Row);
+                        if (knownOnPage)
+                        {
+                            (pageOrdered ??= []).Add(change);
+                            (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (true, change.Row);
+                            if (inCurrent && _didSortKeyChange?.Invoke(existingRow!, change.Row!) == true)
+                            {
+                                hasWindowAffectingChange = true;
+                            }
+                        }
+                        else
+                        {
+                            hasWindowAffectingChange = true;
+                        }
+                    }
+                }
+
+                if (_hasSyncedOnce && _currentRows is not null && pageOrdered is not null && pageMap is not null)
+                {
+                    _currentRows = PatchRows(_currentRows, pageOrdered, pageMap, _keySelector, _windowSnapshot);
+                }
+
+                if (hasWindowAffectingChange)
+                {
+                    needsRefresh = true;
+                    if (_pendingMin < writeSeq)
+                    {
+                        _pendingMin = writeSeq;
+                    }
+
+                    wake = _wake;
+                }
+
+                if (_lastDirectWriteSeq < writeSeq)
+                {
+                    _lastDirectWriteSeq = writeSeq;
+                }
+            }
+        }
+
+        wake?.TrySetResult(true);
+        return needsRefresh;
     }
 
     public Task WaitForTxAsync(FetchRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default)
@@ -511,6 +891,8 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
 
             _disposed = true;
             _observers.Clear();
+            _directWrites.Clear();
+            _knownOffsetPageKeys = null;
             waiters = _waiters.ConvertAll(w => w.Tcs);
             _waiters.Clear();
             wake = _wake;
@@ -570,6 +952,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         {
             Exception? immediate = null;
             IReadOnlyList<TRow>? snapshot = null;
+            SyncBatch<TRow, TKey>? preSyncDirectBatch = null;
             lock (_gate)
             {
                 if (_disposed)
@@ -588,19 +971,60 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     {
                         snapshot = _currentRows;
                     }
-                    else if (!_fetching && observer is not ILeaseSubscriber { HoldsSeed: true })
+                    else
                     {
-                        // Nothing to replay and no pull running that will answer it: a subscriber without its own seed must
-                        // not wait out a seed's RevalidateSeed delay, or an unset poll interval, for a first pull. A start
-                        // after any earlier pull, so that pull's outcome doesn't clear the request.
-                        _pendingMin = Math.Max(_pendingMin, FetchRefresh.NextStart());
-                        wakeForJoiner = _wake;
+                        var isSeededLease = observer is ILeaseSubscriber { HoldsSeed: true };
+                        if (_directWrites.Count > 0)
+                        {
+                            List<TRow>? upserts = null;
+                            List<TKey>? deletes = null;
+                            foreach (var (key, ov) in _directWrites)
+                            {
+                                if (ov.HasRow)
+                                {
+                                    (upserts ??= []).Add(ov.Row!);
+                                }
+                                else if (isSeededLease)
+                                {
+                                    (deletes ??= []).Add(key);
+                                }
+                            }
+
+                            if (upserts is { Count: > 0 } || deletes is { Count: > 0 })
+                            {
+                                preSyncDirectBatch = new SyncBatch<TRow, TKey>(
+                                    upserts ?? [],
+                                    deletes ?? [],
+                                    IsReset: false,
+                                    IsSynced: isSeededLease);
+                            }
+                        }
+
+                        if (!_fetching && !isSeededLease)
+                        {
+                            // Nothing to replay and no pull running that will answer it: a subscriber without its own seed must
+                            // not wait out a seed's RevalidateSeed delay, or an unset poll interval, for a first pull. Reserve
+                            // the pull's start sequence synchronously here so any direct write after Subscribe gets writeSeq > start.
+                            if (_reservedNextStart == 0)
+                            {
+                                _reservedNextStart = FetchRefresh.NextStart();
+                            }
+
+                            _fetching = true;
+                            _pendingMin = Math.Max(_pendingMin, _reservedNextStart);
+                            wakeForJoiner = _wake;
+                        }
                     }
 
                     if (_loop is null)
                     {
                         _loop = Task.CompletedTask;
                         startLoop = true;
+                        if (!(_seeded && !_options.RevalidateSeed) && _reservedNextStart == 0)
+                        {
+                            _reservedNextStart = FetchRefresh.NextStart();
+                            _fetching = true;
+                        }
                     }
                 }
             }
@@ -614,6 +1038,10 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             if (snapshot is not null)
             {
                 observer.OnNext(new SyncBatch<TRow, TKey>(snapshot, [], IsReset: true, IsSynced: true));
+            }
+            else if (preSyncDirectBatch is not null)
+            {
+                observer.OnNext(preSyncDirectBatch);
             }
         }
 
@@ -704,7 +1132,16 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                         return;
                     }
 
-                    start = FetchRefresh.NextStart();
+                    if (_reservedNextStart > 0)
+                    {
+                        start = _reservedNextStart;
+                        _reservedNextStart = 0;
+                    }
+                    else
+                    {
+                        start = FetchRefresh.NextStart();
+                    }
+
                     _fetching = true;
                 }
 
@@ -779,10 +1216,11 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     private void DeliverSuccess(long start, IReadOnlyList<TRow> rows)
     {
         List<TaskCompletionSource> ready = [];
+        TaskCompletionSource<bool>? wakeForFollowUp = null;
         lock (_delivery)
         {
             IObserver<SyncBatch<TRow, TKey>>[] observers;
-            IReadOnlyList<TRow> snapshot = rows.Count == 0 ? [] : [.. rows];
+            IReadOnlyList<TRow> snapshot;
             lock (_gate)
             {
                 _fetching = false;
@@ -791,6 +1229,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
                     return;
                 }
 
+                snapshot = MergeAndPruneDirectWritesUnderGate(start, rows, out wakeForFollowUp);
                 _currentRows = snapshot;
                 _resumeToken = "fetch";
                 _hasSyncedOnce = true;
@@ -831,6 +1270,7 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
             }
         }
 
+        wakeForFollowUp?.TrySetResult(true);
         foreach (var waiter in ready)
         {
             waiter.TrySetResult();
@@ -1011,6 +1451,183 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         }
     }
 
+    private List<TRow> MergeAndPruneDirectWritesUnderGate(
+        long start,
+        IReadOnlyList<TRow> rows,
+        out TaskCompletionSource<bool>? wakeForFollowUp)
+    {
+        wakeForFollowUp = null;
+        _lastServerPageFull = _subsetLimit is { } fullLim && rows.Count >= fullLim;
+        if (_directWrites.Count > 0)
+        {
+            List<TKey>? superseded = null;
+            foreach (var (key, entry) in _directWrites)
+            {
+                if (entry.WriteSeq <= start)
+                {
+                    (superseded ??= []).Add(key);
+                }
+            }
+
+            if (superseded is not null)
+            {
+                foreach (var key in superseded)
+                {
+                    _directWrites.Remove(key);
+                }
+            }
+        }
+
+        if (_isOffsetPage)
+        {
+            var nextKnown = new HashSet<TKey>(rows.Count, EqualityComparer<TKey>.Default);
+            Dictionary<TKey, TRow>? fetchedByKey = _directWrites.Count > 0 && _didSortKeyChange is not null
+                ? new Dictionary<TKey, TRow>(rows.Count, EqualityComparer<TKey>.Default)
+                : null;
+            foreach (var row in rows)
+            {
+                var k = _keySelector(row);
+                nextKnown.Add(k);
+                if (fetchedByKey is not null)
+                {
+                    fetchedByKey[k] = row;
+                }
+            }
+
+            if (_knownOffsetPageKeys is not null && _directWrites.Count > 0)
+            {
+                foreach (var prevKey in _knownOffsetPageKeys)
+                {
+                    if (_directWrites.TryGetValue(prevKey, out var ov) && ov.HasRow)
+                    {
+                        nextKnown.Add(prevKey);
+                    }
+                }
+            }
+
+            _knownOffsetPageKeys = nextKnown;
+
+            if (_directWrites.Count > 0)
+            {
+                long maxWindowAffectingWriteSeq = 0;
+                foreach (var (key, ov) in _directWrites)
+                {
+                    var sortChanged = ov.HasRow
+                        && fetchedByKey is not null
+                        && fetchedByKey.TryGetValue(key, out var fetchedRow)
+                        && _didSortKeyChange!(fetchedRow, ov.Row!);
+                    if ((!ov.HasRow || !nextKnown.Contains(key) || sortChanged)
+                        && ov.WriteSeq > maxWindowAffectingWriteSeq)
+                    {
+                        maxWindowAffectingWriteSeq = ov.WriteSeq;
+                    }
+                }
+
+                if (maxWindowAffectingWriteSeq > 0 && _pendingMin < maxWindowAffectingWriteSeq)
+                {
+                    _pendingMin = maxWindowAffectingWriteSeq;
+                    wakeForFollowUp = _wake;
+                }
+            }
+        }
+
+        if (_directWrites.Count == 0)
+        {
+            return rows.Count == 0 ? [] : [.. rows];
+        }
+
+        var sortWorsenedOnFullLimit = false;
+        long maxDirectWriteSeq = 0;
+        var merged = new List<TRow>(rows.Count + _directWrites.Count);
+        var appliedUpserts = new HashSet<TKey>(EqualityComparer<TKey>.Default);
+        foreach (var row in rows)
+        {
+            var key = _keySelector(row);
+            if (_directWrites.TryGetValue(key, out var ov))
+            {
+                if (ov.WriteSeq > maxDirectWriteSeq)
+                {
+                    maxDirectWriteSeq = ov.WriteSeq;
+                }
+
+                if (ov.HasRow && appliedUpserts.Add(key))
+                {
+                    merged.Add(ov.Row!);
+                    if (!_isOffsetPage && _lastServerPageFull && _didSortKeyWorsen?.Invoke(row, ov.Row!) == true)
+                    {
+                        sortWorsenedOnFullLimit = true;
+                    }
+                }
+            }
+            else
+            {
+                merged.Add(row);
+            }
+        }
+
+        foreach (var (key, ov) in _directWrites)
+        {
+            if (ov.WriteSeq > maxDirectWriteSeq)
+            {
+                maxDirectWriteSeq = ov.WriteSeq;
+            }
+
+            if (ov.HasRow && (!_isOffsetPage || _knownOffsetPageKeys!.Contains(key)) && appliedUpserts.Add(key))
+            {
+                merged.Add(ov.Row!);
+            }
+        }
+
+        var windowed = _windowSnapshot is not null ? _windowSnapshot(merged) : merged;
+        if (!_isOffsetPage
+            && _lastServerPageFull
+            && (windowed.Count < _subsetLimit!.Value || sortWorsenedOnFullLimit)
+            && maxDirectWriteSeq > 0
+            && _pendingMin < maxDirectWriteSeq)
+        {
+            _pendingMin = maxDirectWriteSeq;
+            wakeForFollowUp = _wake;
+        }
+
+        return windowed;
+    }
+
+    private static List<TRow> PatchRows(
+        IReadOnlyList<TRow> currentRows,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap,
+        Func<TRow, TKey> keySelector,
+        Func<List<TRow>, List<TRow>>? windowSnapshot)
+    {
+        var next = new List<TRow>(currentRows.Count + orderedChanges.Count);
+        var placed = new HashSet<TKey>(EqualityComparer<TKey>.Default);
+        foreach (var existing in currentRows)
+        {
+            var key = keySelector(existing);
+            if (changeMap.TryGetValue(key, out var change))
+            {
+                if (change.HasRow && placed.Add(key))
+                {
+                    next.Add(change.Row!);
+                }
+            }
+            else if (placed.Add(key))
+            {
+                next.Add(existing);
+            }
+        }
+
+        foreach (var change in orderedChanges)
+        {
+            if (change.HasRow && placed.Add(change.Key))
+            {
+                next.Add(change.Row!);
+            }
+        }
+
+        return windowSnapshot is not null ? windowSnapshot(next) : next;
+    }
+
     private sealed class ActionDisposable(Action dispose) : IDisposable
     {
         private Action? _dispose = dispose;
@@ -1027,13 +1644,104 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
     Func<TRow, TKey> keySelector,
     Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
     LiveFetchOptions options,
-    TimeProvider time) : ILiveSubsetLoader<TRow, TKey>, IAsyncDisposable
+    TimeProvider time,
+    LiveColumnResolver<TRow> columnResolver) : ILiveSubsetLoader<TRow, TKey>, IPreSyncSubsetLoader<TRow>, IAsyncDisposable
     where TRow : notnull
     where TKey : notnull
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<LiveSubset, Slot> _slots = [];
     private bool _disposed;
+
+    public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset)
+    {
+        if (subset.Offset is > 0)
+        {
+            return null;
+        }
+
+        FetchLiveSync<TRow, TKey>? pull = null;
+        lock (_gate)
+        {
+            if (!_disposed && _slots.TryGetValue(subset, out var slot) && !slot.Pull.IsTerminated)
+            {
+                pull = slot.Pull;
+            }
+        }
+
+        return pull?.GetPreSyncDirectUpserts();
+    }
+
+    public Func<TimeSpan, CancellationToken, Task>? RecordDirectWriteOverrides(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        bool createRefreshWaiter = false)
+    {
+        if (orderedChanges.Count == 0)
+        {
+            return null;
+        }
+
+        (LiveSubset Subset, FetchLiveSync<TRow, TKey> Pull)[] active;
+        lock (_gate)
+        {
+            if (_disposed || _slots.Count == 0)
+            {
+                return null;
+            }
+
+            active = new (LiveSubset, FetchLiveSync<TRow, TKey>)[_slots.Count];
+            var i = 0;
+            foreach (var s in _slots.Values)
+            {
+                active[i++] = (s.Subset, s.Pull);
+            }
+        }
+
+        List<FetchLiveSync<TRow, TKey>>? refreshPulls = null;
+        foreach (var (subset, pull) in active)
+        {
+            bool needsRefresh;
+            if (subset.Offset is > 0)
+            {
+                needsRefresh = pull.RecordDirectWriteOverrideForOffsetPageQuietly(
+                    writeSeq,
+                    orderedChanges,
+                    row => subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, subset.Where, columnResolver));
+            }
+            else
+            {
+                var subsetOrdered = new List<FetchDirectWriteChange<TRow, TKey>>(orderedChanges.Count);
+                var subsetMap = new Dictionary<TKey, (bool HasRow, TRow? Row)>(orderedChanges.Count, EqualityComparer<TKey>.Default);
+                foreach (var change in orderedChanges)
+                {
+                    var include = change.HasRow
+                        && (subset.Where is null || LiveSubsetEvaluator.EvaluateNode(change.Row!, subset.Where, columnResolver));
+                    var row = include ? change.Row : default;
+                    subsetOrdered.Add(new FetchDirectWriteChange<TRow, TKey>(change.Key, include, row));
+                    subsetMap[change.Key] = (include, row);
+                }
+
+                needsRefresh = pull.RecordDirectWriteOverrideQuietly(
+                    writeSeq,
+                    subsetOrdered,
+                    subsetMap);
+            }
+
+            if (needsRefresh && createRefreshWaiter)
+            {
+                (refreshPulls ??= []).Add(pull);
+            }
+        }
+
+        if (!createRefreshWaiter || refreshPulls is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var pulls = refreshPulls.ToArray();
+        return (timeout, ct) => WaitForDirectWriteSubsetRefreshesAsync(pulls, writeSeq, timeout, ct);
+    }
 
     public IDisposable SubscribeSubset(
         LiveSubset subset,
@@ -1060,6 +1768,27 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                     _slots.Remove(subset);
                 }
 
+                var isOffsetPage = subset.Offset is > 0;
+                var localWindow = isOffsetPage
+                    ? new LiveSubset(subset.Where, subset.OrderBy, subset.Limit, offset: null)
+                    : subset;
+                Func<List<TRow>, List<TRow>>? windowSnapshot = localWindow.OrderBy.Count > 0 || localWindow.Limit is not null
+                    ? candidates => [.. LiveSubsetEvaluator.Evaluate(candidates, localWindow, columnResolver)]
+                    : null;
+                Func<TRow, TRow, bool>? didSortKeyWorsen = !isOffsetPage && subset.Limit is not null && subset.OrderBy.Count > 0
+                    ? (oldRow, newRow) =>
+                    {
+                        var cmp = LiveSubsetEvaluator.CompareOrder(oldRow, newRow, subset.OrderBy, columnResolver, out var unresolved);
+                        return cmp < 0 || unresolved;
+                    }
+                    : null;
+                Func<TRow, TRow, bool>? didSortKeyChange = isOffsetPage && subset.OrderBy.Count > 0
+                    ? (oldRow, newRow) =>
+                    {
+                        var cmp = LiveSubsetEvaluator.CompareOrder(oldRow, newRow, subset.OrderBy, columnResolver, out var unresolved);
+                        return cmp != 0 || unresolved;
+                    }
+                    : null;
                 var pull = new FetchLiveSync<TRow, TKey>(
                     () => request() with { Subset = subset },
                     scope: null,
@@ -1068,7 +1797,12 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                     fetch,
                     options,
                     time,
-                    seed: null);
+                    seed: null,
+                    windowSnapshot: windowSnapshot,
+                    isOffsetPage: isOffsetPage,
+                    subsetLimit: subset.Limit,
+                    didSortKeyWorsen: didSortKeyWorsen,
+                    didSortKeyChange: didSortKeyChange);
                 slot = new Slot(subset, pull);
                 _slots[subset] = slot;
             }
@@ -1128,6 +1862,11 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 
         foreach (var pull in pulls)
         {
+            if (!_disposed && pull.IsDisposed)
+            {
+                continue;
+            }
+
             if (!pull.IsDeliveringOrSeen(token))
             {
                 return false;
@@ -1162,16 +1901,100 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 
         if (pulls.Length == 1)
         {
-            return pulls[0].WaitForTxAsync(token, timeout, cancellationToken);
+            return WaitForSubsetPullCoreAsync(pulls[0], token, timeout, cancellationToken);
         }
 
         var tasks = new Task[pulls.Length];
         for (var i = 0; i < pulls.Length; i++)
         {
-            tasks[i] = pulls[i].WaitForTxAsync(token, timeout, cancellationToken);
+            tasks[i] = WaitForSubsetPullCoreAsync(pulls[i], token, timeout, cancellationToken);
         }
 
         return Task.WhenAll(tasks);
+    }
+
+    private async Task WaitForDirectWriteSubsetRefreshesAsync(
+        FetchLiveSync<TRow, TKey>[] initialPulls,
+        long writeSeq,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var token = new FetchRefresh(writeSeq);
+        var anySuperseded = false;
+        if (initialPulls.Length == 1)
+        {
+            anySuperseded = await WaitForSubsetPullCoreAsync(initialPulls[0], token, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var tasks = new Task<bool>[initialPulls.Length];
+            for (var i = 0; i < initialPulls.Length; i++)
+            {
+                tasks[i] = WaitForSubsetPullCoreAsync(initialPulls[i], token, timeout, cancellationToken);
+            }
+
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            for (var i = 0; i < results.Length; i++)
+            {
+                if (results[i])
+                {
+                    anySuperseded = true;
+                    break;
+                }
+            }
+        }
+
+        if (!anySuperseded)
+        {
+            return;
+        }
+
+        // If a refreshing slot was superseded by a replacement subset (e.g. dynamic overlay window widening) whose
+        // pre-write initial pull scheduled a follow-up refresh for writeSeq, wait for that replacement refresh too.
+        List<FetchLiveSync<TRow, TKey>>? replacementPulls = null;
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                foreach (var s in _slots.Values)
+                {
+                    if (s.Pull.HasPendingRefreshFor(writeSeq))
+                    {
+                        (replacementPulls ??= []).Add(s.Pull);
+                    }
+                }
+            }
+        }
+
+        if (replacementPulls is { Count: > 0 })
+        {
+            var tasks = new Task[replacementPulls.Count];
+            for (var i = 0; i < replacementPulls.Count; i++)
+            {
+                tasks[i] = WaitForSubsetPullCoreAsync(replacementPulls[i], token, timeout, cancellationToken);
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> WaitForSubsetPullCoreAsync(
+        FetchLiveSync<TRow, TKey> pull,
+        FetchRefresh token,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await pull.WaitForTxAsync(token, timeout, cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+        catch (ObjectDisposedException) when (!_disposed && !cancellationToken.IsCancellationRequested)
+        {
+            // Subset slots are reference-counted per LiveSubset and are disposed dynamically whenever all queries
+            // release that exact subset (for example when dynamic overlay window widening swaps to a newly loaded wider subset).
+            return true;
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -1227,7 +2050,13 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
     private sealed class SubsetBatchObserver(Action<IReadOnlyList<TRow>> onSnapshot, Action<Exception> onError)
         : IObserver<SyncBatch<TRow, TKey>>
     {
-        public void OnNext(SyncBatch<TRow, TKey> value) => onSnapshot(value.Upserts);
+        public void OnNext(SyncBatch<TRow, TKey> value)
+        {
+            if (value.IsReset)
+            {
+                onSnapshot(value.Upserts);
+            }
+        }
 
         public void OnError(Exception error) => onError(error);
 
@@ -1257,8 +2086,10 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
 internal sealed class FetchOnDemandSync<TRow, TKey>
     : ILiveSync<TRow, TKey>,
       ILiveSubsetLoader<TRow, TKey>,
+      IPreSyncSubsetLoader<TRow>,
       ITxFence<FetchRefresh>,
       ITxFenceDeliveryProbe<FetchRefresh>,
+      IFetchWriteTarget<TRow, TKey>,
       IObservable<SyncBatch<TRow, TKey>>
     where TRow : notnull
     where TKey : notnull
@@ -1266,9 +2097,14 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
     private static readonly SyncBatch<TRow, TKey> ReadyEmpty = new([], [], IsReset: true, IsSynced: true);
 
     private readonly Lock _gate = new();
+    private readonly Lock _delivery = new();
     private readonly AsyncServiceScope? _scope;
     private readonly Action? _release;
+    private readonly Func<TRow, TKey> _keySelector;
     private readonly FetchSubsetPool<TRow, TKey> _pool;
+    private readonly List<IObserver<SyncBatch<TRow, TKey>>> _observers = [];
+    private long _lastDirectWriteSeq;
+    private long _deliveringDirectWriteSeq;
     private bool _disposed;
 
     public FetchOnDemandSync(
@@ -1278,14 +2114,18 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
         Func<TRow, TKey> keySelector,
         Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
-        TimeProvider time)
+        TimeProvider time,
+        LiveColumnResolver<TRow> columnResolver)
     {
         _scope = scope;
         _release = release;
-        _pool = new FetchSubsetPool<TRow, TKey>(request, keySelector, fetch, options, time);
+        _keySelector = keySelector;
+        _pool = new FetchSubsetPool<TRow, TKey>(request, keySelector, fetch, options, time, columnResolver);
     }
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    public Func<TRow, TKey> KeySelector => _keySelector;
 
     public bool IsTerminated
     {
@@ -1301,18 +2141,28 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
     public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
     {
         ArgumentNullException.ThrowIfNull(observer);
-        bool disposed;
-        lock (_gate)
+        lock (_delivery)
         {
-            disposed = _disposed;
-        }
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return IdleDisposable.Instance;
+                }
 
-        if (!disposed)
-        {
+                _observers.Add(observer);
+            }
+
             observer.OnNext(ReadyEmpty);
         }
 
-        return IdleDisposable.Instance;
+        return new UnsubscribeDisposable(() =>
+        {
+            lock (_gate)
+            {
+                _observers.Remove(observer);
+            }
+        });
     }
 
     public IDisposable SubscribeSubset(
@@ -1321,7 +2171,86 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
         Action<Exception> onError) =>
         _pool.SubscribeSubset(subset, onSnapshot, onError);
 
+    public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset) => _pool.TryGetPreSyncRows(subset);
+
     public bool IsDeliveringOrSeen(FetchRefresh token) => _pool.AreAllDeliveringOrSeen(token);
+
+    public bool IsDirectWriteDeliveredOrSeen(long writeSeq)
+    {
+        lock (_gate)
+        {
+            return writeSeq > 0 && (_lastDirectWriteSeq >= writeSeq || _deliveringDirectWriteSeq >= writeSeq);
+        }
+    }
+
+    public Func<TimeSpan, CancellationToken, Task>? ApplyDirectWrite(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap,
+        bool createRefreshWaiter = false)
+    {
+        if (orderedChanges.Count == 0)
+        {
+            return null;
+        }
+
+        var refresh = _pool.RecordDirectWriteOverrides(writeSeq, orderedChanges, createRefreshWaiter);
+
+        List<TRow>? upserts = null;
+        List<TKey>? deletes = null;
+        foreach (var change in orderedChanges)
+        {
+            if (change.HasRow)
+            {
+                (upserts ??= []).Add(change.Row!);
+            }
+            else
+            {
+                (deletes ??= []).Add(change.Key);
+            }
+        }
+
+        lock (_delivery)
+        {
+            IObserver<SyncBatch<TRow, TKey>>[] observers;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                _deliveringDirectWriteSeq = writeSeq;
+                observers = [.. _observers];
+            }
+
+            try
+            {
+                var batch = new SyncBatch<TRow, TKey>(upserts ?? [], deletes ?? [], IsReset: false, IsSynced: true);
+                foreach (var observer in observers)
+                {
+                    observer.OnNext(batch);
+                }
+
+                lock (_gate)
+                {
+                    if (_lastDirectWriteSeq < writeSeq)
+                    {
+                        _lastDirectWriteSeq = writeSeq;
+                    }
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (_deliveringDirectWriteSeq == writeSeq)
+                    {
+                        _deliveringDirectWriteSeq = 0;
+                    }
+                }
+            }
+        }
+
+        return refresh;
+    }
 
     public Task WaitForTxAsync(FetchRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default) =>
         _pool.RefreshActiveSubsetsAsync(token, timeout, cancellationToken);
@@ -1336,6 +2265,7 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
             }
 
             _disposed = true;
+            _observers.Clear();
         }
 
         try
@@ -1360,6 +2290,13 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
         {
         }
     }
+
+    private sealed class UnsubscribeDisposable(Action dispose) : IDisposable
+    {
+        private Action? _dispose = dispose;
+
+        public void Dispose() => Interlocked.Exchange(ref _dispose, null)?.Invoke();
+    }
 }
 
 /// <summary>
@@ -1369,8 +2306,10 @@ internal sealed class FetchOnDemandSync<TRow, TKey>
 internal sealed class FetchProgressiveSync<TRow, TKey>
     : ILiveSync<TRow, TKey>,
       ILiveSubsetLoader<TRow, TKey>,
+      IPreSyncSubsetLoader<TRow>,
       ITxFence<FetchRefresh>,
-      ITxFenceDeliveryProbe<FetchRefresh>
+      ITxFenceDeliveryProbe<FetchRefresh>,
+      IFetchWriteTarget<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
@@ -1385,13 +2324,16 @@ internal sealed class FetchProgressiveSync<TRow, TKey>
         Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
         LiveFetchOptions options,
         TimeProvider time,
-        LiveSeed<TRow>? seed)
+        LiveSeed<TRow>? seed,
+        LiveColumnResolver<TRow> columnResolver)
     {
         _full = new FetchLiveSync<TRow, TKey>(request, scope, release, keySelector, fetch, options, time, seed);
-        _subsets = new FetchSubsetPool<TRow, TKey>(request, keySelector, fetch, options, time);
+        _subsets = new FetchSubsetPool<TRow, TKey>(request, keySelector, fetch, options, time, columnResolver);
     }
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => _full.Batches;
+
+    public Func<TRow, TKey> KeySelector => _full.KeySelector;
 
     public bool IsTerminated => _full.IsTerminated;
 
@@ -1403,10 +2345,31 @@ internal sealed class FetchProgressiveSync<TRow, TKey>
         Action<Exception> onError) =>
         _subsets.SubscribeSubset(subset, onSnapshot, onError);
 
+    public IReadOnlyList<TRow>? TryGetPreSyncRows(LiveSubset subset) =>
+        _full.HasSyncedOnce ? null : _subsets.TryGetPreSyncRows(subset);
+
     public bool IsDeliveringOrSeen(FetchRefresh token) =>
         _full.HasSyncedOnce
             ? _full.IsDeliveringOrSeen(token)
             : _full.IsDeliveringOrSeen(token) || _subsets.AreAllDeliveringOrSeen(token);
+
+    public bool IsDirectWriteDeliveredOrSeen(long writeSeq) => _full.IsDirectWriteDeliveredOrSeen(writeSeq);
+
+    public Func<TimeSpan, CancellationToken, Task>? ApplyDirectWrite(
+        long writeSeq,
+        IReadOnlyList<FetchDirectWriteChange<TRow, TKey>> orderedChanges,
+        Dictionary<TKey, (bool HasRow, TRow? Row)> changeMap,
+        bool createRefreshWaiter = false)
+    {
+        Func<TimeSpan, CancellationToken, Task>? refresh = null;
+        if (!_full.HasSyncedOnce)
+        {
+            refresh = _subsets.RecordDirectWriteOverrides(writeSeq, orderedChanges, createRefreshWaiter);
+        }
+
+        _full.ApplyDirectWrite(writeSeq, orderedChanges, changeMap, createRefreshWaiter);
+        return refresh;
+    }
 
     public Task WaitForTxAsync(FetchRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default) =>
         _full.HasSyncedOnce

@@ -41,7 +41,13 @@ services.AddLiveSet()
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
-    .AddTable<PullItem, int>(row => row.Id, table => table.Fetch((_, _) => Task.FromResult<IEnumerable<PullItem>>([new PullItem(1, "pulled")])))
+    .AddTable<PullItem, int>(row => row.Id, table => table
+        .Fetch((_, _) => Task.FromResult<IEnumerable<PullItem>>([new PullItem(1, "pulled")]), refetchAfterMutations: false)
+        .OnInsert(ctx =>
+        {
+            ctx.WriteUpsert(ctx.Modified! with { Text = ctx.Modified.Text.ToUpperInvariant() });
+            return Task.CompletedTask;
+        }))
     .AddTable<SubsetPullItem, int>(row => row.Id, table => table
         .OnDemand()
         .JsonContract(AotJson.Default.SubsetPullItem)
@@ -185,6 +191,17 @@ using (var pullCache = pulled.Connect().AsObservableCache())
     if (!((ILiveStatus)pulled).IsSynced || pullCache.Lookup(1).Value.Text != "pulled")
     {
         throw new InvalidOperationException("Fetch table did not sync.");
+    }
+
+    await pulled.Insert(new PullItem(2, "direct")).IsPersisted;
+    pulled.WriteBatch(b =>
+    {
+        b.Upsert(new PullItem(3, "batched"));
+        b.Delete(1);
+    });
+    if (pullCache.Lookup(1).HasValue || pullCache.Lookup(2).Value.Text != "DIRECT" || pullCache.Lookup(3).Value.Text != "batched")
+    {
+        throw new InvalidOperationException("Fetch direct writes failed under Native AOT.");
     }
 }
 
