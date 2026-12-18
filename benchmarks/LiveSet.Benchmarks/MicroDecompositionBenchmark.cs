@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text.Json;
 using DynamicData;
+using LiveSet;
 
 namespace LiveSet.Benchmarks;
 

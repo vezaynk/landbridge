@@ -26,13 +26,11 @@ public static class Program
             var circuits = int.Parse(args[1], CultureInfo.InvariantCulture);
             var rows = int.Parse(args[2], CultureInfo.InvariantCulture);
             var userRows = args.Length >= 4 ? int.Parse(args[3], CultureInfo.InvariantCulture) : 200;
-            var measureLimit = args.Length < 5 || bool.Parse(args[4]);
-            var measureFullDownstream = args.Length < 6 || bool.Parse(args[5]);
+            var measureFullDownstream = args.Length < 5 || bool.Parse(args[4]);
             var res = await CircuitSimulationBenchmark.RunMemoryAndLateJoinAsync(
                 circuits,
                 rows,
                 userRows,
-                measureLimit,
                 measureFullDownstream).ConfigureAwait(false);
             Console.WriteLine(JsonPrefix + CircuitSimulationBenchmark.SerializeMemoryJson(res));
             return 0;
@@ -87,19 +85,17 @@ public static class Program
         {
             foreach (var circuits in circuitCounts)
             {
-                var measureLimit = circuits <= 100;
                 var allowFullTableDownstreamAllCircuits = forceUnselective500x100k
                     || ((long)circuits * rows < 50_000_000L)
                     || (totalRamBytes >= minRamFor500x100kUnselective);
                 Console.Error.WriteLine($"[bench] Running circuit memory & late-join cell: N={circuits}, R={rows:N0} (fullDownstream={allowFullTableDownstreamAllCircuits})...");
                 var res = inProc
-                    ? await CircuitSimulationBenchmark.RunMemoryAndLateJoinAsync(circuits, rows, userRowsPerCircuit, measureLimit, allowFullTableDownstreamAllCircuits).ConfigureAwait(false)
+                    ? await CircuitSimulationBenchmark.RunMemoryAndLateJoinAsync(circuits, rows, userRowsPerCircuit, allowFullTableDownstreamAllCircuits).ConfigureAwait(false)
                     : await RunWorkerAsync<CircuitMemoryAndJoinResult>(
                         "--worker-memory",
                         circuits.ToString(CultureInfo.InvariantCulture),
                         rows.ToString(CultureInfo.InvariantCulture),
                         userRowsPerCircuit.ToString(CultureInfo.InvariantCulture),
-                        measureLimit.ToString(CultureInfo.InvariantCulture),
                         allowFullTableDownstreamAllCircuits.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false);
                 memoryResults.Add(res);
             }
@@ -226,40 +222,103 @@ public static class Program
         Console.WriteLine("| Scenario (`N` circuits × `R` public rows) | Shared Upstream (1x) | Per-Circuit `LiveTable` Attached | + Selective Static Query (~50 rows) | + Selective `ReactiveVar` Query (~50 rows) | + Unselective Query (~90% rows) | + Unselective `limit: 50` | + Per-User Table (200 rows) | Total Heap (`N` circuits, Selective + User) | Total Heap (`N` circuits, Unselective + User) |");
         Console.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
-        var anyProjected = false;
+        var footnotes = new List<string>();
         foreach (var r in results)
         {
-            var sameRow100 = results.FirstOrDefault(x => x.PublicRowCount == r.PublicRowCount && x.PerCircuitUnselectiveStaticQueryBytes > 0);
-            var limitCol = r.PerCircuitUnselectiveLimited50QueryBytes > 0
-                ? BenchmarkHelpers.FormatBytes(r.PerCircuitUnselectiveLimited50QueryBytes)
-                : (sameRow100 is { PerCircuitUnselectiveLimited50QueryBytes: > 0 } sLim ? $"{BenchmarkHelpers.FormatBytes(sLim.PerCircuitUnselectiveLimited50QueryBytes)}*" : "—");
-            var reactiveCol = r.PerCircuitSelectiveReactiveQueryBytes > 0
-                ? BenchmarkHelpers.FormatBytes(r.PerCircuitSelectiveReactiveQueryBytes)
-                : (sameRow100 is not null ? $"{BenchmarkHelpers.FormatBytes(sameRow100.PerCircuitSelectiveReactiveQueryBytes)}*" : "—");
-            var unselectivePerCircuit = r.PerCircuitUnselectiveStaticQueryBytes > 0
-                ? r.PerCircuitUnselectiveStaticQueryBytes
-                : (sameRow100?.PerCircuitUnselectiveStaticQueryBytes ?? 0);
-            var isProjected = r.PerCircuitUnselectiveStaticQueryBytes <= 0 && unselectivePerCircuit > 0;
-            anyProjected |= isProjected;
+            var borrowedCols = new List<string>();
+            var donor = results.FirstOrDefault(x =>
+                x.PublicRowCount == r.PublicRowCount
+                && x.CircuitCount != r.CircuitCount
+                && x.PerCircuitUnselectiveStaticQueryBytes > 0);
 
-            var unselectiveCol = isProjected
-                ? $"{BenchmarkHelpers.FormatBytes(unselectivePerCircuit)}*"
-                : BenchmarkHelpers.FormatBytes(unselectivePerCircuit);
+            string reactiveCol;
+            if (r.PerCircuitSelectiveReactiveQueryBytes > 0)
+            {
+                reactiveCol = BenchmarkHelpers.FormatBytes(r.PerCircuitSelectiveReactiveQueryBytes);
+            }
+            else if (donor is { PerCircuitSelectiveReactiveQueryBytes: > 0 })
+            {
+                reactiveCol = $"{BenchmarkHelpers.FormatBytes(donor.PerCircuitSelectiveReactiveQueryBytes)}*";
+                borrowedCols.Add("Selective `ReactiveVar` Query");
+            }
+            else
+            {
+                reactiveCol = "—";
+            }
+
+            double unselectivePerCircuit;
+            string unselectiveCol;
+            var unselectiveBorrowed = false;
+            if (r.PerCircuitUnselectiveStaticQueryBytes > 0)
+            {
+                unselectivePerCircuit = r.PerCircuitUnselectiveStaticQueryBytes;
+                unselectiveCol = BenchmarkHelpers.FormatBytes(unselectivePerCircuit);
+            }
+            else if (donor is { PerCircuitUnselectiveStaticQueryBytes: > 0 })
+            {
+                unselectivePerCircuit = donor.PerCircuitUnselectiveStaticQueryBytes;
+                unselectiveCol = $"{BenchmarkHelpers.FormatBytes(unselectivePerCircuit)}*";
+                unselectiveBorrowed = true;
+                borrowedCols.Add("Unselective Query");
+            }
+            else
+            {
+                unselectivePerCircuit = 0;
+                unselectiveCol = "—";
+            }
+
+            string limitCol;
+            if (r.PerCircuitUnselectiveLimited50QueryBytes > 0)
+            {
+                limitCol = BenchmarkHelpers.FormatBytes(r.PerCircuitUnselectiveLimited50QueryBytes);
+            }
+            else if (donor is { PerCircuitUnselectiveLimited50QueryBytes: > 0 })
+            {
+                limitCol = $"{BenchmarkHelpers.FormatBytes(donor.PerCircuitUnselectiveLimited50QueryBytes)}*";
+                borrowedCols.Add("Unselective `limit: 50`");
+            }
+            else
+            {
+                limitCol = "—";
+            }
+
             var totalSelectiveHeap = r.SharedUpstreamTotalBytes + (r.CircuitCount * r.FullCircuitSelectivePlusUserBytes);
-            var totalUnselectiveHeap = r.SharedUpstreamTotalBytes
-                + (r.CircuitCount * (r.PerCircuitLiveTableBytes + unselectivePerCircuit + r.PerCircuitPartitionedUserTableAndQueryBytes));
-            var totalUnselCol = isProjected
-                ? $"**{BenchmarkHelpers.FormatBytes(totalUnselectiveHeap)}***"
-                : $"**{BenchmarkHelpers.FormatBytes(totalUnselectiveHeap)}**";
+            string totalUnselCol;
+            if (unselectivePerCircuit > 0)
+            {
+                var totalUnselectiveHeap = r.SharedUpstreamTotalBytes
+                    + (r.CircuitCount * (r.PerCircuitLiveTableBytes + unselectivePerCircuit + r.PerCircuitPartitionedUserTableAndQueryBytes));
+                totalUnselCol = unselectiveBorrowed
+                    ? $"**{BenchmarkHelpers.FormatBytes(totalUnselectiveHeap)}***"
+                    : $"**{BenchmarkHelpers.FormatBytes(totalUnselectiveHeap)}**";
+                if (unselectiveBorrowed)
+                {
+                    borrowedCols.Add("Total Heap (Unselective + User)");
+                }
+            }
+            else
+            {
+                totalUnselCol = "—";
+            }
+
+            if (borrowedCols.Count > 0 && donor is not null)
+            {
+                footnotes.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"For `{r.CircuitCount} × {r.PublicRowCount:N0}`, starred columns ({string.Join(", ", borrowedCols)}) borrow per-circuit downstream deltas measured in `{donor.CircuitCount} × {donor.PublicRowCount:N0}` on top of `{r.CircuitCount} × {r.PublicRowCount:N0}`'s directly measured `LiveTable` + `Selective` + `Per-User` heap (`{BenchmarkHelpers.FormatBytes(totalSelectiveHeap)}` live) because host physical RAM is `< 36 GiB`. Pass `--force-unselective-500x100k` on ≥36 GiB hosts to measure all {r.CircuitCount} full-table downstream caches simultaneously."));
+            }
 
             Console.WriteLine(FormattableString.Invariant(
                 $"| **{r.CircuitCount} × {r.PublicRowCount:N0}** | {BenchmarkHelpers.FormatBytes(r.SharedUpstreamTotalBytes)} | {BenchmarkHelpers.FormatBytes(r.PerCircuitLiveTableBytes)} | {BenchmarkHelpers.FormatBytes(r.PerCircuitSelectiveStaticQueryBytes)} | {reactiveCol} | {unselectiveCol} | {limitCol} | {BenchmarkHelpers.FormatBytes(r.PerCircuitPartitionedUserTableAndQueryBytes)} | **{BenchmarkHelpers.FormatBytes(totalSelectiveHeap)}** | {totalUnselCol} |"));
         }
 
-        if (anyProjected)
+        if (footnotes.Count > 0)
         {
             Console.WriteLine();
-            Console.WriteLine("> `*` For `500 × 100,000` on hosts with `< 36 GiB` RAM, per-circuit full-table downstream query deltas (`ReactiveVar`, `Unselective`, `limit: 50`) use the measured `100 × 100,000` per-circuit delta on top of the directly measured `500 × 100,000` `LiveTable` + `Selective` + `Per-User` heap (~8.9 GiB live) to avoid exceeding physical RAM (~17+ GiB live / >21 GiB RSS). Pass `--force-unselective-500x100k` on ≥36 GiB hosts.");
+            foreach (var note in footnotes)
+            {
+                Console.WriteLine($"> `*` {note}");
+            }
         }
 
         Console.WriteLine();

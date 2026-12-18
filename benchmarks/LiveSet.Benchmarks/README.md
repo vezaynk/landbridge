@@ -20,7 +20,7 @@ Single isolated worker cell (or pass `--force-unselective-500x100k` on ≥36 GiB
 
 ```bash
 dotnet run -c Release --project benchmarks/LiveSet.Benchmarks -- --worker-micro 100000
-dotnet run -c Release --project benchmarks/LiveSet.Benchmarks -- --worker-memory 100 100000 200 true true
+dotnet run -c Release --project benchmarks/LiveSet.Benchmarks -- --worker-memory 100 100000 200 true
 dotnet run -c Release --project benchmarks/LiveSet.Benchmarks -- --worker-fanout 500 100000 false
 ```
 

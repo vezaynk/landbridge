@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Claims;
+using LiveSet;
 using Microsoft.AspNetCore.Components.Authorization;
 
 namespace LiveSet.Benchmarks;
@@ -91,8 +92,10 @@ public static class DatasetGenerator
         for (var i = 0; i < count; i++)
         {
             var bucket = i % bucketCount;
-            // 10% Archived (so Status != Archived matches 90% of rows for unselective query benchmarks).
-            var status = (i % 10 == 0)
+            var ordinalInBucket = i / bucketCount;
+            // 10% Archived within every bucket (decorrelated from BucketId even when bucketCount % 10 == 0),
+            // so Status != Archived matches count - (count / 10) rows and every bucket has active rows.
+            var status = (((ordinalInBucket + bucket) % 10) == 0)
                 ? WorkItemStatus.Archived
                 : (WorkItemStatus)(i % 5);
 

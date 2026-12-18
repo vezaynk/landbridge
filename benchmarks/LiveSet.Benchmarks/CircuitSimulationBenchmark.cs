@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
+using LiveSet;
 using LiveSet.Blazor;
 using LiveSet.Fetch;
 using LiveSet.Testing;
@@ -52,10 +53,13 @@ public static class CircuitSimulationBenchmark
         int circuitCount,
         int publicRowCount,
         int userRowsPerCircuit = 200,
-        bool measureLimitedUnselective = true,
         bool measureFullTableDownstreamAcrossAllCircuits = true)
     {
         await WarmupFetchPipelineAsync().ConfigureAwait(false);
+
+        var expectedUnselectiveRows = publicRowCount - (publicRowCount / 10);
+        const int limitSize = 50;
+        var expectedLimitedRows = Math.Min(limitSize, expectedUnselectiveRows);
 
         var beforeDatasetBytes = BenchmarkHelpers.MeasureLiveHeapBytes();
         var publicRows = DatasetGenerator.CreatePublicRows(publicRowCount);
@@ -175,7 +179,8 @@ public static class CircuitSimulationBenchmark
             scopeFactory,
             circuitCount,
             selective: true,
-            bucketCount).ConfigureAwait(false);
+            bucketCount,
+            expectedRows: DatasetGenerator.TargetSelectiveRows).ConfigureAwait(false);
 
         // Full-reset poll fan-out on .Fetch().Public() (RefreshAsync with 1 mutated row across all N circuits).
         var (fetchResetMedianMs, fetchResetAllocBytes) = await MeasureFetchResetPollAsync(
@@ -217,7 +222,12 @@ public static class CircuitSimulationBenchmark
                     () => table.Where(bucketVar, static (r, b) => r.BucketId == b),
                     order: PublicWorkItem.Order,
                     key: "public-reactive");
-                _ = query.Items;
+                if (query.Items.Count != DatasetGenerator.TargetSelectiveRows)
+                {
+                    throw new InvalidOperationException(
+                        $"Selective ReactiveVar query expected {DatasetGenerator.TargetSelectiveRows} rows, got {query.Items.Count}.");
+                }
+
                 reactiveVars[i] = bucketVar;
                 binders[i] = binder;
                 queries[i] = query;
@@ -242,43 +252,45 @@ public static class CircuitSimulationBenchmark
 
             var baseAfter3bDispose = BenchmarkHelpers.MeasureLiveHeapBytes();
 
-            // Stage 3d (optional): Unselective filter (~90% matching upstream) WITH limit: 50.
-            if (measureLimitedUnselective)
+            // Stage 3d: Unselective filter (~90% matching upstream) WITH limit: 50.
+            for (var i = 0; i < circuitCount; i++)
             {
-                for (var i = 0; i < circuitCount; i++)
-                {
-                    var table = publicTables[i];
-                    var binder = new LiveBinder(
-                        static action =>
-                        {
-                            action();
-                            return Task.CompletedTask;
-                        },
-                        static () => { });
-                    var query = binder.UseLiveQuery(
-                        () => table.Where(static r => r.Status != WorkItemStatus.Archived),
-                        order: PublicWorkItem.Order,
-                        limit: 50,
-                        key: "public-unselective-limit50");
-                    _ = query.Items;
-                    binders[i] = binder;
-                    queries[i] = query;
-
-                    if ((i + 1) % sweepInterval == 0)
+                var table = publicTables[i];
+                var binder = new LiveBinder(
+                    static action =>
                     {
-                        BenchmarkHelpers.SweepTransientGarbage();
-                    }
-                }
-
-                var stage3dBytes = BenchmarkHelpers.MeasureLiveHeapBytes();
-                perCircuitUnselectiveLimited50Bytes = Math.Max(0, (double)(stage3dBytes - baseAfter3bDispose) / circuitCount);
-
-                for (var i = 0; i < circuitCount; i++)
+                        action();
+                        return Task.CompletedTask;
+                    },
+                    static () => { });
+                var query = binder.UseLiveQuery(
+                    () => table.Where(static r => r.Status != WorkItemStatus.Archived),
+                    order: PublicWorkItem.Order,
+                    limit: limitSize,
+                    key: "public-unselective-limit50");
+                if (query.Items.Count != expectedLimitedRows)
                 {
-                    binders[i].Dispose();
-                    binders[i] = null!;
-                    queries[i] = null!;
+                    throw new InvalidOperationException(
+                        $"Unselective limit:{limitSize} query expected {expectedLimitedRows} rows, got {query.Items.Count}.");
                 }
+
+                binders[i] = binder;
+                queries[i] = query;
+
+                if ((i + 1) % sweepInterval == 0)
+                {
+                    BenchmarkHelpers.SweepTransientGarbage();
+                }
+            }
+
+            var stage3dBytes = BenchmarkHelpers.MeasureLiveHeapBytes();
+            perCircuitUnselectiveLimited50Bytes = Math.Max(0, (double)(stage3dBytes - baseAfter3bDispose) / circuitCount);
+
+            for (var i = 0; i < circuitCount; i++)
+            {
+                binders[i].Dispose();
+                binders[i] = null!;
+                queries[i] = null!;
             }
 
             var baseBefore3c = BenchmarkHelpers.MeasureLiveHeapBytes();
@@ -298,7 +310,12 @@ public static class CircuitSimulationBenchmark
                     () => table.Where(static r => r.Status != WorkItemStatus.Archived),
                     order: PublicWorkItem.Order,
                     key: "public-unselective");
-                _ = query.Items;
+                if (query.Items.Count != expectedUnselectiveRows)
+                {
+                    throw new InvalidOperationException(
+                        $"Unselective query expected {expectedUnselectiveRows} rows, got {query.Items.Count}.");
+                }
+
                 binders[i] = binder;
                 queries[i] = query;
 
@@ -324,7 +341,8 @@ public static class CircuitSimulationBenchmark
             scopeFactory,
             circuitCount,
             selective: false,
-            bucketCount).ConfigureAwait(false);
+            bucketCount,
+            expectedRows: expectedUnselectiveRows).ConfigureAwait(false);
 
         // Stage 4: Full Blazor Server circuit = Selective Public Query (~50 rows) + Per-User Partitioned Fetch Table (200 rows/user).
         for (var i = 0; i < circuitCount; i++)
@@ -342,7 +360,12 @@ public static class CircuitSimulationBenchmark
                 () => pubTable.Where(r => r.BucketId == bucket),
                 order: PublicWorkItem.Order,
                 key: "public-selective-final");
-            _ = pubQuery.Items;
+            if (pubQuery.Items.Count != DatasetGenerator.TargetSelectiveRows)
+            {
+                throw new InvalidOperationException(
+                    $"Stage 4 selective public query expected {DatasetGenerator.TargetSelectiveRows} rows, got {pubQuery.Items.Count}.");
+            }
+
             binders[i] = binder;
             queries[i] = pubQuery;
         }
@@ -351,14 +374,25 @@ public static class CircuitSimulationBenchmark
         var userQueries = new LiveQuery<UserNotification>[circuitCount];
         for (var i = 0; i < circuitCount; i++)
         {
+            var expectedUserId = $"user-{i}";
             var uQuery = binders[i].UseLiveQuery(
                 userTables[i],
                 order: UserNotification.Order,
                 key: "user-notifications");
             await BenchmarkHelpers.WaitUntilSyncedAsync(userTables[i]).ConfigureAwait(false);
-            if (uQuery.Items.Count != userRowsPerCircuit)
+            var userItems = uQuery.Items;
+            if (userItems.Count != userRowsPerCircuit)
             {
-                throw new InvalidOperationException($"Expected {userRowsPerCircuit} user notifications, got {uQuery.Items.Count}.");
+                throw new InvalidOperationException($"Expected {userRowsPerCircuit} user notifications, got {userItems.Count}.");
+            }
+
+            for (var j = 0; j < userItems.Count; j++)
+            {
+                if (!string.Equals(userItems[j].UserId, expectedUserId, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Per-user partition leak on circuit {i}: expected '{expectedUserId}', got '{userItems[j].UserId}'.");
+                }
             }
 
             userQueries[i] = uQuery;
@@ -428,6 +462,7 @@ public static class CircuitSimulationBenchmark
 
         var sweepInterval = publicRowCount >= 100_000 ? 10 : 50;
 
+        var expectedUnselectiveRows = publicRowCount - (publicRowCount / 10);
         var dataset = DatasetGenerator.CreatePublicRows(publicRowCount);
         var bucketCount = DatasetGenerator.GetBucketCount(publicRowCount);
         var innerPush = new InMemoryLiveSource<PublicWorkItem, Guid>(static r => r.Id);
@@ -472,10 +507,12 @@ public static class CircuitSimulationBenchmark
             batchSize: 1,
             trials: 15,
             dataset,
+            bucketCount,
             innerPush,
             tables,
             queries: null,
             dirtyCircuits: null,
+            isSelectiveQuery: false,
             materializeDirtyItems: false,
             ref versionCounter));
 
@@ -484,10 +521,12 @@ public static class CircuitSimulationBenchmark
             batchSize: 50,
             trials: 15,
             dataset,
+            bucketCount,
             innerPush,
             tables,
             queries: null,
             dirtyCircuits: null,
+            isSelectiveQuery: false,
             materializeDirtyItems: false,
             ref versionCounter));
 
@@ -519,7 +558,12 @@ public static class CircuitSimulationBenchmark
                 () => table.Where(r => r.BucketId == bucket),
                 order: PublicWorkItem.Order,
                 key: "fanout-selective");
-            _ = q.Items;
+            if (q.Items.Count != DatasetGenerator.TargetSelectiveRows)
+            {
+                throw new InvalidOperationException(
+                    $"Fan-out selective query expected {DatasetGenerator.TargetSelectiveRows} rows, got {q.Items.Count}.");
+            }
+
             binders[i] = binder;
             queries[i] = q;
         }
@@ -532,10 +576,12 @@ public static class CircuitSimulationBenchmark
             batchSize: 1,
             trials: 15,
             dataset,
+            bucketCount,
             innerPush,
             tables,
             queries,
             (dirtyList, dirtySet),
+            isSelectiveQuery: true,
             materializeDirtyItems: true,
             ref versionCounter));
 
@@ -544,10 +590,12 @@ public static class CircuitSimulationBenchmark
             batchSize: 50,
             trials: 15,
             dataset,
+            bucketCount,
             innerPush,
             tables,
             queries,
             (dirtyList, dirtySet),
+            isSelectiveQuery: true,
             materializeDirtyItems: true,
             ref versionCounter));
 
@@ -585,7 +633,12 @@ public static class CircuitSimulationBenchmark
                     () => table.Where(static r => r.Status != WorkItemStatus.Archived),
                     order: PublicWorkItem.Order,
                     key: "fanout-unselective");
-                _ = q.Items;
+                if (q.Items.Count != expectedUnselectiveRows)
+                {
+                    throw new InvalidOperationException(
+                        $"Fan-out unselective query expected {expectedUnselectiveRows} rows, got {q.Items.Count}.");
+                }
+
                 binders[i] = binder;
                 queries[i] = q;
 
@@ -604,10 +657,12 @@ public static class CircuitSimulationBenchmark
                 batchSize: 1,
                 trials: 11,
                 dataset,
+                bucketCount,
                 innerPush,
                 tables,
                 queries,
                 (dirtyList, dirtySet),
+                isSelectiveQuery: false,
                 materializeDirtyItems: false,
                 ref versionCounter));
 
@@ -616,10 +671,12 @@ public static class CircuitSimulationBenchmark
                 batchSize: 50,
                 trials: 11,
                 dataset,
+                bucketCount,
                 innerPush,
                 tables,
                 queries,
                 (dirtyList, dirtySet),
+                isSelectiveQuery: false,
                 materializeDirtyItems: false,
                 ref versionCounter));
 
@@ -629,10 +686,12 @@ public static class CircuitSimulationBenchmark
                 batchSize: 1,
                 trials: eagerTrials,
                 dataset,
+                bucketCount,
                 innerPush,
                 tables,
                 queries,
                 (dirtyList, dirtySet),
+                isSelectiveQuery: false,
                 materializeDirtyItems: true,
                 ref versionCounter));
 
@@ -641,10 +700,12 @@ public static class CircuitSimulationBenchmark
                 batchSize: 50,
                 trials: eagerTrials,
                 dataset,
+                bucketCount,
                 innerPush,
                 tables,
                 queries,
                 (dirtyList, dirtySet),
+                isSelectiveQuery: false,
                 materializeDirtyItems: true,
                 ref versionCounter));
 
@@ -668,10 +729,12 @@ public static class CircuitSimulationBenchmark
         int batchSize,
         int trials,
         PublicWorkItem[] dataset,
+        int bucketCount,
         InMemoryLiveSource<PublicWorkItem, Guid> innerPush,
         ILiveTable<PublicWorkItem, Guid>[] tables,
         LiveQuery<PublicWorkItem>[]? queries,
         (List<int> List, bool[] Flags)? dirtyCircuits,
+        bool isSelectiveQuery,
         bool materializeDirtyItems,
         ref int versionCounter)
     {
@@ -679,18 +742,58 @@ public static class CircuitSimulationBenchmark
         var batchBuffer = new PublicWorkItem[batchSize];
         var baseTime = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
 
+        // Target buckets that live circuits actually subscribe to (0 .. Min(circuitCount, bucketCount) - 1),
+        // picking active (non-Archived) rows so both selective and unselective queries invalidate deterministically.
+        var subscribedBucketCount = Math.Min(tables.Length, bucketCount);
+        var activeRowIndicesByBucket = new List<int>[subscribedBucketCount];
+        for (var b = 0; b < subscribedBucketCount; b++)
+        {
+            activeRowIndicesByBucket[b] = new List<int>(DatasetGenerator.TargetSelectiveRows);
+        }
+
+        for (var idx = 0; idx < dataset.Length; idx++)
+        {
+            var bucket = dataset[idx].BucketId;
+            if (bucket < subscribedBucketCount && dataset[idx].Status != WorkItemStatus.Archived)
+            {
+                activeRowIndicesByBucket[bucket].Add(idx);
+            }
+        }
+
+        var touchedBucketCount = Math.Min(batchSize, subscribedBucketCount);
+        var expectedDirtyCount = 0;
+        if (dirtyCircuits is not null)
+        {
+            if (isSelectiveQuery)
+            {
+                for (var c = 0; c < tables.Length; c++)
+                {
+                    if ((c % bucketCount) < touchedBucketCount)
+                    {
+                        expectedDirtyCount++;
+                    }
+                }
+            }
+            else
+            {
+                expectedDirtyCount = tables.Length;
+            }
+        }
+
         void PrepareBatch(int seqSeed)
         {
-            // Pick active (non-Archived) rows across distinct buckets so both selective and unselective queries see changes.
             for (var b = 0; b < batchSize; b++)
             {
-                var candidateIdx = ((b * 53) + 1) % dataset.Length;
-                if (dataset[candidateIdx].Status == WorkItemStatus.Archived)
+                var targetBucket = b % subscribedBucketCount;
+                var slotInBucket = b / subscribedBucketCount;
+                var candidates = activeRowIndicesByBucket[targetBucket];
+                if (slotInBucket >= candidates.Count)
                 {
-                    candidateIdx = (candidateIdx + 1) % dataset.Length;
+                    throw new InvalidOperationException(
+                        $"Subscribed bucket {targetBucket} has only {candidates.Count} active rows; needed slot {slotInBucket}.");
                 }
 
-                var orig = dataset[candidateIdx];
+                var orig = dataset[candidates[slotInBucket]];
                 batchBuffer[b] = orig with
                 {
                     SequenceNumber = seqSeed + b,
@@ -711,11 +814,20 @@ public static class CircuitSimulationBenchmark
 
             innerPush.Default.Upsert(batchBuffer);
             VerifyAllScopesApplied(tables, batchBuffer[0].Id, batchBuffer[0].SequenceNumber);
-            if (materializeDirtyItems && queries is not null && dirtyCircuits is { } dcAfter)
+            if (dirtyCircuits is { } dcAfter)
             {
-                foreach (var c in dcAfter.List)
+                if (dcAfter.List.Count != expectedDirtyCount)
                 {
-                    _ = queries[c].Items;
+                    throw new InvalidOperationException(
+                        $"Mode '{mode}' (batchSize={batchSize}): expected {expectedDirtyCount} dirty circuits, got {dcAfter.List.Count}.");
+                }
+
+                if (materializeDirtyItems && queries is not null)
+                {
+                    foreach (var c in dcAfter.List)
+                    {
+                        _ = queries[c].Items;
+                    }
                 }
             }
         }
@@ -739,11 +851,20 @@ public static class CircuitSimulationBenchmark
             innerPush.Default.Upsert(batchBuffer);
             VerifyAllScopesApplied(tables, batchBuffer[0].Id, batchBuffer[0].SequenceNumber);
 
-            if (materializeDirtyItems && queries is not null && dirtyCircuits is { } dcAfter)
+            if (dirtyCircuits is { } dcAfter)
             {
-                foreach (var c in dcAfter.List)
+                if (dcAfter.List.Count != expectedDirtyCount)
                 {
-                    _ = queries[c].Items;
+                    throw new InvalidOperationException(
+                        $"Mode '{mode}' (batchSize={batchSize}): expected {expectedDirtyCount} dirty circuits, got {dcAfter.List.Count}.");
+                }
+
+                if (materializeDirtyItems && queries is not null)
+                {
+                    foreach (var c in dcAfter.List)
+                    {
+                        _ = queries[c].Items;
+                    }
                 }
             }
 
@@ -801,14 +922,15 @@ public static class CircuitSimulationBenchmark
         IServiceScopeFactory scopeFactory,
         int circuitIndexBase,
         bool selective,
-        int bucketCount)
+        int bucketCount,
+        int expectedRows)
     {
         const int warmupTrials = 2;
         var measuredTrials = selective ? 9 : 7;
 
         for (var w = 0; w < warmupTrials; w++)
         {
-            await ExecuteSingleLateJoinAsync(scopeFactory, circuitIndexBase + w + 1, selective, bucketCount).ConfigureAwait(false);
+            await ExecuteSingleLateJoinAsync(scopeFactory, circuitIndexBase + w + 1, selective, bucketCount, expectedRows).ConfigureAwait(false);
         }
 
         var ms = new double[measuredTrials];
@@ -819,7 +941,8 @@ public static class CircuitSimulationBenchmark
                 scopeFactory,
                 circuitIndexBase + 100 + t,
                 selective,
-                bucketCount).ConfigureAwait(false);
+                bucketCount,
+                expectedRows).ConfigureAwait(false);
             ms[t] = elapsed;
             allocs[t] = allocated;
         }
@@ -831,7 +954,8 @@ public static class CircuitSimulationBenchmark
         IServiceScopeFactory scopeFactory,
         int joinerIndex,
         bool selective,
-        int bucketCount)
+        int bucketCount,
+        int expectedRows)
     {
         var alloc0 = GC.GetTotalAllocatedBytes(precise: true);
         var t0 = Stopwatch.GetTimestamp();
@@ -867,9 +991,10 @@ public static class CircuitSimulationBenchmark
             }
 
             var items = query.Items;
-            if (items.Count == 0)
+            if (items.Count != expectedRows)
             {
-                throw new InvalidOperationException("Late-joining circuit materialized 0 items.");
+                throw new InvalidOperationException(
+                    $"Late-joining circuit expected {expectedRows} items (selective={selective}), got {items.Count}.");
             }
 
             var elapsed = Stopwatch.GetElapsedTime(t0);
