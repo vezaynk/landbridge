@@ -25,6 +25,7 @@ public sealed class QueryProbe<TView> : LiveComponentBase
 
     public int LastEnumerated { get; private set; }
 
+#pragma warning disable LIVESET001 // Test probe methods forward caller-supplied arguments + dependencies.
     public LiveQuery<TView> Live<TKey>(
         Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
         IReadOnlyList<ILiveStatus>? waitFor = null,
@@ -45,6 +46,7 @@ public sealed class QueryProbe<TView> : LiveComponentBase
 
     public LiveValue<T> Value<T>(Func<IObservable<T>> value, T initial, object? dependencies = null) =>
         UseLiveValue(value, initial, dependencies, key: "value");
+#pragma warning restore LIVESET001
 
     public void Status(params ReadOnlySpan<ILiveStatus> tables) => ObserveStatus(tables);
 

@@ -47,6 +47,9 @@ public sealed record BatchFanOutResult(
     int PublicRowCount,
     IReadOnlyList<BatchFanOutCaseResult> Cases);
 
+// Synthetic benchmark circuits instantiate one-shot LiveBinders inside setup loops without re-rendering or
+// allocating 'dependencies' boxes so per-circuit heap measurements reflect pure LiveBinder/pipeline footprint.
+#pragma warning disable LIVESET001
 public static class CircuitSimulationBenchmark
 {
     public static async Task<CircuitMemoryAndJoinResult> RunMemoryAndLateJoinAsync(
@@ -1118,3 +1121,4 @@ public static class CircuitSimulationBenchmark
     public static string SerializeFanOutJson(BatchFanOutResult result) =>
         JsonSerializer.Serialize(result);
 }
+#pragma warning restore LIVESET001
