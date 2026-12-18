@@ -7,6 +7,7 @@ internal static class LiveSetRegistration
 {
     public static void AddCore(IServiceCollection services)
     {
+        services.TryAddSingleton(_ => new LiveSetContainer());
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddScoped(_ => new LiveScope());
         services.TryAddScoped<ILiveUser>(_ => new AnonymousLiveUser());
@@ -46,3 +47,6 @@ internal static class LiveSetRegistration
         services.AddScoped<ILiveTableSeeding<TRow>>(sp => sp.GetRequiredService<LiveTable<TRow, TKey>>());
     }
 }
+
+/// <summary>Per-container singleton token used to scope shared connector state to one built <see cref="IServiceProvider"/>.</summary>
+internal sealed class LiveSetContainer;

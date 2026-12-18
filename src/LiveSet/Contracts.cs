@@ -26,6 +26,11 @@ public interface ILiveSync<TRow, TKey> : IAsyncDisposable
     /// batch of every subscription is a reset carrying the source's current rows. <c>OnError</c> means the source stopped.
     /// </summary>
     IObservable<SyncBatch<TRow, TKey>> Batches { get; }
+
+    /// <summary>
+    /// True once this sync source has permanently terminated (faulted, completed, or disposed) and must not be leased again.
+    /// </summary>
+    bool IsTerminated => false;
 }
 
 /// <summary>Waits until a write identified by a source-specific token has been delivered to its subscribers.</summary>

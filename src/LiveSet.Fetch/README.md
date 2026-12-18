@@ -6,7 +6,7 @@ Pull LiveSet tables from an async delegate, like TanStack DB's `queryCollectionO
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Todo, Guid>(todo => todo.Id, table => table.Fetch(
-        (services, ct) => services.GetRequiredService<HttpClient>().GetFromJsonAsync<Todo[]>("todos", ct)!,
+        (request, ct) => request.Services.GetRequiredService<HttpClient>().GetFromJsonAsync<Todo[]>("todos", ct)!,
         o => o.PollEvery(TimeSpan.FromSeconds(30))));
 ```
 
@@ -22,4 +22,16 @@ builder.Services.AddLiveSet()
 - **Stale rows.** After the first snapshot, a failed poll keeps the rows and the loop (`KeepStaleOnPollError`, the
   default) and still fails whoever is awaiting that refetch. A failure before the first snapshot ends the source.
 - **Seeds.** A prerender seed shows immediately and is revalidated in the background (`RevalidateSeed`).
-- **Scope.** Each scope owns its source and its rows. Sharing one poll across scopes is not this package yet.
+- **One poll per partition.** Scopes in the same partition share one pull. The partition is
+  `LiveContext.PartitionKey`: the user's stable id plus every `WithContext` value, so two circuits of one user in one
+  workspace share, and two users (or two workspaces) do not. The id is the `NameIdentifier` claim, else the OIDC
+  `sub` claim; a user with neither is keyed by name, apart from ids, so a display name never shares with another
+  user's id. An authenticated user with none of the three shares with nobody. `.Public()` is one pull for every scope. `table.SourceKey` is the key. Each table still
+  keeps its own rows.
+- **The pull runs as its partition, not as a circuit.** It resolves services from a scope it owns, so it keeps running
+  after the circuit that started it disconnects. That scope has none of the circuit's authentication state or cookies,
+  so the delegate makes the request as `request.User` (and reads `request.Context` for other context values). Each
+  poll's `request.User` is the principal a table most recently accepted into the partition, so a refreshed token or a changed
+  role in any of its circuits reaches the next poll. A public
+  pull sees an anonymous user. A prerender seed hydrates only its own circuit's table; the shared pull publishes only
+  rows it fetched. If its first fetch fails, a seeded table keeps its seed and only the tables with nothing get the error.

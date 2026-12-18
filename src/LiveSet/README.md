@@ -10,6 +10,7 @@ Sources are connectors:
 - **Browser storage** (`LiveSet.BrowserStorage`): `.LocalStorage(key, typeInfo)` / `.SessionStorage(key, typeInfo)` /
   `.IndexedDB(database, typeInfo)`.
 - **Pull** (`LiveSet.Fetch`): `.Fetch(load)` snapshots from an async delegate, with polling and a refetch after mutations.
+  Scopes of the same user share one pull; `.Public()` is one pull for everyone.
 
 `LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, fences and context switches; apps should
 use `.Local()`.
