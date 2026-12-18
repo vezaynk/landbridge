@@ -773,6 +773,16 @@ keeps running. Each table still keeps its own rows. The key is `table.SourceKey`
 In `.OnDemand()` and `.Progressive()` modes, `FetchRequest.Subset` carries the normalized `LiveSubset` (`null` for full
 pulls); identical `(PartitionKey, LiveSubset)` pulls are reference-counted and shared across scopes, polled on
 `PollInterval` only while active, and refreshed together on `RefetchAsync` / `RefreshAsync`.
+When an API or GraphQL mutation returns the authoritative row(s) directly (or when applying a push event or single-node
+fetch), `WriteUpsert`, `WriteDelete` and `WriteBatch` (`ILiveFetchWriteBatch<TRow, in TKey>`, mirroring TanStack DB's
+`writeUpsert` / `writeDelete` / `writeBatch`) on `MutationContext`, `BatchMutationContext`, `LiveTransactionContext` and
+`ILiveTable` apply an incremental `SyncBatch(IsReset: false)` to the partition's shared `.Fetch` store (and active subset
+caches in `.OnDemand()` / `.Progressive()`), retiring the transaction's optimistic overlay in the same `LiveScope` turn
+with zero extra `GET` round-trips when `refetchAfterMutations: false`. Each written key is stamped with
+`FetchRefresh.NextStart()` so in-flight pulls started before the write (`pullStart < writeSeq`, including an in-flight
+initial pull) never clobber newer direct writes, while pulls started after the write supersede and prune the per-key
+stamp. Because direct writes update the partition's shared snapshot, on `.Public()` tables they update the process-wide
+public snapshot and must only be fed authoritative server responses.
 
 ## 10. Non-goals for v1
 

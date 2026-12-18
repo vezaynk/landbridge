@@ -88,12 +88,17 @@ public sealed class BatchMutationContext<TRow, TKey>
     /// <summary>The principal the batch was made as.</summary>
     public ClaimsPrincipal User { get; }
 
+    /// <summary>The context snapshot the batch was made under, when available.</summary>
+    public LiveContext? Context { get; init; }
+
     /// <summary>Cancelled when the scope is disposed or the transaction is aborted by a context change.</summary>
     public CancellationToken CancellationToken { get; }
 
     internal Action? BeforeLocalPublish { get; init; }
 
     internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
+
+    internal object? Fence => _fence;
 
     /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
     internal ILiveTransactionParticipant? Participant { get; init; }
@@ -201,6 +206,8 @@ public sealed class LiveTransactionContext
 
     /// <summary>Cancelled when the scope is disposed or any participating table aborts the transaction.</summary>
     public CancellationToken CancellationToken { get; }
+
+    internal LiveContext? OriginContext { get; init; }
 
     /// <summary>Returns the staged mutations for <paramref name="table"/> (empty if <paramref name="table"/> was not mutated).</summary>
     public IReadOnlyList<TableMutation<TRow, TKey>> MutationsFor<TRow, TKey>(ILiveTable<TRow, TKey> table)
@@ -680,8 +687,12 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
             return transaction;
         }
 
-        capturedUser ??= ResolveCurrentUser();
-        var context = new LiveTransactionContext(transaction, services, capturedUser, mutationsByTable, abortCts.Token);
+        capturedContext ??= ResolveCurrentContext();
+        capturedUser ??= capturedContext?.User ?? Anonymous;
+        var context = new LiveTransactionContext(transaction, services, capturedUser, mutationsByTable, abortCts.Token)
+        {
+            OriginContext = capturedContext,
+        };
 
         Task persistTask;
         try
@@ -729,14 +740,14 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         }
     }
 
-    private ClaimsPrincipal ResolveCurrentUser()
+    private LiveContext? ResolveCurrentContext()
     {
         LiveContext? found = null;
         using (liveContext.Context.Subscribe(c => found = c, _ => { }))
         {
         }
 
-        return found?.User ?? Anonymous;
+        return found;
     }
 
     private static Task PersistAllParticipantsDefaultAsync(

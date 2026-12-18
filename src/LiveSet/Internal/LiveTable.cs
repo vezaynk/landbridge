@@ -799,6 +799,104 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             $"The LiveSet table for {typeof(TRow).Name} source ended before the fence token was delivered.");
     }
 
+    /// <summary>
+    /// Resolves the current source's fence (attaching or reconnecting once if terminated), optionally registers a per-entry
+    /// delivery probe for <paramref name="transaction"/>, runs <paramref name="deliver"/> outside the scope's gate while
+    /// holding the attachment, and drains the scope's gate before returning so any posted batch is already applied.
+    /// </summary>
+    internal void ExecuteDirectSourceWrite<TTarget>(
+        LiveTransaction? transaction,
+        LiveContext? originContext,
+        Optional<TKey> contextKey,
+        Func<object?, TTarget> resolveTarget,
+        Func<TTarget, (Func<bool> Probe, HashSet<TKey> TouchedKeys)?> prepare,
+        Action<TTarget> deliver)
+    {
+        if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+        {
+            throw transaction.AbortError ?? new LiveContextChangedException();
+        }
+
+        using (_scope.Enter())
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+            if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+            {
+                throw transaction.AbortError ?? new LiveContextChangedException();
+            }
+
+            if (originContext is not null && _resolved is not null)
+            {
+                var originResolved = _registration.Factory.Resolve(new LiveSourceRequest(originContext));
+                if (!_resolved.Equals(originResolved))
+                {
+                    throw new LiveContextChangedException();
+                }
+            }
+
+            if (IsCurrent(_attachment) && _attachment!.IsTerminated)
+            {
+                _reconnectTerminated = true;
+            }
+        }
+
+        using var hold = Hold();
+        TTarget target;
+        using (_scope.Enter())
+        {
+            ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
+            if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+            {
+                throw transaction.AbortError ?? new LiveContextChangedException();
+            }
+
+            if (originContext is not null && _resolved is not null)
+            {
+                var originResolved = _registration.Factory.Resolve(new LiveSourceRequest(originContext));
+                if (!_resolved.Equals(originResolved))
+                {
+                    throw new LiveContextChangedException();
+                }
+            }
+
+            var attachment = IsCurrent(_attachment) ? _attachment : null;
+            if (attachment is null)
+            {
+                throw new InvalidOperationException(
+                    $"The LiveSet table for {typeof(TRow).Name} has no source (the context is not known yet, or attaching failed: see Error).",
+                    _contextError ?? _attachError);
+            }
+
+            if (attachment.IsTerminated)
+            {
+                throw new InvalidOperationException(
+                    $"The LiveSet table for {typeof(TRow).Name} source has ended.",
+                    _attachError ?? attachment.Error);
+            }
+
+            target = resolveTarget(attachment.Created.Fence);
+            if (prepare(target) is not { } prepared)
+            {
+                return;
+            }
+
+            if (transaction is not null)
+            {
+                AddDirectWriteProbeUnderGate(transaction, prepared.TouchedKeys, contextKey, prepared.Probe);
+            }
+        }
+
+        deliver(target);
+
+        using (_scope.Enter())
+        {
+            if (transaction is not null && contextKey.HasValue && _transactions.ContainsKey(contextKey.Value))
+            {
+                Recompute([contextKey.Value]);
+            }
+        }
+    }
+
     private void SignalEndedWaitsUnderGate(Attachment? target, Exception? error)
     {
         if (_endedWaits is null)
@@ -1162,6 +1260,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             _options.FenceTimeout,
             cancellationToken)
         {
+            Context = stagedContext,
             BeforeLocalPublish = () => BeginLocalHandoff(transaction),
             RegisterFenceProbe = p => AddFenceProbe(transaction, p),
             Participant = this,
@@ -1285,6 +1384,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 cancellationToken)
             {
                 Change = mutation.Change,
+                Context = batch.Context,
                 BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
                 RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
                 Participant = this,
@@ -1796,6 +1896,29 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         return true;
     }
 
+    private bool IsEntryFenceSatisfiedUnderGate(TxEntry entry) =>
+        IsFenceSatisfiedUnderGate(entry.Transaction) || entry.DirectWriteProbe?.Invoke() == true;
+
+    private void AddDirectWriteProbeUnderGate(
+        LiveTransaction transaction,
+        HashSet<TKey> touchedKeys,
+        Optional<TKey> contextKey,
+        Func<bool> probe)
+    {
+        if (!_byTransaction.TryGetValue(transaction, out var entries))
+        {
+            return;
+        }
+
+        foreach (var entry in entries)
+        {
+            if (touchedKeys.Contains(entry.Key) || (contextKey.HasValue && _keyComparer.Equals(entry.Key, contextKey.Value)))
+            {
+                entry.DirectWriteProbe = probe;
+            }
+        }
+    }
+
     private bool CompleteEntriesForTransaction(LiveTransaction transaction, out List<TKey> keys)
     {
         var fenceSatisfied = IsFenceSatisfiedUnderGate(transaction);
@@ -1812,8 +1935,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         keys = new List<TKey>(entries.Count);
         foreach (var entry in entries)
         {
+            var entryFenceSatisfied = fenceSatisfied || entry.DirectWriteProbe?.Invoke() == true;
+            entry.DirectWriteProbe = null;
             entry.IsCompletedOverlay = true;
-            if (fenceSatisfied &&
+            if (entryFenceSatisfied &&
                 entry.Kind == MutationKind.Delete &&
                 attachment is not null &&
                 !attachment.Rows.ContainsKey(entry.Key))
@@ -2238,7 +2363,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     var covered = list[k];
                     if (!covered.IsCompletedOverlay &&
                         !_retiringTransactions.Contains(covered.Transaction) &&
-                        !IsFenceSatisfiedUnderGate(covered.Transaction))
+                        !IsEntryFenceSatisfiedUnderGate(covered))
                     {
                         optimistic = true;
                         break;
@@ -2255,7 +2380,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
                           _retiringTransactions.Contains(entry.Transaction) ||
-                          IsFenceSatisfiedUnderGate(entry.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(entry);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replacedSyncedRow && !retainTombstone)
             {
@@ -3653,6 +3778,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public bool EchoObserved { get; set; }
 
         public bool IsCompletedOverlay { get; set; }
+
+        public Func<bool>? DirectWriteProbe { get; set; }
     }
 
     private sealed class OwnPropDiff(PropertyInfo property, object? preValue, object? expectedValue)
@@ -3724,7 +3851,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
                           _retiringTransactions.Contains(entry.Transaction) ||
-                          IsFenceSatisfiedUnderGate(entry.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(entry);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replaced && !retainTombstone)
             {
@@ -3777,7 +3904,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 return false;
             }
 
-            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsFenceSatisfiedUnderGate(entry.Transaction))
+            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsEntryFenceSatisfiedUnderGate(entry))
             {
                 continue;
             }
@@ -3926,7 +4053,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
                           _retiringTransactions.Contains(entry.Transaction) ||
-                          IsFenceSatisfiedUnderGate(entry.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(entry);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replacedSyncedRow && !retainTombstone)
             {
@@ -4245,7 +4372,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var candidate = list[i];
             var settled = candidate.IsCompletedOverlay ||
                           _retiringTransactions.Contains(candidate.Transaction) ||
-                          IsFenceSatisfiedUnderGate(candidate.Transaction);
+                          IsEntryFenceSatisfiedUnderGate(candidate);
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (candidate.Kind != MutationKind.Update)
             {
@@ -4273,7 +4400,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         {
                             var nextSettled = next.IsCompletedOverlay ||
                                               _retiringTransactions.Contains(next.Transaction) ||
-                                              IsFenceSatisfiedUnderGate(next.Transaction);
+                                              IsEntryFenceSatisfiedUnderGate(next);
                             if (!nextSettled || HasActiveTombstoneUnderGate(list, k))
                             {
                                 break;
@@ -4306,7 +4433,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             {
                 var settled = candidate.IsCompletedOverlay ||
                               _retiringTransactions.Contains(candidate.Transaction) ||
-                              IsFenceSatisfiedUnderGate(candidate.Transaction);
+                              IsEntryFenceSatisfiedUnderGate(candidate);
                 if (!settled || HasActiveTombstoneUnderGate(list, i))
                 {
                     break;

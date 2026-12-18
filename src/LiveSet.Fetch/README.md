@@ -14,6 +14,25 @@ builder.Services.AddLiveSet()
   row does not surface as an update.
 - **Refetch after mutations.** Insert, update, delete and batch handlers pull again after they return, unless the table
   is built with `refetchAfterMutations: false`. The optimistic row drops only once that pull is applied.
+- **Direct synced writes (`WriteUpsert`, `WriteDelete`, `WriteBatch`).** When an HTTP `POST` / `PATCH` or GraphQL
+  mutation already returns the authoritative row(s) (or when fanning out a nested GraphQL payload or a SignalR / SSE
+  push event), configure `refetchAfterMutations: false` and write directly to the `.Fetch` synced store instead of
+  re-pulling the entire table:
+  - Inside `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch`: `ctx.WriteUpsert(savedRow)`, `ctx.WriteDelete(ctx.Key)`,
+    `ctx.WriteBatch(b => { b.UpsertRange(saved); b.DeleteRange(deletedKeys); })`.
+  - Inside `ILiveTransactions.Execute(..., persist: async ctx => ...)`: `ctx.WriteUpsert(projects, payload.Project)` and
+    `ctx.WriteBatch(todos, b => ...)`.
+  - Directly on an `ILiveTable<TRow, TKey>`: `table.WriteUpsert(row)`, `table.WriteDelete(key)`, `table.WriteBatch(...)`.
+  - **Zero-flicker handoff & stale-poll protection.** Handler writes coordinate with the active `LiveTransaction`'s
+    delivery probe so the optimistic overlay retires in the same `LiveScope` turn as the incremental `SyncBatch(IsReset:
+    false)`. Each written key is sequence-stamped (`FetchRefresh.NextStart()`): an in-flight background poll or subset
+    pull that started *before* the direct write never overwrites it with a stale snapshot, while a pull started *after*
+    the direct write supersedes and prunes the stamp. Writes arriving while the initial pull is still in flight are
+    preserved when the initial snapshot lands.
+  - **Shared partitions & `.Public()` security.** Direct writes update the current partition's shared `.Fetch` snapshot
+    (propagating immediately to sibling circuits in the same partition and replaying to late joiners). On a `.Public()`
+    table, that snapshot is shared across *every* scope in the process — feed `WriteUpsert` / `WriteDelete` / `WriteBatch`
+    only authoritative server responses.
 - **`RefetchAsync` / `RefreshAsync`.** A fence token, `FetchRefresh.Now`: the pull that satisfies it starts after the
   call, so a pull already in flight (which may have read the pre-write snapshot) does not. `RefreshAsync` on the table
   does the same outside a handler. Several concurrent refreshes share one pull.
