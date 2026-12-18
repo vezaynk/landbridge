@@ -356,7 +356,12 @@ public sealed class ElectricSubsetTests
                 IEnumerable<FakeRunnerRow> rows = db.Values.Where(r => r.Status == "busy");
                 if (ctx.Request.Query.ContainsKey("subset__order_by"))
                 {
-                    rows = rows.OrderByDescending(r => r.ActiveCount);
+                    rows = rows.OrderByDescending(r => r.ActiveCount).ThenBy(r => r.Id);
+                }
+
+                if (int.TryParse(ctx.Request.Query["subset__offset"], out var off) && off > 0)
+                {
+                    rows = rows.Skip(off);
                 }
 
                 if (int.TryParse(ctx.Request.Query["subset__limit"], out var lim))
@@ -411,10 +416,17 @@ public sealed class ElectricSubsetTests
         await TestExtensions.WaitUntilAsync(() => allBusy.Count == 3 && allBusy.Lookup(idlePromoted).HasValue);
         Assert.Equal("was-idle", allBusy.Lookup(idlePromoted).Value.Label);
 
-        // Deleting busyTop from Postgres triggers a windowed snapshot refresh on topBusy, backfilling busyNext!
+        // 3. Mount an Offset(1).Limit(1) page over [busyTop(10), busyNext(5), idlePromoted(1)]:
+        // its snapshot contains ONLY [busyNext], so busyTop is before the Offset page and NOT in its slot.ElectricKeys!
+        using var secondBusyPage = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Offset(1).Limit(1).AsObservableCache();
+        await TestExtensions.WaitUntilAsync(() => secondBusyPage.Count == 1 && secondBusyPage.Items.Single().Id == busyNext);
+
+        // Deleting busyTop (before the Offset page) refreshes BOTH topBusy -> [busyNext] AND secondBusyPage -> [idlePromoted]!
         db.TryRemove(busyTop, out _);
         liveChannel.Writer.TryWrite(Msg.Delete($"r/{busyTop}", busyTop, 902UL));
-        await TestExtensions.WaitUntilAsync(() => topBusy.Count == 1 && topBusy.Items.Single().Id == busyNext);
+        await TestExtensions.WaitUntilAsync(() =>
+            topBusy.Count == 1 && topBusy.Items.Single().Id == busyNext
+            && secondBusyPage.Count == 1 && secondBusyPage.Items.Single().Id == idlePromoted);
     }
 
     [Fact]

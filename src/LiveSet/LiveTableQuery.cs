@@ -597,6 +597,15 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
 
+        void OnTerminalError(Exception ex)
+        {
+            using (scope.Enter())
+            {
+                EnqueueError(ex);
+                Drain();
+            }
+        }
+
         void OnSubsetError(Exception ex)
         {
             // Surface on queryStatus (and table.Error) without tearing down Rx observer unless strict translation failed.
@@ -674,9 +683,9 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                                 initialLoadDone = true;
                                 ReconcileUnderGate();
+                                Drain();
                             }
 
-                            Drain();
                             queryStatus.MarkLoaded();
                         },
                         onError: OnSubsetError,
@@ -735,9 +744,9 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                 {
                                     return;
                                 }
-                            }
 
-                            Drain();
+                                Drain();
+                            }
                         },
                         onError: OnSubsetError,
                         out var alreadyLoaded);
@@ -759,10 +768,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         pendingFilter = capturedFilter;
                     }
                 }
+
+            DrainAfterGate:
+                Drain();
             }
 
-        DrainAfterGate:
-            Drain();
             if (initialLoadDone)
             {
                 queryStatus.MarkLoaded();
@@ -823,15 +833,17 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             }
 
                             ReconcileUnderGate();
+                            Drain();
                         }
-
-                        Drain();
                     },
-                    EnqueueError,
+                    OnTerminalError,
                     () =>
                     {
-                        EnqueueCompleted();
-                        Drain();
+                        using (scope.Enter())
+                        {
+                            EnqueueCompleted();
+                            Drain();
+                        }
                     }));
 
                 if (hasWindow)
@@ -854,12 +866,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         var combined = _inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row);
                         return (snap, (Func<TRow, bool>?)combined);
                     })
-                    .Subscribe(pair => ApplyParameterState(pair.snap, pair.Item2), EnqueueError);
+                    .Subscribe(pair => ApplyParameterState(pair.snap, pair.Item2), OnTerminalError);
             }
             else if (_where is not null)
             {
                 paramsSub = _where.ObserveParameters()
-                    .Subscribe(snap => ApplyParameterState(snap, _inMemoryFilter), EnqueueError);
+                    .Subscribe(snap => ApplyParameterState(snap, _inMemoryFilter), OnTerminalError);
             }
             else if (_reactiveInMemoryFilter is not null)
             {
@@ -870,7 +882,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             var combined = _inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row);
                             ApplyParameterState([], combined);
                         },
-                        EnqueueError);
+                        OnTerminalError);
             }
             else
             {

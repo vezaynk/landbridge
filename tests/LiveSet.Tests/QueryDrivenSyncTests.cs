@@ -422,6 +422,15 @@ public sealed class QueryDrivenSyncTests
 
         using var scope = host.CreateScope();
 
+        void WaitScopeAndSubsets(int expectedSubsetCount = 1)
+        {
+            using (((ILiveScopedTable)scope.Todos).Scope.Enter())
+            {
+            }
+
+            Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == expectedSubsetCount, TimeSpan.FromSeconds(2)));
+        }
+
         // 1. Pending optimistic delete on OrderBy(Id).Limit(1) over [1, 2, 3] immediately backfills [2] BEFORE commit,
         // and rolling back restores [1] and tightens the pushed Limit back to 1.
         using (var topById = scope.Todos.OrderBy(t => t.Id).Limit(1).AsObservableCache())
@@ -434,10 +443,12 @@ public sealed class QueryDrivenSyncTests
             var failDel = scope.Todos.Delete(1);
             Assert.Equal(LiveTransactionState.Persisting, failDel.State);
             Assert.Equal([2], topById.Items.Select(t => t.Id));
+            WaitScopeAndSubsets(1);
             Assert.Equal(2, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
 
             gate.SetResult();
             await Assert.ThrowsAsync<InvalidOperationException>(() => failDel.IsPersisted);
+            WaitScopeAndSubsets(1);
             Assert.Equal([1], topById.Items.Select(t => t.Id));
             Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
 
@@ -449,6 +460,7 @@ public sealed class QueryDrivenSyncTests
             host.Todos.Default.Delete([1], 3L);
             gate.SetResult();
             await okDel.IsPersisted;
+            WaitScopeAndSubsets(1);
             Assert.Equal([2], topById.Items.Select(t => t.Id));
             Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
         }
@@ -467,6 +479,7 @@ public sealed class QueryDrivenSyncTests
 
             gate.SetResult();
             await Assert.ThrowsAsync<InvalidOperationException>(() => failDemote.IsPersisted);
+            WaitScopeAndSubsets(1);
             Assert.Equal([2], topByVal.Items.Select(t => t.Id));
         }
 
@@ -483,6 +496,7 @@ public sealed class QueryDrivenSyncTests
 
             gate.SetResult();
             await Assert.ThrowsAsync<InvalidOperationException>(() => failInsert.IsPersisted);
+            WaitScopeAndSubsets(1);
             Assert.Equal([3], secondPage.Items.Select(t => t.Id));
             var settledSubset = Assert.Single(host.Todos.Default.ActiveSubsets);
             Assert.Equal(1, settledSubset.Offset);

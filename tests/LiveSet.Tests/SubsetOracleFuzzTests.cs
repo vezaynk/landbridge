@@ -41,6 +41,8 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData(52)]
+    [InlineData(70)]
     [InlineData(1337)]
     public Task Fuzz_Replay(int seed) => RunSeedAsync(seed, []);
 
@@ -133,6 +135,25 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
         var onDemandTableA = onDemandScopeA.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
         var onDemandTableB = onDemandScopeB.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
         var progTable = progScope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        void SyncAllScopes()
+        {
+            using (((ILiveScopedTable)eagerTable).Scope.Enter())
+            {
+            }
+
+            using (((ILiveScopedTable)onDemandTableA).Scope.Enter())
+            {
+            }
+
+            using (((ILiveScopedTable)onDemandTableB).Scope.Enter())
+            {
+            }
+
+            using (((ILiveScopedTable)progTable).Scope.Enter())
+            {
+            }
+        }
 
         using var projectVar = new ReactiveVar<int>(1);
         using var prefixVar = new ReactiveVar<string>("a");
@@ -302,6 +323,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
                 }
                 else if (roll < 92 && pendingTxs.Count < 4)
                 {
+                    SyncAllScopes();
                     // Start an optimistic mutation on a row currently visible in Scope A across all 3 tables (slots 0..4 are on Scope A; slot 5 is on Scope B).
                     var visibleInAll = activeSlots
                         .Take(5)
@@ -404,6 +426,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
 
                         mut.ReleaseGateToFence();
                         await mut.WaitAllSettledAsync();
+                        SyncAllScopes();
                         Count("opt-complete");
                         log.Add($"[{step}] SettleTx COMPLETE tok={mut.Token}");
                     }
@@ -411,6 +434,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
                     {
                         mut.FailAll(new InvalidOperationException("Simulated server rejection"));
                         await mut.WaitAllSettledAsync();
+                        SyncAllScopes();
                         Count("opt-rollback");
                         log.Add($"[{step}] SettleTx ROLLBACK tok={mut.Token}");
                     }
@@ -421,6 +445,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
                 // because optimistic mutations were applied to Scope A, not Scope B!)
                 if (!deferred)
                 {
+                    SyncAllScopes();
                     var hasLocalPending = pendingTxs.Count > 0;
                     for (var i = 0; i < activeSlots.Length; i++)
                     {
@@ -458,6 +483,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             }
 
             pendingTxs.Clear();
+            SyncAllScopes();
 
             for (var i = 0; i < activeSlots.Length; i++)
             {

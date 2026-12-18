@@ -803,11 +803,10 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                         continue;
                     }
 
-                    var hadKey = slot.ElectricKeys.Contains(key);
                     RemoveKeyFromSlotLocked(slot, key);
-                    if (slot.IsWindowed && hadKey)
+                    if (slot.IsWindowed)
                     {
-                        // Backfill the next row into the Limit/Offset window.
+                        // Backfill or shift the Limit/Offset window (including when a row before an Offset page is deleted).
                         _dirtySlots.Add(slot);
                     }
                 }
