@@ -1406,6 +1406,69 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Equal(["MakeSearchVar()", "todos.IsSynced", "innerAlias.Value", "MinPriority"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    [Fact]
+    public async Task CastedReceivers_AndRenderSiteUseReactiveVarPropertyGetters_HandleCleanly()
+    {
+        const string source = CommonPreamble + """
+
+            public abstract class ProbeBase : LiveComponentBase
+            {
+                [Parameter] public string Search { get; set; } = "";
+            }
+
+            public sealed class CastAndGetterComponent : ProbeBase
+            {
+                [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
+                [Parameter] public int ProjectId { get; set; }
+                [Parameter] public FilterState FilterModel { get; set; } = new();
+                [Parameter] public object BoxedFilter { get; set; } = new FilterState();
+
+                private ReactiveVar<string> SearchVar => UseReactiveVar(Search);
+                private ReactiveVar<string> SearchVarWithSetter { get => UseReactiveVar(Search); set { } }
+                private Func<LiveStream<Todo, int>> Factory => () => Todos.Where(t => t.ProjectId == ProjectId);
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    // 1. Casted 'this' base access and casted table snapshot reads report
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == ((ProbeBase)this).Search));
+                    _ = UseLiveQuery(() => Todos.Where(t => ((ILiveTable<Todo, int>)Todos).IsSynced));
+                    _ = UseLiveQuery(() => Todos.Where(t => (Todos as ILiveTable<Todo, int>)!.IsSynced));
+
+                    // 2. Casted member chain extracts full path and is satisfied by narrow dependencies: FilterModel.CategoryId
+                    _ = UseLiveQuery(() => Todos.Where(t => t.CategoryId == ((FilterState)FilterModel).CategoryId));
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.CategoryId == ((FilterState)FilterModel).CategoryId),
+                        dependencies: FilterModel.CategoryId);
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.CategoryId == (FilterModel as FilterState)?.CategoryId),
+                        dependencies: FilterModel.CategoryId);
+                    _ = UseLiveQuery(
+                        () => Todos.Where(t => t.CategoryId == ((FilterState)BoxedFilter).CategoryId),
+                        dependencies: ((FilterState)BoxedFilter).CategoryId);
+
+                    // 3. Render-site UseReactiveVar property getters stay quiet; reading inside factory or lambda-returning getter warns
+                    var viaProperty = SearchVar;
+                    var viaSettableProperty = SearchVarWithSetter;
+                    _ = UseLiveQuery(() => Todos.Where(viaProperty, static (t, s) => t.Title == s));
+                    _ = UseLiveQuery(() => Todos.Where(viaSettableProperty, static (t, s) => t.Title == s));
+                    _ = UseLiveQuery(() => Todos.Where(SearchVar, static (t, s) => t.Title == s));
+
+                    var factory = Factory;
+                    _ = UseLiveQuery(factory);
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(6, diagnostics.Length);
+        Assert.Contains("'Search'", diagnostics[0].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Todos.IsSynced'", diagnostics[1].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Todos.IsSynced'", diagnostics[2].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'FilterModel.CategoryId'", diagnostics[3].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[4].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'ProjectId'", diagnostics[5].GetMessage(), StringComparison.Ordinal);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")

@@ -265,14 +265,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         if (!state.Known.EndsOnDirectOnlyExemptObject(propChain) && IsSatisfiedByDependencies(propChain, state, depth: 0)) { return; }
                         if (state.VisitedMembers.Add(canonicalProp))
                         {
-                            TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory: true, inlineDepth + 1, state);
+                            TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory, inlineDepth + 1, state);
                         }
                         return;
                     }
 
                     if (state.Known.ShouldInspectLocalInitializer(propRef.Property.Type) && state.VisitedMembers.Add(canonicalProp))
                     {
-                        TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory: true, inlineDepth + 1, state);
+                        TryAnalyzeReferencedMethod(getter, propRef, propReportLocation, calleeSubstitutions: null, insideDeferredFactory, inlineDepth + 1, state);
                     }
                 }
             }
@@ -483,7 +483,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 if (!MatchesDirectMember(op, member, out var onThis)) { continue; }
 
                 if (isReactiveVarMember &&
-                    UnwrapParenthesesParent(op!) is IPropertyReferenceOperation { Property.Name: "Value" } valueProp &&
+                    UnwrapValueConversionsParent(op!) is IPropertyReferenceOperation { Property.Name: "Value" } valueProp &&
                     IsWriteOrRefOperation(valueProp, out _))
                 {
                     return;
@@ -696,7 +696,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         location = operation.Syntax.GetLocation();
 
         var reversed = new List<ISymbol>(capacity: 4);
-        var current = UnwrapParentheses(operation);
+        var current = UnwrapValueConversions(operation);
         IConditionalAccessOperation? outermostConditional = null;
         HashSet<IParameterSymbol>? expandedParams = null;
         HashSet<ILocalSymbol>? expandedInnerLocals = null;
@@ -773,13 +773,20 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     private static bool TryAdvanceInstanceReceiver(IOperation? rawInstance, ref IConditionalAccessOperation? outermostConditional, out IOperation? next)
     {
         next = null;
-        var instance = UnwrapParentheses(rawInstance);
+        var instance = UnwrapValueConversions(rawInstance);
         if (IsThisInstance(instance)) { return true; }
         if (instance is IConditionalAccessInstanceOperation condInstance && FindEnclosingConditionalAccess(condInstance) is { } enclosingCond)
         {
             outermostConditional = enclosingCond;
-            next = UnwrapParentheses(enclosingCond.Operation);
+            next = UnwrapValueConversions(enclosingCond.Operation);
             return true;
+        }
+
+        if (instance is IConditionalAccessOperation nestedCond)
+        {
+            outermostConditional = nestedCond;
+            next = UnwrapValueConversions(nestedCond.WhenNotNull);
+            return next is not null;
         }
 
         if (instance is not null and not IInstanceReferenceOperation) { next = instance; return true; }
@@ -845,10 +852,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static bool IsPrefixOfLargerMemberChain(IOperation operation)
     {
-        var parent = UnwrapParenthesesParent(operation);
-        return (parent is IFieldReferenceOperation { Field.IsStatic: false } f && UnwrapParentheses(f.Instance) == operation) ||
-               (parent is IPropertyReferenceOperation { Property: { IsStatic: false, IsIndexer: false }, Arguments.IsEmpty: true } p && UnwrapParentheses(p.Instance) == operation) ||
-               (parent is IConditionalAccessOperation cond && UnwrapParentheses(cond.Operation) == operation && ContainsMemberAccessDirectlyOnConditionalInstance(cond.WhenNotNull, cond));
+        var unwrapped = UnwrapValueConversions(operation);
+        var parent = UnwrapValueConversionsParent(operation);
+        if (parent is IConditionalAccessOperation enclosingCond && UnwrapValueConversions(enclosingCond.WhenNotNull) == unwrapped)
+        {
+            return IsPrefixOfLargerMemberChain(enclosingCond);
+        }
+
+        return (parent is IFieldReferenceOperation { Field.IsStatic: false } f && UnwrapValueConversions(f.Instance) == unwrapped) ||
+               (parent is IPropertyReferenceOperation { Property: { IsStatic: false, IsIndexer: false }, Arguments.IsEmpty: true } p && UnwrapValueConversions(p.Instance) == unwrapped) ||
+               (parent is IConditionalAccessOperation cond && UnwrapValueConversions(cond.Operation) == unwrapped && ContainsMemberAccessDirectlyOnConditionalInstance(cond.WhenNotNull, cond));
     }
 
     private static bool ContainsMemberAccessDirectlyOnConditionalInstance(IOperation? node, IConditionalAccessOperation targetConditional) =>
@@ -858,7 +871,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
          node.ChildOperations.Any(child => ContainsMemberAccessDirectlyOnConditionalInstance(child, targetConditional)));
 
     private static bool IsConditionalInstanceOf(IOperation? instance, IConditionalAccessOperation targetConditional) =>
-        UnwrapParentheses(instance) is IConditionalAccessInstanceOperation condInstance &&
+        UnwrapValueConversions(instance) is IConditionalAccessInstanceOperation condInstance &&
         FindEnclosingConditionalAccess(condInstance) == targetConditional;
 
     private static IConditionalAccessOperation? FindEnclosingConditionalAccess(IConditionalAccessInstanceOperation condInstance)
@@ -895,16 +908,26 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     }
 
     private static bool IsThisInstance(IOperation? operation) =>
-        UnwrapParentheses(operation) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance };
+        UnwrapValueConversions(operation) is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance };
 
     private static IOperation? UnwrapValueConversions(IOperation? operation)
     {
-        while (operation is IConversionOperation or IParenthesizedOperation)
+        while (operation is IConversionOperation { Conversion.IsUserDefined: false } or IParenthesizedOperation)
         {
             operation = operation is IConversionOperation conv ? conv.Operand : ((IParenthesizedOperation)operation).Operand;
         }
 
         return operation;
+    }
+
+    private static IOperation? UnwrapValueConversionsParent(IOperation operation)
+    {
+        while (operation.Parent is IConversionOperation { Conversion.IsUserDefined: false } or IParenthesizedOperation)
+        {
+            operation = operation.Parent;
+        }
+
+        return operation.Parent;
     }
 
     private static IOperation? UnwrapParentheses(IOperation? operation)
