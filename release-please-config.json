@@ -24,6 +24,7 @@
     ".": {
       "release-type": "simple",
       "component": "nuget",
+      "initial-version": "0.0.1",
       "changelog-path": "src/CHANGELOG.md",
       "extra-files": [
         {
