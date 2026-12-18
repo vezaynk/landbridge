@@ -1,0 +1,38 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "5b0a3c05f209354b69518bc8389b0cb7d78fc100",
+  "include-component-in-tag": true,
+  "tag-separator": "-",
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
+  "changelog-sections": [
+    { "type": "feat", "section": "Features" },
+    { "type": "fix", "section": "Bug Fixes" },
+    { "type": "perf", "section": "Performance Improvements" },
+    { "type": "revert", "section": "Reverts" },
+    { "type": "liveset", "section": "LiveSet" },
+    { "type": "liveset.blazor", "section": "LiveSet.Blazor" },
+    { "type": "liveset.analyzers", "section": "LiveSet.Blazor" },
+    { "type": "liveset.browserstorage", "section": "LiveSet.BrowserStorage" },
+    { "type": "liveset.electricsql", "section": "LiveSet.ElectricSql" },
+    { "type": "liveset.fetch", "section": "LiveSet.Fetch" },
+    { "type": "electricsql", "section": "ElectricSql" },
+    { "type": "electricsql.aspnetcore", "section": "ElectricSql.AspNetCore" },
+    { "type": "electricsql.blazor", "section": "ElectricSql.Blazor" }
+  ],
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "component": "nuget",
+      "initial-version": "0.0.1",
+      "changelog-path": "src/CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "xml",
+          "path": "src/Package.props",
+          "xpath": "//Project/PropertyGroup/Version"
+        }
+      ]
+    }
+  }
+}

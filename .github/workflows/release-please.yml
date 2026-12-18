@@ -1,0 +1,150 @@
+name: Release Please (NuGet)
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Optional existing nuget-v* tag to (re-)publish to NuGet.org without cutting a new release'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please-nuget
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_tag == '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created || steps.release.outputs.releases_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish-nuget:
+    needs: [release-please]
+    if: ${{ always() && (needs.release-please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_tag != '')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      CI: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      LANDBRIDGE_TEST_PG: Host=127.0.0.1;Port=5432;Username=postgres;Password=postgres;Database=postgres
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        command: postgres -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
+    steps:
+      - name: Resolve target tag and version
+        id: target
+        env:
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RP_VERSION: ${{ needs.release-please.outputs.version }}
+          DISPATCH_TAG: ${{ inputs.publish_tag }}
+        run: |
+          TAG="${RP_TAG:-$DISPATCH_TAG}"
+          if [[ ! "$TAG" =~ ^nuget-v([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?)$ ]]; then
+            echo "::error::Expected tag matching 'nuget-v<SemVer>', got '${TAG}'."
+            exit 1
+          fi
+          VERSION="${RP_VERSION:-${BASH_REMATCH[1]}}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.target.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build (Release)
+        run: dotnet build -c Release -p:Version="${{ steps.target.outputs.version }}"
+
+      - name: Test (Release)
+        run: dotnet test -c Release --no-build
+
+      - name: Pack NuGet packages
+        run: |
+          dotnet pack landbridge.slnx \
+            -c Release \
+            --no-build \
+            -p:Version="${{ steps.target.outputs.version }}" \
+            -o ./artifacts/nuget
+          shopt -s nullglob
+          nupkgs=(./artifacts/nuget/*.nupkg)
+          if (( ${#nupkgs[@]} == 0 )); then
+            echo "::error::No .nupkg files were produced by dotnet pack."
+            exit 1
+          fi
+          echo "Packed ${#nupkgs[@]} NuGet package(s):"
+          printf '  - %s\n' "${nupkgs[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget-${{ steps.target.outputs.tag }}
+          path: |
+            artifacts/nuget/*.nupkg
+            artifacts/nuget/*.snupkg
+          if-no-files-found: error
+
+      - name: Attach packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./artifacts/nuget/*.nupkg ./artifacts/nuget/*.snupkg --clobber
+          fi
+
+      - name: Exchange OIDC token for temporary NuGet API key
+        if: ${{ vars.NUGET_USER != '' }}
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push packages to NuGet.org
+        env:
+          OIDC_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          FALLBACK_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          API_KEY="${OIDC_API_KEY:-$FALLBACK_API_KEY}"
+          if [[ -z "$API_KEY" ]]; then
+            echo "::error::No NuGet credentials configured. Set repository variable NUGET_USER (with a NuGet.org Trusted Publishing policy for .github/workflows/release-please.yml) or repository secret NUGET_API_KEY (for initial package ID registration), then re-run this workflow with publish_tag=${{ steps.target.outputs.tag }}."
+            exit 1
+          fi
+          dotnet nuget push "./artifacts/nuget/*.nupkg" \
+            --api-key "$API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
