@@ -9,11 +9,15 @@ using LiveSet.Fetch;
 using LiveSet.ElectricSql;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Infrastructure;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.JSInterop;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -22,13 +26,18 @@ using System.Text.Json.Serialization;
 var items = new InMemoryLiveSource<Item, int>(row => row.Id);
 var projects = new InMemoryLiveSource<Project, int>(row => row.Id);
 var services = new ServiceCollection();
+services.AddScoped(_ => new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance));
+services.AddScoped(sp => sp.GetRequiredService<ComponentStatePersistenceManager>().State);
 services.AddElectricSql(options => options.BaseUri = new Uri("http://127.0.0.1:9"));
 services.AddLiveSet()
     .AddBlazor()
     .AddTable<Item, int>(row => row.Id, table => table
         .InMemory(items)
+        .Persist(AotJson.Default.Item)
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
-    .AddTable<Project, int>(row => row.Id, table => table.InMemory(projects))
+    .AddTable<Project, int>(row => row.Id, table => table
+        .InMemory(projects)
+        .Persist(AotJson.Default.Project))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
@@ -49,10 +58,6 @@ var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Item, int>>();
 var projectTable = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
 // Resolving the registration builds the Electric factory and its source key. It does not open a stream.
 _ = scope.ServiceProvider.GetRequiredService<ILiveTable<ShapeProbe, int>>();
-
-// LiveSet.Blazor resolves under AOT. Prerender seeding (LiveSeedState.Persist) is deliberately not called: it is marked
-// [RequiresDynamicCode] because PersistentComponentState only offers reflection-based JSON (spec §8.3, §12.6).
-_ = scope.ServiceProvider.GetRequiredService<LiveSeedState>();
 
 projects.Default.Reset([new Project(1, "One")]);
 items.Default.Reset([new Item(1, "alpha", 1), new Item(2, "beta", 1), new Item(3, "hidden", 2)]);
@@ -177,6 +182,103 @@ using (var http = new HttpClient())
 
 await proxyApp.StopAsync();
 
+// Prerender seeding under Native AOT (JsonSerializer.IsReflectionEnabledByDefault == false):
+// exercises both LiveComponentBase.UsePersistedTable and LiveSeedState.Persist/Release end to end.
+if (JsonSerializer.IsReflectionEnabledByDefault)
+{
+    throw new InvalidOperationException("Expected reflection-based JSON serialization to be disabled under PublishAot.");
+}
+
+var prerenderComponent = new AotSeededComponent(scope.ServiceProvider, todos);
+prerenderComponent.Initialize();
+if (!prerenderComponent.Enabled)
+{
+    throw new InvalidOperationException("UsePersistedTable returned false under Native AOT.");
+}
+
+var seedState = scope.ServiceProvider.GetRequiredService<LiveSeedState>();
+var rawProbe = new AotRawSeedProbe();
+if (!seedState.Persist(rawProbe, projectTable))
+{
+    throw new InvalidOperationException("LiveSeedState.Persist returned false under Native AOT.");
+}
+
+// Capture the table's seed through the same PersistentComponentState byte path used during OnPersisting, then restore
+// it into a cold client scope via ComponentStatePersistenceManager.RestoreStateAsync + UsePersistedTable.
+var serverSeed = ((ILiveTableSeeding<Item>)todos).CreateSeed()
+    ?? throw new InvalidOperationException("Synced table did not produce a LiveSeed under Native AOT.");
+var serverState = scope.ServiceProvider.GetRequiredService<PersistentComponentState>();
+var persistedBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+AotPcsAccessors.GetCurrentState(serverState) = persistedBytes;
+AotPcsAccessors.SetPersistingState(serverState, true);
+try
+{
+    var envelopeBuffer = new ArrayBufferWriter<byte>(256);
+    using (var writer = new Utf8JsonWriter(envelopeBuffer))
+    {
+        writer.WriteStartObject();
+        writer.WriteNumber("v", 1);
+        writer.WriteString("source", serverSeed.SourceKey);
+        writer.WriteNull("token");
+        writer.WriteStartArray("rows");
+        foreach (var seedRow in serverSeed.Rows)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("id", seedRow.SourceRowKey);
+            writer.WritePropertyName("row");
+            JsonSerializer.Serialize(writer, seedRow.Row, AotJson.Default.Item);
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    var stringBuffer = new ArrayBufferWriter<byte>(envelopeBuffer.WrittenCount + 16);
+    using (var stringWriter = new Utf8JsonWriter(stringBuffer))
+    {
+        stringWriter.WriteStringValue(envelopeBuffer.WrittenSpan);
+    }
+
+    AotPcsAccessors.PersistAsBytes(serverState, LiveSeedState.DefaultKey<Item, int>(), stringBuffer.WrittenSpan.ToArray());
+}
+finally
+{
+    AotPcsAccessors.SetPersistingState(serverState, false);
+}
+
+seedState.Release(rawProbe);
+prerenderComponent.Dispose();
+
+var persistedStore = new MemoryPersistentStateStore { Data = persistedBytes };
+var coldItems = new InMemoryLiveSource<Item, int>(row => row.Id);
+var clientServices = new ServiceCollection();
+clientServices.AddScoped(_ => new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance));
+clientServices.AddScoped(sp => sp.GetRequiredService<ComponentStatePersistenceManager>().State);
+clientServices.AddLiveSet()
+    .AddBlazor()
+    .AddTable<Item, int>(row => row.Id, table => table.InMemory(coldItems).Persist(AotJson.Default.Item));
+await using (var clientProvider = clientServices.BuildServiceProvider())
+{
+    using var clientScope = clientProvider.CreateScope();
+    var clientManager = clientScope.ServiceProvider.GetRequiredService<ComponentStatePersistenceManager>();
+    await clientManager.RestoreStateAsync(persistedStore);
+
+    var clientTodos = clientScope.ServiceProvider.GetRequiredService<ILiveTable<Item, int>>();
+    using var clientComponent = new AotSeededComponent(clientScope.ServiceProvider, clientTodos);
+    clientComponent.Initialize();
+    using var seededCache = clientTodos.Connect().AsObservableCache();
+    var restoredTitles = coldItems.Creates is [(_, { } restoredSeed)]
+        ? restoredSeed.Rows.Select(r => r.Row).OrderBy(i => i.Id).Select(i => i.Title).ToArray()
+        : [];
+    if (!clientComponent.Enabled
+        || ((ILiveStatus)clientTodos).IsSynced
+        || restoredTitles is not ["ALPHA", "beta", "hidden"])
+    {
+        throw new InvalidOperationException($"Restored seed mismatch under Native AOT: [{string.Join(", ", restoredTitles)}].");
+    }
+}
+
 Console.WriteLine("LiveSet AOT check ok");
 
 internal sealed record Item(int Id, string Title, int ProjectId);
@@ -193,9 +295,67 @@ internal sealed record Memo(int Id, string Text);
 
 internal sealed record PullItem(int Id, string Text);
 
+[JsonSerializable(typeof(Item))]
+[JsonSerializable(typeof(Project))]
 [JsonSerializable(typeof(Note))]
 [JsonSerializable(typeof(Memo))]
 internal sealed partial class AotJson : JsonSerializerContext;
+
+internal sealed class AotSeededComponent : LiveComponentBase
+{
+    private readonly ILiveTable<Item, int> _todos;
+
+    public AotSeededComponent(IServiceProvider services, ILiveTable<Item, int> todos)
+    {
+        AotPcsAccessors.SetComponentServices(this, services);
+        _todos = todos;
+    }
+
+    public bool Enabled { get; private set; }
+
+    public void Initialize() => OnInitialized();
+
+    protected override void OnInitialized() => Enabled = UsePersistedTable(_todos);
+}
+
+internal sealed class AotRawSeedProbe : IComponent
+{
+    public void Attach(RenderHandle renderHandle) { }
+
+    public Task SetParametersAsync(ParameterView parameters) => Task.CompletedTask;
+}
+
+internal sealed class MemoryPersistentStateStore : IPersistentComponentStateStore
+{
+    public IDictionary<string, byte[]> Data { get; init; } = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+    public Task<IDictionary<string, byte[]>> GetPersistedStateAsync() => Task.FromResult(Data);
+
+    public Task PersistStateAsync(IReadOnlyDictionary<string, byte[]> state)
+    {
+        foreach (var (k, v) in state)
+        {
+            Data[k] = v;
+        }
+
+        return Task.CompletedTask;
+    }
+}
+
+internal static class AotPcsAccessors
+{
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_Services")]
+    public static extern void SetComponentServices(LiveComponentBase component, IServiceProvider services);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_currentState")]
+    public static extern ref IDictionary<string, byte[]>? GetCurrentState(PersistentComponentState state);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_PersistingState")]
+    public static extern void SetPersistingState(PersistentComponentState state, bool persisting);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "PersistAsBytes")]
+    public static extern void PersistAsBytes(PersistentComponentState state, string key, byte[] value);
+}
 
 /// <summary>A stand-in for the browser's localStorage and IndexedDB module.</summary>
 internal sealed class MemoryStorage : IJSRuntime

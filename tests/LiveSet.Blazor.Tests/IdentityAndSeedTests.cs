@@ -1,12 +1,17 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
 using Bunit;
 using Bunit.TestDoubles;
 using LiveSet.Blazor.Internal;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Components.Infrastructure;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace LiveSet.Blazor.Tests;
 
@@ -461,6 +466,102 @@ public sealed class SeedTests
         state.TriggerOnPersisting();
         Assert.True(state.TryTake<JsonElement>(Key, out _));
     }
+
+    [Fact]
+    public void SeedingApis_AreTrimAndAotClean_WithNoRequiresAttributes()
+    {
+        foreach (var type in new[] { typeof(LiveSeedState), typeof(LiveComponentBase) })
+        {
+            Assert.Null(type.GetCustomAttribute<RequiresUnreferencedCodeAttribute>());
+            Assert.Null(type.GetCustomAttribute<RequiresDynamicCodeAttribute>());
+
+            foreach (var member in type.GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            {
+                Assert.True(
+                    member.GetCustomAttribute<RequiresUnreferencedCodeAttribute>() is null,
+                    $"{type.Name}.{member.Name} must not carry [RequiresUnreferencedCode].");
+                Assert.True(
+                    member.GetCustomAttribute<RequiresDynamicCodeAttribute>() is null,
+                    $"{type.Name}.{member.Name} must not carry [RequiresDynamicCode].");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ReflectionDisabledByteFallback_InteroperatesWithJsonStringPersistence()
+    {
+        var seed = new LiveSeed<Row>("todos:alice", "h-1@0_5", [new("1", new Row(1, "alpha")), new("2", new Row(2, "beta\"quote", Done: true))]);
+        var serialized = LiveSeedSerializer.Serialize(seed, TestJson.Default.Row);
+
+        // 1. Written via PersistBytesWithoutReflection -> readable via standard PersistentComponentState.TryTakeFromJson<string>
+        //    and via TryTakeWithoutReflection.
+        var store = new InMemoryStateStore();
+        var writerManager = new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance);
+        writerManager.State.RegisterOnPersisting(() =>
+        {
+            LiveSeedState.PersistBytesWithoutReflection(writerManager.State, Key, serialized);
+            return Task.CompletedTask;
+        });
+        await writerManager.PersistStateAsync(store, new StubRenderer());
+
+        var jsonReaderManager = new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance);
+        await jsonReaderManager.RestoreStateAsync(store);
+        Assert.True(jsonReaderManager.State.TryTakeFromJson<string>(Key, out var asJsonString));
+        var unwrappedFromJson = LiveSeedSerializer.Deserialize(System.Text.Encoding.UTF8.GetBytes(asJsonString!), TestJson.Default.Row)!;
+        Assert.Equal(seed.SourceKey, unwrappedFromJson.SourceKey);
+        Assert.Equal(seed.ResumeToken, unwrappedFromJson.ResumeToken);
+        Assert.Equal(seed.Rows, unwrappedFromJson.Rows);
+
+        // 2. Written via standard PersistentComponentState.PersistAsJson<string> (untrimmed SSR server) ->
+        //    readable via TryTakeWithoutReflection (Blazor WASM with JsonSerializerIsReflectionEnabledByDefault=false or Native AOT).
+        var serverStore = new InMemoryStateStore();
+        var serverManager = new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance);
+        serverManager.State.RegisterOnPersisting(() =>
+        {
+            serverManager.State.PersistAsJson(Key, System.Text.Encoding.UTF8.GetString(serialized));
+            return Task.CompletedTask;
+        });
+        await serverManager.PersistStateAsync(serverStore, new StubRenderer());
+
+        var reflectionFreeClient = new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance);
+        await reflectionFreeClient.RestoreStateAsync(serverStore);
+        Assert.False(LiveSeedState.TryTakeWithoutReflection(reflectionFreeClient.State, "missing", out _));
+        Assert.True(LiveSeedState.TryTakeWithoutReflection(reflectionFreeClient.State, Key, out var rawPayload));
+        var restoredWithoutReflection = LiveSeedSerializer.Deserialize(rawPayload, TestJson.Default.Row)!;
+        Assert.Equal(seed.SourceKey, restoredWithoutReflection.SourceKey);
+        Assert.Equal(seed.ResumeToken, restoredWithoutReflection.ResumeToken);
+        Assert.Equal(seed.Rows, restoredWithoutReflection.Rows);
+    }
+
+    private sealed class InMemoryStateStore : IPersistentComponentStateStore
+    {
+        private readonly Dictionary<string, byte[]> _data = new(StringComparer.Ordinal);
+
+        public Task<IDictionary<string, byte[]>> GetPersistedStateAsync() =>
+            Task.FromResult<IDictionary<string, byte[]>>(new Dictionary<string, byte[]>(_data, StringComparer.Ordinal));
+
+        public Task PersistStateAsync(IReadOnlyDictionary<string, byte[]> state)
+        {
+            foreach (var (k, v) in state)
+            {
+                _data[k] = v;
+            }
+
+            return Task.CompletedTask;
+        }
+    }
+
+#pragma warning disable BL0006
+    private sealed class StubRenderer()
+        : Microsoft.AspNetCore.Components.RenderTree.Renderer(new ServiceCollection().BuildServiceProvider(), NullLoggerFactory.Instance)
+    {
+        public override Dispatcher Dispatcher { get; } = Dispatcher.CreateDefault();
+
+        protected override void HandleException(Exception exception) => throw exception;
+
+        protected override Task UpdateDisplayAsync(in Microsoft.AspNetCore.Components.RenderTree.RenderBatch renderBatch) => Task.CompletedTask;
+    }
+#pragma warning restore BL0006
 
     private static string DecodeWasmPersistedState(string html)
     {

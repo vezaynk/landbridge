@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using LiveSet.Blazor.Internal;
@@ -51,9 +53,6 @@ public sealed class LiveSeedState : IDisposable
         _state = services.GetService<PersistentComponentState>();
     }
 
-    /// <summary>Why the seeding entry points carry <see cref="RequiresDynamicCodeAttribute"/>.</summary>
-    internal const string SeedingRequirement = "Prerender seeding stores the seed through PersistentComponentState's reflection-based JSON API (the byte API is internal). Blazor Server and WebAssembly support it; Native AOT does not.";
-
     /// <summary>The persistence key used for a table unless one is given: <c>LiveSet:{TRow}/{TKey}</c> (full type names).</summary>
     public static string DefaultKey<TRow, TKey>() => $"LiveSet:{typeof(TRow).FullName}/{typeof(TKey).FullName}";
 
@@ -68,8 +67,6 @@ public sealed class LiveSeedState : IDisposable
     /// <param name="typeInfo">The row contract; defaults to the table's <c>LiveTableOptions.PersistTypeInfo</c>.</param>
     /// <param name="key">The persistence key; defaults to <see cref="DefaultKey{TRow, TKey}"/>.</param>
     /// <returns>Whether seeding is enabled for the table on <paramref name="component"/>.</returns>
-    [RequiresUnreferencedCode(LiveSeedState.SeedingRequirement)]
-    [RequiresDynamicCode(LiveSeedState.SeedingRequirement)]
     public bool Persist<TRow, TKey>(IComponent component, ILiveTable<TRow, TKey> table, JsonTypeInfo<TRow>? typeInfo = null, string? key = null)
         where TRow : notnull
         where TKey : notnull
@@ -260,36 +257,37 @@ public sealed class LiveSeedState : IDisposable
         }
     }
 
-    [RequiresUnreferencedCode(SeedingRequirement)]
-    [RequiresDynamicCode(SeedingRequirement)]
     private bool TryResolvePersistenceMode(IComponent component, out IComponentRenderMode? assigned, out SeedRenderMode mode)
     {
         var componentRenderer = GetRendererFromComponent(component);
         assigned = componentRenderer is not null ? GetAssignedRenderMode(component) : null;
 
-        var renderer = componentRenderer ?? GetActiveEndpointRenderer(_services);
-        if (renderer is not null
-            && string.Equals(renderer.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.EndpointHtmlRenderer", StringComparison.Ordinal))
+        if (!OperatingSystem.IsBrowser())
         {
-            if (assigned is null && !TryGetEndpointRenderMode(renderer, component, out assigned))
+            var renderer = componentRenderer ?? GetActiveEndpointRenderer(_services);
+            if (renderer is not null
+                && string.Equals(renderer.GetType().FullName, "Microsoft.AspNetCore.Components.Endpoints.EndpointHtmlRenderer", StringComparison.Ordinal))
             {
-                mode = default;
-                return false;
-            }
+                if (assigned is null && !TryGetEndpointRenderMode(renderer, component, out assigned))
+                {
+                    mode = default;
+                    return false;
+                }
 
-            var configured = GetConfiguredRenderModeCount(renderer);
-            if (configured == 0)
-            {
-                mode = default;
-                return false;
-            }
+                var configured = GetConfiguredRenderModeCount(renderer);
+                if (configured == 0)
+                {
+                    mode = default;
+                    return false;
+                }
 
-            if (assigned is null && configured != 1)
-            {
-                // On a multi-mode host (or without endpoint metadata), ComponentStatePersistenceManager.InferRenderModes
-                // drops or rejects callbacks with no render mode. Only a single-mode endpoint skips inference.
-                mode = default;
-                return false;
+                if (assigned is null && configured != 1)
+                {
+                    // On a multi-mode host (or without endpoint metadata), ComponentStatePersistenceManager.InferRenderModes
+                    // drops or rejects callbacks with no render mode. Only a single-mode endpoint skips inference.
+                    mode = default;
+                    return false;
+                }
             }
         }
 
@@ -299,6 +297,22 @@ public sealed class LiveSeedState : IDisposable
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_renderHandle")]
     private static extern ref RenderHandle GetComponentRenderHandle(ComponentBase component);
+
+#pragma warning disable BL0006 // RenderHandle._renderer is read-only introspection to distinguish attached vs unattached ComponentBase instances.
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_renderer")]
+    private static extern ref Microsoft.AspNetCore.Components.RenderTree.Renderer? GetRenderHandleRenderer(ref RenderHandle handle);
+
+    private static Microsoft.AspNetCore.Components.RenderTree.Renderer? GetRendererFromComponent(IComponent component)
+    {
+        if (component is not ComponentBase cb)
+        {
+            return null;
+        }
+
+        ref var handle = ref GetComponentRenderHandle(cb);
+        return GetRenderHandleRenderer(ref handle);
+    }
+#pragma warning restore BL0006
 
     private static IComponentRenderMode? GetAssignedRenderMode(IComponent component)
     {
@@ -311,21 +325,8 @@ public sealed class LiveSeedState : IDisposable
         return handle.IsInitialized ? handle.RenderMode : null;
     }
 
-    [RequiresUnreferencedCode(SeedingRequirement)]
-    private static object? GetRendererFromComponent(IComponent component)
-    {
-        if (component is not ComponentBase cb)
-        {
-            return null;
-        }
-
-        ref var handle = ref GetComponentRenderHandle(cb);
-        return typeof(RenderHandle)
-            .GetField("_renderer", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(handle);
-    }
-
-    [RequiresUnreferencedCode(SeedingRequirement)]
+    [UnconditionalSuppressMessage("Trimming", "IL2075",
+        Justification = "EndpointHtmlRenderer only runs in untrimmed ASP.NET Core SSR hosts (AddRazorComponents requires unreferenced code); trimmed browser hosts skip this branch via OperatingSystem.IsBrowser().")]
     private static object? GetActiveEndpointRenderer(IServiceProvider services)
     {
         var prerendererType = Type.GetType("Microsoft.AspNetCore.Components.Endpoints.IComponentPrerenderer, Microsoft.AspNetCore.Components.Endpoints");
@@ -344,7 +345,8 @@ public sealed class LiveSeedState : IDisposable
         return httpContext is not null ? prerenderer : null;
     }
 
-    [RequiresUnreferencedCode(SeedingRequirement)]
+    [UnconditionalSuppressMessage("Trimming", "IL2075",
+        Justification = "EndpointHtmlRenderer only runs in untrimmed ASP.NET Core SSR hosts (AddRazorComponents requires unreferenced code); trimmed browser hosts skip this branch via OperatingSystem.IsBrowser().")]
     private static bool TryGetEndpointRenderMode(object endpointHtmlRenderer, IComponent component, out IComponentRenderMode? assigned)
     {
         var method = endpointHtmlRenderer.GetType().GetMethod(
@@ -370,7 +372,8 @@ public sealed class LiveSeedState : IDisposable
         }
     }
 
-    [RequiresUnreferencedCode(SeedingRequirement)]
+    [UnconditionalSuppressMessage("Trimming", "IL2075",
+        Justification = "EndpointHtmlRenderer only runs in untrimmed ASP.NET Core SSR hosts (AddRazorComponents requires unreferenced code); trimmed browser hosts skip this branch via OperatingSystem.IsBrowser().")]
     private static int GetConfiguredRenderModeCount(object endpointHtmlRenderer)
     {
         var httpContext = endpointHtmlRenderer.GetType()
@@ -418,16 +421,28 @@ public sealed class LiveSeedState : IDisposable
         _ => SeedRenderMode.Default,
     };
 
-    // PersistentComponentState's public API is JSON only (the byte API is internal). The payload travels as a JSON
-    // string; no user type goes through reflection-based serialization, but the framework's generic JSON entry points
-    // still carry trimming/AOT annotations, so the requirement is declared on the public entry points rather than suppressed.
-    [RequiresUnreferencedCode(SeedingRequirement)]
-    [RequiresDynamicCode(SeedingRequirement)]
     private static bool TryTake(PersistentComponentState state, string key, [NotNullWhen(true)] out byte[]? payload)
     {
-        if (state.TryTakeFromJson<string>(key, out var text) && text is not null)
+        if (RuntimeFeature.IsDynamicCodeSupported && JsonSerializer.IsReflectionEnabledByDefault)
         {
-            payload = System.Text.Encoding.UTF8.GetBytes(text);
+            if (TransferJsonString(state, key, valueToPersist: null, out var text))
+            {
+                payload = Encoding.UTF8.GetBytes(text);
+                return true;
+            }
+
+            payload = null;
+            return false;
+        }
+
+        return TryTakeWithoutReflection(state, key, out payload);
+    }
+
+    internal static bool TryTakeWithoutReflection(PersistentComponentState state, string key, [NotNullWhen(true)] out byte[]? payload)
+    {
+        if (TryTakeBytesCore(state, key, out var raw) && raw is { Length: > 0 })
+        {
+            payload = raw;
             return true;
         }
 
@@ -435,19 +450,62 @@ public sealed class LiveSeedState : IDisposable
         return false;
     }
 
-    [RequiresUnreferencedCode(SeedingRequirement)]
-    [RequiresDynamicCode(SeedingRequirement)]
     private static void PersistBytes(PersistentComponentState state, string key, byte[] payload)
     {
         try
         {
-            state.PersistAsJson(key, System.Text.Encoding.UTF8.GetString(payload));
+            if (RuntimeFeature.IsDynamicCodeSupported && JsonSerializer.IsReflectionEnabledByDefault)
+            {
+                _ = TransferJsonString(state, key, Encoding.UTF8.GetString(payload), out _);
+            }
+            else
+            {
+                PersistBytesWithoutReflection(state, key, payload);
+            }
         }
         catch (ArgumentException ex) when (ex.Message.Contains("already a persisted object under the same key", StringComparison.Ordinal))
         {
             // Another component opted into this table and already wrote it for the current store.
         }
     }
+
+    internal static void PersistBytesWithoutReflection(PersistentComponentState state, string key, byte[] payload)
+    {
+        var buffer = new ArrayBufferWriter<byte>(payload.Length + 16);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStringValue(payload);
+        }
+
+        PersistAsBytesCore(state, key, buffer.WrittenSpan.ToArray());
+    }
+
+    // PersistentComponentState's public entry points are PersistAsJson<T>/TryTakeFromJson<T>, which carry
+    // [RequiresUnreferencedCode]/[RequiresDynamicCode] regardless of T. LiveSet serializes rows separately through the
+    // caller's JsonTypeInfo<TRow> and passes only System.String here, which uses System.Text.Json's built-in converter.
+    // Hosts with JsonSerializerIsReflectionEnabledByDefault=false bypass PersistentComponentState's unconfigured
+    // JsonSerializerOptions via PersistAsBytesCore/TryTakeBytesCore above.
+    [UnconditionalSuppressMessage("Trimming", "IL2026",
+        Justification = "Only System.String is passed to PersistentComponentState; row payloads are serialized separately via the caller's JsonTypeInfo<TRow>.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050",
+        Justification = "Only System.String is passed to PersistentComponentState; row payloads are serialized separately via the caller's JsonTypeInfo<TRow>.")]
+    private static bool TransferJsonString(PersistentComponentState state, string key, string? valueToPersist, [NotNullWhen(true)] out string? taken)
+    {
+        if (valueToPersist is not null)
+        {
+            state.PersistAsJson<string>(key, valueToPersist);
+            taken = null;
+            return false;
+        }
+
+        return state.TryTakeFromJson<string>(key, out taken) && taken is not null;
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "TryTakeBytes")]
+    private static extern bool TryTakeBytesCore(PersistentComponentState state, string key, out byte[]? value);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "PersistAsBytes")]
+    private static extern void PersistAsBytesCore(PersistentComponentState state, string key, byte[] value);
 
     private enum SeedRenderMode
     {
