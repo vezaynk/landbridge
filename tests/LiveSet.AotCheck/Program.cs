@@ -42,6 +42,31 @@ services.AddLiveSet()
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
     .AddTable<PullItem, int>(row => row.Id, table => table.Fetch((_, _) => Task.FromResult<IEnumerable<PullItem>>([new PullItem(1, "pulled")])))
+    .AddTable<SubsetPullItem, int>(row => row.Id, table => table
+        .OnDemand()
+        .JsonContract(AotJson.Default.SubsetPullItem)
+        .Fetch((req, _) =>
+        {
+            SubsetPullItem[] seed = [new(1, "one", 10), new(2, "two", 10), new(3, "three", 20)];
+            IEnumerable<SubsetPullItem> res = seed;
+            if (req.Subset?.Where is LiveWhereAnd andNode)
+            {
+                foreach (var c in andNode.Clauses)
+                {
+                    if (c is LiveWhereComparison { Column: "group_id", Value: int gid })
+                    {
+                        res = res.Where(r => r.GroupId == gid);
+                    }
+                }
+            }
+            else if (req.Subset?.Where is LiveWhereComparison { Column: "group_id", Value: int gid })
+            {
+                res = res.Where(r => r.GroupId == gid);
+            }
+
+            return Task.FromResult(res);
+        })
+        .Public())
     .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
@@ -93,9 +118,50 @@ var boundTop = binder.UseLiveQuery(
     order: LiveOrder.By((Item i) => i.Id),
     limit: 1);
 var boundRow = binder.UseLiveRow(todos, 1);
-if (boundTop.Count != 1 || !boundRow.HasValue || boundRow.Value?.Title != "alpha")
+var filteredInMem = todos.Filter(static row => row.ProjectId == 1);
+using var filteredCache = filteredInMem.AsObservableCache();
+if (boundTop.Count != 1 || !boundRow.HasValue || boundRow.Value?.Title != "alpha" || filteredCache.Count != 2)
 {
-    throw new InvalidOperationException("LiveBinder DX hooks failed under AOT.");
+    throw new InvalidOperationException("LiveBinder DX hooks or Filter failed under AOT.");
+}
+
+// Query-driven OnDemand subset pushdown, array Contains, OrderByDescending, Limit, and ElectricSubsetTranslator under Native AOT.
+var subsetPulled = scope.ServiceProvider.GetRequiredService<ILiveTable<SubsetPullItem, int>>();
+using var groupPick = new ReactiveVar<int>(10);
+int[] candidateIds = [1, 2, 3];
+var subsetQuery = subsetPulled
+    .Where(r => r.GroupId == groupPick.Value && candidateIds.Contains(r.Id) && !string.IsNullOrEmpty(r.Text))
+    .OrderByDescending(r => r.Id)
+    .Limit(1);
+var subsetStatus = subsetQuery.Sources[0];
+using (var subsetCache = subsetQuery.AsObservableCache())
+{
+    for (var i = 0; i < 50 && !subsetStatus.IsSynced; i++)
+    {
+        await Task.Delay(10);
+    }
+
+    if (!subsetStatus.IsSynced || subsetCache.Count != 1 || subsetCache.Items.Single().Id != 2)
+    {
+        throw new InvalidOperationException("OnDemand subset query failed under Native AOT.");
+    }
+
+    groupPick.Value = 20;
+    for (var i = 0; i < 50 && (subsetCache.Count != 1 || subsetCache.Items.Single().Id != 3); i++)
+    {
+        await Task.Delay(10);
+    }
+
+    if (subsetCache.Items.Single().Id != 3)
+    {
+        throw new InvalidOperationException("Reactive subset switch failed under Native AOT.");
+    }
+}
+
+var (aotEmpty, aotElectricParams) = ElectricSubsetTranslator.Translate(subsetQuery.TranslateCurrentSubset());
+if (aotEmpty || aotElectricParams.WhereExpr is null || aotElectricParams.Limit != 1)
+{
+    throw new InvalidOperationException("ElectricSubsetTranslator failed under Native AOT.");
 }
 
 // Local and browser-storage tables (scoped sources, JSON through source-generated contracts).
@@ -307,10 +373,16 @@ internal sealed record Memo(int Id, string Text);
 
 internal sealed record PullItem(int Id, string Text);
 
+internal sealed record SubsetPullItem(
+    [property: JsonPropertyName("id")] int Id,
+    [property: JsonPropertyName("text")] string Text,
+    [property: JsonPropertyName("group_id")] int GroupId);
+
 [JsonSerializable(typeof(Item))]
 [JsonSerializable(typeof(Project))]
 [JsonSerializable(typeof(Note))]
 [JsonSerializable(typeof(Memo))]
+[JsonSerializable(typeof(SubsetPullItem))]
 internal sealed partial class AotJson : JsonSerializerContext;
 
 internal sealed class AotSeededComponent : LiveComponentBase

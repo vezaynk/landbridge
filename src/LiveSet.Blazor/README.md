@@ -36,9 +36,10 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 @code { private string _search = ""; }
 ```
 
-- `UseLiveQuery(table, order?, limit?)` and `UseLiveQuery(() => LiveStream, order?, limit?)` discover every table the
-  query touches (`Where`, `Select`, `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for
-  `IsLoading` and `Error`; raw `IObservable<IChangeSet<TView, TKey>>` overloads remain available.
+- `UseLiveQuery(table, order?, limit?)` and `UseLiveQuery(() => LiveStream, order?, limit?)` discover every table (or
+  per-query subset load on `.OnDemand()` / `.Progressive()` tables) the query touches (`Where`, `Filter`, `Select`,
+  `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for `IsLoading`, `Error`, and fluent `OrderBy`
+  comparers; raw `IObservable<IChangeSet<TView, TKey>>` overloads remain available.
 - `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.

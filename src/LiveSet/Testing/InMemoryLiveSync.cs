@@ -4,14 +4,26 @@ using System.Reactive.Linq;
 
 namespace LiveSet.Testing;
 
+internal interface IColumnAwareSubsetLoader<TRow>
+    where TRow : notnull
+{
+    void SetColumnResolver(LiveColumnResolver<TRow> resolver);
+}
+
 /// <summary>
 /// A deterministic in-memory source for tests and samples (spec §5). Holds its own rows; every new subscription first
 /// receives a reset with the current rows. Pushing a batch delivers it synchronously to all subscribers, then completes
 /// fence waits for the batch's tokens, so fence ordering holds. Also an <see cref="ITxFence{TTxToken}"/> for
-/// <see cref="long"/> tokens. Disposing completes current subscribers but the instance stays usable, so a table can
-/// release and later re-create a source over the same data.
+/// <see cref="long"/> tokens and an <see cref="ILiveSubsetLoader{TRow, TKey}"/> for <see cref="LiveSyncMode.OnDemand"/>
+/// and <see cref="LiveSyncMode.Progressive"/> tables. Disposing completes current subscribers but the instance stays
+/// usable, so a table can release and later re-create a source over the same data.
 /// </summary>
-public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<long>, ITxFenceDeliveryProbe<long>
+public sealed class InMemoryLiveSync<TRow, TKey>
+    : ILiveSync<TRow, TKey>,
+      ILiveSubsetLoader<TRow, TKey>,
+      IColumnAwareSubsetLoader<TRow>,
+      ITxFence<long>,
+      ITxFenceDeliveryProbe<long>
     where TRow : notnull
     where TKey : notnull
 {
@@ -24,10 +36,14 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
     private readonly TimeProvider _time;
     private readonly Dictionary<TKey, TRow> _rows = [];
     private readonly List<IObserver<SyncBatch<TRow, TKey>>> _observers = [];
+    private readonly Dictionary<LiveSubset, SubsetSlot> _subsets = [];
     private readonly HashSet<long> _seenTokens = [];
     private readonly Dictionary<long, int> _deliveringTokens = [];
     private readonly List<(long Token, TaskCompletionSource Tcs)> _waiters = [];
+    private LiveColumnResolver<TRow> _columnResolver = LiveColumnResolver<TRow>.Default;
     private bool _synced;
+    private bool _deferSubsetLoads;
+    private int _subsetLoadCount;
     private Exception? _error;
 
     /// <summary>Creates an empty, not-synced source.</summary>
@@ -81,6 +97,61 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
             {
                 return new Dictionary<TKey, TRow>(_rows);
             }
+        }
+    }
+
+    /// <summary>How many distinct subset snapshot loads have been initiated on this source.</summary>
+    public int SubsetLoadCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _subsetLoadCount;
+            }
+        }
+    }
+
+    /// <summary>The currently active (reference-counted) subsets held against this source.</summary>
+    public IReadOnlyList<LiveSubset> ActiveSubsets
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _subsets.Keys];
+            }
+        }
+    }
+
+    /// <summary>
+    /// When <see langword="true"/>, newly requested subsets stay pending until <see cref="CompleteDeferredSubsets"/>,
+    /// <see cref="TryCompleteSubset"/>, or <see cref="TryFailSubset"/> is called, allowing deterministic testing of async
+    /// subset loads and reactive parameter switches.
+    /// </summary>
+    public bool DeferSubsetLoads
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _deferSubsetLoads;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                _deferSubsetLoads = value;
+            }
+        }
+    }
+
+    void IColumnAwareSubsetLoader<TRow>.SetColumnResolver(LiveColumnResolver<TRow> resolver)
+    {
+        lock (_gate)
+        {
+            _columnResolver = resolver;
         }
     }
 
@@ -145,8 +216,39 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
             }
 
             var completed = false;
+            List<(Action<IReadOnlyList<TRow>>[] Callbacks, IReadOnlyList<TRow> Snapshot)>? subsetRefreshes = null;
+            lock (_gate)
+            {
+                if (_subsets.Count > 0)
+                {
+                    foreach (var slot in _subsets.Values)
+                    {
+                        if (slot.HasLoaded && slot.Listeners.Count > 0)
+                        {
+                            var snap = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
+                            slot.CachedRows = snap;
+                            if (batch.IsReset)
+                            {
+                                (subsetRefreshes ??= []).Add(([.. slot.Listeners.Select(static l => l.OnSnapshot)], snap));
+                            }
+                        }
+                    }
+                }
+            }
+
             try
             {
+                if (subsetRefreshes is not null)
+                {
+                    foreach (var (callbacks, snap) in subsetRefreshes)
+                    {
+                        foreach (var cb in callbacks)
+                        {
+                            cb(snap);
+                        }
+                    }
+                }
+
                 foreach (var observer in observers)
                 {
                     observer.OnNext(batch);
@@ -394,5 +496,186 @@ public sealed class InMemoryLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
                 _observers.Remove(observer);
             }
         });
+    }
+
+    /// <inheritdoc />
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError)
+    {
+        ArgumentNullException.ThrowIfNull(subset);
+        ArgumentNullException.ThrowIfNull(onSnapshot);
+        ArgumentNullException.ThrowIfNull(onError);
+
+        Exception? immediateError = null;
+        IReadOnlyList<TRow>? immediateSnapshot = null;
+        SubsetListener listener = new(onSnapshot, onError);
+
+        lock (_deliveryGate)
+        {
+            lock (_gate)
+            {
+                if (_error is not null)
+                {
+                    immediateError = _error;
+                }
+                else
+                {
+                    if (!_subsets.TryGetValue(subset, out var slot))
+                    {
+                        slot = new SubsetSlot(subset);
+                        _subsets[subset] = slot;
+                        _subsetLoadCount++;
+                        if (!_deferSubsetLoads)
+                        {
+                            slot.CachedRows = LiveSubsetEvaluator.Evaluate(_rows.Values, subset, _columnResolver);
+                            slot.HasLoaded = true;
+                        }
+                    }
+
+                    slot.Listeners.Add(listener);
+                    if (slot.HasLoaded && slot.CachedRows is not null)
+                    {
+                        immediateSnapshot = slot.CachedRows;
+                    }
+                }
+            }
+
+            if (immediateError is not null)
+            {
+                onError(immediateError);
+                return Disposable.Empty;
+            }
+
+            if (immediateSnapshot is not null)
+            {
+                onSnapshot(immediateSnapshot);
+            }
+        }
+
+        return Disposable.Create(() =>
+        {
+            lock (_gate)
+            {
+                if (_subsets.TryGetValue(subset, out var slot))
+                {
+                    slot.Listeners.Remove(listener);
+                    if (slot.Listeners.Count == 0)
+                    {
+                        _subsets.Remove(subset);
+                    }
+                }
+            }
+        });
+    }
+
+    /// <summary>Completes all currently deferred subset snapshot requests against the source's current rows.</summary>
+    public void CompleteDeferredSubsets()
+    {
+        lock (_deliveryGate)
+        {
+            List<(Action<IReadOnlyList<TRow>>[] Callbacks, IReadOnlyList<TRow> Rows)>? deliveries = null;
+            lock (_gate)
+            {
+                foreach (var slot in _subsets.Values)
+                {
+                    if (!slot.HasLoaded && slot.Listeners.Count > 0)
+                    {
+                        var rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
+                        slot.CachedRows = rows;
+                        slot.HasLoaded = true;
+                        (deliveries ??= []).Add(([.. slot.Listeners.Select(static l => l.OnSnapshot)], rows));
+                    }
+                }
+            }
+
+            if (deliveries is not null)
+            {
+                foreach (var (callbacks, rows) in deliveries)
+                {
+                    foreach (var cb in callbacks)
+                    {
+                        cb(rows);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Completes a single deferred <paramref name="subset"/> load against the source's current rows.</summary>
+    public bool TryCompleteSubset(LiveSubset subset)
+    {
+        ArgumentNullException.ThrowIfNull(subset);
+        lock (_deliveryGate)
+        {
+            Action<IReadOnlyList<TRow>>[]? callbacks = null;
+            IReadOnlyList<TRow>? rows = null;
+            lock (_gate)
+            {
+                if (_subsets.TryGetValue(subset, out var slot) && !slot.HasLoaded && slot.Listeners.Count > 0)
+                {
+                    rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
+                    slot.CachedRows = rows;
+                    slot.HasLoaded = true;
+                    callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
+                }
+            }
+
+            if (callbacks is null)
+            {
+                return false;
+            }
+
+            foreach (var cb in callbacks)
+            {
+                cb(rows!);
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>Fails a single deferred <paramref name="subset"/> load with <paramref name="error"/>.</summary>
+    public bool TryFailSubset(LiveSubset subset, Exception error)
+    {
+        ArgumentNullException.ThrowIfNull(subset);
+        ArgumentNullException.ThrowIfNull(error);
+        lock (_deliveryGate)
+        {
+            Action<Exception>[]? callbacks = null;
+            lock (_gate)
+            {
+                if (_subsets.TryGetValue(subset, out var slot) && !slot.HasLoaded && slot.Listeners.Count > 0)
+                {
+                    callbacks = [.. slot.Listeners.Select(static l => l.OnError)];
+                }
+            }
+
+            if (callbacks is null)
+            {
+                return false;
+            }
+
+            foreach (var cb in callbacks)
+            {
+                cb(error);
+            }
+
+            return true;
+        }
+    }
+
+    private sealed record SubsetListener(Action<IReadOnlyList<TRow>> OnSnapshot, Action<Exception> OnError);
+
+    private sealed class SubsetSlot(LiveSubset subset)
+    {
+        public LiveSubset Subset { get; } = subset;
+
+        public List<SubsetListener> Listeners { get; } = [];
+
+        public IReadOnlyList<TRow>? CachedRows { get; set; }
+
+        public bool HasLoaded { get; set; }
     }
 }

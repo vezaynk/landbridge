@@ -95,7 +95,12 @@ internal sealed class LiveRowBinding<TRow, TKey> : LiveRow<TRow>, ILiveBindingHo
 
         protected override void Subscribe()
         {
-            Track(table.IsSyncedChanged.Subscribe(new DelegateObserver<bool>(
+            var subsetQuery = table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager }
+                ? table.Query()
+                : null;
+            var status = subsetQuery is not null ? subsetQuery.Sources[0] : table;
+
+            Track(status.IsSyncedChanged.Subscribe(new DelegateObserver<bool>(
                 synced =>
                 {
                     lock (Gate)
@@ -110,7 +115,7 @@ internal sealed class LiveRowBinding<TRow, TKey> : LiveRow<TRow>, ILiveBindingHo
                 },
                 OnStreamError)));
 
-            Track(table.ErrorChanged.Subscribe(new DelegateObserver<Exception?>(
+            Track(status.ErrorChanged.Subscribe(new DelegateObserver<Exception?>(
                 error =>
                 {
                     lock (Gate)
@@ -122,7 +127,10 @@ internal sealed class LiveRowBinding<TRow, TKey> : LiveRow<TRow>, ILiveBindingHo
                 },
                 OnStreamError)));
 
-            Track(table.Watch(rowKey, _comparer).Subscribe(new DelegateObserver<Optional<TRow>>(
+            var watched = subsetQuery is not null
+                ? subsetQuery.Changes.Watch(rowKey, _comparer)
+                : table.Watch(rowKey, _comparer);
+            Track(watched.Subscribe(new DelegateObserver<Optional<TRow>>(
                 item =>
                 {
                     lock (Gate)

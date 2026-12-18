@@ -20,4 +20,10 @@ public sealed record FetchRequest(IServiceProvider Services, LiveContext Context
 {
     /// <summary>The partition's user. Anonymous for a public table.</summary>
     public ClaimsPrincipal User => Context.User;
+
+    /// <summary>
+    /// The normalized query subset requested for an <see cref="LiveSyncMode.OnDemand"/> pull (or the initial fast-paint
+    /// pull of a <see cref="LiveSyncMode.Progressive"/> table), or <see langword="null"/> for a full-table pull.
+    /// </summary>
+    public LiveSubset? Subset { get; init; }
 }

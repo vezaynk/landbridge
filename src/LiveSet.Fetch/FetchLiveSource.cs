@@ -28,6 +28,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private readonly TimeProvider _time;
     private readonly FetchShareMode _mode;
     private readonly FetchPartitions _partitions;
+    private readonly LiveSyncMode _syncMode;
 
     public FetchLiveSource(
         IServiceProvider services,
@@ -36,7 +37,8 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         LiveFetchOptions options,
         TimeProvider time,
         FetchShareMode mode,
-        FetchPartitions partitions)
+        FetchPartitions partitions,
+        LiveSyncMode syncMode = LiveSyncMode.Eager)
     {
         _partitions = partitions;
         _services = services;
@@ -45,6 +47,7 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         _options = options;
         _time = time;
         _mode = mode;
+        _syncMode = syncMode;
     }
 
     public bool IsRequestDependent => !_mode.IsPublic;
@@ -110,6 +113,20 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                 var registration = _partitions.Open(source.Key, source.State as LiveContext ?? PublicContext);
                 request = () => new FetchRequest(provider, registration.Context);
                 release = () => _partitions.Close(source.Key, registration);
+            }
+
+            if (_syncMode == LiveSyncMode.OnDemand)
+            {
+                var onDemandSync = new FetchOnDemandSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time);
+                owned = null;
+                return new LiveSource<TRow, TKey>(onDemandSync, fence: onDemandSync, createSeed: null, subsetLoader: onDemandSync);
+            }
+
+            if (_syncMode == LiveSyncMode.Progressive)
+            {
+                var progressiveSync = new FetchProgressiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed);
+                owned = null;
+                return new LiveSource<TRow, TKey>(progressiveSync, fence: progressiveSync, createSeed: progressiveSync.CreateSeed, subsetLoader: progressiveSync);
             }
 
             var sync = new FetchLiveSync<TRow, TKey>(request, owned, release, _keySelector, _fetch, _options, _time, seed);
@@ -387,6 +404,17 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
     }
 
     public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    public bool HasSyncedOnce
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _hasSyncedOnce;
+            }
+        }
+    }
 
     public bool IsTerminated
     {
@@ -988,5 +1016,408 @@ internal sealed class FetchLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFenc
         private Action? _dispose = dispose;
 
         public void Dispose() => Interlocked.Exchange(ref _dispose, null)?.Invoke();
+    }
+}
+
+/// <summary>
+/// Reference-counted per-<see cref="LiveSubset"/> pull registry shared across scopes in one Fetch partition.
+/// </summary>
+internal sealed class FetchSubsetPool<TRow, TKey>(
+    Func<FetchRequest> request,
+    Func<TRow, TKey> keySelector,
+    Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+    LiveFetchOptions options,
+    TimeProvider time) : ILiveSubsetLoader<TRow, TKey>, IAsyncDisposable
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly Lock _gate = new();
+    private readonly Dictionary<LiveSubset, Slot> _slots = [];
+    private bool _disposed;
+
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError)
+    {
+        ArgumentNullException.ThrowIfNull(subset);
+        ArgumentNullException.ThrowIfNull(onSnapshot);
+        ArgumentNullException.ThrowIfNull(onError);
+
+        Slot? slot;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                onError(new ObjectDisposedException(nameof(FetchSubsetPool<TRow, TKey>)));
+                return NoopDisposable.Instance;
+            }
+
+            if (!_slots.TryGetValue(subset, out slot) || slot.Pull.IsTerminated)
+            {
+                if (slot is not null)
+                {
+                    _slots.Remove(subset);
+                }
+
+                var pull = new FetchLiveSync<TRow, TKey>(
+                    () => request() with { Subset = subset },
+                    scope: null,
+                    release: null,
+                    keySelector,
+                    fetch,
+                    options,
+                    time,
+                    seed: null);
+                slot = new Slot(subset, pull);
+                _slots[subset] = slot;
+            }
+
+            slot.Refs++;
+        }
+
+        var sub = slot.Pull.Subscribe(new SubsetBatchObserver(onSnapshot, onError));
+        var released = 0;
+        return new CallbackDisposable(() =>
+        {
+            if (Interlocked.Exchange(ref released, 1) != 0)
+            {
+                return;
+            }
+
+            sub.Dispose();
+            FetchLiveSync<TRow, TKey>? toDispose = null;
+            lock (_gate)
+            {
+                slot.Refs--;
+                if (slot.Refs <= 0)
+                {
+                    if (_slots.TryGetValue(subset, out var current) && ReferenceEquals(current, slot))
+                    {
+                        _slots.Remove(subset);
+                    }
+
+                    toDispose = slot.Pull;
+                }
+            }
+
+            if (toDispose is not null)
+            {
+                DisposePullQuietly(toDispose);
+            }
+        });
+    }
+
+    public bool AreAllDeliveringOrSeen(FetchRefresh token)
+    {
+        FetchLiveSync<TRow, TKey>[] pulls;
+        lock (_gate)
+        {
+            if (_slots.Count == 0)
+            {
+                return true;
+            }
+
+            pulls = new FetchLiveSync<TRow, TKey>[_slots.Count];
+            var i = 0;
+            foreach (var s in _slots.Values)
+            {
+                pulls[i++] = s.Pull;
+            }
+        }
+
+        foreach (var pull in pulls)
+        {
+            if (!pull.IsDeliveringOrSeen(token))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public Task RefreshActiveSubsetsAsync(FetchRefresh token, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        FetchLiveSync<TRow, TKey>[] pulls;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return Task.FromException(new ObjectDisposedException(nameof(FetchSubsetPool<TRow, TKey>)));
+            }
+
+            if (_slots.Count == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            pulls = new FetchLiveSync<TRow, TKey>[_slots.Count];
+            var i = 0;
+            foreach (var s in _slots.Values)
+            {
+                pulls[i++] = s.Pull;
+            }
+        }
+
+        if (pulls.Length == 1)
+        {
+            return pulls[0].WaitForTxAsync(token, timeout, cancellationToken);
+        }
+
+        var tasks = new Task[pulls.Length];
+        for (var i = 0; i < pulls.Length; i++)
+        {
+            tasks[i] = pulls[i].WaitForTxAsync(token, timeout, cancellationToken);
+        }
+
+        return Task.WhenAll(tasks);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        FetchLiveSync<TRow, TKey>[] pulls;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            pulls = [.. _slots.Values.Select(static s => s.Pull)];
+            _slots.Clear();
+        }
+
+        foreach (var pull in pulls)
+        {
+            await pull.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static void DisposePullQuietly(FetchLiveSync<TRow, TKey> pull)
+    {
+        var vt = pull.DisposeAsync();
+        if (!vt.IsCompletedSuccessfully)
+        {
+            _ = ObserveAsync(vt);
+        }
+
+        static async Task ObserveAsync(ValueTask task)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    private sealed class Slot(LiveSubset subset, FetchLiveSync<TRow, TKey> pull)
+    {
+        public LiveSubset Subset { get; } = subset;
+
+        public FetchLiveSync<TRow, TKey> Pull { get; } = pull;
+
+        public int Refs { get; set; }
+    }
+
+    private sealed class SubsetBatchObserver(Action<IReadOnlyList<TRow>> onSnapshot, Action<Exception> onError)
+        : IObserver<SyncBatch<TRow, TKey>>
+    {
+        public void OnNext(SyncBatch<TRow, TKey> value) => onSnapshot(value.Upserts);
+
+        public void OnError(Exception error) => onError(error);
+
+        public void OnCompleted()
+        {
+        }
+    }
+
+    private sealed class NoopDisposable : IDisposable
+    {
+        public static NoopDisposable Instance { get; } = new();
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class CallbackDisposable(Action action) : IDisposable
+    {
+        private Action? _action = action;
+
+        public void Dispose() => Interlocked.Exchange(ref _action, null)?.Invoke();
+    }
+}
+
+/// <summary>On-demand Fetch sync: never fetches the full table; pulls and caches only requested <see cref="LiveSubset"/>s.</summary>
+internal sealed class FetchOnDemandSync<TRow, TKey>
+    : ILiveSync<TRow, TKey>,
+      ILiveSubsetLoader<TRow, TKey>,
+      ITxFence<FetchRefresh>,
+      ITxFenceDeliveryProbe<FetchRefresh>,
+      IObservable<SyncBatch<TRow, TKey>>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private static readonly SyncBatch<TRow, TKey> ReadyEmpty = new([], [], IsReset: true, IsSynced: true);
+
+    private readonly Lock _gate = new();
+    private readonly AsyncServiceScope? _scope;
+    private readonly Action? _release;
+    private readonly FetchSubsetPool<TRow, TKey> _pool;
+    private bool _disposed;
+
+    public FetchOnDemandSync(
+        Func<FetchRequest> request,
+        AsyncServiceScope? scope,
+        Action? release,
+        Func<TRow, TKey> keySelector,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        LiveFetchOptions options,
+        TimeProvider time)
+    {
+        _scope = scope;
+        _release = release;
+        _pool = new FetchSubsetPool<TRow, TKey>(request, keySelector, fetch, options, time);
+    }
+
+    public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+    public bool IsTerminated
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
+    {
+        ArgumentNullException.ThrowIfNull(observer);
+        bool disposed;
+        lock (_gate)
+        {
+            disposed = _disposed;
+        }
+
+        if (!disposed)
+        {
+            observer.OnNext(ReadyEmpty);
+        }
+
+        return IdleDisposable.Instance;
+    }
+
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError) =>
+        _pool.SubscribeSubset(subset, onSnapshot, onError);
+
+    public bool IsDeliveringOrSeen(FetchRefresh token) => _pool.AreAllDeliveringOrSeen(token);
+
+    public Task WaitForTxAsync(FetchRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        _pool.RefreshActiveSubsetsAsync(token, timeout, cancellationToken);
+
+    public async ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+        }
+
+        try
+        {
+            await _pool.DisposeAsync().ConfigureAwait(false);
+            if (_scope is { } scope)
+            {
+                await scope.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _release?.Invoke();
+        }
+    }
+
+    private sealed class IdleDisposable : IDisposable
+    {
+        public static IdleDisposable Instance { get; } = new();
+
+        public void Dispose()
+        {
+        }
+    }
+}
+
+/// <summary>
+/// Progressive Fetch sync: runs the full-table <see cref="FetchLiveSync{TRow, TKey}"/> in the background while serving
+/// active query subsets via <see cref="FetchSubsetPool{TRow, TKey}"/> until the first full snapshot arrives.
+/// </summary>
+internal sealed class FetchProgressiveSync<TRow, TKey>
+    : ILiveSync<TRow, TKey>,
+      ILiveSubsetLoader<TRow, TKey>,
+      ITxFence<FetchRefresh>,
+      ITxFenceDeliveryProbe<FetchRefresh>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly FetchLiveSync<TRow, TKey> _full;
+    private readonly FetchSubsetPool<TRow, TKey> _subsets;
+
+    public FetchProgressiveSync(
+        Func<FetchRequest> request,
+        AsyncServiceScope? scope,
+        Action? release,
+        Func<TRow, TKey> keySelector,
+        Func<FetchRequest, CancellationToken, Task<IEnumerable<TRow>>> fetch,
+        LiveFetchOptions options,
+        TimeProvider time,
+        LiveSeed<TRow>? seed)
+    {
+        _full = new FetchLiveSync<TRow, TKey>(request, scope, release, keySelector, fetch, options, time, seed);
+        _subsets = new FetchSubsetPool<TRow, TKey>(request, keySelector, fetch, options, time);
+    }
+
+    public IObservable<SyncBatch<TRow, TKey>> Batches => _full.Batches;
+
+    public bool IsTerminated => _full.IsTerminated;
+
+    public LiveSeed<TRow>? CreateSeed() => _full.CreateSeed();
+
+    public IDisposable SubscribeSubset(
+        LiveSubset subset,
+        Action<IReadOnlyList<TRow>> onSnapshot,
+        Action<Exception> onError) =>
+        _subsets.SubscribeSubset(subset, onSnapshot, onError);
+
+    public bool IsDeliveringOrSeen(FetchRefresh token) =>
+        _full.HasSyncedOnce
+            ? _full.IsDeliveringOrSeen(token)
+            : _full.IsDeliveringOrSeen(token) || _subsets.AreAllDeliveringOrSeen(token);
+
+    public Task WaitForTxAsync(FetchRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        _full.HasSyncedOnce
+            ? _full.WaitForTxAsync(token, timeout, cancellationToken)
+            : Task.WhenAll(
+                _full.WaitForTxAsync(token, timeout, cancellationToken),
+                _subsets.RefreshActiveSubsetsAsync(token, timeout, cancellationToken));
+
+    public async ValueTask DisposeAsync()
+    {
+        await _subsets.DisposeAsync().ConfigureAwait(false);
+        await _full.DisposeAsync().ConfigureAwait(false);
     }
 }

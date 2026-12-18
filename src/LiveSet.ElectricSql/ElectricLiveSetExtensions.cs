@@ -26,8 +26,17 @@ public static class ElectricLiveSetExtensions
         }
 
         var keySelector = builder.Options.KeySelector;
+        if (shape.TypeInfo is not null && builder.Options.RowTypeInfo is null)
+        {
+            builder.JsonContract(shape.TypeInfo);
+        }
+
         return builder.Source(sp => new ElectricLiveSourceFactory<TRow, TKey>(
-            sp.GetRequiredService<IElectricClient>(), keySelector, shape, sp.GetService<TimeProvider>()));
+            sp.GetRequiredService<IElectricClient>(),
+            keySelector,
+            shape,
+            sp.GetService<TimeProvider>(),
+            builder.Options.SyncMode));
     }
 
     /// <summary>
@@ -47,7 +56,11 @@ public static class ElectricLiveSetExtensions
         ArgumentNullException.ThrowIfNull(shapeFactory);
         var keySelector = builder.Options.KeySelector;
         return builder.Source(sp => new ElectricLiveSourceFactory<TRow, TKey>(
-            sp.GetRequiredService<IElectricClient>(), keySelector, shapeFactory, sp.GetService<TimeProvider>()));
+            sp.GetRequiredService<IElectricClient>(),
+            keySelector,
+            shapeFactory,
+            sp.GetService<TimeProvider>(),
+            builder.Options.SyncMode));
     }
 
     /// <summary>

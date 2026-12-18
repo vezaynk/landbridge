@@ -7,6 +7,42 @@ using DynamicData.Kernel;
 
 namespace LiveSet;
 
+internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    LiveScope Scope { get; }
+
+    LiveSyncMode SyncMode { get; }
+
+    LiveSubsetOptions SubsetOptions { get; }
+
+    IEqualityComparer<TRow> RowComparer { get; }
+
+    Func<TRow, TKey> KeySelector { get; }
+
+    LiveColumnResolver<TRow> ColumnResolver { get; }
+
+    bool IsEagerSyncedUnderGate { get; }
+
+    bool HasPendingTransactionUnderGate(TKey key);
+
+    IReadOnlySet<TKey>? GetSubsetRetainedKeysUnderGate(LiveSubset subset);
+
+    IDisposable HoldTable();
+
+    IReadOnlyList<TRow> SnapshotEffectiveRowsUnderGate();
+
+    IDisposable SubscribeEffectiveRowsUnderGate(IObserver<IChangeSet<TRow, TKey>> observer);
+
+    IDisposable AcquireSubsetUnderGate(
+        LiveSubset subset,
+        Func<TRow, bool>? wherePredicate,
+        Action onLoaded,
+        Action<Exception> onError,
+        out bool alreadyLoaded);
+}
+
 /// <summary>
 /// The scoped table (spec §4.2, §6): the rows of the source the current context resolves to, restricted by
 /// <c>VisibleWhen</c>, with this scope's optimistic overlay on top.
@@ -34,7 +70,7 @@ namespace LiveSet;
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
-internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, ILiveScopedTable, IDisposable
+internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubsetTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, ILiveScopedTable, IDisposable
     where TRow : notnull
     where TKey : notnull
 {
@@ -69,6 +105,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
     private readonly long _participantOrderId = LiveSequence.Next();
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _contextSubscription = new();
+    private readonly List<TableSubsetLease> _subsetLeases = [];
+    private LiveColumnResolver<TRow>? _columnResolver;
 
     private int _transactionCount;
     private int _holders;
@@ -165,6 +203,35 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
     /// <summary>The scope's gate (tests &amp; indexes).</summary>
     public LiveScope Scope => _scope;
+
+    public LiveSyncMode SyncMode => _options.SyncMode;
+
+    public LiveSubsetOptions SubsetOptions => _options.SubsetOptions;
+
+    public IEqualityComparer<TRow> RowComparer => _options.Comparer;
+
+    Func<TRow, TKey> ILiveSubsetTable<TRow, TKey>.KeySelector => _options.KeySelector;
+
+    public LiveColumnResolver<TRow> ColumnResolver =>
+        _columnResolver ??= _options.GetColumnResolver(_registration.Factory.RowTypeInfo);
+
+    bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
+        IsCurrent(_attachment) && _attachment!.IsEagerSynced;
+
+    bool ILiveSubsetTable<TRow, TKey>.HasPendingTransactionUnderGate(TKey key) =>
+        _transactions.ContainsKey(key);
+
+    IReadOnlySet<TKey>? ILiveSubsetTable<TRow, TKey>.GetSubsetRetainedKeysUnderGate(LiveSubset subset) =>
+        IsCurrent(_attachment) && _attachment!.ActiveSubsets.TryGetValue(subset, out var entry) && entry.HasLoaded
+            ? entry.RetainedKeys
+            : null;
+
+    IDisposable ILiveSubsetTable<TRow, TKey>.HoldTable() => Hold();
+
+    IReadOnlyList<TRow> ILiveSubsetTable<TRow, TKey>.SnapshotEffectiveRowsUnderGate() => [.. _rows.Items];
+
+    IDisposable ILiveSubsetTable<TRow, TKey>.SubscribeEffectiveRowsUnderGate(IObserver<IChangeSet<TRow, TKey>> observer) =>
+        _rows.Connect().DistinctRecords(_options.Comparer).Subscribe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, ReportLocalError));
 
     /// <summary>The source currently attached (tests).</summary>
     internal LiveSourceRef? AttachedSource
@@ -1806,6 +1873,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         if (list.Count == 0)
         {
             _transactions.Remove(key);
+            if (_attachment is { UsesSubsets: true, IsEagerSynced: false } att && !att.IsRetainedByAnySubset(key))
+            {
+                att.Rows.Remove(key);
+            }
         }
     }
 
@@ -2009,6 +2080,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             foreach (var tx in allTxs)
             {
                 (_failed ??= []).Add((tx, new LiveContextChangedException()));
+            }
+
+            if (_attachment is { UsesSubsets: true, IsEagerSynced: false } subsetAtt)
+            {
+                foreach (var k in allKeys)
+                {
+                    if (!subsetAtt.IsRetainedByAnySubset(k))
+                    {
+                        subsetAtt.Rows.Remove(k);
+                    }
+                }
             }
 
             // Fails them once the caches no longer show the overlay (or after the outer pass, if this call is nested). Only
@@ -3063,6 +3145,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                         {
                             _localError = null;
                         }
+
+                        if (!ReferenceEquals(next, release))
+                        {
+                            RebindSubsetLeasesUnderGate(next);
+                        }
                     }
 
                     RecomputeAll();
@@ -3117,6 +3204,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         Attachment? attachment = null;
         try
         {
+            if (created.Sync is Testing.IColumnAwareSubsetLoader<TRow> syncColAware)
+            {
+                syncColAware.SetColumnResolver(ColumnResolver);
+            }
+            else if (created.SubsetLoader is Testing.IColumnAwareSubsetLoader<TRow> loaderColAware)
+            {
+                loaderColAware.SetColumnResolver(ColumnResolver);
+            }
+
             attachment = new Attachment(this, source, created, usableSeed, carried) { Context = _context };
             attachment.Start();
             return attachment;
@@ -3235,6 +3331,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             }
 
             // Status after rows, as a source delivers them: whoever sees IsSynced flip already sees the rows.
+            if (ReferenceEquals(attachment, _attachment) && attachment.IsEagerSynced)
+            {
+                NotifyAllLeasesLoadedUnderGate(attachment);
+            }
+
             try
             {
                 PublishStatus();
@@ -3302,7 +3403,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             context = _context;
         }
 
-        if (attachment is null || !attachment.IsSynced || attachment.Error is not null)
+        if (attachment is null
+            || !attachment.IsSynced
+            || attachment.Error is not null
+            || _options.SyncMode == LiveSyncMode.OnDemand
+            || (_options.SyncMode == LiveSyncMode.Progressive && !attachment.IsEagerSynced))
         {
             return null;
         }
@@ -3397,6 +3502,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             _pendingStagedKeys.Clear();
             _retiringTransactions.Clear();
             _fenceProbes.Clear();
+            _subsetLeases.Clear();
             _transactionCount = 0;
             FlushCompleted();
             FlushFailures();
@@ -4233,6 +4339,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         private IDisposable? _subscription;
         private int _disposed;
         private int _sourceReleased;
+        private bool _streamSynced;
 
         public LiveSourceRef Source { get; } = source;
 
@@ -4240,15 +4347,55 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
 
         public LiveContext? Context { get; set; }
 
+        public bool UsesSubsets =>
+            table._options.SyncMode == LiveSyncMode.OnDemand
+            || (table._options.SyncMode == LiveSyncMode.Progressive && Created.SubsetLoader is not null);
+
+        /// <summary>True once a full-table sync has landed (always follows <c>batch.IsSynced</c> in Eager; latches true in Progressive once full sync completes).</summary>
+        public bool IsEagerSynced { get; private set; }
+
+        public Dictionary<LiveSubset, ActiveSubsetEntry> ActiveSubsets { get; } = [];
+
         /// <summary>The source's rows (guarded by the scope's gate).</summary>
         public Dictionary<TKey, TRow> Rows { get; } = seed is not null
             ? seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer)
             : carried ?? new(table._keyComparer);
 
-        public bool IsSynced { get; private set; }
+        public bool IsSynced
+        {
+            get
+            {
+                if (IsTerminated)
+                {
+                    return false;
+                }
+
+                if (table._options.SyncMode == LiveSyncMode.OnDemand)
+                {
+                    if (!HasDelivered && ActiveSubsets.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    foreach (var entry in ActiveSubsets.Values)
+                    {
+                        if (!entry.HasLoaded)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                return _streamSynced;
+            }
+        }
 
         /// <summary>A batch was applied. Distinct from <see cref="IsSynced"/>, which a later termination clears.</summary>
         public bool HasDelivered { get; private set; }
+
+        public void MarkSubsetDelivered() => HasDelivered = true;
 
         public Exception? Error { get; private set; }
 
@@ -4256,6 +4403,56 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public bool IsTerminated { get; private set; }
 
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public bool IsRetainedByAnySubset(TKey key)
+        {
+            foreach (var entry in ActiveSubsets.Values)
+            {
+                if (entry.RetainedKeys.Contains(key))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public void ReleaseSubsetHandles()
+        {
+            if (ActiveSubsets.Count == 0)
+            {
+                return;
+            }
+
+            var handles = new List<IDisposable>(ActiveSubsets.Count);
+            foreach (var entry in ActiveSubsets.Values)
+            {
+                entry.IsReleased = true;
+                if (entry.UpstreamHandle is { } h)
+                {
+                    entry.UpstreamHandle = null;
+                    handles.Add(h);
+                }
+            }
+
+            ActiveSubsets.Clear();
+            if (handles.Count > 0)
+            {
+                table._scope.AfterExit(() =>
+                {
+                    foreach (var h in handles)
+                    {
+                        try
+                        {
+                            h.Dispose();
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+                });
+            }
+        }
 
         /// <summary>Subscribes to the source. Its batches may arrive synchronously, and on any thread.</summary>
         public void Start()
@@ -4276,6 +4473,85 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
             var keySelector = table._options.KeySelector;
             var comparer = table._options.Comparer;
             var changed = new List<TKey>();
+            var mode = table._options.SyncMode;
+
+            // In OnDemand mode (and in Progressive mode before full sync completes, e.g. an initial non-synced batch),
+            // full-table reset batches on Batches must not populate unrequested rows or wipe loaded subset snapshots.
+            if (mode == LiveSyncMode.OnDemand && Created.SubsetLoader is not null && batch.IsReset)
+            {
+                _streamSynced = batch.IsSynced;
+                HasDelivered = true;
+                return changed;
+            }
+
+            if (mode == LiveSyncMode.Progressive && Created.SubsetLoader is not null && !IsEagerSynced && batch.IsReset && !batch.IsSynced)
+            {
+                _streamSynced = false;
+                HasDelivered = true;
+                return changed;
+            }
+
+            if (UsesSubsets && !IsEagerSynced && !batch.IsReset)
+            {
+                // Incremental live changes while operating on subsets: filter upserts against active subsets (or active
+                // optimistic transactions awaiting echo), updating subset retention and evicting rows moved out of all subsets.
+                var resolver = table._options.GetColumnResolver(table._registration.Factory.RowTypeInfo);
+                var staged = new Dictionary<TKey, (TRow? Row, bool Retained)>(table._keyComparer);
+                foreach (var row in batch.Upserts)
+                {
+                    var key = keySelector(row);
+                    var matchedAny = false;
+                    foreach (var entry in ActiveSubsets.Values)
+                    {
+                        if (entry.MatchesLiveRow(row, resolver))
+                        {
+                            entry.RetainedKeys.Add(key);
+                            matchedAny = true;
+                        }
+                        else
+                        {
+                            entry.RetainedKeys.Remove(key);
+                        }
+                    }
+
+                    var retain = matchedAny || IsRetainedByAnySubset(key) || table._transactions.ContainsKey(key);
+                    staged[key] = (row, retain);
+                }
+
+                foreach (var (key, item) in staged)
+                {
+                    if (item.Retained)
+                    {
+                        if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, item.Row!))
+                        {
+                            Rows[key] = item.Row!;
+                            changed.Add(key);
+                        }
+                    }
+                    else if (Rows.Remove(key))
+                    {
+                        changed.Add(key);
+                    }
+                }
+
+                foreach (var key in batch.Deletes)
+                {
+                    foreach (var entry in ActiveSubsets.Values)
+                    {
+                        entry.RetainedKeys.Remove(key);
+                    }
+
+                    if (Rows.Remove(key))
+                    {
+                        changed.Add(key);
+                    }
+                }
+
+                _streamSynced = batch.IsSynced;
+                HasDelivered = true;
+                return changed;
+            }
+
             if (batch.IsReset)
             {
                 // Atomic reset: only rows that actually changed reach the table (spec §5).
@@ -4359,7 +4635,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 }
             }
 
-            IsSynced = batch.IsSynced;
+            _streamSynced = batch.IsSynced;
+            if (batch.IsSynced && (mode == LiveSyncMode.Eager || (mode == LiveSyncMode.Progressive && batch.IsReset)))
+            {
+                IsEagerSynced = true;
+                if (mode == LiveSyncMode.Progressive)
+                {
+                    // Full snapshot has landed: release temporary subset handles and stay eager from here on.
+                    ReleaseSubsetHandles();
+                }
+            }
+
             HasDelivered = true;
             return changed;
         }
@@ -4367,8 +4653,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
         public void Terminate(Exception? error)
         {
             IsTerminated = true;
-            IsSynced = false;
+            _streamSynced = false;
             Error ??= error;
+            ReleaseSubsetHandles();
         }
 
         /// <summary>Unsubscribes and disposes the source. An asynchronous dispose is observed, not awaited.</summary>
@@ -4390,6 +4677,26 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 return;
             }
 
+            for (var i = 0; i < ActiveSubsets.Count; i++)
+            {
+                // Release any subset handles before disposing the source.
+            }
+
+            foreach (var entry in ActiveSubsets.Values)
+            {
+                entry.IsReleased = true;
+                try
+                {
+                    entry.UpstreamHandle?.Dispose();
+                }
+                catch (Exception)
+                {
+                }
+
+                entry.UpstreamHandle = null;
+            }
+
+            ActiveSubsets.Clear();
             Interlocked.Exchange(ref _subscription, Disposable.Empty)?.Dispose();
             ValueTask dispose;
             try
@@ -4418,6 +4725,424 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTable
                 }
             }
         }
+    }
+
+    // ---- query-driven subset registry ---------------------------------------------------------------------------
+
+    IDisposable ILiveSubsetTable<TRow, TKey>.AcquireSubsetUnderGate(
+        LiveSubset subset,
+        Func<TRow, bool>? wherePredicate,
+        Action onLoaded,
+        Action<Exception> onError,
+        out bool alreadyLoaded)
+    {
+        var lease = new TableSubsetLease(subset, wherePredicate, onLoaded, onError);
+        _subsetLeases.Add(lease);
+        if (_life == TableLife.Live && IsCurrent(_attachment))
+        {
+            BindSubsetLeaseUnderGate(_attachment!, lease);
+        }
+
+        alreadyLoaded = lease.NotifiedLoaded;
+        return Disposable.Create(() => ReleaseSubsetLease(lease));
+    }
+
+    private void RebindSubsetLeasesUnderGate(Attachment attachment)
+    {
+        if (_subsetLeases.Count == 0 || !IsCurrent(attachment))
+        {
+            return;
+        }
+
+        // Snapshot list in case callbacks modify leases re-entrantly.
+        var snapshot = _subsetLeases.ToArray();
+        foreach (var lease in snapshot)
+        {
+            if (lease.IsDisposed)
+            {
+                continue;
+            }
+
+            lease.BoundEntry = null;
+            BindSubsetLeaseUnderGate(attachment, lease);
+        }
+    }
+
+    private void NotifyAllLeasesLoadedUnderGate(Attachment attachment)
+    {
+        if (_subsetLeases.Count == 0 || !ReferenceEquals(attachment, _attachment))
+        {
+            return;
+        }
+
+        var snapshot = _subsetLeases.ToArray();
+        foreach (var lease in snapshot)
+        {
+            if (!lease.IsDisposed)
+            {
+                lease.NotifyLoadedOnce();
+            }
+        }
+    }
+
+    private void BindSubsetLeaseUnderGate(Attachment attachment, TableSubsetLease lease)
+    {
+        if (lease.IsDisposed || attachment.IsDisposed || attachment.IsTerminated)
+        {
+            return;
+        }
+
+        var mode = _options.SyncMode;
+        if (mode == LiveSyncMode.Eager || (mode == LiveSyncMode.Progressive && (attachment.IsEagerSynced || attachment.Created.SubsetLoader is null)))
+        {
+            if (attachment.IsSynced || attachment.IsEagerSynced)
+            {
+                lease.NotifyLoadedOnce();
+            }
+
+            return;
+        }
+
+        if (attachment.Created.SubsetLoader is not { } loader)
+        {
+            var err = new NotSupportedException(
+                $"The source '{attachment.Created.Sync.GetType().Name}' for {typeof(TRow).Name} does not implement ILiveSubsetLoader<{typeof(TRow).Name}, {typeof(TKey).Name}> required for OnDemand sync.");
+            SetLocalError(err);
+            lease.NotifyError(err);
+            return;
+        }
+
+        if (attachment.ActiveSubsets.TryGetValue(lease.Subset, out var existing))
+        {
+            existing.Leases.Add(lease);
+            lease.BoundEntry = existing;
+            if (existing.HasLoaded)
+            {
+                lease.NotifyLoadedOnce();
+            }
+            else if (existing.LoadError is { } loadErr)
+            {
+                lease.NotifyError(loadErr);
+            }
+
+            return;
+        }
+
+        var entry = new ActiveSubsetEntry(lease.Subset, _keyComparer);
+        entry.Leases.Add(lease);
+        lease.BoundEntry = entry;
+        attachment.ActiveSubsets[lease.Subset] = entry;
+        PublishStatusContained();
+
+        try
+        {
+            var handle = loader.SubscribeSubset(
+                lease.Subset,
+                rows => _scope.Post(() => OnSubsetSnapshot(attachment, entry, rows)),
+                err => _scope.Post(() => OnSubsetError(attachment, entry, err)));
+            if (entry.IsReleased || attachment.IsDisposed || attachment.IsEagerSynced)
+            {
+                _scope.AfterExit(() =>
+                {
+                    try
+                    {
+                        handle.Dispose();
+                    }
+                    catch (Exception)
+                    {
+                    }
+                });
+            }
+            else
+            {
+                entry.UpstreamHandle = handle;
+            }
+        }
+        catch (Exception ex)
+        {
+            entry.LoadError = ex;
+            SetLocalError(ex);
+            lease.NotifyError(ex);
+        }
+    }
+
+    private void ReleaseSubsetLease(TableSubsetLease lease)
+    {
+        using (_scope.Enter())
+        {
+            if (lease.IsDisposed)
+            {
+                return;
+            }
+
+            lease.IsDisposed = true;
+            _subsetLeases.Remove(lease);
+            var entry = lease.BoundEntry;
+            lease.BoundEntry = null;
+            if (entry is null)
+            {
+                return;
+            }
+
+            entry.Leases.Remove(lease);
+            if (entry.Leases.Count > 0 || entry.IsReleased)
+            {
+                return;
+            }
+
+            entry.IsReleased = true;
+            var handle = entry.UpstreamHandle;
+            entry.UpstreamHandle = null;
+            if (handle is not null)
+            {
+                _scope.AfterExit(() =>
+                {
+                    try
+                    {
+                        handle.Dispose();
+                    }
+                    catch (Exception)
+                    {
+                    }
+                });
+            }
+
+            var attachment = _attachment;
+            if (attachment is null || !attachment.ActiveSubsets.TryGetValue(entry.Subset, out var currentEntry) || !ReferenceEquals(currentEntry, entry))
+            {
+                return;
+            }
+
+            attachment.ActiveSubsets.Remove(entry.Subset);
+            if (_options.SyncMode == LiveSyncMode.OnDemand && !attachment.IsEagerSynced && _life == TableLife.Live)
+            {
+                List<TKey>? evicted = null;
+                foreach (var key in entry.RetainedKeys)
+                {
+                    if (!attachment.IsRetainedByAnySubset(key) && !_transactions.ContainsKey(key) && attachment.Rows.Remove(key))
+                    {
+                        (evicted ??= []).Add(key);
+                    }
+                }
+
+                entry.RetainedKeys.Clear();
+                if (evicted is { Count: > 0 })
+                {
+                    Recompute(evicted);
+                }
+            }
+
+            PublishStatusContained();
+        }
+    }
+
+    private void OnSubsetSnapshot(Attachment attachment, ActiveSubsetEntry entry, IReadOnlyList<TRow> rows)
+    {
+        using (_scope.Enter())
+        {
+            if (attachment.IsDisposed || attachment.IsTerminated || entry.IsReleased || _life == TableLife.TornDown)
+            {
+                return;
+            }
+
+            if (_options.SyncMode == LiveSyncMode.Progressive && attachment.IsEagerSynced)
+            {
+                entry.HasLoaded = true;
+                foreach (var lease in entry.Leases.ToArray())
+                {
+                    lease.NotifyLoadedOnce();
+                }
+
+                return;
+            }
+
+            List<TKey> changed = [];
+            try
+            {
+                var keySelector = _options.KeySelector;
+                var comparer = _options.Comparer;
+                var nextKeys = new HashSet<TKey>(_keyComparer);
+                var staged = new Dictionary<TKey, TRow>(_keyComparer);
+                foreach (var row in rows)
+                {
+                    var key = keySelector(row);
+                    nextKeys.Add(key);
+                    staged[key] = row;
+                }
+
+                var previousKeys = entry.RetainedKeys;
+                entry.RetainedKeys = nextKeys;
+
+                foreach (var (key, row) in staged)
+                {
+                    if (!attachment.Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
+                    {
+                        attachment.Rows[key] = row;
+                        changed.Add(key);
+                    }
+                }
+
+                if (_options.SyncMode == LiveSyncMode.OnDemand && !attachment.IsEagerSynced)
+                {
+                    foreach (var oldKey in previousKeys)
+                    {
+                        if (!nextKeys.Contains(oldKey)
+                            && !attachment.IsRetainedByAnySubset(oldKey)
+                            && !_transactions.ContainsKey(oldKey)
+                            && attachment.Rows.Remove(oldKey))
+                        {
+                            changed.Add(oldKey);
+                        }
+                    }
+                }
+
+                entry.HasLoaded = true;
+                entry.LoadError = null;
+                attachment.MarkSubsetDelivered();
+            }
+            catch (Exception ex)
+            {
+                OnSourceEndedCore(attachment, ex);
+                return;
+            }
+
+            if (!ReferenceEquals(attachment, _attachment))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (var key in changed)
+                {
+                    if (!attachment.Rows.ContainsKey(key))
+                    {
+                        RecordUpstreamRemoveUnderGate(key);
+                    }
+
+                    ObserveUpstreamEcho(attachment, key);
+                }
+
+                if (!IsCurrent(attachment))
+                {
+                    _needsRecompute = true;
+                }
+                else if (_needsRecompute)
+                {
+                    _needsRecompute = false;
+                    RecomputeAll();
+                }
+                else if (changed.Count > 0)
+                {
+                    Recompute(changed);
+                }
+            }
+            catch (Exception ex)
+            {
+                SetLocalError(ex);
+            }
+
+            foreach (var lease in entry.Leases.ToArray())
+            {
+                lease.NotifyLoadedOnce();
+            }
+
+            PublishStatusContained();
+        }
+
+        DrainMultiTableAborts();
+    }
+
+    private void OnSubsetError(Attachment attachment, ActiveSubsetEntry entry, Exception error)
+    {
+        using (_scope.Enter())
+        {
+            if (attachment.IsDisposed || attachment.IsTerminated || entry.IsReleased || _life == TableLife.TornDown)
+            {
+                return;
+            }
+
+            entry.LoadError = error;
+            if (ReferenceEquals(attachment, _attachment))
+            {
+                SetLocalError(error);
+            }
+
+            foreach (var lease in entry.Leases.ToArray())
+            {
+                lease.NotifyError(error);
+            }
+        }
+    }
+
+    private sealed class TableSubsetLease(
+        LiveSubset subset,
+        Func<TRow, bool>? wherePredicate,
+        Action onLoaded,
+        Action<Exception> onError)
+    {
+        public LiveSubset Subset { get; } = subset;
+
+        public Func<TRow, bool>? WherePredicate { get; } = wherePredicate;
+
+        public ActiveSubsetEntry? BoundEntry { get; set; }
+
+        public bool IsDisposed { get; set; }
+
+        public bool NotifiedLoaded { get; private set; }
+
+        public void NotifyLoadedOnce()
+        {
+            if (IsDisposed || NotifiedLoaded)
+            {
+                return;
+            }
+
+            NotifiedLoaded = true;
+            try
+            {
+                onLoaded();
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public void NotifyError(Exception error)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                onError(error);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    private sealed class ActiveSubsetEntry(LiveSubset subset, EqualityComparer<TKey> keyComparer)
+    {
+        public LiveSubset Subset { get; } = subset;
+
+        public List<TableSubsetLease> Leases { get; } = [];
+
+        public HashSet<TKey> RetainedKeys { get; set; } = new(keyComparer);
+
+        public IDisposable? UpstreamHandle { get; set; }
+
+        public bool HasLoaded { get; set; }
+
+        public Exception? LoadError { get; set; }
+
+        public bool IsReleased { get; set; }
+
+        public bool MatchesLiveRow(TRow row, LiveColumnResolver<TRow> resolver) =>
+            Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, Subset.Where, resolver);
     }
 
     private sealed class SetComparer : IEqualityComparer<IReadOnlySet<TKey>>

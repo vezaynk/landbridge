@@ -65,12 +65,84 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
     /// One create's view of the shared sync: disposing it completes only the observers subscribed through it, so a
     /// table being released can't end another table (for example its replacement) on the same key.
     /// </summary>
-    private sealed class CreatedSync(InMemoryLiveSync<TRow, TKey> sync) : ILiveSync<TRow, TKey>, IObservable<SyncBatch<TRow, TKey>>
+    private sealed class CreatedSync(InMemoryLiveSync<TRow, TKey> sync)
+        : ILiveSync<TRow, TKey>,
+          ILiveSubsetLoader<TRow, TKey>,
+          IColumnAwareSubsetLoader<TRow>,
+          IObservable<SyncBatch<TRow, TKey>>
     {
         private readonly Lock _gate = new();
         private readonly HashSet<IObserver<SyncBatch<TRow, TKey>>> _observers = new(ReferenceEqualityComparer.Instance);
+        private readonly List<IDisposable> _subsetHandles = [];
+        private bool _disposed;
 
         public IObservable<SyncBatch<TRow, TKey>> Batches => this;
+
+        public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
+            ((IColumnAwareSubsetLoader<TRow>)sync).SetColumnResolver(resolver);
+
+        public IDisposable SubscribeSubset(
+            LiveSubset subset,
+            Action<IReadOnlyList<TRow>> onSnapshot,
+            Action<Exception> onError)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return System.Reactive.Disposables.Disposable.Empty;
+                }
+            }
+
+            var stopped = 0;
+            var handle = sync.SubscribeSubset(
+                subset,
+                rows =>
+                {
+                    if (Volatile.Read(ref stopped) == 0)
+                    {
+                        onSnapshot(rows);
+                    }
+                },
+                err =>
+                {
+                    if (Volatile.Read(ref stopped) == 0)
+                    {
+                        onError(err);
+                    }
+                });
+
+            var disposedDuring = false;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    disposedDuring = true;
+                }
+                else
+                {
+                    _subsetHandles.Add(handle);
+                }
+            }
+
+            if (disposedDuring)
+            {
+                Interlocked.Exchange(ref stopped, 1);
+                handle.Dispose();
+                return System.Reactive.Disposables.Disposable.Empty;
+            }
+
+            return new Unsubscriber(() =>
+            {
+                Interlocked.Exchange(ref stopped, 1);
+                lock (_gate)
+                {
+                    _subsetHandles.Remove(handle);
+                }
+
+                handle.Dispose();
+            });
+        }
 
         public IDisposable Subscribe(IObserver<SyncBatch<TRow, TKey>> observer)
         {
@@ -95,10 +167,19 @@ public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TK
         public ValueTask DisposeAsync()
         {
             IObserver<SyncBatch<TRow, TKey>>[] mine;
+            IDisposable[] subsets;
             lock (_gate)
             {
+                _disposed = true;
                 mine = [.. _observers];
                 _observers.Clear();
+                subsets = [.. _subsetHandles];
+                _subsetHandles.Clear();
+            }
+
+            foreach (var handle in subsets)
+            {
+                handle.Dispose();
             }
 
             return sync.Complete(mine);

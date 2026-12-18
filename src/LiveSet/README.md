@@ -12,5 +12,15 @@ Sources are connectors:
 - **Pull** (`LiveSet.Fetch`): `.Fetch(load)` snapshots from an async delegate, with polling and a refetch after mutations.
   Scopes of the same user share one pull; `.Public()` is one pull for everyone.
 
-`LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, fences and context switches; apps should
+Sync modes and queries:
+
+- **Sync modes:** `Eager` (default), `.OnDemand()` (loads only active query subsets with ref-counted row eviction and
+  stale-while-revalidate reactive switches), and `.Progressive()` (loads requested query subsets immediately for fast
+  first paint while syncing the full source in the background).
+- **`Where` vs `Filter`:** `table.Where(t => ...)` inspects an `Expression<Func<TRow, bool>>` (capturing `ReactiveVar<T>.Value`
+  or explicit reactive parameters) and composes `.OrderBy(...)` / `.Limit(...)` / `.Offset(...)` into a normalized
+  `LiveSubset` for connector pushdown while always enforcing the full C# predicate in memory; `table.Filter(t => ...)`
+  runs arbitrary C# delegates strictly in memory without `Where` pushdown.
+
+`LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, subsets, fences and context switches; apps should
 use `.Local()`.

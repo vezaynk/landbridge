@@ -51,11 +51,12 @@ public static class FetchLiveSetExtensions
         Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory = sp =>
         {
             var time = sp.GetRequiredService<TimeProvider>();
+            var syncMode = builder.Options.SyncMode;
             var containerKey = (object?)sp.GetService<LiveSetContainer>()
                 ?? (object?)sp.GetService<IServiceScopeFactory>()
                 ?? sp;
             var state = states.GetValue(containerKey, _ => new FetchContainerState<TRow, TKey>(
-                LiveSourceSharing.ByKey<TRow, TKey>(seedIsSynced: true),
+                LiveSourceSharing.ByKey<TRow, TKey>(seedIsSynced: syncMode != LiveSyncMode.OnDemand),
                 new FetchPartitions(time)));
             return state.Sharing.Share(new FetchLiveSource<TRow, TKey>(
                 sp,
@@ -64,7 +65,8 @@ public static class FetchLiveSetExtensions
                 options,
                 time,
                 mode,
-                state.Partitions));
+                state.Partitions,
+                syncMode));
         };
         builder.Source(factory);
         if (refetchAfterMutations)
