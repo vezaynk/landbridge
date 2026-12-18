@@ -1733,14 +1733,22 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 [Inject] public ILiveTable<Todo, int> Todos { get; set; } = default!;
                 [Parameter] public string Search { get; set; } = "";
                 [Parameter] public PatternAndHelperThisAliasComponent OtherComp { get; set; } = default!;
+                [Parameter] public object ExternalBoxedFilter { get; set; } = default!;
 
                 private PatternAndHelperThisAliasComponent _selfField = default!;
+                private object _boxedSelfField = default!;
                 private PatternAndHelperThisAliasComponent SelfProp => this;
+                private object BoxedProp => this;
                 private PatternAndHelperThisAliasComponent GetSelf() => this;
+                private object GetSelfObj() => this;
                 public bool Matches(Todo todo) => todo.Title == Search;
                 private bool TryGetSelf(out PatternAndHelperThisAliasComponent comp) { comp = this; return true; }
 
-                protected override void OnInitialized() => _selfField = this;
+                protected override void OnInitialized()
+                {
+                    _selfField = this;
+                    _boxedSelfField = this;
+                }
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
@@ -1802,17 +1810,41 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     _ = UseLiveQuery(() => Todos.Filter(iface.Matches), dependencies: iface);
                     _ = UseLiveQuery(() => Todos.Where(t => t.Title == iface.Search), dependencies: Search);
 
-                    // 5. External [Parameter] component instances and fresh 'new' instances do NOT warn on 'this.Search'
+                    // 5. Boxed 'object' and System.* interface ('IDisposable') 'this' aliases still warn on 'Search'
+                    object boxed = this;
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)boxed).Search), dependencies: boxed);
+                    _ = UseLiveQuery(() => Todos.Filter(((PatternAndHelperThisAliasComponent)boxed).Matches), dependencies: boxed);
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)boxed).Search), dependencies: Search);
+
+                    IDisposable disp = this;
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)disp).Search), dependencies: disp);
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)disp).Search), dependencies: Search);
+
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)GetSelfObj()).Search));
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)BoxedProp).Search), dependencies: BoxedProp);
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)BoxedProp).Search), dependencies: Search);
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)_boxedSelfField).Search), dependencies: _boxedSelfField);
+
+                    object[] objArr = [this];
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objArr[0]).Search), dependencies: objArr);
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objArr[0]).Search), dependencies: (objArr, Search));
+
+                    object objFromHelper = GetSelfObj();
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objFromHelper).Search), dependencies: objFromHelper);
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objFromHelper).Search), dependencies: Search);
+
+                    // 6. External [Parameter] component/boxed instances and fresh 'new' instances do NOT warn on 'this.Search'
                     _ = UseLiveQuery(() => Todos.Where(t => t.Title == OtherComp.Search), dependencies: OtherComp);
                     var otherAlias = OtherComp;
                     _ = UseLiveQuery(() => Todos.Where(t => t.Title == otherAlias.Search), dependencies: otherAlias);
                     _ = UseLiveQuery(() => Todos.Where(t => t.Title == new PatternAndHelperThisAliasComponent().Search));
+                    _ = UseLiveQuery(() => Todos.Filter(t => t.Id == ((FilterState)ExternalBoxedFilter).CategoryId), dependencies: ExternalBoxedFilter);
                 }
             }
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(17, diagnostics.Length);
+        Assert.Equal(25, diagnostics.Length);
         Assert.All(diagnostics, d => Assert.Contains("'Search'", d.GetMessage(), StringComparison.Ordinal));
     }
 

@@ -399,9 +399,9 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         void TryBind(IParameterSymbol param, IOperation value)
         {
             var unwrapped = UnwrapValueConversions(value);
-            var canSubst = CouldReceiverBeThis(unwrapped, state, outerSubstitutions) ||
+            var canSubst = CouldReceiverBeThis(value, state, outerSubstitutions) ||
                            (unwrapped is not null &&
-                            TryExtractMemberChain(unwrapped, rootArgSyntax, scopeMethod, outerSubstitutions, state, out var chain, out _) &&
+                            TryExtractMemberChain(value, rootArgSyntax, scopeMethod, outerSubstitutions, state, out var chain, out _) &&
                             IsExemptChainWithLocalAliases(chain, state, depth: 0));
             if (param.RefKind == RefKind.None && canSubst && !IsParameterMutatedInMethod(param, def, state))
             {
@@ -923,7 +923,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         location = operation.Syntax.GetLocation();
 
         var reversed = new List<ISymbol>(capacity: 4);
-        var current = UnwrapValueConversions(operation);
+        var current = operation;
         IConditionalAccessOperation? outermostConditional = null;
         HashSet<IParameterSymbol>? expandedParams = null;
         HashSet<ILocalSymbol>? expandedInnerLocals = null;
@@ -932,21 +932,23 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         while (current is not null)
         {
-            if (!(visitedOps ??= []).Add(current) || visitedOps.Count > 32) { return false; }
-
-            switch (current)
+            if (reversed.Count > 0 && MatchesThisReceiver(current, allowPartialThisReceiver, state, parameterSubstitutions))
             {
-                case not null when reversed.Count > 0 && MatchesThisReceiver(current, allowPartialThisReceiver, state, parameterSubstitutions):
-                    terminatedAtThis = true;
-                    current = null;
-                    break;
+                terminatedAtThis = true;
+                break;
+            }
 
+            var unwrappedCurrent = UnwrapValueConversions(current);
+            if (unwrappedCurrent is null || !(visitedOps ??= []).Add(unwrappedCurrent) || visitedOps.Count > 32) { return false; }
+
+            switch (unwrappedCurrent)
+            {
                 case IConditionalAccessOperation nestedCond:
                     if (outermostConditional is null || nestedCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
                     {
                         outermostConditional = nestedCond;
                     }
-                    current = UnwrapValueConversions(nestedCond.WhenNotNull);
+                    current = nestedCond.WhenNotNull;
                     break;
 
                 case ILocalReferenceOperation localRef:
@@ -959,7 +961,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                             TryGetSingleDeclarationInitializer(localRef.Local, state, out var innerRhs) &&
                             innerRhs is not null)
                         {
-                            current = UnwrapValueConversions(innerRhs);
+                            current = innerRhs;
                             continue;
                         }
                         return false;
@@ -975,7 +977,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                         (expandedParams ??= new HashSet<IParameterSymbol>(SymbolEqualityComparer.Default)).Add(paramRef.Parameter.OriginalDefinition) &&
                         expandedParams.Count <= 8)
                     {
-                        current = UnwrapValueConversions(substitutedArg);
+                        current = substitutedArg;
                         continue;
                     }
 
@@ -1030,19 +1032,20 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     {
         next = null;
         terminatedAtThis = false;
-        var instance = UnwrapValueConversions(rawInstance);
-        if (MatchesThisReceiver(instance, allowPartialThisReceiver, state, parameterSubstitutions))
+        if (MatchesThisReceiver(rawInstance, allowPartialThisReceiver, state, parameterSubstitutions))
         {
             terminatedAtThis = true;
             return true;
         }
+
+        var instance = UnwrapValueConversions(rawInstance);
         if (instance is IConditionalAccessInstanceOperation condInstance && FindEnclosingConditionalAccess(condInstance) is { } enclosingCond)
         {
             if (outermostConditional is null || enclosingCond.Syntax.Span.Contains(outermostConditional.Syntax.Span))
             {
                 outermostConditional = enclosingCond;
             }
-            next = UnwrapValueConversions(enclosingCond.Operation);
+            next = enclosingCond.Operation;
             return true;
         }
 
@@ -1052,11 +1055,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             {
                 outermostConditional = nestedCond;
             }
-            next = UnwrapValueConversions(nestedCond.WhenNotNull);
+            next = nestedCond.WhenNotNull;
             return next is not null;
         }
 
-        if (instance is not null and not IInstanceReferenceOperation) { next = instance; return true; }
+        if (instance is not null and not IInstanceReferenceOperation) { next = rawInstance; return true; }
         return false;
     }
 
@@ -1124,11 +1127,18 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     {
         var unwrapped = UnwrapValueConversions(operation);
         if (state is not null &&
-            unwrapped is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IPropertyReferenceOperation &&
-            CouldReceiverBeThis(unwrapped, state, parameterSubstitutions) &&
-            !IsThisInstance(unwrapped, state, parameterSubstitutions))
+            unwrapped is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IPropertyReferenceOperation)
         {
-            return false;
+            var topExpr = operation;
+            while (topExpr.Parent is IConversionOperation { Conversion.IsUserDefined: false } or IParenthesizedOperation)
+            {
+                topExpr = topExpr.Parent;
+            }
+
+            if (CouldReceiverBeThis(topExpr, state, parameterSubstitutions) && !IsThisInstance(topExpr, state, parameterSubstitutions))
+            {
+                return false;
+            }
         }
 
         var parent = UnwrapValueConversionsParent(operation);
@@ -1235,26 +1245,16 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
     private static bool MayTypeInhabitEnclosingInstance(ITypeSymbol? receiverType, INamedTypeSymbol? enclosingType)
     {
-        if (receiverType is null || enclosingType is null || receiverType.TypeKind == TypeKind.Error ||
-            receiverType.SpecialType == SpecialType.System_Object)
-        {
-            return false;
-        }
-
+        if (receiverType is null || enclosingType is null || receiverType.TypeKind == TypeKind.Error) { return false; }
+        if (receiverType.TypeKind == TypeKind.Dynamic || receiverType.SpecialType == SpecialType.System_Object) { return true; }
         if (receiverType is ITypeParameterSymbol tp)
         {
-            return tp.ConstraintTypes.All(c => MayTypeInhabitEnclosingInstance(c, enclosingType) || c.SpecialType == SpecialType.System_Object);
+            return !tp.HasValueTypeConstraint && tp.ConstraintTypes.All(c => MayTypeInhabitEnclosingInstance(c, enclosingType));
         }
 
         if (receiverType is not INamedTypeSymbol namedReceiver) { return false; }
         if (namedReceiver.TypeKind == TypeKind.Interface)
         {
-            if (namedReceiver.ContainingNamespace?.ToDisplayString() is { } ns &&
-                (ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal)))
-            {
-                return false;
-            }
-
             return !enclosingType.IsSealed ||
                    enclosingType.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, namedReceiver.OriginalDefinition));
         }
@@ -1281,7 +1281,19 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         ImmutableDictionary<IParameterSymbol, IOperation>? parameterSubstitutions,
         int depth)
     {
-        var unwrapped = UnwrapValueConversions(operation);
+        if (operation is null) { return ThisKind.DefinitelyNotThis; }
+        var unwrapped = operation;
+        while (unwrapped is IConversionOperation { Conversion.IsUserDefined: false } or IParenthesizedOperation)
+        {
+            if (state is not null && unwrapped is IConversionOperation conv &&
+                !MayTypeInhabitEnclosingInstance(conv.Type, state.EnclosingInstanceType))
+            {
+                return ThisKind.DefinitelyNotThis;
+            }
+
+            unwrapped = unwrapped is IConversionOperation c ? c.Operand : ((IParenthesizedOperation)unwrapped).Operand;
+        }
+
         if (unwrapped is null || (unwrapped.ConstantValue.HasValue && unwrapped.ConstantValue.Value is null))
         {
             return ThisKind.DefinitelyNotThis;
@@ -1306,7 +1318,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                 FindPatternInputOperation(imp) is { } patIn ? ClassifyThis(patIn, state, parameterSubstitutions, depth + 1) : ThisKind.DefinitelyNotThis,
             ILocalReferenceOperation { Local.IsConst: false } l when state is not null =>
                 TryGetSingleDeclarationInitializer(l.Local, state, out var init, depth + 1)
-                    ? ClassifyThis(init, state, parameterSubstitutions: null, depth + 1)
+                    ? ClassifyThis(init, state, parameterSubstitutions, depth + 1)
                     : ThisKind.MaybeThis,
             IParameterReferenceOperation p =>
                 parameterSubstitutions is not null && parameterSubstitutions.TryGetValue(p.Parameter.OriginalDefinition, out var subst)
