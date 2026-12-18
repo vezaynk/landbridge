@@ -407,6 +407,88 @@ public sealed partial class SubsetTranslationTests
         }
     }
 
+    [Fact]
+    public void FloatingPointRelationalWhere_StaysClientSide_AndEvaluatorUsesCSharpOperatorsOnNaN()
+    {
+        FloatScoreRow[] seed =
+        [
+            new(1, "nan", Score: double.NaN, FloatScore: float.NaN, NullableScore: double.NaN),
+            new(2, "low", Score: 1.0, FloatScore: 1.0f, NullableScore: 1.0),
+            new(3, "high", Score: 5.0, FloatScore: 5.0f, NullableScore: null),
+        ];
+
+        var odSrc = new InMemoryLiveSource<FloatScoreRow, int>(r => r.Id);
+        var eagerSrc = new InMemoryLiveSource<FloatScoreRow, int>(r => r.Id);
+        odSrc.Default.Reset(seed);
+        eagerSrc.Default.Reset(seed);
+
+        var odServices = new ServiceCollection();
+        odServices.AddLiveSet().AddTable<FloatScoreRow, int>(r => r.Id, t => t.InMemory(odSrc).OnDemand());
+        var eagerServices = new ServiceCollection();
+        eagerServices.AddLiveSet().AddTable<FloatScoreRow, int>(r => r.Id, t => t.InMemory(eagerSrc));
+
+        using var odSp = odServices.BuildServiceProvider();
+        using var eagerSp = eagerServices.BuildServiceProvider();
+        using var odScope = odSp.CreateScope();
+        using var eagerScope = eagerSp.CreateScope();
+        var odTable = odScope.ServiceProvider.GetRequiredService<ILiveTable<FloatScoreRow, int>>();
+        var eagerTable = eagerScope.ServiceProvider.GetRequiredService<ILiveTable<FloatScoreRow, int>>();
+
+        // 1. Score < 3.0 + OrderBy(Id).Limit(1): C# `NaN < 3.0` is false (whereas CompareTo returns -1!), so Limit is withheld and Id=2 wins!
+        using (var odLt = odTable.Where(r => r.Score < 3.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        using (var eagerLt = eagerTable.Where(r => r.Score < 3.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        {
+            var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
+            Assert.Null(pushed.Where);
+            Assert.Null(pushed.Limit);
+            Assert.Equal([2], eagerLt.Items.Select(r => r.Id));
+            Assert.Equal([2], odLt.Items.Select(r => r.Id));
+        }
+
+        // 2. Score > 0.0 + OrderBy(Id).Limit(1): C# `NaN > 0.0` is false (whereas Postgres `'NaN' > 0` is TRUE!), so Id=2 wins!
+        using (var odGt = odTable.Where(r => r.Score > 0.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        using (var eagerGt = eagerTable.Where(r => r.Score > 0.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        {
+            var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
+            Assert.Null(pushed.Where);
+            Assert.Null(pushed.Limit);
+            Assert.Equal([2], eagerGt.Items.Select(r => r.Id));
+            Assert.Equal([2], odGt.Items.Select(r => r.Id));
+        }
+
+        // 3. Negated relational !(Score < 3.0) and !(FloatScore > 0f) + OrderBy(Id).Limit(1):
+        // C# `!(NaN < 3.0)` and `!(NaN > 0f)` are BOTH true, so Id=1 wins!
+        using (var odNegLt = odTable.Where(r => !(r.Score < 3.0)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        using (var eagerNegLt = eagerTable.Where(r => !(r.Score < 3.0)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        using (var odNegGt = odTable.Where(r => !(r.FloatScore > 0f)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        using (var eagerNegGt = eagerTable.Where(r => !(r.FloatScore > 0f)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        {
+            Assert.Equal([1], eagerNegLt.Items.Select(r => r.Id));
+            Assert.Equal([1], odNegLt.Items.Select(r => r.Id));
+            Assert.Equal([1], eagerNegGt.Items.Select(r => r.Id));
+            Assert.Equal([1], odNegGt.Items.Select(r => r.Id));
+        }
+
+        // 4. Nullable double? relational & negated relational:
+        using (var odNullNeg = odTable.Where(r => !(r.NullableScore < 3.0)).OrderBy(r => r.Id).Limit(2).AsObservableCache())
+        using (var eagerNullNeg = eagerTable.Where(r => !(r.NullableScore < 3.0)).OrderBy(r => r.Id).Limit(2).AsObservableCache())
+        {
+            Assert.Equal([1, 3], eagerNullNeg.Items.Select(r => r.Id));
+            Assert.Equal([1, 3], odNullNeg.Items.Select(r => r.Id));
+        }
+
+        // 5. Direct LiveSubsetEvaluator IEEE-754 operator checks on NaN (never using CompareTo / object.Equals):
+        var resolver = odSp.GetRequiredService<LiveTableOptions<FloatScoreRow, int>>().GetColumnResolver(null);
+        var nanRow = seed[0];
+        Assert.False(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.LessThan, 3.0, false), resolver));
+        Assert.False(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.LessThanOrEqual, 3.0, false), resolver));
+        Assert.False(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.GreaterThan, 0.0, false), resolver));
+        Assert.False(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.GreaterThanOrEqual, 0.0, false), resolver));
+        Assert.False(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.Equal, double.NaN, false), resolver));
+        Assert.True(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.NotEqual, 3.0, false), resolver));
+        Assert.True(LiveSubsetEvaluator.EvaluateNode(nanRow, new LiveWhereComparison("Score", LiveComparisonOperator.NotEqual, double.NaN, false), resolver));
+    }
+
     public sealed record FloatScoreRow(int Id, string Label, double Score, float FloatScore, double? NullableScore);
 
     private static bool CustomClientPredicate(TaskRow row) => row.Title.Length > 2;

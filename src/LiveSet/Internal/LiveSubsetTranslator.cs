@@ -890,24 +890,27 @@ internal static class LiveSubsetTranslator
             var op = MapComparisonOperator(binary.NodeType, reversed: !leftHasRow);
             var normalizedValue = NormalizeScalarForColumn(rawValue, columnType);
 
-            // Guard against NaN/Infinity floats and relational string comparisons (collation mismatch).
-            if (normalizedValue is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+            // Guard against NaN/Infinity floats and relational float/double/string/char/enum comparisons.
+            if (IsNonFiniteFloat(normalizedValue))
             {
-                untranslated.Add(new LiveUntranslatedFragment(binary, "NaN/Infinity float comparisons cannot be pushed down safely"));
-                return null;
-            }
-
-            if (normalizedValue is double d && (double.IsNaN(d) || double.IsInfinity(d)))
-            {
-                untranslated.Add(new LiveUntranslatedFragment(binary, "NaN/Infinity double comparisons cannot be pushed down safely"));
+                untranslated.Add(new LiveUntranslatedFragment(binary, "NaN/Infinity floating-point comparisons cannot be pushed down safely"));
                 return null;
             }
 
             var nonNullColType = Nullable.GetUnderlyingType(columnType) ?? columnType;
-            if (nonNullColType == typeof(string) && op is not (LiveComparisonOperator.Equal or LiveComparisonOperator.NotEqual))
+            if (normalizedValue is not null && op is not (LiveComparisonOperator.Equal or LiveComparisonOperator.NotEqual))
             {
-                untranslated.Add(new LiveUntranslatedFragment(binary, "Relational string ordering depends on database collation and is evaluated in memory"));
-                return null;
+                if (nonNullColType == typeof(float) || nonNullColType == typeof(double))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(binary, "Relational floating-point comparisons differ on IEEE 754 NaN values and are evaluated in memory"));
+                    return null;
+                }
+
+                if (nonNullColType == typeof(string) || nonNullColType == typeof(char) || nonNullColType.IsEnum)
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(binary, "Relational string/enum ordering depends on database collation or representation and is evaluated in memory"));
+                    return null;
+                }
             }
 
             return BuildComparisonWith3VL(column, op, normalizedValue, canBeNull, negated);
@@ -1059,6 +1062,12 @@ internal static class LiveSubsetTranslator
                         }
 
                         var norm = NormalizeScalarForColumn(eqVal, eqColType);
+                        if (IsNonFiniteFloat(norm))
+                        {
+                            untranslated.Add(new LiveUntranslatedFragment(call, "NaN/Infinity floating-point Equals cannot be pushed down safely"));
+                            return null;
+                        }
+
                         if (norm is string s && comparison != StringComparison.Ordinal)
                         {
                             var strEq = LiveWhereNode.StringMatch(eqCol, LiveStringOperator.Equals, s, comparison);
@@ -1092,8 +1101,11 @@ internal static class LiveSubsetTranslator
                         if (!(receiverIsRef && eqVal is null))
                         {
                             var norm = NormalizeScalarForColumn(eqVal, eqColType);
-                            var effectiveCanBeNull = objHasRow && receiverIsRef ? false : eqCanBeNull;
-                            return BuildComparisonWith3VL(eqCol, LiveComparisonOperator.Equal, norm, effectiveCanBeNull, negated);
+                            if (!IsNonFiniteFloat(norm))
+                            {
+                                var effectiveCanBeNull = objHasRow && receiverIsRef ? false : eqCanBeNull;
+                                return BuildComparisonWith3VL(eqCol, LiveComparisonOperator.Equal, norm, effectiveCanBeNull, negated);
+                            }
                         }
                     }
                 }
@@ -1318,6 +1330,10 @@ internal static class LiveSubsetTranslator
         private bool TryEval(Expression expr, out object? value) =>
             TryEvaluateValue(expr, reactiveNodeSlots, paramSlots, snapshot, out value);
 
+        private static bool IsNonFiniteFloat(object? value) =>
+            (value is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+            || (value is double d && (double.IsNaN(d) || double.IsInfinity(d)));
+
         private static bool IsComparisonNodeType(ExpressionType nodeType) =>
             nodeType is ExpressionType.Equal
                 or ExpressionType.NotEqual
@@ -1514,6 +1530,11 @@ internal static class LiveSubsetEvaluator
                         : null;
                 }
 
+                if (TryEvaluateFloatingPointComparison(actual, cmp.Value, cmp.Operator, out var fpResult))
+                {
+                    return fpResult;
+                }
+
                 if (cmp.Operator == LiveComparisonOperator.Equal)
                 {
                     return ScalarCompareEquals(actual, cmp.Value);
@@ -1586,8 +1607,63 @@ internal static class LiveSubsetEvaluator
         }
     }
 
+    private static bool TryEvaluateFloatingPointComparison(
+        object actual,
+        object expected,
+        LiveComparisonOperator op,
+        out bool result)
+    {
+        try
+        {
+            if (actual is float af)
+            {
+                var bf = expected is float ef ? ef : Convert.ToSingle(expected, CultureInfo.InvariantCulture);
+                result = op switch
+                {
+                    LiveComparisonOperator.Equal => af == bf,
+                    LiveComparisonOperator.NotEqual => af != bf,
+                    LiveComparisonOperator.LessThan => af < bf,
+                    LiveComparisonOperator.LessThanOrEqual => af <= bf,
+                    LiveComparisonOperator.GreaterThan => af > bf,
+                    LiveComparisonOperator.GreaterThanOrEqual => af >= bf,
+                    _ => true,
+                };
+                return true;
+            }
+
+            if (actual is double ad)
+            {
+                var bd = expected is double ed ? ed : Convert.ToDouble(expected, CultureInfo.InvariantCulture);
+                result = op switch
+                {
+                    LiveComparisonOperator.Equal => ad == bd,
+                    LiveComparisonOperator.NotEqual => ad != bd,
+                    LiveComparisonOperator.LessThan => ad < bd,
+                    LiveComparisonOperator.LessThanOrEqual => ad <= bd,
+                    LiveComparisonOperator.GreaterThan => ad > bd,
+                    LiveComparisonOperator.GreaterThanOrEqual => ad >= bd,
+                    _ => true,
+                };
+                return true;
+            }
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+
+        result = false;
+        return false;
+    }
+
     private static bool ScalarCompareEquals(object actual, object expected)
     {
+        if (TryEvaluateFloatingPointComparison(actual, expected, LiveComparisonOperator.Equal, out var fpEq))
+        {
+            return fpEq;
+        }
+
         if (actual.GetType() == expected.GetType())
         {
             return actual.Equals(expected);
