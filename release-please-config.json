@@ -10,9 +10,6 @@
       "release-type": "simple",
       "component": "nuget",
       "changelog-path": "src/CHANGELOG.md",
-      "versioning": "prerelease",
-      "prerelease": true,
-      "prerelease-type": "preview",
       "extra-files": [
         {
           "type": "xml",
