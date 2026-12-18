@@ -239,17 +239,22 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   transaction's change that later fails. Handlers write only the fields their own mutation changes (for example
   `api.SetDone(ctx.Key, ctx.Modified.Done)`), never `Modified` as a whole row. Documented prominently; a
   source-generated change diff that makes this automatic is a v1.1 candidate.
-- **Atomic batches, multi-table transactions, and actions.** `table.Batch(mutate, persist = null)` stages several
-  mutations on one table as a single atomic `LiveTransaction` (persisted via `persist`, `OnBatch`, two-phase local
-  commit, or the table's item handlers). `ILiveTransactions.Execute(mutate, persist = null)` stages mutations atomically
-  across one or more tables and rolls every touched table back together on failure or context switch (multi-table
-  transactions over non-local handlers require `persist`). `ILiveTransactions.CreateAction<TInput>(mutate, persist)` (and
-  `AddLiveSet().AddAction(...)`) wraps a reusable domain command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
+- **Atomic batches, multi-table transactions, and actions.** `table.Batch(mutate, persist = null)` stages one or more
+  mutations on a table as a single atomic `LiveTransaction`, persisted with `persist` when supplied, otherwise `OnBatch`
+  (which `.Local()` and browser-storage tables wire to one store save followed by publish); when `OnBatch` is absent, a
+  single staged mutation falls back to `OnInsert` / `OnUpdate` / `OnDelete`, whereas staging multiple mutations with only
+  item handlers throws `InvalidOperationException` synchronously (since item handlers cannot roll back an earlier write).
+  `ILiveTransactions.Execute(mutate, persist = null)` stages mutations atomically across one or more tables and rolls
+  every touched table back together on failure or context switch: when `persist` is `null`, a single mutated table uses
+  that table's batch persistence path, multiple mutated built-in local tables commit via two-phase local prepare / save /
+  publish, and multi-table mutations over non-local handlers require `persist` (staging multiple mutations on one table
+  without `OnBatch` or `persist` likewise throws `InvalidOperationException`).
+  `ILiveTransactions.CreateAction<TInput>(mutate, persist)` (and `AddLiveSet().AddAction(...)`) wraps a reusable domain
+  command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
 - **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Task IsPersisted` (faults with the
   handler's exception) and an id. Transactions auto-commit: `Insert`/`Update`/`Delete`, `Batch`,
   `ILiveTransactions.Execute`, and `LiveAction` apply their optimistic changes atomically and start persisting
-  immediately (`Pending` is reserved for future manual `autoCommit: false` transactions; §6.3 keeps the rollback rule
-  ready).
+  immediately (`Pending` is reserved for v1.1 manual `autoCommit: false` transactions; §10, §6.3).
 
 ### 6.3 Overlay rules
 
@@ -722,13 +727,17 @@ the pull that satisfies it starts after the token, and an in-flight pull does no
 ends the source (`Error`). After that, `KeepStaleOnPollError` (the default) keeps the rows and the loop, and still
 fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Scopes
 in the same partition share one pull (`LiveSourceSharing.ByKey<TRow, TKey>()`). The partition is
-`LiveContext.PartitionKey`: `user:anonymous` when no identity is authenticated, or every authenticated identity on
-`User.Identities` (unauthenticated identities are skipped) joined by `+`, where each authenticated identity contributes
-`{authType}:{claimIssuer}:{iss}:{tid}:{id|name}:{who}` (`AuthenticationType`, the id claim's non-default issuer, `iss`, `tid` /
-`tenantid`, and `id` from `NameIdentifier` else `sub`, or `name` with an empty claim-issuer slot when neither id claim is present; each part is escaped
-with `Uri.EscapeDataString` with `+`, `:`, `|` and `=` kept outside escaping so parts cannot collide), followed by
-every context value sorted by key (`|key=value`). If any authenticated identity lacks both id and name, or any context
-value has no stable text form, `PartitionKey` is `null` and the scope fails closed into its own private pull.
+`LiveContext.PartitionKey`, which always starts with `user:`: `user:anonymous` when no identity is authenticated, or
+`user:` followed by every authenticated identity in `User.Identities` order (unauthenticated identities are skipped)
+joined by `+`, where each authenticated identity contributes `{authType}:{claimIssuer}:{iss}:{tid}:{id|name}:{who}`
+(`AuthenticationType`, the id claim's non-default issuer or empty for `name`, `iss`, `tid` else
+`http://schemas.microsoft.com/identity/claims/tenantid`, and `id` from `NameIdentifier` else `sub`, or `name` when
+neither id claim is present), followed by every context entry sorted by key with `StringComparer.Ordinal` as
+`|{name}={value}` (`string` as-is, `bool` as `true`/`false`, other `IFormattable` formatted with
+`CultureInfo.InvariantCulture`). Every identity field, context key name, and context value text is escaped with
+`Uri.EscapeDataString` while `+`, `:`, `|` and `=` remain outside escaping so segments cannot collide (and the same
+identities in a different order produce distinct keys). If any authenticated identity lacks both id and name, or any
+context value has no stable text form, `PartitionKey` is `null` and the scope fails closed into its own private pull.
 `.Public()` is one pull for everyone. The pull's services
 come from a scope it owns, so it outlives the circuit that started it; the delegate gets a `FetchRequest` carrying the
 partition's `LiveContext` and makes the request as that user (a public pull gets an anonymous one). Each poll carries
@@ -741,6 +750,7 @@ keeps running. Each table still keeps its own rows. The key is `table.SourceKey`
 
 ## 10. Non-goals for v1
 
+- Manual (`autoCommit: false`) transactions held in `Pending` before an explicit commit (v1.1; §6.3 keeps the rollback rule ready).
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
 - SQLite WASM local persistence, and pending mutations that survive a reload (a durable outbox).
 - Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
