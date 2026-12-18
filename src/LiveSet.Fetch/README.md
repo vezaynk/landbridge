@@ -23,10 +23,14 @@ builder.Services.AddLiveSet()
   default) and still fails whoever is awaiting that refetch. A failure before the first snapshot ends the source.
 - **Seeds.** A prerender seed shows immediately and is revalidated in the background (`RevalidateSeed`).
 - **One poll per partition.** Scopes in the same partition share one pull. The partition is
-  `LiveContext.PartitionKey`: the user's stable id plus every `WithContext` value, so two circuits of one user in one
-  workspace share, and two users (or two workspaces) do not. The id is the `NameIdentifier` claim, else the OIDC
-  `sub` claim; a user with neither is keyed by name, apart from ids, so a display name never shares with another
-  user's id. An authenticated user with none of the three shares with nobody. `.Public()` is one pull for every scope. `table.SourceKey` is the key. Each table still
+  `LiveContext.PartitionKey`: `user:anonymous` when no identity is authenticated, or every authenticated identity on
+  `User.Identities` (unauthenticated ones are skipped) plus every `WithContext` value, so two circuits of one user in one
+  workspace share, and two users (or two tenants, issuers, auth schemes, composite principals, or workspaces) do not. Each
+  authenticated identity contributes `AuthenticationType`, the id claim's non-default issuer (empty for `name`), `iss`, `tid`, and `id`
+  (`NameIdentifier`, else OIDC `sub`) or `name` (under its own `name` tag so a display name never collides with an id),
+  with `+`, `:`, `|` and `=` separators kept outside `Uri.EscapeDataString`. If any authenticated identity has neither id
+  nor name (or a context value has no stable text form), `PartitionKey` is `null` and the scope fails closed into a
+  private pull. `.Public()` is one pull for every scope. `table.SourceKey` is the key. Each table still
   keeps its own rows.
 - **The pull runs as its partition, not as a circuit.** It resolves services from a scope it owns, so it keeps running
   after the circuit that started it disconnects. That scope has none of the circuit's authentication state or cookies,

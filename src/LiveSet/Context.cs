@@ -59,14 +59,23 @@ public sealed class LiveContext
     internal long Sequence { get; init; }
 
     /// <summary>
-    /// The partition this context names, for sources that share by it: the user's stable id plus every context value,
-    /// so two scopes get the same key exactly when they are the same user in the same context. Unauthenticated users
-    /// are <c>user:anonymous</c>. <see langword="null"/> when that can't be told: an authenticated user with no
-    /// <see cref="ClaimTypes.NameIdentifier"/>, <c>sub</c> claim or name (a name-only user is keyed by name, apart from
-    /// ids), or a value with no stable text form (not a
-    /// string, number, <see cref="Guid"/>, enum, date or other <see cref="IFormattable"/>). A scope with no partition key
-    /// must not share.
+    /// The partition this context names, for sources that share by it: every authenticated identity on <see cref="User"/>
+    /// plus every context value, so two scopes get the same key when they carry the same authenticated identities in the
+    /// same context.
     /// </summary>
+    /// <remarks>
+    /// Unauthenticated identities in <see cref="ClaimsPrincipal.Identities"/> are skipped; when none are authenticated the
+    /// user segment is <c>user:anonymous</c>. Otherwise every authenticated identity contributes
+    /// <c>{authType}:{claimIssuer}:{iss}:{tid}:{id|name}:{who}</c> (joined by <c>+</c>): <see cref="ClaimsIdentity.AuthenticationType"/>,
+    /// the id claim's non-default <see cref="Claim.Issuer"/>, <c>iss</c>, <c>tid</c> (or the Microsoft <c>tenantid</c>
+    /// claim), and <c>id</c> (<see cref="ClaimTypes.NameIdentifier"/>, else <c>sub</c>) or <c>name</c>
+    /// (<see cref="ClaimsIdentity.Name"/>, tagged separately so a display name never collides with an id), followed by
+    /// context values sorted ordinally as <c>|key=value</c>. Individual fields are escaped with
+    /// <see cref="Uri.EscapeDataString(string)"/> while delimiters (<c>+</c>, <c>:</c>, <c>|</c>, <c>=</c>) remain outside
+    /// escaping. Returns <see langword="null"/>—so the scope fails closed into a private pull—when any authenticated
+    /// identity lacks both id and name, or when any context value has no stable text form (not a <see cref="string"/>,
+    /// <see cref="bool"/>, or <see cref="IFormattable"/>).
+    /// </remarks>
     public string? PartitionKey
     {
         get
