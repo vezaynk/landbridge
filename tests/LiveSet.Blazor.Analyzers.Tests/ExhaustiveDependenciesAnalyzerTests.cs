@@ -1620,6 +1620,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 private string ComputedSearch => Search;
                 private bool Matches(Todo todo) => todo.Title == Search;
+                private static bool MatchesViaParam(ConditionalThisReceiverComponent comp, Todo todo) => todo.Title == comp.Search;
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
@@ -1643,12 +1644,34 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                     // 3. Mixed non-'this' receivers report condition and each non-'this' arm
                     _ = UseLiveQuery(() => Todos.Where(t => t.CategoryId == (Flag ? FilterModel : OtherFilter).CategoryId));
+
+                    // 4. Single-assigned outer local 'this' and mixed-'this' aliases expand 'this' members/helpers
+                    var self = this;
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: self);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: Search);
+                    _ = UseLiveQuery(() => Todos.Where(self.Matches));
+                    _ = UseLiveQuery(() => Todos.Where(self.Matches), dependencies: self);
+                    _ = UseLiveQuery(() => Todos.Where(t => self.Matches(t)), dependencies: self);
+                    _ = UseLiveQuery(() => Todos.Where(t => MatchesViaParam(self, t)), dependencies: self);
+                    _ = UseLiveQuery(() => Todos.Where(self.Matches), dependencies: Search);
+
+                    var target = Flag ? this : OtherComp;
+                    var maybe = MaybeSelf ?? this;
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: target);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == maybe.Search), dependencies: maybe);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: (Flag, OtherComp));
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: Search);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: (target, Search));
+                    _ = UseLiveQuery(() => Todos.Where(target.Matches), dependencies: target);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.ComputedSearch), dependencies: target);
                 }
             }
             """;
 
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
-        Assert.Equal(18, diagnostics.Length);
+        Assert.Equal(32, diagnostics.Length);
 
         // 1. All-'this' queries
         Assert.Equal(["(Flag ? this : this).Search", "Flag"], [GetHighlightedText(source, diagnostics[0]), GetHighlightedText(source, diagnostics[1])]);
@@ -1674,6 +1697,22 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Contains("'Flag'", diagnostics[15].GetMessage(), StringComparison.Ordinal);
         Assert.Contains("'FilterModel'", diagnostics[16].GetMessage(), StringComparison.Ordinal);
         Assert.Contains("'OtherFilter'", diagnostics[17].GetMessage(), StringComparison.Ordinal);
+
+        // 4. Outer local 'self', 'target', and 'maybe' aliases
+        Assert.Contains("'Search'", diagnostics[18].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[19].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[20].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[21].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[22].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[23].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[24].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'target'", diagnostics[25].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[26].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[27].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[28].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'target'", diagnostics[29].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[30].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'Search'", diagnostics[31].GetMessage(), StringComparison.Ordinal);
     }
 
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
