@@ -1,0 +1,11 @@
+@inherits LiveComponentBase
+@inject ILiveTable<AttentionItemShapeRow, Guid> AttentionItems
+
+@{
+    var count = UseLiveValue(() => AttentionItems.Connect().Count(), initial: 0);
+}
+
+@if (count.Value > 0)
+{
+    <span class="badge warn">@count.Value</span>
+}

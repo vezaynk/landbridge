@@ -3,7 +3,8 @@
 ElectricSQL connector for LiveSet. See `docs/liveset-spec.md` §9.
 
 ```csharp
-builder.Services.AddElectricClient(/* ... */);
+builder.Services.AddElectricSql(/* ... */);
+builder.Services.AddElectricBrowserVisibility(); // pauses streams in hidden WebAssembly tabs (no-op on Server)
 builder.Services.AddLiveSet()
     .AddElectricTable<Project, Guid>(p => p.Id, t => t
         .Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project)))           // fixed, shared
@@ -23,3 +24,5 @@ builder.Services.AddLiveSet()
 - Request-dependent shapes reject dynamic `RequestValue`s.
 - The fence (`ITxFence<ulong>`) resolves from change txids and from snapshot visibility. It only resolves for writes that
   touch a row in the shape.
+- `AddElectricBrowserVisibility()` registers `BrowserVisibility` (`IRuntimeVisibility`) in Blazor WebAssembly so streams
+  pause while the tab is hidden and catch up when shown; it is a no-op outside the browser where streams are shared across users.

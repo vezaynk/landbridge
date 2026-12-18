@@ -1,10 +1,12 @@
 using System.Diagnostics.CodeAnalysis;
 using ElectricSql;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 
 namespace LiveSet.ElectricSql;
 
-/// <summary>Registers Electric-backed LiveSet tables (spec §9.4).</summary>
+/// <summary>Registers Electric-backed LiveSet tables (spec §9.4) and WebAssembly browser visibility pausing.</summary>
 public static class ElectricLiveSetExtensions
 {
     /// <summary>
@@ -61,5 +63,40 @@ public static class ElectricLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         return builder.AddTable(keySelector, configure);
+    }
+
+    /// <summary>
+    /// In Blazor WebAssembly, pauses every Electric shape stream while the browser tab is hidden and catches up when
+    /// it is shown, matching the TypeScript client. Does nothing outside the browser, where streams are shared between
+    /// users. Call alongside <c>AddElectricSql</c>.
+    /// </summary>
+    public static IServiceCollection AddElectricBrowserVisibility(this IServiceCollection services) =>
+        AddElectricBrowserVisibilityCore(services, OperatingSystem.IsBrowser());
+
+    /// <summary>
+    /// In Blazor WebAssembly, pauses every Electric shape stream while the browser tab is hidden and catches up when
+    /// it is shown. Does nothing outside the browser, where streams are shared between users.
+    /// </summary>
+    public static LiveSetBuilder AddElectricBrowserVisibility(this LiveSetBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        AddElectricBrowserVisibility(builder.Services);
+        return builder;
+    }
+
+    internal static IServiceCollection AddElectricBrowserVisibilityCore(this IServiceCollection services, bool isBrowser)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        if (!isBrowser)
+        {
+            return services;
+        }
+
+        services.TryAddSingleton<BrowserVisibility>();
+        services.AddSingleton<IConfigureOptions<ElectricClientOptions>>(sp =>
+            new ConfigureNamedOptions<ElectricClientOptions>(
+                Options.DefaultName,
+                o => o.RuntimeVisibility ??= sp.GetRequiredService<BrowserVisibility>()));
+        return services;
     }
 }

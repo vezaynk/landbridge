@@ -1,4 +1,5 @@
 using ElectricSql;
+using LiveSet.ElectricSql;
 using LiveSet.Sample.Client;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 
@@ -17,6 +18,7 @@ builder.Services.AddElectricSql(o =>
     o.ShapePath = "electric/v1/shape";
     o.TypeInfoResolver = AppJson.Default;
 });
+builder.Services.AddElectricBrowserVisibility();
 
 builder.Services.AddScoped(_ => new HttpClient { BaseAddress = origin });
 builder.Services.AddScoped<ITodoApi, HttpTodoApi>();

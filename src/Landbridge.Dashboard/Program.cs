@@ -52,7 +52,7 @@ builder.Services.AddHttpClient<ServerApiClient>(client =>
     client.BaseAddress = new Uri(serverUrl);
 });
 
-builder.Services.AddSingleton<DashboardReactiveQueries>();
+builder.Services.AddDashboardLiveSet();
 
 var loginPermitLimit = builder.Configuration.GetValue("Landbridge:LoginRateLimitPerMinute", 20);
 builder.Services.AddRateLimiter(opts =>

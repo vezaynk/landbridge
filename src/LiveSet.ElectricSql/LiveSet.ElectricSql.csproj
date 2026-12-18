@@ -1,14 +1,18 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk.Razor">
   <Import Project="..\Package.props" />
   <PropertyGroup>
     <RootNamespace>LiveSet.ElectricSql</RootNamespace>
     <PackageId>LiveSet.ElectricSql</PackageId>
-    <Description>ElectricSQL connector for LiveSet: shapes as synced collections, txid fences for optimistic mutations, per-user shapes.</Description>
+    <Description>ElectricSQL connector for LiveSet: shapes as synced collections, txid fences for optimistic mutations, per-user shapes, and browser tab visibility pausing.</Description>
     <IsAotCompatible>true</IsAotCompatible>
-    <PackageTags>electric;electricsql;postgres;sync;local-first;liveset;dynamicdata</PackageTags>
+    <PackageTags>electric;electricsql;postgres;sync;local-first;liveset;dynamicdata;blazor</PackageTags>
   </PropertyGroup>
   <ItemGroup>
+    <SupportedPlatform Include="browser" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.JSInterop" Version="10.0.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LiveSet\LiveSet.csproj" />

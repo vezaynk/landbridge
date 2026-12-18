@@ -599,25 +599,35 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     }
 
     [Fact]
-    public async Task DashboardReactiveQueries_CachesSingletonObservables_AcrossRepeatedCalls()
+    public async Task DashboardLiveSet_RegistersScopedTables_WithPerScopeIsolation()
     {
-        using var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:1") };
-        await using var electric = new ElectricSql.ElectricClient(
-            http,
-            new ElectricSql.ElectricClientOptions
-            {
-                BaseUri = new Uri("http://127.0.0.1:1"),
-                TypeInfoResolver = LandbridgeJsonContext.Default,
-            });
+        var services = new ServiceCollection();
+        ElectricSql.ElectricServiceCollectionExtensions.AddElectricSql(services, opts =>
+        {
+            opts.BaseUri = new Uri("http://127.0.0.1:1");
+            opts.TypeInfoResolver = LandbridgeJsonContext.Default;
+        });
+        Landbridge.Dashboard.Services.DashboardTables.AddDashboardLiveSet(services);
 
-        var queries = new Landbridge.Dashboard.Services.DashboardReactiveQueries(electric);
-        Assert.Same(queries.Runners(), queries.Runners());
-        Assert.Same(queries.Scopes(), queries.Scopes());
-        Assert.Same(queries.Sessions(), queries.Sessions());
-        Assert.Same(queries.Settings(), queries.Settings());
-        Assert.Same(queries.OpenAttention(), queries.OpenAttention());
-        Assert.Same(queries.ObserveFleet(), queries.ObserveFleet());
-        Assert.Same(queries.ObserveTopology(), queries.ObserveTopology());
+        await using var provider = services.BuildServiceProvider(validateScopes: true);
+        using var scopeA = provider.CreateScope();
+        using var scopeB = provider.CreateScope();
+
+        var dbA = scopeA.ServiceProvider.GetRequiredService<Landbridge.Dashboard.Services.DashboardDb>();
+        var dbA2 = scopeA.ServiceProvider.GetRequiredService<Landbridge.Dashboard.Services.DashboardDb>();
+        var dbB = scopeB.ServiceProvider.GetRequiredService<Landbridge.Dashboard.Services.DashboardDb>();
+
+        Assert.Same(dbA, dbA2);
+        Assert.Same(dbA.Runners, scopeA.ServiceProvider.GetRequiredService<LiveSet.ILiveTable<RunnerShapeRow, Guid>>());
+        Assert.NotSame(dbA.Runners, dbB.Runners);
+        Assert.NotSame(dbA.Scopes, dbB.Scopes);
+        Assert.NotSame(dbA.Sessions, dbB.Sessions);
+        Assert.NotSame(dbA.Messages, dbB.Messages);
+        Assert.NotSame(dbA.AttentionItems, dbB.AttentionItems);
+        Assert.NotSame(dbA.OpenPreviews, dbB.OpenPreviews);
+        Assert.NotSame(dbA.OpenTunnels, dbB.OpenTunnels);
+        Assert.NotSame(dbA.Spans, dbB.Spans);
+        Assert.NotSame(dbA.SystemSettings, dbB.SystemSettings);
     }
 
     [SkippableFact]

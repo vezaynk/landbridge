@@ -9,8 +9,8 @@ Status: v1. Settled items are listed in §13.
 incremental relational queries over them with the full DynamicData operator set, applies optimistic mutations with
 TanStack DB's semantics, and re-renders a component only when the final output of its query changes.
 
-The first sync source is the `ElectricSql` package in this repository. `ElectricSql.Blazor` stays for now; whether it is
-removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is undecided (§11).
+The first sync source is the `ElectricSql` package in this repository. Apps use `LiveSet.Blazor` with `LiveSet.ElectricSql`
+directly (`ElectricSql.Blazor` was retired; §11).
 
 ## 2. Principles
 
@@ -38,7 +38,7 @@ removed or rebuilt as a thin layer over `LiveSet` and the Electric connector is 
 | --- | --- | --- |
 | `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
 | `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
-| `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql` | Electric connector, `ITxFence<ulong>`, DI registration |
+| `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql`, `Microsoft.JSInterop` (10.0) | Electric connector, `ITxFence<ulong>`, DI registration, `BrowserVisibility` (WebAssembly) |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB (§9.6) |
 | `LiveSet.Fetch` | `LiveSet` | Pull snapshots from an async delegate, polling, refetch after mutations (§9.7) |
 
@@ -653,8 +653,6 @@ Not needed: an eviction signal. A table disposes its source as soon as it is no 
 `Shape` (with its rows) cached for its idle window, so reconnecting rebuilds from the shape's current rows without a
 network fetch.
 
-`ElectricSql.Blazor` is unchanged; its future is open (§11).
-
 ### 9.6 Local sources (`LiveSet`, `LiveSet.BrowserStorage`)
 
 TanStack DB's `localOnlyCollectionOptions` and `localStorageCollectionOptions` are connectors like any other; so are
@@ -731,23 +729,23 @@ keeps running. Each table still keeps its own rows. The key is `table.SourceKey`
 - Manual and multi-mutation transactions, including multi-table transactions (v1.1; §6.3 keeps the rollback rule ready).
 - On-demand subset sync (`RequestSnapshotAsync` pushdown).
 - SQLite WASM local persistence, and pending mutations that survive a reload (a durable outbox).
-- Browser visibility pausing in `LiveSet.Blazor` (`ElectricSql.Blazor`'s `BrowserVisibility` and `ElectricSql`'s
-  `IRuntimeVisibility` hook remain available).
+- Browser visibility pausing in `LiveSet.Blazor` (`LiveSet.ElectricSql`'s `BrowserVisibility` /
+  `AddElectricBrowserVisibility()` and `ElectricSql`'s `IRuntimeVisibility` hook pause Electric streams in hidden
+  WebAssembly tabs).
 - Merging several sources into one table (§4.1).
 
-## 11. `ElectricSql.Blazor`
+## 11. `ElectricSql.Blazor` (resolved: removed)
 
-`ElectricSql.Blazor` stays in the repository, unchanged, while LiveSet is built. Two outcomes are open, to decide once
-`LiveSet.Blazor` and the connector exist:
+Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` to `LiveSet` + `LiveSet.Blazor` +
+`LiveSet.ElectricSql`:
 
-- **Remove it.** Apps use `LiveSet.Blazor` with the Electric connector directly.
-- **Rebuild it on top of LiveSet.** Keep the package as a thin Electric-flavoured layer (`ShapeView`, `ObserveShape`
-  conveniences, `BrowserVisibility`) that wires `LiveSet.Blazor` and `LiveSet.ElectricSql` together.
-
-Either way, `LiveSet.Blazor` ports (copies, without removing) call-site keyed hooks, the dispatcher fast path and
-circuit-loss handling from `LiveValue`, and the deferred first-render wait used by `ShapeView` (as the `waitFor`
-overload's `IsLoading`). Moving the dashboard (`src/Landbridge.Dashboard`) from `ObservableView` / `ObserveShape` to
-LiveSet tables and `UseLiveQuery` is optional and waits for that decision.
+- **Removed `ElectricSql.Blazor`.** Blazor apps use `LiveSet.Blazor` (`LiveComponentBase`, `LiveBinder`, `UseLiveQuery`,
+  `UseLiveRow`, `UseLiveValue`, `UseReactiveVar`) with `LiveSet.ElectricSql` directly.
+- **`BrowserVisibility` moved to `LiveSet.ElectricSql`.** `AddElectricBrowserVisibility()` registers `BrowserVisibility`
+  (`IRuntimeVisibility`) in Blazor WebAssembly so streams pause in background tabs and catch up when shown, while acting
+  as a no-op outside the browser where streams are shared across users.
+- **`Landbridge.Dashboard` migrated.** The dashboard registers its nine Electric shapes as scoped `ILiveTable`s with
+  `LiveIndex` lookups for session detail views and Postgres `txid`-fenced optimistic mutations on operator actions.
 
 ## 12. Verification
 

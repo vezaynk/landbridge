@@ -61,7 +61,7 @@ Values are parsed using the shape's schema, so rows deserialize without `AllowRe
 | `log: 'changes_only'`, `requestSnapshot`, `fetchSnapshot` | `Log = LogMode.ChangesOnly`, `RequestSnapshotAsync`, `FetchSnapshotAsync` |
 | `parser`, `transformer`, `columnMapper` (`snakeCamelMapper()`, `snakeCamelMapper(schema)`) | `Parsers`, `Transformer`, `ColumnMapper` (`ColumnMapper.SnakeCamel`, `ColumnMapper.SnakeCamelFor(columns)`) |
 | `whereExpr`, `orderByExpr`, `compileExpression`, `compileOrderBy` | `SubsetParams.WhereExpr`/`OrderByExpr`, `SubsetExpression.ToSql`, `SubsetOrderBy.ToSql` |
-| `runtimeVisibility`, wake detection | `RuntimeVisibility` (`AddElectricBrowserVisibility()` in ElectricSql.Blazor); wake detection is automatic outside the browser |
+| `runtimeVisibility`, wake detection | `RuntimeVisibility` (`AddElectricBrowserVisibility()` in `LiveSet.ElectricSql`); wake detection is automatic outside the browser |
 | `isVisibleInSnapshot`, `ELECTRIC_PROTOCOL_QUERY_PARAMS`, `warnOnHttp` | `SnapshotMetadata.IsVisible`, `ElectricProtocol.QueryParameters`, `WarnOnHttp` |
 | `backoffOptions`, `liveRequestTimeoutMs`, `signal` | `Backoff`, `LiveRequestTimeout`, `DisposeAsync()` |
 | `onError` returning `{ params, headers }` or nothing | `OnError` returning `RetryOptions` or `null` |
@@ -105,7 +105,7 @@ Values are parsed using the shape's schema, so rows deserialize without `AllowRe
   catch-up batch (normal Electric behavior when a request starts behind the log head) don't count toward the fallback.
 - **Prefetching.** During the initial sync, up to two chunks are fetched ahead.
 - **Sleep and background.** Outside the browser, a clock-drift check reconnects right after the machine wakes. In
-  Blazor WebAssembly, `AddElectricBrowserVisibility()` pauses streams in hidden tabs and catches up when shown.
+  Blazor WebAssembly, `AddElectricBrowserVisibility()` (in `LiveSet.ElectricSql`) pauses streams in hidden tabs and catches up when shown.
 - **Secrets.** `ElectricClientOptions.Secret` is sent as the `secret` query parameter. `SecretHeaderName` sends it
   in a header instead for proxies that expect one (not in the browser, where it always uses the query string).
   Do not ship the secret to browsers; front Electric with an authorizing proxy instead.

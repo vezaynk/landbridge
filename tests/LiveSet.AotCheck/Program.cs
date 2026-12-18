@@ -154,6 +154,18 @@ if (!key.Key.Contains("shape_probe", StringComparison.Ordinal))
     throw new InvalidOperationException("Electric source key omitted the table.");
 }
 
+// BrowserVisibility (LiveSet.ElectricSql) JS interop under Native AOT.
+await using (var visibility = new BrowserVisibility(storage))
+{
+    RuntimeVisibilityState? observedState = null;
+    using var visSub = visibility.Subscribe(s => observedState = s);
+    visibility.OnVisibilityChanged(true);
+    if (visibility.CurrentState != RuntimeVisibilityState.Hidden || observedState != RuntimeVisibilityState.Hidden)
+    {
+        throw new InvalidOperationException("BrowserVisibility failed under AOT.");
+    }
+}
+
 // ElectricSql.AspNetCore: map the proxy and send it two real requests (no Electric is running at 127.0.0.1:9).
 var web = WebApplication.CreateSlimBuilder();
 web.WebHost.UseUrls("http://127.0.0.1:0");
@@ -240,6 +252,12 @@ internal sealed class MemoryStorage : IJSRuntime
                 case "watchStorage":
                 case "idbWatch":
                     return new((TValue)(object)new NoopHandle());
+
+                case "subscribe":
+                    return new((TValue)(object)1);
+
+                case "unsubscribe":
+                    return default;
 
                 case "idbReadAll":
                 {

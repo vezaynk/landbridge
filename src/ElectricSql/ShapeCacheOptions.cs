@@ -5,7 +5,7 @@ namespace ElectricSql;
 /// </summary>
 /// <remarks>
 /// <para>A cached stream is <em>in use</em> while it has subscribers, or any of its cached shapes has observers
-/// (<c>Subscribe</c>, <c>IndexBy</c>/<c>Rows</c> projections, Blazor's <c>UseShape</c>/<c>ShapeView</c>, a pending
+/// (<c>Subscribe</c>, <c>IndexBy</c>/<c>Rows</c> projections, a <c>LiveSet</c> table, a pending
 /// <c>GetValueAsync</c>). Holding a reference does not count.</para>
 /// <para>Once idle for <see cref="DisconnectAfter"/>, the live connection closes but rows, offset and handle are kept;
 /// the next observer reconnects with a single catch-up request. Once idle for <see cref="EvictAfter"/>, or when more
