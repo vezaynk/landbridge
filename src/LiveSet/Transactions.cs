@@ -203,9 +203,11 @@ public sealed class MutationContext<TRow, TKey>
         };
     }
 
-    internal Task AwaitDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
+    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
     {
-        if (PendingDirectWriteRefresh is not { } refresh)
+        var refresh = PendingDirectWriteRefresh;
+        PendingDirectWriteRefresh = null;
+        if (refresh is null)
         {
             return Task.CompletedTask;
         }

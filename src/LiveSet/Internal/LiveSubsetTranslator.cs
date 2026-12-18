@@ -1454,6 +1454,34 @@ internal static class LiveSubsetEvaluator
         where TRow : notnull =>
         EvaluateNode3VL(row, node, resolver) == true;
 
+    public static int CompareOrder<TRow>(
+        TRow a,
+        TRow b,
+        IReadOnlyList<LiveOrderClause> orderBy,
+        LiveColumnResolver<TRow> resolver,
+        out bool anyUnresolvedColumn)
+        where TRow : notnull
+    {
+        anyUnresolvedColumn = false;
+        for (var i = 0; i < orderBy.Count; i++)
+        {
+            var clause = orderBy[i];
+            if (!resolver.TryGetPropertyGetter(clause.Column, out var getter))
+            {
+                anyUnresolvedColumn = true;
+                continue;
+            }
+
+            var cmp = BoxedComparableComparer.Instance.Compare(getter(a), getter(b));
+            if (cmp != 0)
+            {
+                return clause.Direction == LiveSortDirection.Descending ? -cmp : cmp;
+            }
+        }
+
+        return 0;
+    }
+
     private static bool? EvaluateNode3VL<TRow>(
         TRow row,
         LiveWhereNode node,

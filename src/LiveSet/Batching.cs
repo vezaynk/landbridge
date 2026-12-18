@@ -119,9 +119,11 @@ public sealed class BatchMutationContext<TRow, TKey>
         };
     }
 
-    internal Task AwaitDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
+    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
     {
-        if (PendingDirectWriteRefresh is not { } refresh)
+        var refresh = PendingDirectWriteRefresh;
+        PendingDirectWriteRefresh = null;
+        if (refresh is null)
         {
             return Task.CompletedTask;
         }
@@ -238,6 +240,30 @@ public sealed class LiveTransactionContext
     public CancellationToken CancellationToken { get; }
 
     internal LiveContext? OriginContext { get; init; }
+
+    private List<Func<CancellationToken, Task>>? _postPersistRefreshes;
+
+    internal bool HasPostPersistRefreshes => _postPersistRefreshes is { Count: > 0 };
+
+    internal void AddPostPersistRefresh(Func<CancellationToken, Task> refresh)
+    {
+        (_postPersistRefreshes ??= []).Add(refresh);
+    }
+
+    internal async Task AwaitPostPersistRefreshesAsync()
+    {
+        var refreshes = _postPersistRefreshes;
+        _postPersistRefreshes = null;
+        if (refreshes is not { Count: > 0 })
+        {
+            return;
+        }
+
+        for (var i = 0; i < refreshes.Count; i++)
+        {
+            await refreshes[i](CancellationToken).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Returns the staged mutations for <paramref name="table"/> (empty if <paramref name="table"/> was not mutated).</summary>
     public IReadOnlyList<TableMutation<TRow, TKey>> MutationsFor<TRow, TKey>(ILiveTable<TRow, TKey> table)
@@ -740,14 +766,14 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
             return transaction;
         }
 
-        if (persistTask.IsCompletedSuccessfully)
+        if (persistTask.IsCompletedSuccessfully && !context.HasPostPersistRefreshes)
         {
             CompleteAll(stagedParticipants, transaction);
             abortCts.Dispose();
         }
         else
         {
-            _ = AwaitMultiTableAsync(stagedParticipants, transaction, persistTask, abortCts);
+            _ = AwaitMultiTableAsync(stagedParticipants, transaction, persistTask, context, abortCts);
         }
 
         return transaction;
@@ -870,11 +896,16 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         List<ILiveTransactionParticipant> participants,
         LiveTransaction transaction,
         Task persistTask,
+        LiveTransactionContext context,
         CancellationTokenSource abortCts)
     {
         try
         {
             await persistTask.ConfigureAwait(false);
+            if (context.HasPostPersistRefreshes)
+            {
+                await context.AwaitPostPersistRefreshesAsync().ConfigureAwait(false);
+            }
         }
 #pragma warning disable CA1031 // Handler exceptions roll back all participants and fault IsPersisted.
         catch (Exception ex)

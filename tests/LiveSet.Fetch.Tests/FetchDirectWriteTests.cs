@@ -1224,17 +1224,19 @@ public sealed class FetchDirectWriteTests
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var staleOffsetPollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStaleOffsetPoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postWriteRefreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePostWriteRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var offsetPulls = 0;
 
-        Todo[] allServerRows =
-        [
-            new(1, "r1", ProjectId: 1),
-            new(2, "r2", ProjectId: 1),
-            new(3, "r3", ProjectId: 1),
-            new(4, "r4", ProjectId: 1),
-            new(5, "r5", ProjectId: 1),
-            new(6, "r6", ProjectId: 1),
-        ];
+        var serverRows = new ConcurrentDictionary<int, Todo>
+        {
+            [1] = new(1, "r1", ProjectId: 1),
+            [2] = new(2, "r2", ProjectId: 1),
+            [3] = new(3, "r3", ProjectId: 1),
+            [4] = new(4, "r4", ProjectId: 1),
+            [5] = new(5, "r5", ProjectId: 1),
+            [6] = new(6, "r6", ProjectId: 1),
+        };
 
         var services = new ServiceCollection();
         services.AddSingleton<TimeProvider>(time);
@@ -1250,14 +1252,20 @@ public sealed class FetchDirectWriteTests
                             var call = Interlocked.Increment(ref offsetPulls);
                             if (call == 2)
                             {
-                                var stalePage = allServerRows.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2).ToArray();
+                                var stalePage = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2).ToArray();
                                 staleOffsetPollStarted.TrySetResult();
                                 await releaseStaleOffsetPoll.Task;
                                 return stalePage;
                             }
+
+                            if (call == 3)
+                            {
+                                postWriteRefreshStarted.TrySetResult();
+                                await releasePostWriteRefresh.Task;
+                            }
                         }
 
-                        IEnumerable<Todo> q = allServerRows.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
+                        IEnumerable<Todo> q = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
                         if (subset.Offset is > 0)
                         {
                             q = q.Skip(subset.Offset.Value);
@@ -1295,27 +1303,36 @@ public sealed class FetchDirectWriteTests
         time.Advance(TimeSpan.FromSeconds(10));
         await Within(staleOffsetPollStarted.Task);
 
-        // Write out-of-page rows (key 0 before Offset 2, key 99 after Limit 2) and an in-page update on key 3:
-        // - Top-2 (Offset 0) promotes key 0 -> [0, 1] and ignores key 99.
-        // - Page-2 (Offset 2) updates key 3 in-place -> [3, 4] and NEVER lets key 0 or key 99 push key 4 out!
+        // Server receives rows 0, 99, and edited 3; client writes them directly:
+        // - Top-2 (Offset 0) promotes key 0 -> [0, 1] and ignores key 99 locally with 0 extra pulls.
+        // - Page-2 (Offset 2) updates key 3 in-place -> [3, 4], NEVER appends key 0 or key 99 directly onto the slice,
+        //   and schedules a window refresh to compute the shifted Offset(2) slice!
+        serverRows[0] = new Todo(0, "promoted-top", ProjectId: 1);
+        serverRows[99] = new Todo(99, "far-tail", ProjectId: 1);
+        serverRows[3] = new Todo(3, "r3-edited", ProjectId: 1);
         tableA.WriteBatch(b =>
         {
-            b.Upsert(new Todo(0, "promoted-top", ProjectId: 1));
-            b.Upsert(new Todo(99, "far-tail", ProjectId: 1));
-            b.Upsert(new Todo(3, "r3-edited", ProjectId: 1));
+            b.Upsert(serverRows[0]);
+            b.Upsert(serverRows[99]);
+            b.Upsert(serverRows[3]);
         });
 
         Assert.Equal([0, 1], top2CacheA.Keys.Order());
         Assert.Equal([3, 4], page2CacheA.Keys.Order());
         Assert.Equal("r3-edited", page2CacheA.Lookup(3).Value.Title);
 
-        // Release stale poll #2 on Page 2: [3 ("r3-edited"), 4] stays intact!
+        // Release stale poll #2 on Page 2: when call #3 begins, call #2 has finished delivering and [3 ("r3-edited"), 4] stayed intact!
         releaseStaleOffsetPoll.SetResult();
-        await Task.Delay(40);
+        await Within(postWriteRefreshStarted.Task);
         Assert.Equal([3, 4], page2CacheA.Keys.Order());
         Assert.Equal("r3-edited", page2CacheA.Lookup(3).Value.Title);
 
-        // Late-joining scope B on Page 2 replays [3 ("r3-edited"), 4] without an extra network pull!
+        // Release post-write refresh #3: Page 2 shifts cleanly to [2, 3 ("r3-edited")].
+        releasePostWriteRefresh.SetResult();
+        await WaitUntil(() => page2CacheA.Keys.Order().SequenceEqual([2, 3]));
+        Assert.Equal("r3-edited", page2CacheA.Lookup(3).Value.Title);
+
+        // Late-joining scope B on Page 2 replays [2, 3 ("r3-edited")] without an extra network pull!
         var pullsBeforeJoin = Volatile.Read(ref offsetPulls);
         using var scopeB = provider.CreateScope();
         var tableB = scopeB.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
@@ -1325,7 +1342,7 @@ public sealed class FetchDirectWriteTests
 
         await WaitUntil(() => page2StatusB.IsSynced && page2CacheB.Count == 2);
         Assert.Equal(pullsBeforeJoin, Volatile.Read(ref offsetPulls));
-        Assert.Equal([3, 4], page2CacheB.Keys.Order());
+        Assert.Equal([2, 3], page2CacheB.Keys.Order());
         Assert.Equal("r3-edited", page2CacheB.Lookup(3).Value.Title);
     }
 
@@ -1411,6 +1428,9 @@ public sealed class FetchDirectWriteTests
     {
         var firstPullStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstPullGate = new TaskCompletionSource<IEnumerable<Todo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var followUpRefreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var followUpRefreshGate = new TaskCompletionSource<IEnumerable<Todo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pulls = 0;
 
         var services = new ServiceCollection();
         services.AddLiveSet()
@@ -1419,8 +1439,15 @@ public sealed class FetchDirectWriteTests
                 .Fetch((req, _) =>
                 {
                     Assert.Equal(2, req.Subset?.Offset);
-                    firstPullStarted.TrySetResult();
-                    return firstPullGate.Task;
+                    var call = Interlocked.Increment(ref pulls);
+                    if (call == 1)
+                    {
+                        firstPullStarted.TrySetResult();
+                        return firstPullGate.Task;
+                    }
+
+                    followUpRefreshStarted.TrySetResult();
+                    return followUpRefreshGate.Task;
                 })
                 .Public());
 
@@ -1447,10 +1474,18 @@ public sealed class FetchDirectWriteTests
             new Todo(4, "r4", ProjectId: 1, ServerVersion: 1),
         ]);
 
+        // Initial pull #1 merges "r3-edited-pre-sync", does NOT append out-of-window key 99, and schedules follow-up refresh #2 for key 99.
+        await Within(followUpRefreshStarted.Task);
         await WaitUntil(() => page2Status.IsSynced);
         Assert.Equal([3, 4], page2Cache.Keys.Order());
         Assert.Equal("r3-edited-pre-sync", page2Cache.Lookup(3).Value.Title);
         Assert.Equal(5, page2Cache.Lookup(3).Value.ServerVersion);
+
+        followUpRefreshGate.SetResult(
+        [
+            new Todo(3, "r3-edited-pre-sync", ProjectId: 1, ServerVersion: 5),
+            new Todo(4, "r4", ProjectId: 1, ServerVersion: 1),
+        ]);
     }
 
     [Fact]
@@ -1459,6 +1494,8 @@ public sealed class FetchDirectWriteTests
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var stalePollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStalePoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postDeleteRefreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePostDeleteRefresh = new TaskCompletionSource<IEnumerable<Todo>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var pulls = 0;
 
         Todo[] stalePage =
@@ -1480,6 +1517,13 @@ public sealed class FetchDirectWriteTests
                         {
                             stalePollStarted.TrySetResult();
                             await releaseStalePoll.Task;
+                            return stalePage.ToArray();
+                        }
+
+                        if (call >= 3)
+                        {
+                            postDeleteRefreshStarted.TrySetResult();
+                            return await releasePostDeleteRefresh.Task;
                         }
 
                         return stalePage.ToArray();
@@ -1505,13 +1549,15 @@ public sealed class FetchDirectWriteTests
         tableA.WriteDelete(3);
         Assert.Equal([4], page2CacheA.Keys.Order());
 
-        tableA.WriteUpsert(new Todo(3, "r3-restored-after-delete", ProjectId: 1, ServerVersion: 9));
+        var restored = new Todo(3, "r3-restored-after-delete", ProjectId: 1, ServerVersion: 9);
+        tableA.WriteUpsert(restored);
         Assert.Equal([3, 4], page2CacheA.Keys.Order());
         Assert.Equal("r3-restored-after-delete", page2CacheA.Lookup(3).Value.Title);
 
-        // Release stale poll #2: key 3 must stay on the page with "r3-restored-after-delete", NOT revert to "r3-pre-delete-server"!
+        // Release stale poll #2: once postDeleteRefreshStarted fires, stale poll #2 has finished delivering and
+        // key 3 stayed on the page with "r3-restored-after-delete", NOT reverting to "r3-pre-delete-server"!
         releaseStalePoll.SetResult();
-        await Task.Delay(40);
+        await Within(postDeleteRefreshStarted.Task);
         Assert.Equal([3, 4], page2CacheA.Keys.Order());
         Assert.Equal("r3-restored-after-delete", page2CacheA.Lookup(3).Value.Title);
         Assert.Equal(9, page2CacheA.Lookup(3).Value.ServerVersion);
@@ -1525,6 +1571,8 @@ public sealed class FetchDirectWriteTests
         await WaitUntil(() => page2StatusB.IsSynced && page2CacheB.Count == 2);
         Assert.Equal([3, 4], page2CacheB.Keys.Order());
         Assert.Equal("r3-restored-after-delete", page2CacheB.Lookup(3).Value.Title);
+
+        releasePostDeleteRefresh.SetResult([restored, stalePage[1]]);
     }
 
     [Fact]
@@ -1596,23 +1644,16 @@ public sealed class FetchDirectWriteTests
             Assert.Equal([1, 2], top2Cache.Keys.Order());
 
             // 1. Optimistic insert with temp client ID -1 reassigned to server ID 4 while viewing Offset(2).Limit(2) with PollInterval = null:
+            // Both refetchAfterMutations: true and false await the windowed slot refresh before IsPersisted completes!
             await table.Insert(new Todo(-1, "r4-created", ProjectId: 1)).IsPersisted;
-            if (refetchAfterMutations)
-            {
-                // With default refetchAfterMutations: true, the unplaced offset slot refresh is awaited before IsPersisted completes!
-                Assert.Equal([3, 4], offsetPageCache.Keys.Order());
-            }
-            else
-            {
-                await WaitUntil(() => offsetPageCache.Keys.Order().SequenceEqual([3, 4]));
-            }
-
+            Assert.Equal([3, 4], offsetPageCache.Keys.Order());
             Assert.Equal("r4-created", offsetPageCache.Lookup(4).Value.Title);
             Assert.False(offsetPageCache.Lookup(-1).HasValue);
 
-            // 2. Delete row 1 from full Limit(2) window [1, 2] with PollInterval = null: slot refreshes to backfill [2, 3] (and Offset(2) shifts to [4])!
+            // 2. Delete row 1 from full Limit(2) window [1, 2] with PollInterval = null: both Limit(2) and Offset(2) refreshes are awaited before IsPersisted completes!
             await table.Delete(1).IsPersisted;
-            await WaitUntil(() => top2Cache.Keys.Order().SequenceEqual([2, 3]) && offsetPageCache.Keys.Order().SequenceEqual([4]));
+            Assert.Equal([2, 3], top2Cache.Keys.Order());
+            Assert.Equal([4], offsetPageCache.Keys.Order());
         }
     }
 
@@ -1708,6 +1749,240 @@ public sealed class FetchDirectWriteTests
         await execTx.IsPersisted;
         Assert.False(todoMeta.Lookup(-20).HasValue);
         Assert.Equal([100, 200, 300, 400], todoMeta.Keys.Order());
+    }
+
+    [Fact]
+    public async Task OnDemand_MultiTableExecute_AwaitsOffsetPageInsertAndLimitDeleteBackfillBeforeIsPersistedCompletes()
+    {
+        var serverRows = new ConcurrentDictionary<int, Todo>
+        {
+            [1] = new(1, "r1", ProjectId: 1, ServerVersion: 1),
+            [2] = new(2, "r2", ProjectId: 1, ServerVersion: 1),
+            [3] = new(3, "r3", ProjectId: 1, ServerVersion: 1),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .OnDemand()
+                .Fetch(
+                    async (req, _) =>
+                    {
+                        await Task.Yield();
+                        var subset = req.Subset!;
+                        IEnumerable<Todo> q = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
+                        if (subset.Offset is > 0)
+                        {
+                            q = q.Skip(subset.Offset.Value);
+                        }
+
+                        if (subset.Limit is { } lim)
+                        {
+                            q = q.Take(lim);
+                        }
+
+                        return q.ToArray();
+                    },
+                    // PollInterval intentionally left null!
+                    refetchAfterMutations: false)
+                .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+        var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var offsetPageStatus = Assert.Single(offsetPageQuery.Sources);
+        using var offsetPageCache = offsetPageQuery.AsObservableCache();
+
+        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+        var top2Status = Assert.Single(top2Query.Sources);
+        using var top2Cache = top2Query.AsObservableCache();
+
+        await WaitUntil(() => offsetPageStatus.IsSynced && top2Status.IsSynced);
+        Assert.Equal([3], offsetPageCache.Keys.Order());
+        Assert.Equal([1, 2], top2Cache.Keys.Order());
+
+        // 1. Execute insert with server-assigned ID 4 onto OrderBy(Id).Offset(2).Limit(2):
+        // IsPersisted MUST NOT complete until the async offset page refresh has delivered [3, 4]!
+        var insertTx = transactions.Execute(
+            tx => tx.Insert(table, new Todo(-1, "r4-via-execute", ProjectId: 1)),
+            ctx =>
+            {
+                var saved = new Todo(4, "r4-via-execute", ProjectId: 1, ServerVersion: 1);
+                serverRows[4] = saved;
+                ctx.WriteUpsert(table, saved);
+                return Task.CompletedTask;
+            });
+
+        await insertTx.IsPersisted;
+        Assert.Equal([3, 4], offsetPageCache.Keys.Order());
+        Assert.Equal("r4-via-execute", offsetPageCache.Lookup(4).Value.Title);
+        Assert.False(offsetPageCache.Lookup(-1).HasValue);
+
+        // 2. Execute delete on full Limit(2) window [1, 2]:
+        // IsPersisted MUST NOT complete until Limit(2) has refreshed and backfilled [2, 3] (and Offset(2) shifted to [4])!
+        var deleteTx = transactions.Execute(
+            tx => tx.Delete(table, 1),
+            ctx =>
+            {
+                serverRows.TryRemove(1, out _);
+                ctx.WriteDelete(table, 1);
+                return Task.CompletedTask;
+            });
+
+        await deleteTx.IsPersisted;
+        Assert.Equal([2, 3], top2Cache.Keys.Order());
+        Assert.Equal([4], offsetPageCache.Keys.Order());
+    }
+
+    [Fact]
+    public async Task OnDemand_TableLevelDirectWrites_WithPollIntervalNull_ScheduleLimitDeleteBackfillAndOffsetPageInsertRefresh()
+    {
+        var serverRows = new ConcurrentDictionary<int, Todo>
+        {
+            [1] = new(1, "r1", ProjectId: 1, ServerVersion: 1),
+            [2] = new(2, "r2", ProjectId: 1, ServerVersion: 1),
+            [3] = new(3, "r3", ProjectId: 1, ServerVersion: 1),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .OnDemand()
+                .Fetch((req, _) =>
+                {
+                    var subset = req.Subset!;
+                    IEnumerable<Todo> q = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
+                    if (subset.Offset is > 0)
+                    {
+                        q = q.Skip(subset.Offset.Value);
+                    }
+
+                    if (subset.Limit is { } lim)
+                    {
+                        q = q.Take(lim);
+                    }
+
+                    return Task.FromResult<IEnumerable<Todo>>(q.ToArray());
+                })
+                .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+        var top2Status = Assert.Single(top2Query.Sources);
+        using var top2Cache = top2Query.AsObservableCache();
+
+        var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var offsetPageStatus = Assert.Single(offsetPageQuery.Sources);
+        using var offsetPageCache = offsetPageQuery.AsObservableCache();
+
+        await WaitUntil(() => top2Status.IsSynced && offsetPageStatus.IsSynced);
+        Assert.Equal([1, 2], top2Cache.Keys.Order());
+        Assert.Equal([3], offsetPageCache.Keys.Order());
+
+        // 1. Table-level WriteUpsert of id 4 while OrderBy(Id).Offset(2).Limit(2) shows [3] (PollInterval = null):
+        var row4 = new Todo(4, "r4-pushed", ProjectId: 1, ServerVersion: 1);
+        serverRows[4] = row4;
+        table.WriteUpsert(row4);
+        await WaitUntil(() => offsetPageCache.Keys.Order().SequenceEqual([3, 4]));
+        Assert.Equal("r4-pushed", offsetPageCache.Lookup(4).Value.Title);
+
+        // 2. Table-level WriteDelete(1) on OrderBy(Id).Limit(2) over [1, 2, 3, 4] (PollInterval = null):
+        serverRows.TryRemove(1, out _);
+        table.WriteDelete(1);
+        await WaitUntil(() => top2Cache.Keys.Order().SequenceEqual([2, 3]) && offsetPageCache.Keys.Order().SequenceEqual([4]));
+    }
+
+    [Fact]
+    public async Task OnDemand_WindowedLimitAndOffsetQueries_WithPollIntervalNull_RefreshOnPushedSortKeyChange()
+    {
+        var pulls = 0;
+        var serverRows = new ConcurrentDictionary<int, Todo>
+        {
+            [1] = new(1, "p10", ProjectId: 1, ServerVersion: 10),
+            [2] = new(2, "p20", ProjectId: 1, ServerVersion: 20),
+            [3] = new(3, "p25", ProjectId: 1, ServerVersion: 25),
+            [4] = new(4, "p40", ProjectId: 1, ServerVersion: 40),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .OnDemand()
+                .Fetch(
+                    (req, _) =>
+                    {
+                        Interlocked.Increment(ref pulls);
+                        var subset = req.Subset!;
+                        IEnumerable<Todo> q = serverRows.Values
+                            .Where(r => r.ProjectId == 1)
+                            .OrderBy(r => r.ServerVersion)
+                            .ThenBy(r => r.Id);
+                        if (subset.Offset is > 0)
+                        {
+                            q = q.Skip(subset.Offset.Value);
+                        }
+
+                        if (subset.Limit is { } lim)
+                        {
+                            q = q.Take(lim);
+                        }
+
+                        return Task.FromResult<IEnumerable<Todo>>(q.ToArray());
+                    },
+                    // PollInterval intentionally left null!
+                    refetchAfterMutations: false)
+                .Public()
+                .OnUpdate(ctx =>
+                {
+                    serverRows[ctx.Key] = ctx.Modified!;
+                    ctx.WriteUpsert(ctx.Modified!);
+                    return Task.CompletedTask;
+                }));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        // Top-2 by ServerVersion: [1(10), 2(20)]
+        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.ServerVersion).ThenBy(r => r.Id).Limit(2);
+        var top2Status = Assert.Single(top2Query.Sources);
+        using var top2Cache = top2Query.AsObservableCache();
+
+        // Offset(1).Limit(2) by ServerVersion: [2(20), 3(25)]
+        var mid2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.ServerVersion).ThenBy(r => r.Id).Offset(1).Limit(2);
+        var mid2Status = Assert.Single(mid2Query.Sources);
+        using var mid2Cache = mid2Query.AsObservableCache();
+
+        await WaitUntil(() => top2Status.IsSynced && mid2Status.IsSynced);
+        Assert.Equal([1, 2], top2Cache.Keys.Order());
+        Assert.Equal([2, 3], mid2Cache.Keys.Order());
+
+        // 0. Updating a NON-sort-key column (Title) on an existing row causes 0 extra network pulls!
+        var pullsBeforeTitleEdit = Volatile.Read(ref pulls);
+        serverRows[2] = serverRows[2] with { Title = "p20-renamed" };
+        table.WriteUpsert(serverRows[2]);
+        Assert.Equal("p20-renamed", top2Cache.Lookup(2).Value.Title);
+        Assert.Equal("p20-renamed", mid2Cache.Lookup(2).Value.Title);
+        Assert.Equal(pullsBeforeTitleEdit, Volatile.Read(ref pulls));
+
+        // 1. Table-level WriteUpsert demotes key 1's pushed sort key (ServerVersion: 10 -> 99) on full Limit(2):
+        // Top-2 refreshes to [2(20), 3(25)], and Offset(1).Limit(2) shifts to [3(25), 4(40)] once server ordering updates!
+        // (Note: key 1 wasn't on mid2 [2, 3], so mid2 sees !knownOnPage and refreshes too!)
+        serverRows[1] = serverRows[1] with { Title = "p99", ServerVersion = 99 };
+        table.WriteUpsert(serverRows[1]);
+        await WaitUntil(() => top2Cache.Keys.Order().SequenceEqual([2, 3]) && mid2Cache.Keys.Order().SequenceEqual([3, 4]));
+
+        // 2. Mutation OnUpdate changes key 3's pushed sort key on Offset(1).Limit(2) (ServerVersion: 25 -> 5, moving before Offset 1):
+        // Awaited before IsPersisted completes: Top-2 becomes [3(5), 2(20)] and Offset(1).Limit(2) shifts to [2(20), 4(40)]!
+        await table.Update(3, r => r with { Title = "p5", ServerVersion = 5 }).IsPersisted;
+        Assert.Equal([2, 3], top2Cache.Keys.Order());
+        Assert.Equal([2, 4], mid2Cache.Keys.Order());
     }
 
     private static Circuit Open(ServiceProvider provider, string userId)

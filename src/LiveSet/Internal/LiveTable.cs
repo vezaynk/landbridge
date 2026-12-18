@@ -1321,7 +1321,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             return;
         }
 
-        if (task.IsCompletedSuccessfully)
+        if (task.IsCompletedSuccessfully && context.PendingDirectWriteRefresh is null)
         {
             CompleteTransaction(transaction, finishTransaction: true);
             extraHold?.Dispose();
@@ -1329,15 +1329,24 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
         else
         {
-            _ = AwaitBatchAsync(transaction, task, extraHold, batchCts);
+            _ = AwaitBatchAsync(transaction, task, context, extraHold, batchCts);
         }
     }
 
-    private async Task AwaitBatchAsync(LiveTransaction transaction, Task task, IDisposable? extraHold, CancellationTokenSource batchCts)
+    private async Task AwaitBatchAsync(
+        LiveTransaction transaction,
+        Task task,
+        BatchMutationContext<TRow, TKey> context,
+        IDisposable? extraHold,
+        CancellationTokenSource batchCts)
     {
         try
         {
             await task.ConfigureAwait(false);
+            if (context.PendingDirectWriteRefresh is not null)
+            {
+                await context.ConsumeDirectWriteRefreshAsync().ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
@@ -1361,7 +1370,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         if (_options.OnBatch is { } onBatch)
         {
-            return onBatch(context) ?? Task.CompletedTask;
+            return RunOnBatchHandlerAsync(onBatch, context, cancellationToken);
         }
 
         var hasAnyItemHandler = false;
@@ -1381,6 +1390,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
 
         return !hasAnyItemHandler ? Task.CompletedTask : RunSequentialItemHandlersAsync(context, cancellationToken);
+
+        static async Task RunOnBatchHandlerAsync(
+            Func<BatchMutationContext<TRow, TKey>, Task> handler,
+            BatchMutationContext<TRow, TKey> ctx,
+            CancellationToken ct)
+        {
+            var batchTask = handler(ctx);
+            if (batchTask is not null)
+            {
+                await batchTask.ConfigureAwait(false);
+            }
+
+            if (ctx.PendingDirectWriteRefresh is not null)
+            {
+                await ctx.ConsumeDirectWriteRefreshAsync(ct).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task RunSequentialItemHandlersAsync(BatchMutationContext<TRow, TKey> batch, CancellationToken cancellationToken)
@@ -1425,6 +1451,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             if (task is not null)
             {
                 await task.ConfigureAwait(false);
+            }
+
+            if (itemCtx.PendingDirectWriteRefresh is not null)
+            {
+                await itemCtx.ConsumeDirectWriteRefreshAsync(cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -1705,21 +1736,25 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             return;
         }
 
-        if (task.IsCompletedSuccessfully)
+        if (task.IsCompletedSuccessfully && context.PendingDirectWriteRefresh is null)
         {
             Complete(entry);
         }
         else
         {
-            _ = AwaitAsync(entry, task);
+            _ = AwaitAsync(entry, task, context);
         }
     }
 
-    private async Task AwaitAsync(TxEntry entry, Task task)
+    private async Task AwaitAsync(TxEntry entry, Task task, MutationContext<TRow, TKey> context)
     {
         try
         {
             await task.ConfigureAwait(false);
+            if (context.PendingDirectWriteRefresh is not null)
+            {
+                await context.ConsumeDirectWriteRefreshAsync().ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
