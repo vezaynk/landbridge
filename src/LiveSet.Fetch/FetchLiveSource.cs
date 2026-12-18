@@ -711,6 +711,16 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         wake = _wake;
                     }
                 }
+                else if (!_hasSyncedOnce && _subsetLimit is not null)
+                {
+                    needsRefresh = true;
+                    if (_pendingMin < writeSeq)
+                    {
+                        _pendingMin = writeSeq;
+                    }
+
+                    wake = _wake;
+                }
 
                 if (_lastDirectWriteSeq < writeSeq)
                 {
@@ -774,7 +784,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         _directWrites[change.Key] = new DirectWriteOverride(writeSeq, false, default);
                         (pageOrdered ??= []).Add(new FetchDirectWriteChange<TRow, TKey>(change.Key, false, default));
                         (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (false, default);
-                        if (knownOnPage)
+                        if (knownOnPage || !_hasSyncedOnce)
                         {
                             hasWindowAffectingChange = true;
                         }
@@ -791,30 +801,27 @@ internal sealed class FetchLiveSync<TRow, TKey>
                                 hasWindowAffectingChange = true;
                             }
                         }
-                        else if (_hasSyncedOnce)
+                        else
                         {
                             hasWindowAffectingChange = true;
                         }
                     }
                 }
 
-                if (_hasSyncedOnce && _currentRows is not null)
+                if (_hasSyncedOnce && _currentRows is not null && pageOrdered is not null && pageMap is not null)
                 {
-                    if (pageOrdered is not null && pageMap is not null)
+                    _currentRows = PatchRows(_currentRows, pageOrdered, pageMap, _keySelector, _windowSnapshot);
+                }
+
+                if (hasWindowAffectingChange)
+                {
+                    needsRefresh = true;
+                    if (_pendingMin < writeSeq)
                     {
-                        _currentRows = PatchRows(_currentRows, pageOrdered, pageMap, _keySelector, _windowSnapshot);
+                        _pendingMin = writeSeq;
                     }
 
-                    if (hasWindowAffectingChange)
-                    {
-                        needsRefresh = true;
-                        if (_pendingMin < writeSeq)
-                        {
-                            _pendingMin = writeSeq;
-                        }
-
-                        wake = _wake;
-                    }
+                    wake = _wake;
                 }
 
                 if (_lastDirectWriteSeq < writeSeq)

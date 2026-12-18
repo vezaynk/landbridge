@@ -2006,6 +2006,210 @@ public sealed class FetchDirectWriteTests
         Assert.Equal([2, 4], mid2Cache.Keys.Order());
     }
 
+    [Fact]
+    public async Task OnDemand_PreFirstSnapshotTransactionWrites_OnLimitAndOffsetWindows_AwaitPostWriteRefreshBeforeIsPersistedCompletes()
+    {
+        // 1. Limit(2) insert while first subset fetch is held until after OnInsert's ctx.WriteUpsert:
+        {
+            var preWriteFetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePreWriteFetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var postWriteRefreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePostWriteRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handlerWriteCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writeIssued = 0;
+
+            var serverRows = new ConcurrentDictionary<int, Todo>
+            {
+                [10] = new(10, "r10", ProjectId: 1, ServerVersion: 1),
+                [20] = new(20, "r20", ProjectId: 1, ServerVersion: 1),
+            };
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Todo, int>(t => t.Id, t => t
+                    .OnDemand()
+                    .Fetch(
+                        async (req, ct) =>
+                        {
+                            var subset = req.Subset!;
+                            if (Volatile.Read(ref writeIssued) == 0)
+                            {
+                                var staleSnapshot = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).ToArray();
+                                if (subset.Limit == 3)
+                                {
+                                    preWriteFetchStarted.TrySetResult();
+                                }
+
+                                await releasePreWriteFetch.Task.WaitAsync(ct);
+                                return staleSnapshot.Take(subset.Limit ?? staleSnapshot.Length).ToArray();
+                            }
+
+                            postWriteRefreshStarted.TrySetResult();
+                            await releasePostWriteRefresh.Task.WaitAsync(ct);
+                            return serverRows.Values
+                                .Where(r => r.ProjectId == 1)
+                                .OrderBy(r => r.Id)
+                                .Take(subset.Limit ?? int.MaxValue)
+                                .ToArray();
+                        },
+                        refetchAfterMutations: false)
+                    .Public()
+                    .OnInsert(async ctx =>
+                    {
+                        await preWriteFetchStarted.Task;
+                        var saved = new Todo(0, "new-first-row", ProjectId: 1, ServerVersion: 1);
+                        serverRows[0] = saved;
+                        Volatile.Write(ref writeIssued, 1);
+                        ctx.WriteUpsert(saved);
+                        handlerWriteCompleted.TrySetResult();
+                    }));
+
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            using var top2Cache = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2).AsObservableCache();
+
+            var insertTx = table.Insert(new Todo(-1, "new-first-row", ProjectId: 1));
+            await Within(handlerWriteCompleted.Task);
+            Assert.False(insertTx.IsPersisted.IsCompleted);
+
+            // Release the held pre-write first fetch: the slot must schedule a post-write refresh and keep IsPersisted pending!
+            releasePreWriteFetch.SetResult();
+            await Within(postWriteRefreshStarted.Task);
+            Assert.False(insertTx.IsPersisted.IsCompleted);
+
+            releasePostWriteRefresh.SetResult();
+            await Within(insertTx.IsPersisted);
+            Assert.Equal([0, 10], top2Cache.Keys.Order());
+            Assert.Equal("new-first-row", top2Cache.Lookup(0).Value.Title);
+        }
+
+        // 2. Offset(2).Limit(2) insert while first subset fetch is held until after handler write (tested both via OnInsert
+        //    and via multi-table Execute writing directly to an unsynced Offset > 0 slot):
+        foreach (var useCrossTableExecute in new[] { false, true })
+        {
+            var preWriteFetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePreWriteFetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var postWriteRefreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePostWriteRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handlerWriteCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writeIssued = 0;
+
+            var serverRows = new ConcurrentDictionary<int, Todo>
+            {
+                [1] = new(1, "r1", ProjectId: 1, ServerVersion: 1),
+                [2] = new(2, "r2", ProjectId: 1, ServerVersion: 1),
+                [3] = new(3, "r3", ProjectId: 1, ServerVersion: 1),
+            };
+
+            var services = new ServiceCollection();
+            services.AddLiveSet()
+                .AddTable<Project, int>(p => p.Id, t => t
+                    .Fetch((_, _) => Task.FromResult<IEnumerable<Project>>([new Project(1, "P1")]), refetchAfterMutations: false)
+                    .Public())
+                .AddTable<Todo, int>(t => t.Id, t => t
+                    .OnDemand()
+                    .Fetch(
+                        async (req, ct) =>
+                        {
+                            var subset = req.Subset!;
+                            if (Volatile.Read(ref writeIssued) == 0)
+                            {
+                                IEnumerable<Todo> stale = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
+                                if (subset.Offset is > 0)
+                                {
+                                    stale = stale.Skip(subset.Offset.Value);
+                                }
+
+                                if (subset.Limit is { } staleLim)
+                                {
+                                    stale = stale.Take(staleLim);
+                                }
+
+                                var staleArr = stale.ToArray();
+                                if (useCrossTableExecute ? subset.Offset == 2 : subset.Limit == 5)
+                                {
+                                    preWriteFetchStarted.TrySetResult();
+                                }
+
+                                await releasePreWriteFetch.Task.WaitAsync(ct);
+                                return staleArr;
+                            }
+
+                            postWriteRefreshStarted.TrySetResult();
+                            await releasePostWriteRefresh.Task.WaitAsync(ct);
+                            IEnumerable<Todo> fresh = serverRows.Values.Where(r => r.ProjectId == 1).OrderBy(r => r.Id);
+                            if (subset.Offset is > 0)
+                            {
+                                fresh = fresh.Skip(subset.Offset.Value);
+                            }
+
+                            if (subset.Limit is { } freshLim)
+                            {
+                                fresh = fresh.Take(freshLim);
+                            }
+
+                            return fresh.ToArray();
+                        },
+                        refetchAfterMutations: false)
+                    .Public()
+                    .OnInsert(async ctx =>
+                    {
+                        await preWriteFetchStarted.Task;
+                        var saved = new Todo(4, "r4-saved", ProjectId: 1, ServerVersion: 1);
+                        serverRows[4] = saved;
+                        Volatile.Write(ref writeIssued, 1);
+                        ctx.WriteUpsert(saved);
+                        handlerWriteCompleted.TrySetResult();
+                    }));
+
+            await using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+            var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+            var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+            using var projectCache = projects.Connect().AsObservableCache();
+            await WaitUntil(() => projects.IsSynced);
+
+            using var offsetCache = todos.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2).AsObservableCache();
+
+            LiveTransaction tx;
+            if (!useCrossTableExecute)
+            {
+                tx = todos.Insert(new Todo(-1, "r4-saved", ProjectId: 1));
+            }
+            else
+            {
+                await Within(preWriteFetchStarted.Task);
+                tx = transactions.Execute(
+                    b => b.Update(projects, 1, p => p with { Name = "P1-updated" }),
+                    ctx =>
+                    {
+                        var saved = new Todo(4, "r4-saved", ProjectId: 1, ServerVersion: 1);
+                        serverRows[4] = saved;
+                        Volatile.Write(ref writeIssued, 1);
+                        ctx.WriteUpsert(todos, saved);
+                        ctx.WriteUpsert(projects, new Project(1, "P1-updated", Revision: 2));
+                        handlerWriteCompleted.TrySetResult();
+                        return Task.CompletedTask;
+                    });
+            }
+
+            await Within(handlerWriteCompleted.Task);
+            Assert.False(tx.IsPersisted.IsCompleted);
+
+            // Release the held pre-write first fetch: follow-up post-write refresh starts, and IsPersisted remains pending!
+            releasePreWriteFetch.SetResult();
+            await Within(postWriteRefreshStarted.Task);
+            Assert.False(tx.IsPersisted.IsCompleted);
+
+            releasePostWriteRefresh.SetResult();
+            await Within(tx.IsPersisted);
+            Assert.Equal([3, 4], offsetCache.Keys.Order());
+            Assert.Equal("r4-saved", offsetCache.Lookup(4).Value.Title);
+        }
+    }
+
     private static Circuit Open(ServiceProvider provider, string userId)
     {
         var scope = provider.CreateScope();
