@@ -102,6 +102,34 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal bool HasDirectSourceWrite { get; set; }
 
+    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
+
+    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
+    {
+        if (PendingDirectWriteRefresh is not { } existing)
+        {
+            PendingDirectWriteRefresh = refresh;
+            return;
+        }
+
+        PendingDirectWriteRefresh = async (timeout, ct) =>
+        {
+            await existing(timeout, ct).ConfigureAwait(false);
+            await refresh(timeout, ct).ConfigureAwait(false);
+        };
+    }
+
+    internal Task AwaitDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
+    {
+        if (PendingDirectWriteRefresh is not { } refresh)
+        {
+            return Task.CompletedTask;
+        }
+
+        var effective = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
+        return refresh(_fenceTimeout, effective);
+    }
+
     /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
     internal ILiveTransactionParticipant? Participant { get; init; }
 

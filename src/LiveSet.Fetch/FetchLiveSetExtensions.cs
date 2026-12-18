@@ -244,15 +244,21 @@ public static class FetchLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(write);
+        Func<TimeSpan, CancellationToken, Task>? refresh;
         if (context.Participant is LiveTable<TRow, TKey> live)
         {
-            ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional.Some(context.Key), write);
-            context.HasDirectSourceWrite = true;
-            return;
+            refresh = ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional.Some(context.Key), write);
+        }
+        else
+        {
+            refresh = ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write, isTransactionWrite: true);
         }
 
-        ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write);
         context.HasDirectSourceWrite = true;
+        if (refresh is not null)
+        {
+            context.AddDirectWriteRefresh(refresh);
+        }
     }
 
     /// <inheritdoc cref="WriteUpsert{TRow, TKey}(MutationContext{TRow, TKey}, TRow)"/>
@@ -284,15 +290,21 @@ public static class FetchLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(write);
+        Func<TimeSpan, CancellationToken, Task>? refresh;
         if (context.Participant is LiveTable<TRow, TKey> live)
         {
-            ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional<TKey>.None, write);
-            context.HasDirectSourceWrite = true;
-            return;
+            refresh = ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional<TKey>.None, write);
+        }
+        else
+        {
+            refresh = ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write, isTransactionWrite: true);
         }
 
-        ExecuteOnDetachedFence(context.Fence, context.RegisterFenceProbe, write);
         context.HasDirectSourceWrite = true;
+        if (refresh is not null)
+        {
+            context.AddDirectWriteRefresh(refresh);
+        }
     }
 
     /// <summary>
@@ -424,7 +436,7 @@ public static class FetchLiveSetExtensions
         ExecuteOnLiveTable(live, transaction: null, originContext: null, Optional<TKey>.None, write);
     }
 
-    private static void ExecuteOnLiveTable<TRow, TKey>(
+    private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnLiveTable<TRow, TKey>(
         LiveTable<TRow, TKey> live,
         LiveTransaction? transaction,
         LiveContext? originContext,
@@ -434,7 +446,7 @@ public static class FetchLiveSetExtensions
         where TKey : notnull
     {
         long writeSeq = 0;
-        live.ExecuteDirectSourceWrite<IFetchWriteTarget<TRow, TKey>, FetchWriteBatchCollector<TRow, TKey>>(
+        var refresh = live.ExecuteDirectSourceWrite<IFetchWriteTarget<TRow, TKey>, FetchWriteBatchCollector<TRow, TKey>, Func<TimeSpan, CancellationToken, Task>>(
             transaction,
             originContext,
             contextKey,
@@ -454,15 +466,18 @@ public static class FetchLiveSetExtensions
                 return () => target.IsDirectWriteDeliveredOrSeen(seq);
             },
             deliver: (target, collector) =>
-            {
-                target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap);
-            });
+                target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap, isTransactionWrite: transaction is not null));
+
+        return refresh is null
+            ? null
+            : (fallbackTimeout, ct) => live.AwaitDirectWriteRefreshAsync(refresh, fallbackTimeout, ct);
     }
 
-    private static void ExecuteOnDetachedFence<TRow, TKey>(
+    private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnDetachedFence<TRow, TKey>(
         object? fence,
         Action<Func<bool>>? registerFenceProbe,
-        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write,
+        bool isTransactionWrite = false)
         where TRow : notnull
         where TKey : notnull
     {
@@ -471,12 +486,12 @@ public static class FetchLiveSetExtensions
         write(collector);
         if (collector.Count == 0)
         {
-            return;
+            return null;
         }
 
         var writeSeq = FetchRefresh.NextStart();
         registerFenceProbe?.Invoke(() => target.IsDirectWriteDeliveredOrSeen(writeSeq));
-        target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap);
+        return target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap, isTransactionWrite);
     }
 
     private static IFetchWriteTarget<TRow, TKey> ResolveFetchWriteTarget<TRow, TKey>(object? fence)
@@ -499,6 +514,10 @@ public static class FetchLiveSetExtensions
                 {
                     await ctx.RefetchAsync().ConfigureAwait(false);
                 }
+                else if (ctx.PendingDirectWriteRefresh is not null)
+                {
+                    await ctx.AwaitDirectWriteRefreshAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -510,6 +529,10 @@ public static class FetchLiveSetExtensions
                 if (!ctx.HasDirectSourceWrite)
                 {
                     await ctx.RefetchAsync().ConfigureAwait(false);
+                }
+                else if (ctx.PendingDirectWriteRefresh is not null)
+                {
+                    await ctx.AwaitDirectWriteRefreshAsync().ConfigureAwait(false);
                 }
             });
         }
@@ -523,6 +546,10 @@ public static class FetchLiveSetExtensions
                 {
                     await ctx.RefetchAsync().ConfigureAwait(false);
                 }
+                else if (ctx.PendingDirectWriteRefresh is not null)
+                {
+                    await ctx.AwaitDirectWriteRefreshAsync().ConfigureAwait(false);
+                }
             });
         }
 
@@ -534,6 +561,10 @@ public static class FetchLiveSetExtensions
                 if (!ctx.HasDirectSourceWrite)
                 {
                     await ctx.RefetchAsync().ConfigureAwait(false);
+                }
+                else if (ctx.PendingDirectWriteRefresh is not null)
+                {
+                    await ctx.AwaitDirectWriteRefreshAsync().ConfigureAwait(false);
                 }
             });
         }

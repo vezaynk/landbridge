@@ -805,14 +805,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     /// <paramref name="transaction"/>, runs <paramref name="deliver"/> outside the scope's gate while holding the attachment,
     /// and drains the scope's gate before returning so any posted batch is already applied.
     /// </summary>
-    internal void ExecuteDirectSourceWrite<TTarget, TBatch>(
+    internal TResult? ExecuteDirectSourceWrite<TTarget, TBatch, TResult>(
         LiveTransaction? transaction,
         LiveContext? originContext,
         Optional<TKey> contextKey,
         Func<object?, TTarget> resolveTarget,
         Func<TTarget, (TBatch Batch, HashSet<TKey> TouchedKeys, HashSet<TKey> UpsertedKeys)?> collectOutsideGate,
         Func<TTarget, TBatch, Func<bool>> prepareDelivery,
-        Action<TTarget, TBatch> deliver)
+        Func<TTarget, TBatch, TResult?> deliver)
     {
         if (transaction is not null && transaction.State == LiveTransactionState.Failed)
         {
@@ -841,7 +841,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         var collected = collectOutsideGate(target);
         if (collected is not { } c)
         {
-            return;
+            return default;
         }
 
         List<TKey>? extraRecomputeKeys = null;
@@ -861,7 +861,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
         }
 
-        deliver(target, c.Batch);
+        var result = deliver(target, c.Batch);
 
         using (_scope.Enter())
         {
@@ -869,6 +869,25 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             {
                 Recompute(extraRecomputeKeys);
             }
+        }
+
+        return result;
+    }
+
+    internal async Task AwaitDirectWriteRefreshAsync(
+        Func<TimeSpan, CancellationToken, Task> refresh,
+        TimeSpan fallbackTimeout,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan timeout;
+        using (_scope.Enter())
+        {
+            timeout = _life == TableLife.Live ? _options.FenceTimeout : fallbackTimeout;
+        }
+
+        await refresh(timeout, cancellationToken).ConfigureAwait(false);
+        using (_scope.Enter())
+        {
         }
     }
 
@@ -1926,25 +1945,30 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         List<TKey>? extraRecomputeKeys = null;
         var entryKeys = new HashSet<TKey>(_keyComparer);
-        var contextKeyMatchedUntouchedEntry = false;
+        var probedReplacedEntries = 0;
         foreach (var entry in entries)
         {
             entryKeys.Add(entry.Key);
-            if (touchedKeys.Contains(entry.Key))
+            var matchedTouched = touchedKeys.Contains(entry.Key);
+            var matchedContext = !matchedTouched && contextKey.HasValue && _keyComparer.Equals(entry.Key, contextKey.Value);
+            if (matchedTouched || matchedContext)
             {
                 entry.DirectWriteProbe = probe;
-            }
-            else if (contextKey.HasValue && _keyComparer.Equals(entry.Key, contextKey.Value))
-            {
-                entry.DirectWriteProbe = probe;
-                contextKeyMatchedUntouchedEntry = true;
-                (extraRecomputeKeys ??= []).Add(entry.Key);
+                if (!upsertedKeys.Contains(entry.Key))
+                {
+                    (extraRecomputeKeys ??= []).Add(entry.Key);
+                    if (entry.Kind == MutationKind.Insert || matchedContext)
+                    {
+                        probedReplacedEntries++;
+                    }
+                }
             }
         }
 
         // Pair server-reassigned upserts (keys not among the transaction's staged keys) one-for-one in order with
         // unsettled optimistic Insert entries on this table so temporary client IDs retire in the same turn even in
-        // OnBatch and multi-table Execute, without retiring untouched sibling mutations.
+        // OnBatch and multi-table Execute, subtracting any inserts/context entries already retired in this batch via
+        // Delete(tempKey) or contextKey so untouched sibling inserts stay optimistic.
         var unmatchedUpserts = 0;
         foreach (var upsertedKey in upsertedKeys)
         {
@@ -1954,10 +1978,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
         }
 
-        if (contextKeyMatchedUntouchedEntry && unmatchedUpserts > 0)
-        {
-            unmatchedUpserts--;
-        }
+        unmatchedUpserts = Math.Max(0, unmatchedUpserts - probedReplacedEntries);
 
         if (unmatchedUpserts > 0)
         {
@@ -4769,13 +4790,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                     if (entry.Subset.Offset is > 0)
                     {
-                        // Offset-paged subsets rely on server-applied Offset; only update or evict keys already retained
-                        // on this page so out-of-window rows never displace real page rows.
+                        // Offset-paged subsets rely on server-applied Offset; update, restore, or evict keys known to belong
+                        // to this server page so out-of-window rows never displace real page rows.
                         foreach (var (key, row) in upsertsByKey)
                         {
-                            if (entry.RetainedKeys.Contains(key) && !entry.MatchesLiveRow(row, resolver))
+                            if (entry.MatchesLiveRow(row, resolver))
                             {
-                                entry.RetainedKeys.Remove(key);
+                                if (entry.ServerPageKeys.Contains(key))
+                                {
+                                    entry.RetainedKeys.Add(key);
+                                }
+                            }
+                            else if (entry.RetainedKeys.Remove(key))
+                            {
                                 possiblyEvicted.Add(key);
                             }
                         }
@@ -5335,6 +5362,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                 var previousKeys = entry.RetainedKeys;
                 entry.RetainedKeys = nextKeys;
+                entry.ServerPageKeys = new HashSet<TKey>(nextKeys, _keyComparer);
 
                 foreach (var (key, row) in staged)
                 {
@@ -5549,6 +5577,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public List<TableSubsetLease> Leases { get; } = [];
 
         public HashSet<TKey> RetainedKeys { get; set; } = new(keyComparer);
+
+        public HashSet<TKey> ServerPageKeys { get; set; } = new(keyComparer);
 
         public IDisposable? UpstreamHandle { get; set; }
 
