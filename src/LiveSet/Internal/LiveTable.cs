@@ -23,11 +23,17 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     LiveColumnResolver<TRow> ColumnResolver { get; }
 
+    string? KeyColumn { get; }
+
     bool HasClientVisibilityFilter { get; }
 
     bool IsEagerSyncedUnderGate { get; }
 
+    int ActiveOverlayKeyCountUnderGate { get; }
+
     bool HasPendingTransactionUnderGate(TKey key);
+
+    IDisposable SubscribeOverlayKeyCountUnderGate(Action<int> onChanged);
 
     IReadOnlySet<TKey>? GetSubsetRetainedKeysUnderGate(LiveSubset subset);
 
@@ -108,7 +114,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private readonly CancellationTokenSource _cts = new();
     private readonly SingleAssignmentDisposable _contextSubscription = new();
     private readonly List<TableSubsetLease> _subsetLeases = [];
+    private readonly List<Action<int>> _overlayCountListeners = [];
     private LiveColumnResolver<TRow>? _columnResolver;
+    private string? _keyColumn;
+    private bool _keyColumnResolved;
+    private int _lastNotifiedOverlayCount;
+    private bool _notifyingOverlayCount;
 
     private int _transactionCount;
     private int _holders;
@@ -217,13 +228,41 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     public LiveColumnResolver<TRow> ColumnResolver =>
         _columnResolver ??= _options.GetColumnResolver(_registration.Factory.RowTypeInfo);
 
+    string? ILiveSubsetTable<TRow, TKey>.KeyColumn
+    {
+        get
+        {
+            if (!_keyColumnResolved)
+            {
+                _keyColumn = _options.GetKeyColumn(_registration.Factory.RowTypeInfo);
+                _keyColumnResolved = true;
+            }
+
+            return _keyColumn;
+        }
+    }
+
     bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;
 
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;
 
+    int ILiveSubsetTable<TRow, TKey>.ActiveOverlayKeyCountUnderGate => _transactions.Count;
+
     bool ILiveSubsetTable<TRow, TKey>.HasPendingTransactionUnderGate(TKey key) =>
         _transactions.ContainsKey(key);
+
+    IDisposable ILiveSubsetTable<TRow, TKey>.SubscribeOverlayKeyCountUnderGate(Action<int> onChanged)
+    {
+        _overlayCountListeners.Add(onChanged);
+        return Disposable.Create(() =>
+        {
+            using (_scope.Enter())
+            {
+                _overlayCountListeners.Remove(onChanged);
+            }
+        });
+    }
 
     IReadOnlySet<TKey>? ILiveSubsetTable<TRow, TKey>.GetSubsetRetainedKeysUnderGate(LiveSubset subset) =>
         IsCurrent(_attachment) && _attachment!.ActiveSubsets.TryGetValue(subset, out var entry) && entry.HasLoaded
@@ -514,6 +553,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     {
         if (_pendingStagedKeys.Remove(transaction, out var touchedKeys) && touchedKeys.Count > 0)
         {
+            NotifyOverlayKeyCountIfWidenedUnderGate();
             Recompute(touchedKeys);
             PublishPending();
         }
@@ -1104,6 +1144,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         publishKeys = touchedKeys;
         if (publishNow && touchedKeys.Count > 0)
         {
+            NotifyOverlayKeyCountIfWidenedUnderGate();
             Recompute(touchedKeys);
             _pendingDirty = false;
             PublishPending();
@@ -1458,6 +1499,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 return transaction;
             }
 
+            NotifyOverlayKeyCountIfWidenedUnderGate();
             if (postPoisoned.Count > 0)
             {
                 postPoisoned.Add(key);
@@ -2459,11 +2501,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 continue;
             }
 
+            NotifyOverlayKeyCountIfChangedUnderGate();
+            if (_recomputeDirty)
+            {
+                pending = SnapshotKeys();
+                continue;
+            }
+
             // Pending status and continuations run only once the settled state is in the caches. Either may re-enter.
             FlushPending();
             FlushCompleted();
             FlushFailures();
-            if (!_recomputeDirty && !_pendingDirty && _completed is not { Count: > 0 } && _failed is not { Count: > 0 })
+            if (!_recomputeDirty && !_pendingDirty && _completed is not { Count: > 0 } && _failed is not { Count: > 0 } && _lastNotifiedOverlayCount == _transactions.Count)
             {
                 break;
             }
@@ -2471,6 +2520,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             pending = SnapshotKeys();
         }
 
+        NotifyOverlayKeyCountIfChangedUnderGate();
         FlushPending();
         FlushCompleted();
         FlushFailures();
@@ -3507,6 +3557,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             _retiringTransactions.Clear();
             _fenceProbes.Clear();
             _subsetLeases.Clear();
+            _overlayCountListeners.Clear();
+            _lastNotifiedOverlayCount = 0;
             _transactionCount = 0;
             FlushCompleted();
             FlushFailures();
@@ -5062,10 +5114,64 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 lease.NotifySnapshot();
             }
 
+            NotifyOverlayKeyCountIfChangedUnderGate();
             PublishStatusContained();
         }
 
         DrainMultiTableAborts();
+    }
+
+    private void NotifyOverlayKeyCountIfWidenedUnderGate()
+    {
+        if (_recomputeDepth == 0 && _transactions.Count > _lastNotifiedOverlayCount)
+        {
+            NotifyOverlayKeyCountIfChangedUnderGate();
+        }
+    }
+
+    private void NotifyOverlayKeyCountIfChangedUnderGate()
+    {
+        if (_notifyingOverlayCount)
+        {
+            return;
+        }
+
+        if (_life != TableLife.Live || _overlayCountListeners.Count == 0)
+        {
+            _lastNotifiedOverlayCount = _transactions.Count;
+            return;
+        }
+
+        _notifyingOverlayCount = true;
+        try
+        {
+            while (_life == TableLife.Live && _lastNotifiedOverlayCount != _transactions.Count)
+            {
+                var count = _transactions.Count;
+                _lastNotifiedOverlayCount = count;
+                if (_overlayCountListeners.Count == 0)
+                {
+                    break;
+                }
+
+                var snapshot = _overlayCountListeners.ToArray();
+                foreach (var listener in snapshot)
+                {
+                    try
+                    {
+                        listener(count);
+                    }
+                    catch (Exception ex)
+                    {
+                        SetLocalError(ex);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _notifyingOverlayCount = false;
+        }
     }
 
     private void OnSubsetError(Attachment attachment, ActiveSubsetEntry entry, Exception error)

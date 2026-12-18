@@ -152,8 +152,8 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             2 => table.Where(r => r.Value >= minVar.Value && (r.Id % 2 == parityVar.Value)),
             // 3: De Morgan negation + untranslatable disjunct (||)
             3 => table.Where(r => !(r.Done && r.Title.Length > 5) || r.ProjectId == projectVar.Value),
-            // 4: Ordered fluent query with pushed-down Offset + Limit windowing!
-            4 => table.Where(r => r.ProjectId == projectVar.Value).OrderByDescending(r => r.Value).ThenBy(r => r.Id).Offset(1).Limit(2),
+            // 4: Ordered fluent query with pushed-down Offset + Limit windowing (relies on automatic primary-key tie-break for equal Value)!
+            4 => table.Where(r => r.ProjectId == projectVar.Value).OrderByDescending(r => r.Value).Offset(1).Limit(2),
             // 5: Duplicate structurally-equal query on Scope B to stress cross-scope subset collapsing & late-joining snapshots!
             _ => table.Where(r => projectVar.Value == r.ProjectId && !r.Done),
         };
@@ -430,18 +430,14 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
                         }
 
                         var expected = slot.EagerItems;
-                        var isWindowedSlot = i == 4;
-                        if ((!isWindowedSlot || !hasLocalPending) && (i != 5 || !hasLocalPending))
+                        if (i != 5 || !hasLocalPending)
                         {
                             var actualOnDemand = slot.OnDemandItems;
                             Assert.Equal(expected, actualOnDemand);
                         }
 
-                        if (!isWindowedSlot || progressiveSynced || !hasLocalPending)
-                        {
-                            var actualProg = slot.ProgressiveItems;
-                            Assert.Equal(expected, actualProg);
-                        }
+                        var actualProg = slot.ProgressiveItems;
+                        Assert.Equal(expected, actualProg);
                     }
                 }
             }

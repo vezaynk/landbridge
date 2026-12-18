@@ -36,7 +36,7 @@ public sealed class LiveSetBuilder
     /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
     /// </summary>
-    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
+    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         Func<TRow, TKey> keySelector,
         Action<LiveTableBuilder<TRow, TKey>> configure)
         where TRow : notnull
@@ -54,6 +54,7 @@ public sealed class LiveSetBuilder
         [
             .. allPublicProps.Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
         ];
+        builder.Options.DiscoveredKeyProperty = KeyPropertyProbe.TryDiscover(builder.Options.QueryProperties, keySelector);
         configure(builder);
         builder.RunAfterConfigure();
         if (builder.Options.SourceFactory is null)
@@ -262,6 +263,37 @@ public sealed class LiveTableBuilder<TRow, TKey>
     }
 
     /// <summary>
+    /// Identifies the primary-key property on <typeparamref name="TRow"/> used for deterministic tie-breaking when pushing
+    /// <c>Limit</c>/<c>Offset</c> slices to a subset loader. Normally discovered automatically from the table's key selector.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> KeyColumn(Expression<Func<TRow, TKey>> keyProperty)
+    {
+        ArgumentNullException.ThrowIfNull(keyProperty);
+        var body = LiveColumnResolver<TRow>.StripConvert(keyProperty.Body);
+        if (body is not MemberExpression { Member: PropertyInfo prop, Expression: { } target }
+            || LiveColumnResolver<TRow>.StripConvert(target) != keyProperty.Parameters[0])
+        {
+            throw new ArgumentException("Key column selector must access a direct public property of the row.", nameof(keyProperty));
+        }
+
+        Options.ExplicitKeyProperty = prop;
+        Options.ExplicitKeyColumn = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Sets an explicit connector column name for the table's primary key when pushing <c>Limit</c>/<c>Offset</c> slices
+    /// to a subset loader. Ignored when <typeparamref name="TKey"/>'s ordering depends on database collation (such as <see cref="string"/>).
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> KeyColumn(string columnName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(columnName);
+        Options.ExplicitKeyColumn = columnName;
+        Options.ExplicitKeyProperty = null;
+        return this;
+    }
+
+    /// <summary>
     /// Configures query-driven on-demand sync (<see cref="LiveSyncMode.OnDemand"/>): the table starts empty, requests only
     /// the subsets needed by active queries, and evicts unreferenced rows when queries are disposed.
     /// </summary>
@@ -346,6 +378,12 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     internal PropertyInfo[] QueryProperties { get; set; } = [];
 
+    internal PropertyInfo? DiscoveredKeyProperty { get; set; }
+
+    internal PropertyInfo? ExplicitKeyProperty { get; set; }
+
+    internal string? ExplicitKeyColumn { get; set; }
+
     internal Dictionary<string, string>? ColumnMappings { get; set; }
 
     /// <summary>Row equality.</summary>
@@ -375,5 +413,25 @@ public sealed class LiveTableOptions<TRow, TKey>
         }
 
         return new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo);
+    }
+
+    internal string? GetKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
+    {
+        if (!LiveSubsetTranslator.IsPushableOrderType(typeof(TKey)))
+        {
+            return null;
+        }
+
+        if (ExplicitKeyColumn is not null)
+        {
+            return ExplicitKeyColumn;
+        }
+
+        if ((ExplicitKeyProperty ?? DiscoveredKeyProperty) is { } keyProp)
+        {
+            return GetColumnResolver(fallbackTypeInfo).ResolveProperty(keyProp);
+        }
+
+        return null;
     }
 }

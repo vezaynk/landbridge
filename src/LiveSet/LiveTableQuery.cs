@@ -211,7 +211,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         object?[] snapshot,
         Func<TRow, bool>? extraFilter,
         LiveColumnResolver<TRow> resolver,
-        LiveSubsetOptions? options)
+        LiveSubsetOptions? options,
+        int overlayKeyCount = 0)
     {
         LiveWhereNode? whereNode = null;
         Func<TRow, bool>? wherePred = null;
@@ -268,12 +269,64 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         }
 
         // Conservative slicing rule: only push Limit/Offset to the server when EVERY Where and OrderBy/ThenBy clause
-        // was translated faithfully without broadening. Otherwise server-side Top-N could truncate rows before client-side
-        // filtering or in a different order than the client's custom OrderBy.
+        // was translated faithfully without broadening AND the table's primary key maps to a database-orderable column
+        // for deterministic tie-breaking matching SliceWindow. Otherwise server-side Top-N could truncate rows before
+        // client-side filtering or break equal sort-key ties differently from Comparer<TKey>.Default.
+        var keyColumn = _table is ILiveSubsetTable<TRow, TKey> kt ? kt.KeyColumn : null;
+        var hasSlice = _limit is not null || _offset is > 0;
+        var canPushSlice = allOrdersPushable && !whereWasBroadened && (!hasSlice || keyColumn is not null);
+        if (canPushSlice && hasSlice && keyColumn is not null)
+        {
+            var alreadyIncludesKey = false;
+            if (pushedOrders is not null)
+            {
+                for (var i = 0; i < pushedOrders.Count; i++)
+                {
+                    if (string.Equals(pushedOrders[i].Column, keyColumn, StringComparison.Ordinal))
+                    {
+                        alreadyIncludesKey = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!alreadyIncludesKey)
+            {
+                (pushedOrders ??= []).Add(new LiveOrderClause(keyColumn, LiveSortDirection.Ascending));
+            }
+        }
+
         var pushOrder = allOrdersPushable ? pushedOrders : null;
-        var canPushSlice = allOrdersPushable && !whereWasBroadened;
-        var pushLimit = canPushSlice ? _limit : null;
-        var pushOffset = canPushSlice ? _offset : null;
+        int? pushLimit;
+        int? pushOffset;
+        if (!canPushSlice)
+        {
+            pushLimit = null;
+            pushOffset = null;
+        }
+        else if (hasSlice && overlayKeyCount > 0)
+        {
+            // While P optimistic mutations are active on this table, at most P untouched server rows can be displaced
+            // from the (Offset, Limit) window. Locally widen to the contiguous prefix [0 .. Offset + Limit + P) so
+            // pending deletes, sort-key demotions, and inserts backfill immediately in memory, reverting to the tight
+            // (Offset, Limit) slice once pending mutations settle.
+            if (_limit is { } lim)
+            {
+                var widened = (long)(_offset ?? 0) + lim + overlayKeyCount;
+                pushLimit = widened <= int.MaxValue ? (int)widened : null;
+            }
+            else
+            {
+                pushLimit = null;
+            }
+
+            pushOffset = null;
+        }
+        else
+        {
+            pushLimit = _limit;
+            pushOffset = _offset;
+        }
 
         return (new LiveSubset(whereNode, pushOrder, pushLimit, pushOffset), combinedFilter);
     }
@@ -351,11 +404,16 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var emitted = new Dictionary<TKey, TRow>(keyComparer);
 
         IDisposable? rowsSub = null;
+        IDisposable? overlaySub = null;
         IDisposable? paramsSub = null;
         IDisposable? activeLease = null;
         LiveSubset? activeSubset = null;
         Func<TRow, bool>? activeFilter = null;
         var hasActiveFilter = false;
+
+        object?[]? lastParamSnapshot = null;
+        Func<TRow, bool>? lastDynamicFilter = null;
+        var hasParamState = false;
 
         IDisposable? pendingLease = null;
         LiveSubset? pendingSubset = null;
@@ -545,7 +603,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             queryStatus.SetLocalError(ex);
         }
 
-        void ApplyParameterState(object?[] snap, Func<TRow, bool>? dynamicFilter)
+        void ApplyParameterState(object?[] snap, Func<TRow, bool>? dynamicFilter, bool isOverlayRefresh = false)
         {
             using (scope.Enter())
             {
@@ -554,13 +612,27 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     return;
                 }
 
+                lastParamSnapshot = snap;
+                lastDynamicFilter = dynamicFilter;
+                hasParamState = true;
+
                 LiveSubset nextSubset;
                 Func<TRow, bool>? nextFilter;
                 try
                 {
-                    var opt = skipInitialReport ? (options.Strict ? new LiveSubsetOptions { Strict = true } : null) : options;
-                    skipInitialReport = false;
-                    (nextSubset, nextFilter) = BuildSubsetAndFilter(snap, dynamicFilter, resolver, opt);
+                    LiveSubsetOptions? opt;
+                    if (isOverlayRefresh)
+                    {
+                        opt = null;
+                    }
+                    else
+                    {
+                        opt = skipInitialReport ? (options.Strict ? new LiveSubsetOptions { Strict = true } : null) : options;
+                        skipInitialReport = false;
+                    }
+
+                    var overlayCount = hasWindow ? table.ActiveOverlayKeyCountUnderGate : 0;
+                    (nextSubset, nextFilter) = BuildSubsetAndFilter(snap, dynamicFilter, resolver, opt, overlayCount);
                 }
                 catch (Exception ex)
                 {
@@ -701,6 +773,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         {
             paramsSub?.Dispose();
             paramsSub = null;
+            overlaySub?.Dispose();
+            overlaySub = null;
             rowsSub?.Dispose();
             rowsSub = null;
 
@@ -759,6 +833,17 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         EnqueueCompleted();
                         Drain();
                     }));
+
+                if (hasWindow)
+                {
+                    overlaySub = table.SubscribeOverlayKeyCountUnderGate(_ =>
+                    {
+                        if (hasParamState && !Volatile.Read(ref stopped))
+                        {
+                            ApplyParameterState(lastParamSnapshot!, lastDynamicFilter, isOverlayRefresh: true);
+                        }
+                    });
+                }
             }
 
             if (_where is not null && _reactiveInMemoryFilter is not null)
@@ -833,29 +918,26 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             return new Dictionary<TKey, TRow>(keyComparer);
         }
 
-        if (order is not null)
+        var keyTieBreaker = Comparer<TKey>.Default;
+        items.Sort((a, b) =>
         {
-            var keyTieBreaker = Comparer<TKey>.Default;
-            items.Sort((a, b) =>
+            var c = order?.Compare(a.Row, b.Row) ?? 0;
+            if (c != 0)
             {
-                var c = order.Compare(a.Row, b.Row);
-                if (c != 0)
-                {
-                    return c;
-                }
+                return c;
+            }
 
-                try
-                {
-                    return keyTieBreaker.Compare(a.Key, b.Key);
-                }
+            try
+            {
+                return keyTieBreaker.Compare(a.Key, b.Key);
+            }
 #pragma warning disable CA1031
-                catch (Exception)
+            catch (Exception)
 #pragma warning restore CA1031
-                {
-                    return 0;
-                }
-            });
-        }
+            {
+                return 0;
+            }
+        });
 
         var end = limit is { } max ? Math.Min(items.Count, offset + max) : items.Count;
         var result = new Dictionary<TKey, TRow>(Math.Max(0, end - offset), keyComparer);

@@ -440,7 +440,7 @@ internal static class LiveSubsetTranslator
         return false;
     }
 
-    private static bool IsPushableOrderType(Type columnType)
+    internal static bool IsPushableOrderType(Type columnType)
     {
         var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
         if (underlying.IsEnum)
@@ -1364,7 +1364,8 @@ internal static class LiveSubsetEvaluator
     public static IReadOnlyList<TRow> Evaluate<TRow>(
         IEnumerable<TRow> source,
         LiveSubset subset,
-        LiveColumnResolver<TRow> resolver)
+        LiveColumnResolver<TRow> resolver,
+        IComparer<TRow>? tieBreaker = null)
         where TRow : notnull
     {
         IEnumerable<TRow> query = source;
@@ -1400,8 +1401,21 @@ internal static class LiveSubsetEvaluator
 
             if (ordered is not null)
             {
+                if (tieBreaker is not null)
+                {
+                    ordered = ordered.ThenBy(static r => r, tieBreaker);
+                }
+
                 query = ordered;
             }
+            else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
+            {
+                query = query.OrderBy(static r => r, tieBreaker);
+            }
+        }
+        else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
+        {
+            query = query.OrderBy(static r => r, tieBreaker);
         }
 
         if (subset.Offset is > 0)

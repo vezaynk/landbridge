@@ -67,7 +67,7 @@ public static class ElectricLiveSetExtensions
     /// Registers a table that <paramref name="configure"/> binds to an Electric shape with one of the
     /// <c>Shape(...)</c> overloads. Same as <see cref="LiveSetBuilder.AddTable{TRow, TKey}"/>.
     /// </summary>
-    public static LiveSetBuilder AddElectricTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TRow, TKey>(
+    public static LiveSetBuilder AddElectricTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         this LiveSetBuilder builder,
         Func<TRow, TKey> keySelector,
         Action<LiveTableBuilder<TRow, TKey>> configure)

@@ -99,10 +99,12 @@ public sealed class ElectricSubsetTests
                 ctx.Response.Headers["electric-handle"] = "h-ondemand";
                 ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
                 ctx.Response.ContentType = "application/json";
+                var limit = int.TryParse(ctx.Request.Query["subset__limit"], out var parsedLim) ? parsedLim : 5;
                 var matchingRows = db.Values
                     .Where(r => r.Status == "busy" && r.ActiveCount >= 2)
                     .OrderByDescending(r => r.ActiveCount)
-                    .Take(5)
+                    .ThenBy(r => r.Id)
+                    .Take(limit)
                     .Select(r => FakeElectric.Insert($"r/{r.Id}", r.Id, r.Label, r.Status, r.ActiveCount));
                 await ctx.Response.WriteAsync(
                     $$$"""{"metadata":{"snapshot_mark":1,"database_lsn":"1","xmin":"1","xmax":"10","xip_list":[]},"data":[{{{string.Join(',', matchingRows)}}}]}""");
@@ -148,10 +150,10 @@ public sealed class ElectricSubsetTests
         await TestExtensions.WaitUntilAsync(() => q1Status.IsSynced && c1.Count == 1);
         Assert.Equal("worker-1", c1.Lookup(busy1).Value.Label);
 
-        // Verify exact pushed-down SQL parameters using [JsonPropertyName("active_count")] and NULLS LAST matching Comparer<T>.Default
+        // Verify exact pushed-down SQL parameters using [JsonPropertyName("active_count")], primary-key tie-break, and NULLS FIRST/LAST matching Comparer<T>.Default
         var snapReq = Assert.Single(snapshotRequests);
         Assert.Equal("""("status" = $1) AND ("active_count" >= $2)""", snapReq["subset__where"]);
-        Assert.Equal("\"active_count\" DESC NULLS LAST", snapReq["subset__order_by"]);
+        Assert.Equal("\"active_count\" DESC NULLS LAST, \"id\" NULLS FIRST", snapReq["subset__order_by"]);
         Assert.Equal("5", snapReq["subset__limit"]);
 
         // Scope 2 subscribes to the identical subset -> collapses onto the shared coordinator with ZERO new snapshot HTTP calls!
@@ -506,5 +508,111 @@ public sealed class ElectricSubsetTests
         var coordinator = ElectricSubsetCoordinator<FakeRunnerRow, Guid>.GetOrCreate(
             client, Runners.Options, TestElectricJsonContext.Default.FakeRunnerRow, r => r.Id, TimeProvider.System);
         Assert.Equal(1, coordinator.MaterializedRowCount);
+    }
+
+    [Fact]
+    public async Task OnDemand_WindowedTieBreakAndPendingOptimisticDelete_BackfillImmediatelyViaWidenedSnapshot()
+    {
+        var idLow = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        var idHigh = Guid.Parse("00000000-0000-0000-0000-000000000002");
+        var liveChannel = Channel.CreateUnbounded<string>();
+        var observedLimits = new ConcurrentQueue<(string OrderBy, int Limit)>();
+        var offsetSeq = 0;
+
+        // List ordered with idHigh FIRST and idLow SECOND while both tie on ActiveCount = 5:
+        // only the pushed "id" NULLS FIRST tie-break picks idLow for Limit(1)!
+        var dbRows = new List<FakeRunnerRow>
+        {
+            new(idHigh, "runner-high", "busy", 5),
+            new(idLow, "runner-low", "busy", 5),
+        };
+        var dbGate = new Lock();
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query.ContainsKey("subset__where") || ctx.Request.Query.ContainsKey("subset__limit"))
+            {
+                var orderBy = ctx.Request.Query["subset__order_by"].ToString();
+                var limit = int.TryParse(ctx.Request.Query["subset__limit"], out var lim) ? lim : int.MaxValue;
+                observedLimits.Enqueue((orderBy, limit));
+
+                List<FakeRunnerRow> snapshotSource;
+                lock (dbGate)
+                {
+                    snapshotSource = [.. dbRows];
+                }
+
+                IEnumerable<FakeRunnerRow> query = snapshotSource.Where(r => r.Status == "busy");
+                query = orderBy.Contains("\"id\"", StringComparison.Ordinal)
+                    ? query.OrderByDescending(r => r.ActiveCount).ThenBy(r => r.Id)
+                    : query.OrderByDescending(r => r.ActiveCount);
+                var data = query
+                    .Take(limit)
+                    .Select(r => FakeElectric.Insert($"r/{r.Id}", r.Id, r.Label, r.Status, r.ActiveCount));
+
+                ctx.Response.Headers["electric-handle"] = "h-tie-pending";
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.WriteAsync(
+                    $$$"""{"metadata":{"snapshot_mark":1,"database_lsn":"1","xmin":"1","xmax":"10","xip_list":[]},"data":[{{{string.Join(',', data)}}}]}""");
+                return;
+            }
+
+            var nextOffset = $"0_{Interlocked.Increment(ref offsetSeq)}";
+            if (ctx.Request.Query["offset"] == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-tie-pending", offset: nextOffset, cursor: nextOffset);
+                return;
+            }
+
+            try
+            {
+                var msg = await liveChannel.Reader.ReadAsync(ctx.RequestAborted);
+                await FakeElectric.WriteJsonAsync(ctx, $"[{msg},{FakeElectric.UpToDate}]", handle: "h-tie-pending", offset: nextOffset, cursor: nextOffset);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var services = new ServiceCollection();
+        services.AddSingleton<IElectricClient>(client);
+        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t
+            .Shape(Runners)
+            .OnDemand()
+            .OnDelete(ctx => ctx.WaitForTxAsync(950UL)));
+
+        await using var sp = services.BuildServiceProvider();
+        await using var scope = sp.CreateAsyncScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
+
+        using var top1 = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Limit(1).AsObservableCache();
+        await TestExtensions.WaitUntilAsync(() => top1.Count == 1);
+
+        // 1. Primary-key tie-break picked idLow (not idHigh)!
+        Assert.Equal(idLow, top1.Items.Single().Id);
+        Assert.Contains(observedLimits, x => x.OrderBy == "\"active_count\" DESC NULLS LAST, \"id\" NULLS FIRST" && x.Limit == 1);
+
+        // 2. Start an optimistic delete of idLow that stays PENDING (server still has idLow in dbRows and no delete sent on stream yet!).
+        var pendingDelete = table.Delete(idLow);
+        Assert.Equal(LiveTransactionState.Persisting, pendingDelete.State);
+
+        // Widened snapshot (Limit = 2) fetches [idLow, idHigh] from Postgres while pendingDelete is still in flight,
+        // immediately backfilling idHigh into the Limit(1) view!
+        await TestExtensions.WaitUntilAsync(() => top1.Count == 1 && top1.Items.Single().Id == idHigh);
+        Assert.Equal(LiveTransactionState.Persisting, pendingDelete.State);
+        Assert.Contains(observedLimits, x => x.Limit == 2);
+
+        // 3. Deliver the committed delete + txid 950UL on the live stream -> transaction completes and idHigh remains.
+        lock (dbGate)
+        {
+            dbRows.RemoveAll(r => r.Id == idLow);
+        }
+
+        liveChannel.Writer.TryWrite(Msg.Delete($"r/{idLow}", idLow, 950UL));
+        await pendingDelete.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LiveTransactionState.Completed, pendingDelete.State);
+        Assert.Equal([idHigh], top1.Items.Select(r => r.Id));
     }
 }

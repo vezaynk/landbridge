@@ -313,6 +313,186 @@ public sealed class QueryDrivenSyncTests
     }
 
     [Fact]
+    public void WindowedLimitAndOffset_BreaksEqualSortKeyTiesByPrimaryKeyAscending_AndWithholdsSliceForStringKey()
+    {
+        using var onDemandHost = Host.Create(t => t.OnDemand());
+        using var eagerHost = Host.Create();
+
+        // Seed in reverse ID order (2, 3, 1) with equal Value = 5 to prove tie-breaking does not depend on storage/insertion order.
+        Todo[] tiedRows =
+        [
+            new(2, "id-2", Value: 5),
+            new(3, "id-3", Value: 5),
+            new(1, "id-1", Value: 5),
+        ];
+        onDemandHost.Todos.Default.Reset(tiedRows);
+        eagerHost.Todos.Default.Reset(tiedRows);
+
+        using var odScope = onDemandHost.CreateScope();
+        using var eagerScope = eagerHost.CreateScope();
+
+        using var odTop1 = odScope.Todos.OrderBy(t => t.Value).Limit(1).AsObservableCache();
+        using var eagerTop1 = eagerScope.Todos.OrderBy(t => t.Value).Limit(1).AsObservableCache();
+        Assert.Equal([1], eagerTop1.Items.Select(t => t.Id));
+        Assert.Equal([1], odTop1.Items.Select(t => t.Id));
+
+        var pushedTop1 = Assert.Single(onDemandHost.Todos.Default.ActiveSubsets);
+        Assert.Equal(
+            [
+                new LiveOrderClause("Value", LiveSortDirection.Ascending),
+                new LiveOrderClause("Id", LiveSortDirection.Ascending),
+            ],
+            pushedTop1.OrderBy);
+        Assert.Equal(1, pushedTop1.Limit);
+
+        using var odTop2 = odScope.Todos.OrderBy(t => t.Value).Limit(2).AsObservableCache();
+        using var eagerTop2 = eagerScope.Todos.OrderBy(t => t.Value).Limit(2).AsObservableCache();
+        Assert.Equal(
+            eagerTop2.Items.Select(t => t.Id).Order(),
+            odTop2.Items.Select(t => t.Id).Order());
+        Assert.Equal([1, 2], odTop2.Items.Select(t => t.Id).Order());
+
+        using var odMid1 = odScope.Todos.OrderBy(t => t.Value).Offset(1).Limit(1).AsObservableCache();
+        Assert.Equal([2], odMid1.Items.Select(t => t.Id));
+
+        // String primary key: DB collation can differ from Comparer<string>.Default, so Limit/Offset is withheld from server pushdown
+        // and evaluated locally after Comparer<string>.Default tie-breaking.
+        var strSrc = new InMemoryLiveSource<StringKeyItem, string>(r => r.Key);
+        strSrc.Default.Reset([
+            new StringKeyItem("b", Score: 5),
+            new StringKeyItem("A", Score: 5),
+        ]);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<StringKeyItem, string>(r => r.Key, t => t.InMemory(strSrc).OnDemand());
+        using var sp = services.BuildServiceProvider();
+        using var strScope = sp.CreateScope();
+        var strTable = strScope.ServiceProvider.GetRequiredService<ILiveTable<StringKeyItem, string>>();
+
+        using var strTop1 = strTable.OrderBy(r => r.Score).Limit(1).AsObservableCache();
+        var strSubset = Assert.Single(strSrc.Default.ActiveSubsets);
+        Assert.Null(strSubset.Limit);
+        var expectedFirstKey = new[] { "b", "A" }.Order(Comparer<string>.Default).First();
+        Assert.Equal([expectedFirstKey], strTop1.Items.Select(r => r.Key));
+    }
+
+    [Fact]
+    public async Task WindowedLimitAndOffset_BackfillsImmediatelyWhileOptimisticMutationsArePending_AndRevertsOnRollback()
+    {
+        TaskCompletionSource? gate = null;
+        var shouldFail = false;
+
+        using var host = Host.Create(t => t
+            .OnDemand()
+            .OnInsert(async ctx =>
+            {
+                await gate!.Task;
+                if (shouldFail)
+                {
+                    throw new InvalidOperationException("insert rejected");
+                }
+
+                await ctx.WaitForTxAsync(1L);
+            })
+            .OnUpdate(async ctx =>
+            {
+                await gate!.Task;
+                if (shouldFail)
+                {
+                    throw new InvalidOperationException("update rejected");
+                }
+
+                await ctx.WaitForTxAsync(2L);
+            })
+            .OnDelete(async ctx =>
+            {
+                await gate!.Task;
+                if (shouldFail)
+                {
+                    throw new InvalidOperationException("delete rejected");
+                }
+
+                await ctx.WaitForTxAsync(3L);
+            }));
+
+        host.Todos.Default.Reset([
+            new Todo(1, "one", Value: 10),
+            new Todo(2, "two", Value: 8),
+            new Todo(3, "three", Value: 6),
+        ]);
+
+        using var scope = host.CreateScope();
+
+        // 1. Pending optimistic delete on OrderBy(Id).Limit(1) over [1, 2, 3] immediately backfills [2] BEFORE commit,
+        // and rolling back restores [1] and tightens the pushed Limit back to 1.
+        using (var topById = scope.Todos.OrderBy(t => t.Id).Limit(1).AsObservableCache())
+        {
+            Assert.Equal([1], topById.Items.Select(t => t.Id));
+            Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
+
+            gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shouldFail = true;
+            var failDel = scope.Todos.Delete(1);
+            Assert.Equal(LiveTransactionState.Persisting, failDel.State);
+            Assert.Equal([2], topById.Items.Select(t => t.Id));
+            Assert.Equal(2, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
+
+            gate.SetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failDel.IsPersisted);
+            Assert.Equal([1], topById.Items.Select(t => t.Id));
+            Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
+
+            // Now commit Delete(1): stays [2] throughout pending -> fence -> completed, then tightens back to Limit 1.
+            gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shouldFail = false;
+            var okDel = scope.Todos.Delete(1);
+            Assert.Equal([2], topById.Items.Select(t => t.Id));
+            host.Todos.Default.Delete([1], 3L);
+            gate.SetResult();
+            await okDel.IsPersisted;
+            Assert.Equal([2], topById.Items.Select(t => t.Id));
+            Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
+        }
+
+        // 2. Pending optimistic sort-key demotion on OrderByDescending(Value).Limit(1) over [2(val=8), 3(val=6)]
+        // immediately backfills [3] while pending, and reverts to [2] on rollback.
+        using (var topByVal = scope.Todos.OrderByDescending(t => t.Value).Limit(1).AsObservableCache())
+        {
+            Assert.Equal([2], topByVal.Items.Select(t => t.Id));
+
+            gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shouldFail = true;
+            var failDemote = scope.Todos.Update(2, r => r with { Value = 1 });
+            Assert.Equal(LiveTransactionState.Persisting, failDemote.State);
+            Assert.Equal([3], topByVal.Items.Select(t => t.Id));
+
+            gate.SetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failDemote.IsPersisted);
+            Assert.Equal([2], topByVal.Items.Select(t => t.Id));
+        }
+
+        // 3. Pending optimistic insert before Offset(1).Limit(1) over [2, 3] immediately shifts the page from [3] to [2]!
+        using (var secondPage = scope.Todos.OrderBy(t => t.Id).Offset(1).Limit(1).AsObservableCache())
+        {
+            Assert.Equal([3], secondPage.Items.Select(t => t.Id));
+
+            gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shouldFail = true;
+            var failInsert = scope.Todos.Insert(new Todo(0, "zero", Value: 99));
+            Assert.Equal(LiveTransactionState.Persisting, failInsert.State);
+            Assert.Equal([2], secondPage.Items.Select(t => t.Id));
+
+            gate.SetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failInsert.IsPersisted);
+            Assert.Equal([3], secondPage.Items.Select(t => t.Id));
+            var settledSubset = Assert.Single(host.Todos.Default.ActiveSubsets);
+            Assert.Equal(1, settledSubset.Offset);
+            Assert.Equal(1, settledSubset.Limit);
+        }
+    }
+
+    private sealed record StringKeyItem(string Key, int Score);
+
+    [Fact]
     public void LocalTable_RejectsOnDemandAndProgressiveAtRegistration()
     {
         var services1 = new ServiceCollection();

@@ -164,6 +164,12 @@ if (aotEmpty || aotElectricParams.WhereExpr is null || aotElectricParams.Limit !
     throw new InvalidOperationException("ElectricSubsetTranslator failed under Native AOT.");
 }
 
+var tieBreakSubset = subsetPulled.OrderBy(r => r.GroupId).Limit(1).TranslateCurrentSubset();
+if (tieBreakSubset.OrderBy.Count != 2 || tieBreakSubset.OrderBy[1].Column != "id" || tieBreakSubset.Limit != 1)
+{
+    throw new InvalidOperationException("Primary-key tie-break discovery failed under Native AOT.");
+}
+
 // Local and browser-storage tables (scoped sources, JSON through source-generated contracts).
 var drafts = scope.ServiceProvider.GetRequiredService<ILiveTable<Draft, int>>();
 using var draftCache = drafts.Connect().AsObservableCache();

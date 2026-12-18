@@ -27,6 +27,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
     // order and never concurrently. Unsubscribing takes only _gate.
     private readonly Lock _deliveryGate = new();
     private readonly Func<TRow, TKey> _keySelector;
+    private readonly IComparer<TRow> _keyTieBreaker;
     private readonly TimeProvider _time;
     private readonly Dictionary<TKey, TRow> _rows = [];
     private readonly List<IObserver<SyncBatch<TRow, TKey>>> _observers = [];
@@ -45,6 +46,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(keySelector);
         _keySelector = keySelector;
+        _keyTieBreaker = Comparer<TRow>.Create((a, b) => Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
         _time = timeProvider ?? TimeProvider.System;
         Batches = Observable.Create<SyncBatch<TRow, TKey>>(Subscribe);
     }
@@ -219,7 +221,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                     {
                         if (slot.HasLoaded && slot.Listeners.Count > 0)
                         {
-                            var snap = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
+                            var snap = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver, _keyTieBreaker);
                             slot.CachedRows = snap;
                             if (batch.IsReset || slot.Subset.Limit.HasValue || slot.Subset.Offset is > 0)
                             {
@@ -523,7 +525,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                         _subsetLoadCount++;
                         if (!_deferSubsetLoads)
                         {
-                            slot.CachedRows = LiveSubsetEvaluator.Evaluate(_rows.Values, subset, _columnResolver);
+                            slot.CachedRows = LiveSubsetEvaluator.Evaluate(_rows.Values, subset, _columnResolver, _keyTieBreaker);
                             slot.HasLoaded = true;
                         }
                     }
@@ -576,7 +578,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                 {
                     if (!slot.HasLoaded && slot.Listeners.Count > 0)
                     {
-                        var rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
+                        var rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver, _keyTieBreaker);
                         slot.CachedRows = rows;
                         slot.HasLoaded = true;
                         (deliveries ??= []).Add(([.. slot.Listeners.Select(static l => l.OnSnapshot)], rows));
@@ -609,7 +611,7 @@ public sealed class InMemoryLiveSync<TRow, TKey>
             {
                 if (_subsets.TryGetValue(subset, out var slot) && !slot.HasLoaded && slot.Listeners.Count > 0)
                 {
-                    rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver);
+                    rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver, _keyTieBreaker);
                     slot.CachedRows = rows;
                     slot.HasLoaded = true;
                     callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
