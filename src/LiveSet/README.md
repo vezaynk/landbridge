@@ -4,7 +4,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 
 - **Normalized live tables** kept in sync by pluggable connectors (ElectricSQL shapes, HTTP pull/poll, `localStorage`/`IndexedDB`, or in-memory local state).
 - **Incremental relational queries** — `Where`, `Filter`, `OrderBy`/`Limit`/`Offset`, `LeftJoin`/`InnerJoin`, and $O(1)$ `LiveIndex` lookups that recompute only on affected rows.
-- **Query-driven sync** — `.Eager` (default), `.OnDemand()` (pushes predicates/sorts/slices to the source and evicts unused rows), and `.Progressive()` (fast initial subset paint while full sync completes in the background).
+- **Query-driven sync** — `Eager` (default), `.OnDemand()` (pushes predicates/sorts/slices to the source and evicts unused rows), and `.Progressive()` (fast initial subset paint while full sync completes in the background).
 - **Optimistic transactions with exact rollback** — single-row mutations, multi-row batches, cross-table transactions, reusable domain actions, and debounced/throttled/queued paced mutations with zero-flicker fence handoff.
 - **Trimming & Native AOT clean** (`net10.0`, `IsAotCompatible=true`, source-generated `System.Text.Json`).
 
@@ -46,8 +46,9 @@ using LiveSet.Fetch;
 public sealed record Project(Guid Id, string Name);
 public sealed record Todo(Guid Id, Guid? ProjectId, string Title, bool Done, DateTimeOffset CreatedAt);
 
+builder.Services.AddCascadingAuthenticationState(); // or any AuthenticationStateProvider
 builder.Services.AddLiveSet()
-    .AddBlazor() // wires AuthenticationStateProvider + prerender seeding
+    .AddBlazor() // reads AuthenticationStateProvider for ILiveUser + registers LiveSeedState
     .AddTable<Project, Guid>(p => p.Id, table => table
         .Fetch((req, ct) => req.Services.GetRequiredService<ApiClient>().GetProjectsAsync(ct)))
     .AddTable<Todo, Guid>(t => t.Id, table => table
@@ -76,21 +77,24 @@ builder.Services.AddLiveSet()
     .AddTable<DraftFilter, string>(d => d.Id, table => table.Local());
 ```
 
-With **ElectricSQL** (`LiveSet.ElectricSql`), persistence handlers send mutations to your API and await the Postgres `txid` on the shape stream so the optimistic overlay retires on the exact frame the replicated row lands:
+With **ElectricSQL** (`LiveSet.ElectricSql`), register `AddElectricSql(...)` and configure `.Shape(...)`; persistence handlers send mutations to your API and await the Postgres `txid` on the shape stream so the optimistic overlay retires on the exact frame the replicated row lands:
 
 ```csharp
-.AddTable<Todo, Guid>(t => t.Id, table => table
-    .Shape(ctx => ShapeDefinition.ForTable(
-        "todos",
-        where: "owner_id = $1",
-        whereParams: [ctx.User.FindFirst("sub")!.Value],
-        typeInfo: AppJson.Default.Todo))
-    .OnUpdate(async ctx =>
-    {
-        var result = await ctx.Services.GetRequiredService<ApiClient>()
-            .SetTodoDoneAsync(ctx.Key, ctx.Modified!.Done, ctx.CancellationToken);
-        await ctx.WaitForTxAsync(result.TxId); // ulong pg_current_xact_id()
-    }))
+builder.Services.AddElectricSql(o => o.BaseUri = new Uri("https://app.example.com/electric"));
+builder.Services.AddLiveSet()
+    .AddBlazor()
+    .AddTable<Todo, Guid>(t => t.Id, table => table
+        .Shape(ctx => ShapeDefinition.ForTable(
+            "todos",
+            where: "owner_id = $1",
+            whereParams: [ctx.User.FindFirst("sub")!.Value],
+            typeInfo: AppJson.Default.Todo))
+        .OnUpdate(async ctx =>
+        {
+            var result = await ctx.Services.GetRequiredService<ApiClient>()
+                .SetTodoDoneAsync(ctx.Key, ctx.Modified!.Done, ctx.CancellationToken);
+            await ctx.WaitForTxAsync(result.TxId); // ulong pg_current_xact_id()
+        }));
 ```
 
 ### 2. Query and mutate in Blazor (`LiveSet.Blazor`)
@@ -192,7 +196,7 @@ var enriched = todos
 
 ### Equality indexes (`LiveIndex`)
 
-For hot equality lookups across many simultaneous components or queries, declare a `LiveIndex<TRow, TValue>` once. The table builds the index lazily on first subscription, updates only affected buckets per row change, and drops it when the last subscriber disposes:
+For hot in-memory equality lookups across many simultaneous components on `Eager` (or synced `Progressive`) tables, declare a `LiveIndex<TRow, TValue>` once. The table builds the index lazily on first subscription, updates only affected buckets per row change, and drops it when the last subscriber disposes (on `.OnDemand()` tables, use `table.Where(t => t.ProjectId == selectedProjectId)` instead so the subset is pushed down):
 
 ```csharp
 public static readonly LiveIndex<Todo, Guid?> TodosByProject = new(t => t.ProjectId);
@@ -286,7 +290,7 @@ using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(
         // Debounce merges rapid edits into one persist call:
         var latest = ctx.MutationsFor(todos)[^1];
         var saved = await api.RenameTodoAsync(latest.Key, latest.Modified!.Title, ctx.CancellationToken);
-        await ctx.WaitForTxAsync(todos, saved.TxId);
+        todos.WriteUpsert(saved); // Fetch direct write (or await ctx.WaitForTxAsync(todos, FetchRefresh.Now); use saved.TxId on ElectricSQL .Shape tables)
     },
     strategy: LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(300)));
 

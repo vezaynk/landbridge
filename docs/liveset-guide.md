@@ -55,7 +55,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 3. **Zero-flicker optimistic handoff.**
    - When you call `table.Insert`, `table.Update`, `table.Delete`, `table.Batch`, or `ILiveTransactions.Execute`, the optimistic change appears synchronously in every query over that table.
    - Your persistence handler writes to your backend and awaits read-your-writes confirmation (`ctx.WaitForTxAsync(txid)` on ElectricSQL, or `ctx.WriteUpsert(savedRow)` / automatic refetch on `LiveSet.Fetch`). The optimistic overlay retires in the exact same turn that the synced row lands — no intermediate revert or flash.
-   - If persistence throws, times out, or the user's identity/workspace changes mid-flight, LiveSet rolls back *only* that transaction and replays any still-pending transactions on top of the current synced state.
+   - If persistence throws or a fence times out, LiveSet rolls back *only* that transaction and replays any still-pending transactions on top of the current synced state. If the user's identity or context switches to a different `LiveSourceRef.Key`, LiveSet aborts *all* pending transactions on that table with `LiveContextChangedException` before attaching the new source.
 
 ---
 
@@ -103,6 +103,8 @@ public sealed record Issue(
     [property: JsonPropertyName("priority")] int Priority,
     [property: JsonPropertyName("updated_at")] DateTimeOffset UpdatedAt);
 
+builder.Services.AddCascadingAuthenticationState(); // or any AuthenticationStateProvider
+builder.Services.AddElectricSql(o => o.BaseUri = new Uri("https://app.example.com/electric"));
 builder.Services.AddLiveSet()
     .AddBlazor()
     .AddTable<Issue, Guid>(i => i.Id, table => table
@@ -177,9 +179,12 @@ What happens under the hood:
 Use `table.Filter(...)` when you intentionally want an arbitrary C# delegate evaluated strictly in memory without altering the server `LiveSubset` cache key:
 
 ```csharp
+Guid currentProjectId = projectId;
+string searchText = "auth";
+
 var fuzzyMatches = issues
-    .Where(i => i.ProjectId == currentProjectId)        // pushed down to server
-    .Filter(i => FuzzyMatcher.Matches(i.Title, query)); // evaluated strictly in memory
+    .Where(i => i.ProjectId == currentProjectId)              // pushed down to server
+    .Filter(i => FuzzyMatcher.Matches(i.Title, searchText));  // evaluated strictly in memory
 ```
 
 When `.Filter(...)` is attached to a `LiveTableQuery`, LiveSet automatically withholds `Limit`/`Offset` from the server subset request so client filtering runs *before* Top-N slicing.
@@ -194,8 +199,8 @@ var subsetStream = filterBarState.Changes.Select(f => new LiveSubset(
         f.Status is not null
             ? LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, f.Status)
             : null,
-        f.Tags is { Count: > 0 }
-            ? LiveWhereNode.In("tag", f.Tags.Cast<object>())
+        f.Priorities is { Count: > 0 }
+            ? LiveWhereNode.In("priority", f.Priorities.Cast<object>())
             : null,
         !string.IsNullOrWhiteSpace(f.Search)
             ? LiveWhereNode.StringMatch("title", LiveStringOperator.Contains, f.Search, StringComparison.OrdinalIgnoreCase)
@@ -207,7 +212,7 @@ var subsetStream = filterBarState.Changes.Select(f => new LiveSubset(
 LiveTableQuery<Issue, Guid> gridQuery = issues.Query(subsetStream);
 ```
 
-`LiveSubset` and `LiveWhereNode` implement deep structural equality: if two components build equivalent `LiveSubset` trees, LiveSet collapses them into a single shared subset request.
+`LiveSubset` and `LiveWhereNode` implement deep structural equality: if two components build equivalent `LiveSubset` trees, LiveSet collapses them into a single shared subset request. Column names in `LiveSubset` must match a resolved property on `TRow` or be backed by `.DynamicColumns(...)` (unknown column names broaden conservatively).
 
 ### Relational Joins (`LeftJoin` & `InnerJoin`)
 
@@ -229,7 +234,7 @@ LiveStream<IssueCardView, Guid> cards = issues
 
 ### Equality Indexes (`LiveIndex<TRow, TValue>`)
 
-When dozens of components filter the same table by an equality key (for example, each Kanban column or tree node rendering its own children), declare a shared `LiveIndex`:
+When dozens of components filter the same `Eager` (or synced `Progressive`) table by an equality key in memory (for example, each Kanban column or tree node rendering its own children), declare a shared `LiveIndex`:
 
 ```csharp
 public static readonly LiveIndex<Issue, string> IssuesByStatus = new(i => i.Status);
@@ -240,6 +245,8 @@ var backlog = issues.Where(IssuesByStatus.Is("backlog"));
 // Reactive lookup (switches groups in O(1) when activeTab emits):
 var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 ```
+
+> **`.OnDemand()` note:** `LiveIndex` (like raw `table.Connect()` and `table.Lookup(key)`) reads rows already materialized in memory and does not lease subsets. On `.OnDemand()` tables, use `table.Where(i => i.Status == ...)` for filtered views and `table.Watch(key)` (or `UseLiveRow`) for single-row lookups so the subset request is pushed down to the source.
 
 ### Point Lookups, Single-Row Streams, Optimistic Metadata & DynamicData Escape Hatch
 
@@ -417,14 +424,16 @@ To eliminate loading flashes when transitioning from Blazor Static SSR prerender
 }
 ```
 
-During prerendering, `LiveSeedState` serializes synced rows and the connector's resume token (such as ElectricSQL's `handle` + `offset`) into `PersistentComponentState` using your source-generated `JsonTypeInfo<TRow>`. When the interactive circuit or WASM runtime boots, the table hydrates immediately with `IsSynced = true` and resumes streaming deltas from that exact offset.
+During prerendering, `LiveSeedState` serializes synced rows and the connector's resume token (such as ElectricSQL's `handle` + `offset`) into `PersistentComponentState` using your source-generated `JsonTypeInfo<TRow>`. When the interactive circuit or WASM runtime boots, the table displays the seeded rows immediately while staying `IsSynced = false` until its own live source catches up from the resume token (`LiveSet.Fetch` is the exception: a seeded lease reports `IsSynced = true` immediately while the shared pull revalidates in the background).
+
+> **Sync-mode scope:** `CreateSeed()` captures full-table state, so it returns `null` for `.OnDemand()` tables and for `.Progressive()` tables whose full background sync has not yet completed. Use prerender seeding on `Eager` tables (or `Progressive` tables once eager-synced).
 
 ---
 
 ## 7. Authentication, Multi-Tenancy & Context Partitioning
 
 Every DI scope has an `ILiveContext` stream combining:
-- `ILiveUser` (`ClaimsPrincipal` — anonymous by default, or `AuthenticationStateProvider`-backed when `.AddBlazor()` is called).
+- `ILiveUser` (`ClaimsPrincipal` — anonymous by default; `.AddBlazor()` replaces it with `AuthenticationStateLiveUser`, which reads the app's registered `AuthenticationStateProvider` or emits anonymous if none is registered).
 - Zero or more custom reactive context values registered via `.WithContext(key, observableFactory)`.
 
 ```csharp
@@ -433,6 +442,8 @@ public static class AppContextKeys
     public static readonly LiveContextKey<Guid> TenantId = new("tenant");
 }
 
+builder.Services.AddCascadingAuthenticationState();
+builder.Services.AddElectricSql(o => o.BaseUri = new Uri("https://app.example.com/electric"));
 builder.Services.AddLiveSet()
     .AddBlazor()
     .WithContext(AppContextKeys.TenantId, sp => sp.GetRequiredService<TenantSelector>().CurrentTenant)
@@ -472,13 +483,14 @@ LiveSet's core has zero knowledge of HTTP, WebSockets, or SQL. Any transport (Si
 3. **Optional capabilities:**
    - **`LiveSourceSharing.ByKey<TRow, TKey>()`** — wraps any `ILiveSourceFactory<TRow, TKey>` so scopes resolving the same `LiveSourceRef.Key` share one ref-counted upstream `LiveSource` while isolating subscriber exceptions and per-circuit prerender seeds.
    - **`ITxFence<TTxToken>`** (and optional **`ITxFenceDeliveryProbe<TTxToken>`**) — lets persistence handlers `await ctx.WaitForTxAsync(token)` until the batch carrying `token` has been delivered to subscribers.
-   - **`ILiveSubsetLoader<TRow, TKey>`** — enables `.OnDemand()` and `.Progressive()` query pushdown by implementing `SubscribeSubset(LiveSubset subset, Action<IReadOnlyList<TRow>> onSnapshot, Action<Exception> onError)`.
+   - **`ILiveSubsetLoader<TRow, TKey>`** — enables `.OnDemand()` and `.Progressive()` query pushdown by implementing `IDisposable SubscribeSubset(LiveSubset subset, Action<IReadOnlyList<TRow>> onSnapshot, Action<Exception> onError)` (disposing the returned handle releases one reference-counted subset lease; `LiveSource` picks up the loader automatically when `ILiveSync` implements `ILiveSubsetLoader`).
 
 ### Minimal Custom Streaming Connector Example
 
 ```csharp
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
+using System.Runtime.CompilerServices;
 using LiveSet;
 
 public sealed class SseLiveSourceFactory<TRow, TKey>(
@@ -489,12 +501,18 @@ public sealed class SseLiveSourceFactory<TRow, TKey>(
     where TRow : notnull
     where TKey : notnull
 {
+    // Stable fallback key per LiveContext when PartitionKey is null (authenticated principal without id/name),
+    // preventing spurious source switches across repeated Resolve calls while still failing closed to a private stream:
+    private static readonly ConditionalWeakTable<LiveContext, string> PrivateKeys = new();
+
     public bool IsRequestDependent => true;
 
     public LiveSourceRef Resolve(LiveSourceRequest request)
     {
-        var partition = request.Context.PartitionKey ?? $"private:{Guid.NewGuid():N}";
-        return new LiveSourceRef($"{endpoint}|{partition}", request.Context);
+        var key = request.Context.PartitionKey is { } partition
+            ? $"{endpoint}|{partition}"
+            : PrivateKeys.GetValue(request.Context, _ => $"{endpoint}|private:{Guid.NewGuid():N}");
+        return new LiveSourceRef(key, request.Context);
     }
 
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
