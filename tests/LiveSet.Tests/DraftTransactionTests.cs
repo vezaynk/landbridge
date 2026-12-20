@@ -538,4 +538,105 @@ public sealed class DraftTransactionTests
         Assert.False(cache.Lookup(3).HasValue);
         Assert.Equal(0, scope.Todos.PendingCount);
     }
+
+    [Fact]
+    public async Task BeginDraft_CrossThreadCommitAndOverlappingMutate_SerializeInAdmissionOrderWithoutDroppingInFlightSteps()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "v0")]);
+
+        using var scope = host.CreateScope();
+        var txRunner = scope.Services.GetRequiredService<ILiveTransactions>();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        // 1. Cross-thread Commit() while the first Mutate callback is still collecting waits for that Mutate to finish
+        //    staging & publishing rather than committing empty and dropping the in-flight step:
+        var persistedFromFirstDraft = new List<Todo>();
+        using var draft1 = txRunner.BeginDraft(ctx =>
+        {
+            foreach (var m in ctx.MutationsFor(scope.Todos))
+            {
+                if (m.Modified is { } row)
+                {
+                    persistedFromFirstDraft.Add(row);
+                    host.Todos.Default.Upsert(row);
+                }
+            }
+
+            return Task.CompletedTask;
+        });
+
+        var step1Entered = new ManualResetEventSlim(false);
+        var releaseStep1 = new ManualResetEventSlim(false);
+        var mutate1Task = Task.Run(() => draft1.Mutate(tx =>
+        {
+            tx.Insert(scope.Todos, new Todo(2, "in-flight-first-step"));
+            step1Entered.Set();
+            Assert.True(releaseStep1.Wait(TimeSpan.FromSeconds(5)));
+        }));
+
+        Assert.True(step1Entered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Start Commit() on another thread while Mutate #1 is still blocked in its callback:
+        var commit1Task = Task.Run(() => draft1.CommitAsync());
+        Thread.Sleep(30);
+        Assert.False(commit1Task.IsCompleted);
+
+        releaseStep1.Set();
+        await AsyncAssert.Within(Task.WhenAll(mutate1Task, commit1Task));
+
+        Assert.Equal(LiveTransactionState.Completed, draft1.State);
+        Assert.Single(persistedFromFirstDraft);
+        Assert.Equal(new Todo(2, "in-flight-first-step"), persistedFromFirstDraft[0]);
+        Assert.Equal("in-flight-first-step", cache.Lookup(2).Value.Title);
+
+        // 2. Overlapping Mutate #1 + Mutate #2 + Commit() across threads apply strictly in admission order (v1 -> v2, never v2 -> v1):
+        var persistedMutations = new List<TableMutation<Todo, int>>();
+        using var draft2 = txRunner.BeginDraft(ctx =>
+        {
+            var muts = ctx.MutationsFor(scope.Todos);
+            persistedMutations.AddRange(muts);
+            if (muts is [.., { Modified: { } finalRow }])
+            {
+                host.Todos.Default.Upsert(finalRow);
+            }
+
+            return Task.CompletedTask;
+        });
+
+        var firstMutateEntered = new ManualResetEventSlim(false);
+        var releaseFirstMutate = new ManualResetEventSlim(false);
+        var secondMutateRanCallback = new ManualResetEventSlim(false);
+
+        var firstTask = Task.Run(() => draft2.Mutate(tx =>
+        {
+            firstMutateEntered.Set();
+            Assert.True(releaseFirstMutate.Wait(TimeSpan.FromSeconds(5)));
+            tx.Update(scope.Todos, 1, t => t with { Title = "from-first-admitted" });
+        }));
+
+        Assert.True(firstMutateEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var secondTask = Task.Run(() => draft2.Mutate(tx =>
+        {
+            secondMutateRanCallback.Set();
+            tx.Update(scope.Todos, 1, t => t with { Title = t.Title + "+second-admitted" });
+        }));
+
+        // Second Mutate waits at admission until First Mutate finishes staging & publishing:
+        Thread.Sleep(30);
+        Assert.False(secondMutateRanCallback.IsSet);
+
+        // Queue Commit() behind Second Mutate as well:
+        var commit2Task = Task.Run(() => draft2.CommitAsync());
+        Thread.Sleep(20);
+        Assert.False(commit2Task.IsCompleted);
+
+        releaseFirstMutate.Set();
+        await AsyncAssert.Within(Task.WhenAll(firstTask, secondTask, commit2Task));
+
+        Assert.Equal(LiveTransactionState.Completed, draft2.State);
+        Assert.Equal(2, persistedMutations.Count);
+        Assert.Equal("from-first-admitted+second-admitted", cache.Lookup(1).Value.Title);
+    }
 }

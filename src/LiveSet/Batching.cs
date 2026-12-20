@@ -322,6 +322,13 @@ public sealed class LiveDraftTransaction : IDisposable
         public sealed record RolledBack(Exception Error) : DraftPhase;
     }
 
+    private sealed class OperationWaiter
+    {
+        public ManualResetEventSlim Ready { get; } = new(false);
+
+        public bool GrantedTurn { get; set; }
+    }
+
     private readonly LiveTransactionRunner _runner;
     private readonly LiveScope _scope;
     private readonly IServiceProvider _services;
@@ -335,11 +342,14 @@ public sealed class LiveDraftTransaction : IDisposable
     private readonly List<LiveTransactionRunner.IDraftTableState> _tableStates = [];
     private readonly Dictionary<object, LiveTransactionRunner.IDraftTableState> _tableStateByTable = new(ReferenceEqualityComparer.Instance);
     private readonly Queue<(ILiveTransactionParticipant Participant, LiveTransaction StepTx)> _pendingPublishes = [];
-    private readonly HashSet<int> _collectingThreads = [];
+    private readonly Queue<OperationWaiter> _operationWaiters = [];
 
     private DraftPhase _phase = new DraftPhase.Pending();
     private LiveContext? _originContext;
     private ClaimsPrincipal? _originUser;
+    private bool _operationBusy;
+    private int? _collectingThreadId;
+    private int? _publishingThreadId;
 
     internal LiveDraftTransaction(
         LiveTransactionRunner runner,
@@ -404,200 +414,206 @@ public sealed class LiveDraftTransaction : IDisposable
         _runner.ThrowIfDisposed();
 
         var currentThread = Environment.CurrentManagedThreadId;
-        using (_scope.Enter())
-        {
-            if (_collectingThreads.Contains(currentThread))
-            {
-                throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
-            }
-
-            FlushPendingPublishesUnderGate();
-            EnsurePendingForMutateUnderGate();
-            _collectingThreads.Add(currentThread);
-        }
-
-        LiveTransactionRunner.Builder builder;
+        var ownsTurn = AcquireOperationTurn(nameof(Mutate));
         try
         {
-            builder = new LiveTransactionRunner.Builder(_services);
-            mutate(builder);
-        }
-        finally
-        {
             using (_scope.Enter())
             {
-                _collectingThreads.Remove(currentThread);
-            }
-        }
-
-        if (builder.Plans.Count == 0)
-        {
-            using (_scope.Enter())
-            {
+                FlushPendingPublishesUnderGate();
                 EnsurePendingForMutateUnderGate();
+                _collectingThreadId = currentThread;
             }
 
-            return;
-        }
-
-        var stepTx = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow())
-        {
-            IsMultiTable = true,
-        };
-        stepTx.SetState(LiveTransactionState.Pending);
-        CancellationTokenSource? stepCts = null;
-
-        var holds = new List<IDisposable>(builder.Plans.Count);
-        var stepParticipants = new List<ILiveTransactionParticipant>(builder.Plans.Count);
-        var contextMismatch = false;
-        Exception? externalAbortError = null;
-        var acceptedStep = false;
-
-        try
-        {
-            foreach (var plan in builder.Plans)
-            {
-                holds.Add(plan.Participant.HoldParticipant());
-            }
-
+            LiveTransactionRunner.Builder builder;
             try
+            {
+                builder = new LiveTransactionRunner.Builder(_services);
+                mutate(builder);
+            }
+            finally
+            {
+                using (_scope.Enter())
+                {
+                    _collectingThreadId = null;
+                }
+            }
+
+            if (builder.Plans.Count == 0)
             {
                 using (_scope.Enter())
                 {
                     EnsurePendingForMutateUnderGate();
-                    if (_abortCts.IsCancellationRequested)
+                }
+
+                return;
+            }
+
+            var stepTx = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow())
+            {
+                IsMultiTable = true,
+            };
+            stepTx.SetState(LiveTransactionState.Pending);
+            CancellationTokenSource? stepCts = null;
+
+            var holds = new List<IDisposable>(builder.Plans.Count);
+            var stepParticipants = new List<ILiveTransactionParticipant>(builder.Plans.Count);
+            var contextMismatch = false;
+            Exception? externalAbortError = null;
+            var acceptedStep = false;
+
+            try
+            {
+                foreach (var plan in builder.Plans)
+                {
+                    holds.Add(plan.Participant.HoldParticipant());
+                }
+
+                try
+                {
+                    using (_scope.Enter())
                     {
-                        externalAbortError = new LiveContextChangedException();
-                        AbortDraftUnderGate(externalAbortError, disposeCts: true);
-                    }
-                    else
-                    {
-                        stepCts = CancellationTokenSource.CreateLinkedTokenSource(_abortCts.Token);
-                        stepTx.ConfigureCoordinator(stepCts, (error, initiator) => OnStepExternallyAborted(error, initiator));
-
-                        var stepMutations = new List<(LiveTransactionRunner.ITablePlan Plan, object Mutations)>(builder.Plans.Count);
-                        LiveContext? stepContext = _originContext;
-                        ClaimsPrincipal? stepUser = _originUser;
-
-                        foreach (var plan in builder.Plans)
+                        EnsurePendingForMutateUnderGate();
+                        if (_abortCts.IsCancellationRequested)
                         {
-                            if (stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
-                            {
-                                break;
-                            }
-
-                            stepParticipants.Add(plan.Participant);
-                            var mutations = plan.StageUnderGate(stepTx, _abortCts.Token, out var tableContext);
-                            if (tableContext is not null)
-                            {
-                                if (stepContext is not null &&
-                                    (tableContext.Sequence != stepContext.Sequence || !ReferenceEquals(tableContext, stepContext)))
-                                {
-                                    contextMismatch = true;
-                                    break;
-                                }
-
-                                stepContext = tableContext;
-                                stepUser = tableContext.User;
-                            }
-
-                            stepMutations.Add((plan, mutations));
-                            if (stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
-                            {
-                                break;
-                            }
-                        }
-
-                        if (contextMismatch || stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
-                        {
-                            foreach (var participant in stepParticipants)
-                            {
-                                participant.DiscardUnpublishedParticipantUnderGate(stepTx);
-                            }
-
-                            externalAbortError = stepTx.AbortError ?? new LiveContextChangedException();
-                            stepTx.TryFail(externalAbortError);
+                            externalAbortError = new LiveContextChangedException();
                             AbortDraftUnderGate(externalAbortError, disposeCts: true);
                         }
                         else
                         {
-                            // Record the step into _participants, _steps, and _tableStates BEFORE publishing to table caches,
-                            // so any synchronous Connect() observer reading MutationsFor/IsEmpty or calling Commit/Rollback/Dispose
-                            // sees a complete, untorn draft that includes this step.
-                            foreach (var participant in stepParticipants)
+                            stepCts = CancellationTokenSource.CreateLinkedTokenSource(_abortCts.Token);
+                            stepTx.ConfigureCoordinator(stepCts, (error, initiator) => OnStepExternallyAborted(error, initiator));
+
+                            var stepMutations = new List<(LiveTransactionRunner.ITablePlan Plan, object Mutations)>(builder.Plans.Count);
+                            LiveContext? stepContext = _originContext;
+                            ClaimsPrincipal? stepUser = _originUser;
+
+                            foreach (var plan in builder.Plans)
                             {
-                                if (_participantSet.Add(participant))
+                                if (stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
                                 {
-                                    _participants.Add(participant);
+                                    break;
+                                }
+
+                                stepParticipants.Add(plan.Participant);
+                                var mutations = plan.StageUnderGate(stepTx, _abortCts.Token, out var tableContext);
+                                if (tableContext is not null)
+                                {
+                                    if (stepContext is not null &&
+                                        (tableContext.Sequence != stepContext.Sequence || !ReferenceEquals(tableContext, stepContext)))
+                                    {
+                                        contextMismatch = true;
+                                        break;
+                                    }
+
+                                    stepContext = tableContext;
+                                    stepUser = tableContext.User;
+                                }
+
+                                stepMutations.Add((plan, mutations));
+                                if (stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
+                                {
+                                    break;
                                 }
                             }
 
-                            _originContext = stepContext;
-                            _originUser = stepUser;
-                            _steps.Add(stepTx);
-                            _stepCtsList.Add(stepCts);
-                            acceptedStep = true;
-
-                            foreach (var (plan, mutations) in stepMutations)
+                            if (contextMismatch || stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
                             {
-                                if (!_tableStateByTable.TryGetValue(plan.TableKey, out var state))
+                                foreach (var participant in stepParticipants)
                                 {
-                                    state = plan.CreateDraftState();
-                                    _tableStateByTable[plan.TableKey] = state;
-                                    _tableStates.Add(state);
+                                    participant.DiscardUnpublishedParticipantUnderGate(stepTx);
                                 }
 
-                                state.AppendFrom(plan, mutations);
+                                externalAbortError = stepTx.AbortError ?? new LiveContextChangedException();
+                                stepTx.TryFail(externalAbortError);
+                                AbortDraftUnderGate(externalAbortError, disposeCts: true);
                             }
-
-                            foreach (var participant in stepParticipants)
+                            else
                             {
-                                _pendingPublishes.Enqueue((participant, stepTx));
-                            }
+                                // Record the step into _participants, _steps, and _tableStates BEFORE publishing to table caches,
+                                // so any synchronous Connect() observer reading MutationsFor/IsEmpty or calling Commit/Rollback/Dispose
+                                // sees a complete, untorn draft that includes this step.
+                                foreach (var participant in stepParticipants)
+                                {
+                                    if (_participantSet.Add(participant))
+                                    {
+                                        _participants.Add(participant);
+                                    }
+                                }
 
-                            FlushPendingPublishesUnderGate();
+                                _originContext = stepContext;
+                                _originUser = stepUser;
+                                _steps.Add(stepTx);
+                                _stepCtsList.Add(stepCts);
+                                acceptedStep = true;
+
+                                foreach (var (plan, mutations) in stepMutations)
+                                {
+                                    if (!_tableStateByTable.TryGetValue(plan.TableKey, out var state))
+                                    {
+                                        state = plan.CreateDraftState();
+                                        _tableStateByTable[plan.TableKey] = state;
+                                        _tableStates.Add(state);
+                                    }
+
+                                    state.AppendFrom(plan, mutations);
+                                }
+
+                                foreach (var participant in stepParticipants)
+                                {
+                                    _pendingPublishes.Enqueue((participant, stepTx));
+                                }
+
+                                FlushPendingPublishesUnderGate();
+                            }
                         }
                     }
                 }
-            }
-            catch (Exception ex) when (!acceptedStep)
-            {
-                using (_scope.Enter())
+                catch (Exception ex) when (!acceptedStep)
+                {
+                    using (_scope.Enter())
+                    {
+                        foreach (var participant in stepParticipants)
+                        {
+                            participant.DiscardUnpublishedParticipantUnderGate(stepTx);
+                        }
+                    }
+
+                    stepTx.TryFail(ex);
+                    throw;
+                }
+                finally
                 {
                     foreach (var participant in stepParticipants)
                     {
-                        participant.DiscardUnpublishedParticipantUnderGate(stepTx);
+                        participant.DrainParticipantAborts();
                     }
                 }
-
-                stepTx.TryFail(ex);
-                throw;
             }
             finally
             {
-                foreach (var participant in stepParticipants)
+                if (!acceptedStep)
                 {
-                    participant.DrainParticipantAborts();
+                    stepCts?.Dispose();
                 }
+
+                for (var i = holds.Count - 1; i >= 0; i--)
+                {
+                    holds[i].Dispose();
+                }
+            }
+
+            if (externalAbortError is not null)
+            {
+                FinishParticipantsAfterRollback(initiatingParticipant: null);
+                throw new InvalidOperationException("The draft transaction was aborted because the context changed.", externalAbortError);
             }
         }
         finally
         {
-            if (!acceptedStep)
+            if (ownsTurn)
             {
-                stepCts?.Dispose();
+                ReleaseOperationTurn();
             }
-
-            for (var i = holds.Count - 1; i >= 0; i--)
-            {
-                holds[i].Dispose();
-            }
-        }
-
-        if (externalAbortError is not null)
-        {
-            FinishParticipantsAfterRollback(initiatingParticipant: null);
-            throw new InvalidOperationException("The draft transaction was aborted because the context changed.", externalAbortError);
         }
     }
 
@@ -610,145 +626,151 @@ public sealed class LiveDraftTransaction : IDisposable
         _runner.ThrowIfDisposed();
         var effectivePersist = persist ?? _defaultPersist;
 
-        List<ILiveTransactionParticipant> participantsSnapshot;
-        List<LiveTransaction> stepsSnapshot;
-        Dictionary<object, object> mutationsByTable;
-        LiveContext? originContext;
-        ClaimsPrincipal? originUser;
-        CancellationToken commitToken = default;
-
-        Exception? commitCancelledError = null;
-        using (_scope.Enter())
+        var ownsTurn = AcquireOperationTurn(nameof(Commit));
+        try
         {
-            if (_collectingThreads.Contains(Environment.CurrentManagedThreadId))
+            List<ILiveTransactionParticipant> participantsSnapshot;
+            List<LiveTransaction> stepsSnapshot;
+            Dictionary<object, object> mutationsByTable;
+            LiveContext? originContext;
+            ClaimsPrincipal? originUser;
+            CancellationToken commitToken = default;
+
+            Exception? commitCancelledError = null;
+            using (_scope.Enter())
             {
-                throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
+                FlushPendingPublishesUnderGate();
+
+                switch (_phase)
+                {
+                    case DraftPhase.Persisting:
+                    case DraftPhase.Completed:
+                        throw new InvalidOperationException("Commit has already been called on this draft transaction.");
+                    case DraftPhase.RolledBack rb:
+                        throw new InvalidOperationException("Cannot commit a draft transaction that has already been rolled back or aborted.", rb.Error);
+                }
+
+                if (_steps.Count == 0 && effectivePersist is null)
+                {
+                    _phase = new DraftPhase.Completed();
+                    Transaction.TryComplete();
+                    DisposeAbortCtsSafe();
+                    return Transaction;
+                }
+
+                if (effectivePersist is null)
+                {
+                    foreach (var state in _tableStates)
+                    {
+                        state.EnsureDefaultPersistence();
+                    }
+
+                    foreach (var state in _tableStates)
+                    {
+                        if (_tableStates.Count > 1 && !state.Participant.SupportsAtomicCrossTableDefaultPersist)
+                        {
+                            throw new InvalidOperationException(
+                                "Committing a multi-table draft transaction touching tables with custom persistence handlers requires an explicit 'persist' callback so earlier tables cannot commit before a later table fails.");
+                        }
+
+                        if (state.TotalOperationCount > 1 && !state.Participant.SupportsMultiMutationDefaultPersist)
+                        {
+                            throw new InvalidOperationException(
+                                "Committing multiple mutations on a table with custom item handlers requires an OnBatch handler on the table or an explicit 'persist' callback.");
+                        }
+                    }
+                }
+
+                if (_abortCts.IsCancellationRequested)
+                {
+                    commitCancelledError = new LiveContextChangedException();
+                    AbortDraftUnderGate(commitCancelledError, disposeCts: true);
+                    participantsSnapshot = [];
+                    stepsSnapshot = [];
+                    mutationsByTable = [];
+                    originContext = null;
+                    originUser = null;
+                }
+                else
+                {
+                    commitToken = _abortCts.Token;
+                    _phase = new DraftPhase.Persisting();
+                    Transaction.SetState(LiveTransactionState.Persisting);
+                    for (var i = 0; i < _steps.Count; i++)
+                    {
+                        _steps[i].SetState(LiveTransactionState.Persisting);
+                    }
+
+                    if (_steps.Count > 1)
+                    {
+                        var mergedSet = new HashSet<LiveTransaction>(_steps, ReferenceEqualityComparer.Instance);
+                        for (var i = 0; i < _participants.Count; i++)
+                        {
+                            _participants[i].ClearIntraGroupSupersedingDeletesUnderGate(mergedSet);
+                        }
+                    }
+
+                    participantsSnapshot = [.. _participants];
+                    stepsSnapshot = [.. _steps];
+                    mutationsByTable = new Dictionary<object, object>(_tableStates.Count, ReferenceEqualityComparer.Instance);
+                    foreach (var state in _tableStates)
+                    {
+                        mutationsByTable[state.TableKey] = state.SnapshotMutations();
+                    }
+
+                    originContext = _originContext;
+                    originUser = _originUser;
+                }
             }
 
-            FlushPendingPublishesUnderGate();
-
-            switch (_phase)
+            if (commitCancelledError is not null)
             {
-                case DraftPhase.Persisting:
-                case DraftPhase.Completed:
-                    throw new InvalidOperationException("Commit has already been called on this draft transaction.");
-                case DraftPhase.RolledBack rb:
-                    throw new InvalidOperationException("Cannot commit a draft transaction that has already been rolled back or aborted.", rb.Error);
+                FinishParticipantsAfterRollback(initiatingParticipant: null);
+                throw new InvalidOperationException("Cannot commit a draft transaction that was aborted by a context change.", commitCancelledError);
             }
 
-            if (_steps.Count == 0 && effectivePersist is null)
+            originContext ??= _runner.ResolveCurrentContext();
+            originUser ??= originContext?.User ?? Anonymous;
+            var context = new LiveTransactionContext(Transaction, _services, originUser, mutationsByTable, commitToken)
             {
-                _phase = new DraftPhase.Completed();
-                Transaction.TryComplete();
-                DisposeAbortCtsSafe();
+                OriginContext = originContext,
+                AllTransactions = stepsSnapshot.Count > 0 ? stepsSnapshot : [Transaction],
+            };
+
+            Task persistTask;
+            try
+            {
+                persistTask = (effectivePersist is not null
+                    ? effectivePersist(context)
+                    : LiveTransactionRunner.PersistAllParticipantsDefaultAsync(participantsSnapshot, Transaction, stepsSnapshot, commitToken))
+                    ?? Task.CompletedTask;
+            }
+#pragma warning disable CA1031
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                FailCommittedDraft(participantsSnapshot, stepsSnapshot, ex);
                 return Transaction;
             }
 
-            if (effectivePersist is null)
+            if (persistTask.IsCompletedSuccessfully && !context.HasPostPersistRefreshes)
             {
-                foreach (var state in _tableStates)
-                {
-                    state.EnsureDefaultPersistence();
-                }
-
-                foreach (var state in _tableStates)
-                {
-                    if (_tableStates.Count > 1 && !state.Participant.SupportsAtomicCrossTableDefaultPersist)
-                    {
-                        throw new InvalidOperationException(
-                            "Committing a multi-table draft transaction touching tables with custom persistence handlers requires an explicit 'persist' callback so earlier tables cannot commit before a later table fails.");
-                    }
-
-                    if (state.TotalOperationCount > 1 && !state.Participant.SupportsMultiMutationDefaultPersist)
-                    {
-                        throw new InvalidOperationException(
-                            "Committing multiple mutations on a table with custom item handlers requires an OnBatch handler on the table or an explicit 'persist' callback.");
-                    }
-                }
-            }
-
-            if (_abortCts.IsCancellationRequested)
-            {
-                commitCancelledError = new LiveContextChangedException();
-                AbortDraftUnderGate(commitCancelledError, disposeCts: true);
-                participantsSnapshot = [];
-                stepsSnapshot = [];
-                mutationsByTable = [];
-                originContext = null;
-                originUser = null;
+                CompleteCommittedDraft(participantsSnapshot, stepsSnapshot);
             }
             else
             {
-                commitToken = _abortCts.Token;
-                _phase = new DraftPhase.Persisting();
-                Transaction.SetState(LiveTransactionState.Persisting);
-                for (var i = 0; i < _steps.Count; i++)
-                {
-                    _steps[i].SetState(LiveTransactionState.Persisting);
-                }
-
-                if (_steps.Count > 1)
-                {
-                    var mergedSet = new HashSet<LiveTransaction>(_steps, ReferenceEqualityComparer.Instance);
-                    for (var i = 0; i < _participants.Count; i++)
-                    {
-                        _participants[i].ClearIntraGroupSupersedingDeletesUnderGate(mergedSet);
-                    }
-                }
-
-                participantsSnapshot = [.. _participants];
-                stepsSnapshot = [.. _steps];
-                mutationsByTable = new Dictionary<object, object>(_tableStates.Count, ReferenceEqualityComparer.Instance);
-                foreach (var state in _tableStates)
-                {
-                    mutationsByTable[state.TableKey] = state.SnapshotMutations();
-                }
-
-                originContext = _originContext;
-                originUser = _originUser;
+                _ = AwaitCommittedDraftAsync(participantsSnapshot, stepsSnapshot, persistTask, context);
             }
-        }
 
-        if (commitCancelledError is not null)
-        {
-            FinishParticipantsAfterRollback(initiatingParticipant: null);
-            throw new InvalidOperationException("Cannot commit a draft transaction that was aborted by a context change.", commitCancelledError);
-        }
-
-        originContext ??= _runner.ResolveCurrentContext();
-        originUser ??= originContext?.User ?? Anonymous;
-        var context = new LiveTransactionContext(Transaction, _services, originUser, mutationsByTable, commitToken)
-        {
-            OriginContext = originContext,
-            AllTransactions = stepsSnapshot.Count > 0 ? stepsSnapshot : [Transaction],
-        };
-
-        Task persistTask;
-        try
-        {
-            persistTask = (effectivePersist is not null
-                ? effectivePersist(context)
-                : LiveTransactionRunner.PersistAllParticipantsDefaultAsync(participantsSnapshot, Transaction, stepsSnapshot, commitToken))
-                ?? Task.CompletedTask;
-        }
-#pragma warning disable CA1031
-        catch (Exception ex)
-#pragma warning restore CA1031
-        {
-            FailCommittedDraft(participantsSnapshot, stepsSnapshot, ex);
             return Transaction;
         }
-
-        if (persistTask.IsCompletedSuccessfully && !context.HasPostPersistRefreshes)
+        finally
         {
-            CompleteCommittedDraft(participantsSnapshot, stepsSnapshot);
+            if (ownsTurn)
+            {
+                ReleaseOperationTurn();
+            }
         }
-        else
-        {
-            _ = AwaitCommittedDraftAsync(participantsSnapshot, stepsSnapshot, persistTask, context);
-        }
-
-        return Transaction;
     }
 
     /// <summary>Commits this draft and awaits <see cref="LiveTransaction.IsPersisted"/>.</summary>
@@ -763,7 +785,7 @@ public sealed class LiveDraftTransaction : IDisposable
         var didRollback = false;
         using (_scope.Enter())
         {
-            if (_collectingThreads.Contains(Environment.CurrentManagedThreadId))
+            if (_collectingThreadId == Environment.CurrentManagedThreadId)
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
@@ -810,6 +832,104 @@ public sealed class LiveDraftTransaction : IDisposable
         }
     }
 
+    private bool AcquireOperationTurn(string operationName)
+    {
+        var currentThread = Environment.CurrentManagedThreadId;
+        var callerAlreadyHeldScope = _scope.IsEntered;
+        OperationWaiter? waiter = null;
+
+        using (_scope.Enter())
+        {
+            if (_collectingThreadId == currentThread)
+            {
+                throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
+            }
+
+            if (_publishingThreadId == currentThread)
+            {
+                return false;
+            }
+
+            if (!_operationBusy)
+            {
+                _operationBusy = true;
+                return true;
+            }
+
+            if (_phase is DraftPhase.RolledBack rb)
+            {
+                throw new InvalidOperationException(
+                    operationName == nameof(Commit)
+                        ? "Cannot commit a draft transaction that has already been rolled back or aborted."
+                        : "Cannot stage mutations on a draft transaction that has already been rolled back or aborted.",
+                    rb.Error);
+            }
+
+            if (callerAlreadyHeldScope)
+            {
+                throw new InvalidOperationException($"Cannot call {operationName} from inside a scope delivery callback while another thread is mutating the draft.");
+            }
+
+            waiter = new OperationWaiter();
+            _operationWaiters.Enqueue(waiter);
+        }
+
+        try
+        {
+            waiter.Ready.Wait();
+        }
+        finally
+        {
+            waiter.Ready.Dispose();
+        }
+
+        if (!waiter.GrantedTurn)
+        {
+            using (_scope.Enter())
+            {
+                if (_phase is DraftPhase.RolledBack rb)
+                {
+                    throw new InvalidOperationException(
+                        operationName == nameof(Commit)
+                            ? "Cannot commit a draft transaction that has already been rolled back or aborted."
+                            : "Cannot stage mutations on a draft transaction that has already been rolled back or aborted.",
+                        rb.Error);
+                }
+
+                throw new InvalidOperationException($"Cannot {operationName} a draft transaction after Commit has started.");
+            }
+        }
+
+        return true;
+    }
+
+    private void ReleaseOperationTurn()
+    {
+        OperationWaiter? next = null;
+        using (_scope.Enter())
+        {
+            if (_operationWaiters.TryDequeue(out next))
+            {
+                next.GrantedTurn = true;
+            }
+            else
+            {
+                _operationBusy = false;
+            }
+        }
+
+        next?.Ready.Set();
+    }
+
+    private void WakeAllWaitersWithoutTurnUnderGate()
+    {
+        while (_operationWaiters.TryDequeue(out var waiter))
+        {
+            waiter.GrantedTurn = false;
+            waiter.Ready.Set();
+        }
+    }
+
     private void FlushPendingPublishesUnderGate()
     {
         if (_pendingPublishes.Count == 0)
@@ -817,6 +937,8 @@ public sealed class LiveDraftTransaction : IDisposable
             return;
         }
 
+        var prevPublishingThread = _publishingThreadId;
+        _publishingThreadId = Environment.CurrentManagedThreadId;
         try
         {
             while (_phase is DraftPhase.Pending && _pendingPublishes.TryDequeue(out var pending))
@@ -840,6 +962,8 @@ public sealed class LiveDraftTransaction : IDisposable
                 {
                 }
             }
+
+            _publishingThreadId = prevPublishingThread;
         }
     }
 
@@ -878,6 +1002,7 @@ public sealed class LiveDraftTransaction : IDisposable
     {
         _phase = new DraftPhase.RolledBack(error);
         _pendingPublishes.Clear();
+        WakeAllWaitersWithoutTurnUnderGate();
         for (var i = _steps.Count - 1; i >= 0; i--)
         {
             var stepTx = _steps[i];
