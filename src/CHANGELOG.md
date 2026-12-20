@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.2](https://github.com/vezaynk/landbridge/compare/nuget-v0.0.1...nuget-v0.0.2) (2026-12-20)
+
+
+### Features
+
+* **liveset:** expand docs, add reactive Where expressions, LiveIndex.By, paced writes, and explicit state machines ([#443](https://github.com/vezaynk/landbridge/issues/443)) ([9a03f27](https://github.com/vezaynk/landbridge/commit/9a03f27b44c725affa5e2ac486eb041cf655cc7a))
+
 ## 0.0.1 (2026-12-20)
 
 
