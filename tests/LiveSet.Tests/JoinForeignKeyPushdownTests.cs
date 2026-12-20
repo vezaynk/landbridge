@@ -276,6 +276,109 @@ public sealed class JoinForeignKeyPushdownTests
     }
 
     [Fact]
+    public void InitialLoading_FkSetChange_BothReentrantlyDuringFirstSnapshotAndBeforeFirstSnapshot_RetainsOverlappingParentsWithoutEviction()
+    {
+        // Part 1: Re-entrant FK-set switch inside a parent Connect() subscriber when the first IN ('u1', 'u2') snapshot
+        // applies rows (before lease.NotifySnapshot() transitions InitialLoading -> Active).
+        var tasksSource = new InMemoryLiveSource<TaskRow, int>(t => t.Id);
+        var usersSource = new InMemoryLiveSource<User, string>(u => u.Id);
+
+        tasksSource.Default.Reset([
+            new TaskRow(1, "p1-a", ProjectId: 1, AssigneeId: "u1"),
+            new TaskRow(2, "p1-b", ProjectId: 1, AssigneeId: "u2"),
+            new TaskRow(3, "p2-a", ProjectId: 2, AssigneeId: "u2"),
+            new TaskRow(4, "p2-b", ProjectId: 2, AssigneeId: "u3"),
+        ]);
+        usersSource.Default.Reset([
+            new User("u1", "Alice"),
+            new User("u2", "Bob"),
+            new User("u3", "Carol"),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<TaskRow, int>(t => t.Id, t => t.InMemory(tasksSource).OnDemand())
+            .AddTable<User, string>(u => u.Id, u => u.InMemory(usersSource).OnDemand());
+
+        using var root = services.BuildServiceProvider();
+        using var scope1 = root.CreateScope();
+        var tasks1 = scope1.ServiceProvider.GetRequiredService<ILiveTable<TaskRow, int>>();
+        var users1 = scope1.ServiceProvider.GetRequiredService<ILiveTable<User, string>>();
+        using var rawUsers1 = users1.Connect().AsObservableCache();
+        using var projectVar1 = new ReactiveVar<int>(1);
+
+        usersSource.Default.DeferSubsetLoads = true;
+
+        var stream1 = tasks1
+            .Where(t => t.ProjectId == projectVar1.Value)
+            .LeftJoin(users1, t => t.AssigneeId, (task, user) => (task.Id, UserName: user?.Name));
+        using var cache1 = stream1.AsObservableCache();
+
+        var switchedReentrantly = false;
+        using var reentrantTrigger = users1.Connect().Subscribe(_ =>
+        {
+            if (!switchedReentrantly && rawUsers1.Lookup("u2").HasValue)
+            {
+                switchedReentrantly = true;
+                projectVar1.Value = 2;
+            }
+        });
+
+        var firstSubset = new LiveSubset(where: LiveWhereNode.In(nameof(User.Id), ["u1", "u2"]));
+        Assert.True(usersSource.Default.TryCompleteSubset(firstSubset));
+        Assert.True(switchedReentrantly);
+
+        // Overlapping parent "u2" ("Bob") must remain retained in users1 and matched on task 3 while IN ('u2', 'u3') is still deferred!
+        Assert.True(rawUsers1.Lookup("u2").HasValue);
+        Assert.Equal([(3, "Bob"), (4, (string?)null)], cache1.Items.OrderBy(x => x.Id));
+
+        // Completing IN ('u2', 'u3') resolves task 4 ("Carol") and evicts "u1":
+        usersSource.Default.CompleteDeferredSubsets();
+        Assert.Equal([(3, "Bob"), (4, "Carol")], cache1.Items.OrderBy(x => x.Id));
+        Assert.Equal(["u2", "u3"], rawUsers1.Keys.Order());
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+
+        // Part 2: FK-set switch in scope2 BEFORE the first parent subset has delivered any snapshot yet:
+        using var scope2 = root.CreateScope();
+        var tasks2 = scope2.ServiceProvider.GetRequiredService<ILiveTable<TaskRow, int>>();
+        var users2 = scope2.ServiceProvider.GetRequiredService<ILiveTable<User, string>>();
+        using var rawUsers2 = users2.Connect().AsObservableCache();
+        using var projectVar2 = new ReactiveVar<int>(1);
+
+        usersSource.Default.Reset([
+            new User("u1", "Alice"),
+            new User("u2", "Bob"),
+            new User("u3", "Carol"),
+        ]);
+        // Clear scope1's subscription first so scope2 starts fresh deferred loads:
+        cache1.Dispose();
+        reentrantTrigger.Dispose();
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(2)));
+
+        var stream2 = tasks2
+            .Where(t => t.ProjectId == projectVar2.Value)
+            .LeftJoin(users2, t => t.AssigneeId, (task, user) => (task.Id, UserName: user?.Name));
+        using var cache2 = stream2.AsObservableCache();
+        Assert.False(stream2.Sources.All(s => s.IsSynced));
+
+        // Switch project 1 -> 2 while IN ('u1', 'u2') is still in flight; IN ('u1', 'u2') stays retained until IN ('u2', 'u3') lands!
+        projectVar2.Value = 2;
+        Assert.Equal(2, usersSource.Default.ActiveSubsets.Count);
+
+        // If the earlier IN ('u1', 'u2') response arrives first, "u2" ("Bob") immediately populates task 3 while IsSynced waits for IN ('u2', 'u3'):
+        Assert.True(usersSource.Default.TryCompleteSubset(firstSubset));
+        Assert.Equal([(3, "Bob"), (4, (string?)null)], cache2.Items.OrderBy(x => x.Id));
+        Assert.False(stream2.Sources.All(s => s.IsSynced));
+
+        // Now IN ('u2', 'u3') arrives -> task 4 resolves, IsSynced flips true, and IN ('u1', 'u2') is released!
+        usersSource.Default.CompleteDeferredSubsets();
+        Assert.True(stream2.Sources.All(s => s.IsSynced));
+        Assert.Equal([(3, "Bob"), (4, "Carol")], cache2.Items.OrderBy(x => x.Id));
+        Assert.Equal(["u2", "u3"], rawUsers2.Keys.Order());
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
     public void CrossQueryDeduplication_DifferentArrivalOrders_CollapseToSingleSharedInSubset()
     {
         var tasksSource = new InMemoryLiveSource<TaskRow, int>(t => t.Id);

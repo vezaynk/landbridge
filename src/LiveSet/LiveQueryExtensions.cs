@@ -1256,7 +1256,7 @@ public static class LiveQueryExtensions
     {
         public sealed record WaitingInitialLeft : JoinFkLeasePhase;
 
-        public sealed record InitialLoading(JoinSubsetLease Current) : JoinFkLeasePhase;
+        public sealed record InitialLoading(JoinSubsetLease Current, JoinSubsetLease? Retained = null) : JoinFkLeasePhase;
 
         public sealed record Active(JoinSubsetLease? Current, JoinSubsetLease? Revalidating = null) : JoinFkLeasePhase;
 
@@ -1364,6 +1364,7 @@ public static class LiveQueryExtensions
                             }
 
                             init.Current.Handle.Dispose();
+                            init.Retained?.Handle.Dispose();
                             break;
 
                         case JoinFkLeasePhase.Active active:
@@ -1395,12 +1396,55 @@ public static class LiveQueryExtensions
                                 break;
                             }
 
-                            var lease = AcquireLeaseUnderGate(desiredSubset, out var alreadyLoaded);
-                            _leasePhase = alreadyLoaded
-                                ? new JoinFkLeasePhase.Active(lease)
-                                : new JoinFkLeasePhase.InitialLoading(lease);
-                            init.Current.Handle.Dispose();
-                            markLoaded = alreadyLoaded;
+                            if (init.Retained is { } retainedMatch && retainedMatch.Subset == desiredSubset)
+                            {
+                                var staleCurrent = init.Current.Handle;
+                                if (_rightTable.GetSubsetRetainedKeysUnderGate(retainedMatch.Subset) is not null)
+                                {
+                                    _leasePhase = new JoinFkLeasePhase.Active(retainedMatch);
+                                    markLoaded = true;
+                                }
+                                else
+                                {
+                                    _leasePhase = new JoinFkLeasePhase.InitialLoading(retainedMatch);
+                                }
+
+                                staleCurrent.Dispose();
+                                break;
+                            }
+
+                            var candidate = AcquireLeaseUnderGate(desiredSubset, out var alreadyLoaded);
+                            if (alreadyLoaded)
+                            {
+                                var oldCurrent = init.Current.Handle;
+                                var oldRetained = init.Retained?.Handle;
+                                _leasePhase = new JoinFkLeasePhase.Active(candidate);
+                                oldCurrent.Dispose();
+                                oldRetained?.Dispose();
+                                markLoaded = true;
+                            }
+                            else if (_rightTable.GetSubsetRetainedKeysUnderGate(init.Current.Subset) is not null)
+                            {
+                                // OnSubsetSnapshot already populated init.Current's rows (re-entrant callback before NotifySnapshot):
+                                // promote init.Current to Active.Current while candidate revalidates, so overlapping parent keys stay retained.
+                                var oldRetained = init.Retained?.Handle;
+                                _leasePhase = new JoinFkLeasePhase.Active(init.Current, candidate);
+                                oldRetained?.Dispose();
+                                markLoaded = true;
+                            }
+                            else if (init.Retained is { } existingRetained)
+                            {
+                                // init.Current has not loaded any rows yet; cancel it and keep the earlier retained lease alive.
+                                var unloadedCurrent = init.Current.Handle;
+                                _leasePhase = new JoinFkLeasePhase.InitialLoading(candidate, existingRetained);
+                                unloadedCurrent.Dispose();
+                            }
+                            else
+                            {
+                                // Retain init.Current until candidate's snapshot lands so overlapping parent keys are never evicted mid-flight.
+                                _leasePhase = new JoinFkLeasePhase.InitialLoading(candidate, Retained: init.Current);
+                            }
+
                             break;
                         }
 
@@ -1463,7 +1507,9 @@ public static class LiveQueryExtensions
                         if (_leasePhase is JoinFkLeasePhase.InitialLoading init
                             && ReferenceEquals(init.Current.Handle, box.Handle))
                         {
+                            var oldRetained = init.Retained?.Handle;
                             _leasePhase = new JoinFkLeasePhase.Active(init.Current);
+                            oldRetained?.Dispose();
                             markLoadedNow = true;
                         }
                         else if (_leasePhase is JoinFkLeasePhase.Active { Revalidating: { } rev } activeNow
@@ -1541,6 +1587,7 @@ public static class LiveQueryExtensions
                 {
                     case JoinFkLeasePhase.InitialLoading init:
                         current = init.Current.Handle;
+                        revalidating = init.Retained?.Handle;
                         break;
                     case JoinFkLeasePhase.Active active:
                         current = active.Current?.Handle;
