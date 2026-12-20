@@ -502,6 +502,89 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<TValue?> value) =>
         LookupSlots(value.Select(static v => v is not null ? Slot.Of(v) : Slot.None));
 
+    internal IObservable<IChangeSet<TRow, TKey>> LookupQueries(IObservable<SlotQuery> queries) =>
+        Observable.Create<IChangeSet<TRow, TKey>>(observer =>
+        {
+            var built = Acquire();
+            IDisposable? subscription = null;
+            var ended = 0;
+
+            void Fault(Exception error)
+            {
+                if (Interlocked.Exchange(ref ended, 1) == 0)
+                {
+                    subscription?.Dispose();
+                    try
+                    {
+                        observer.OnError(error);
+                    }
+#pragma warning disable CA1031
+                    catch (Exception)
+#pragma warning restore CA1031
+                    {
+                    }
+                }
+            }
+
+            void Complete()
+            {
+                if (Interlocked.Exchange(ref ended, 1) == 0)
+                {
+                    subscription?.Dispose();
+                    try
+                    {
+                        observer.OnCompleted();
+                    }
+#pragma warning disable CA1031
+                    catch (Exception)
+#pragma warning restore CA1031
+                    {
+                    }
+                }
+            }
+
+            void DeliverNext(IChangeSet<TRow, TKey> changes)
+            {
+                if (Volatile.Read(ref ended) != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    observer.OnNext(changes);
+                }
+#pragma warning disable CA1031
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    Fault(ex);
+                }
+            }
+
+            try
+            {
+                subscription = FollowSlotQueries(built, queries, DeliverNext, Fault, Complete);
+                if (Volatile.Read(ref ended) != 0)
+                {
+                    subscription.Dispose();
+                }
+            }
+            catch
+            {
+                subscription?.Dispose();
+                Release(built);
+                throw;
+            }
+
+            return Disposable.Create(() =>
+            {
+                Interlocked.Exchange(ref ended, 1);
+                subscription?.Dispose();
+                Release(built);
+            });
+        });
+
     internal IObservable<IChangeSet<TRow, TKey>> LookupSlots(IObservable<Slot> slots) =>
         Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
@@ -1075,6 +1158,195 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         public bool HasGroup => Kind != SlotKind.None;
     }
 
+    internal readonly record struct SlotQuery(Slot[] Slots)
+    {
+        public static SlotQuery Empty { get; } = new([]);
+
+        public static SlotQuery OfSingle(Slot slot) => slot.HasGroup ? new([slot]) : Empty;
+
+        public bool EquivalentTo(SlotQuery other)
+        {
+            var a = Slots;
+            var b = other.Slots;
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+
+            if (a is null || b is null || a.Length != b.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < a.Length; i++)
+            {
+                if (!a[i].Equals(b[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private static IDisposable FollowSlotQueries(
+        Built built,
+        IObservable<SlotQuery> queries,
+        Action<IChangeSet<TRow, TKey>> onNext,
+        Action<Exception> onError,
+        Action onCompleted)
+    {
+        var queryGate = new Lock();
+        var current = new Dictionary<TKey, TRow>();
+        var subscriptions = new CompositeDisposable();
+        var hasQuery = false;
+        var activeQuery = SlotQuery.Empty;
+        MultiWatcherEntry? activeWatcher = null;
+
+        var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
+            queryGate,
+            () =>
+            {
+                built.DetachMultiWatcher(activeWatcher);
+                activeWatcher = null;
+                hasQuery = false;
+                activeQuery = SlotQuery.Empty;
+                current.Clear();
+            },
+            subscriptions,
+            onNext,
+            onError,
+            onCompleted);
+
+        void OnDelta(MultiWatcherEntry watcher, long batchVersion, List<LiveIndexRowDelta<TRow, TKey>> deltas)
+        {
+            lock (queryGate)
+            {
+                if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
+                {
+                    return;
+                }
+
+                var output = LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas(current, deltas);
+                delivery.EnqueueChangesUnderGate(output);
+            }
+
+            delivery.Drain();
+        }
+
+        void OnQuery(SlotQuery nextQuery)
+        {
+            lock (queryGate)
+            {
+                if (delivery.IsDisposed)
+                {
+                    return;
+                }
+
+                if (hasQuery && activeQuery.EquivalentTo(nextQuery))
+                {
+                    return;
+                }
+
+                var snapshot = built.SwitchMultiWatcherAndSnapshot(activeWatcher, nextQuery.Slots, OnDelta, out var nextWatcher);
+                hasQuery = true;
+                activeQuery = nextQuery;
+                activeWatcher = nextWatcher;
+
+                ChangeSet<TRow, TKey>? output = null;
+                if (snapshot is null || snapshot.Count == 0)
+                {
+                    if (current.Count > 0)
+                    {
+                        output = new ChangeSet<TRow, TKey>(current.Count);
+                        foreach (var (k, prev) in current)
+                        {
+                            output.Add(new Change<TRow, TKey>(ChangeReason.Remove, k, prev));
+                        }
+
+                        current.Clear();
+                    }
+                }
+                else
+                {
+                    if (current.Count > 0)
+                    {
+                        List<TKey>? removed = null;
+                        foreach (var k in current.Keys)
+                        {
+                            if (!snapshot.ContainsKey(k))
+                            {
+                                (removed ??= []).Add(k);
+                            }
+                        }
+
+                        if (removed is not null)
+                        {
+                            output ??= new ChangeSet<TRow, TKey>();
+                            foreach (var k in removed)
+                            {
+                                if (current.Remove(k, out var prev))
+                                {
+                                    output.Add(new Change<TRow, TKey>(ChangeReason.Remove, k, prev));
+                                }
+                            }
+                        }
+                    }
+
+                    foreach (var (k, row) in snapshot)
+                    {
+                        if (current.TryGetValue(k, out var existing))
+                        {
+                            if (!ReferenceEquals(existing, row))
+                            {
+                                current[k] = row;
+                                (output ??= new ChangeSet<TRow, TKey>()).Add(
+                                    new Change<TRow, TKey>(ChangeReason.Update, k, row, DynamicData.Kernel.Optional.Some(existing)));
+                            }
+                        }
+                        else
+                        {
+                            current[k] = row;
+                            (output ??= new ChangeSet<TRow, TKey>()).Add(new Change<TRow, TKey>(ChangeReason.Add, k, row));
+                        }
+                    }
+                }
+
+                delivery.EnqueueChangesUnderGate(output);
+            }
+
+            delivery.Drain();
+        }
+
+        subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
+        bool skip;
+        lock (queryGate) skip = delivery.IsDisposed;
+        if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
+        lock (queryGate) skip = delivery.IsDisposed;
+        if (!skip) subscriptions.Add(queries.Subscribe(OnQuery, delivery.EnqueueError));
+
+        return Disposable.Create(delivery.DisposeQueue);
+    }
+
+    private sealed class MultiWatcherEntry(
+        long attachedAtVersion,
+        HashSet<Slot> slots,
+        Action<MultiWatcherEntry, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
+    {
+        private bool _active = true;
+
+        public bool IsActive => Volatile.Read(ref _active);
+
+        public long AttachedAtVersion { get; } = attachedAtVersion;
+
+        public HashSet<Slot> Slots { get; } = slots;
+
+        public Action<MultiWatcherEntry, long, List<LiveIndexRowDelta<TRow, TKey>>> Callback { get; } = callback;
+
+        public void Deactivate() => Volatile.Write(ref _active, false);
+    }
+
     private sealed class WatcherEntry(
         long attachedAtVersion,
         Action<WatcherEntry, long, Dictionary<TKey, TRow>?, IReadOnlySet<TKey>, HashSet<TKey>?, HashSet<TKey>?> callback)
@@ -1097,6 +1369,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         private readonly Dictionary<TKey, (Slot Slot, TRow Row)> _rows = [];
         private readonly Dictionary<Slot, Dictionary<TKey, TRow>> _groups = [];
         private readonly Dictionary<Slot, List<WatcherEntry>> _watchers = [];
+        private readonly List<MultiWatcherEntry> _multiWatchers = [];
         private readonly Dictionary<TKey, Exception> _failures = [];
         private long _version;
         private bool _terminated;
@@ -1185,12 +1458,88 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             }
         }
 
+        public Dictionary<TKey, TRow>? SwitchMultiWatcherAndSnapshot(
+            MultiWatcherEntry? previousWatcher,
+            Slot[] nextSlots,
+            Action<MultiWatcherEntry, long, List<LiveIndexRowDelta<TRow, TKey>>> callback,
+            out MultiWatcherEntry? nextWatcher)
+        {
+            lock (_dataGate)
+            {
+                DetachMultiWatcherCore(previousWatcher);
+                if (IsTerminated || nextSlots is not { Length: > 0 })
+                {
+                    nextWatcher = null;
+                    return null;
+                }
+
+                var set = new HashSet<Slot>(nextSlots.Length);
+                for (var i = 0; i < nextSlots.Length; i++)
+                {
+                    if (nextSlots[i].HasGroup)
+                    {
+                        set.Add(nextSlots[i]);
+                    }
+                }
+
+                if (set.Count == 0)
+                {
+                    nextWatcher = null;
+                    return null;
+                }
+
+                var entry = new MultiWatcherEntry(_version, set, callback);
+                _multiWatchers.Add(entry);
+                nextWatcher = entry;
+
+                Dictionary<TKey, TRow>? result = null;
+                foreach (var s in set)
+                {
+                    if (_groups.TryGetValue(s, out var group) && group.Count > 0)
+                    {
+                        result ??= new Dictionary<TKey, TRow>(group.Count);
+                        foreach (var (k, r) in group)
+                        {
+                            result[k] = r;
+                        }
+                    }
+                }
+
+                return result;
+            }
+        }
+
+        public void DetachMultiWatcher(MultiWatcherEntry? entry)
+        {
+            if (entry is null)
+            {
+                return;
+            }
+
+            lock (_dataGate)
+            {
+                DetachMultiWatcherCore(entry);
+            }
+        }
+
+        private void DetachMultiWatcherCore(MultiWatcherEntry? entry)
+        {
+            if (entry is null)
+            {
+                return;
+            }
+
+            entry.Deactivate();
+            _multiWatchers.Remove(entry);
+        }
+
         public void Apply(IChangeSet<TRow, TKey> changes, Func<TRow, TValue> selector)
         {
             Exception? firstFailure;
             bool publishFailure;
             long batchVersion;
             List<(WatcherEntry[] Watchers, Dictionary<TKey, TRow>? Snapshot, HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>? deliveries = null;
+            List<(MultiWatcherEntry Watcher, List<LiveIndexRowDelta<TRow, TKey>> Deltas)>? multiDeliveries = null;
 
             lock (_dataGate)
             {
@@ -1201,6 +1550,30 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
                 batchVersion = ++_version;
                 Dictionary<Slot, (HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>? affected = null;
+                Dictionary<MultiWatcherEntry, List<LiveIndexRowDelta<TRow, TKey>>>? perMulti = null;
+
+                void NotifyMulti(TKey key, Slot prevSlot, Slot nextSlot, TRow? nextRow, ChangeReason reason)
+                {
+                    for (var i = 0; i < _multiWatchers.Count; i++)
+                    {
+                        var mw = _multiWatchers[i];
+                        var wasIn = prevSlot.HasGroup && mw.Slots.Contains(prevSlot);
+                        var isIn = nextSlot.HasGroup && mw.Slots.Contains(nextSlot);
+                        if (!wasIn && !isIn)
+                        {
+                            continue;
+                        }
+
+                        perMulti ??= new(ReferenceEqualityComparer.Instance);
+                        if (!perMulti.TryGetValue(mw, out var list))
+                        {
+                            list = [];
+                            perMulti.Add(mw, list);
+                        }
+
+                        list.Add(new LiveIndexRowDelta<TRow, TKey>(key, isIn, isIn ? nextRow : default, reason));
+                    }
+                }
 
                 void MarkTouched(Slot slot, TKey key, bool updated = false, bool refreshed = false)
                 {
@@ -1262,6 +1635,10 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         {
                             RemoveFromGroup(prev.Slot, change.Key);
                             MarkTouched(prev.Slot, change.Key);
+                            if (_multiWatchers.Count > 0)
+                            {
+                                NotifyMulti(change.Key, prev.Slot, Slot.None, default, ChangeReason.Remove);
+                            }
                         }
 
                         continue;
@@ -1303,12 +1680,21 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                                 SetInGroup(nextSlot, change.Key, change.Current);
                                 MarkTouched(nextSlot, change.Key);
                             }
+
+                            if (_multiWatchers.Count > 0)
+                            {
+                                NotifyMulti(change.Key, prev.Slot, nextSlot, nextSlot.HasGroup ? change.Current : default, change.Reason);
+                            }
                         }
                         else
                         {
                             _rows[change.Key] = (nextSlot, change.Current);
                             SetInGroup(nextSlot, change.Key, change.Current);
                             MarkTouched(nextSlot, change.Key);
+                            if (_multiWatchers.Count > 0)
+                            {
+                                NotifyMulti(change.Key, Slot.None, nextSlot, nextSlot.HasGroup ? change.Current : default, change.Reason);
+                            }
                         }
                     }
                 }
@@ -1330,6 +1716,15 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         }
                     }
                 }
+
+                if (perMulti is { Count: > 0 })
+                {
+                    multiDeliveries = new(perMulti.Count);
+                    foreach (var (mw, list) in perMulti)
+                    {
+                        multiDeliveries.Add((mw, list));
+                    }
+                }
             }
 
             if (!IsTerminated && publishFailure)
@@ -1337,23 +1732,43 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                 Failure.OnNext(firstFailure);
             }
 
-            if (IsTerminated || deliveries is null)
+            if (IsTerminated)
             {
                 return;
             }
 
-            foreach (var (watchers, snapshot, touched, updated, refreshed) in deliveries)
+            if (deliveries is not null)
             {
-                foreach (var entry in watchers)
+                foreach (var (watchers, snapshot, touched, updated, refreshed) in deliveries)
+                {
+                    foreach (var entry in watchers)
+                    {
+                        if (IsTerminated)
+                        {
+                            return;
+                        }
+
+                        if (entry.IsActive)
+                        {
+                            entry.Callback(entry, batchVersion, snapshot, touched, updated, refreshed);
+                        }
+                    }
+                }
+            }
+
+            if (multiDeliveries is not null)
+            {
+                for (var i = 0; i < multiDeliveries.Count; i++)
                 {
                     if (IsTerminated)
                     {
                         return;
                     }
 
-                    if (entry.IsActive)
+                    var (mw, deltas) = multiDeliveries[i];
+                    if (mw.IsActive)
                     {
-                        entry.Callback(entry, batchVersion, snapshot, touched, updated, refreshed);
+                        mw.Callback(mw, batchVersion, deltas);
                     }
                 }
             }
@@ -1366,6 +1781,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             {
                 Volatile.Write(ref _terminated, true);
                 _watchers.Clear();
+                _multiWatchers.Clear();
                 _groups.Clear();
                 _rows.Clear();
                 _failures.Clear();
@@ -1389,11 +1805,21 @@ internal interface IRegisteredTableIndex<TRow, TKey>
 
     bool IsBuiltOn(ILiveTable<TRow, TKey> table);
 
-    bool TryBindEquality(object? rawValue, bool isNullLookup, out object lookupToken);
+    bool TryPlanWhere(ColumnClauseGroup group, out RegisteredIndexWherePlan plan);
+
+    bool TryPlanOrderedWindow(
+        LiveSortDirection direction,
+        object? customOrderComparer,
+        ColumnClauseGroup? sameColumnWhere,
+        out object windowPlan);
 
     IObservable<IChangeSet<TRow, TKey>> LookupConstant(ILiveTable<TRow, TKey> table, object lookupToken);
 
     IObservable<IChangeSet<TRow, TKey>> LookupReactive(ILiveTable<TRow, TKey> table, IObservable<object> lookupTokens);
+
+    IObservable<IChangeSet<TRow, TKey>> WatchOrderedWindow(
+        ILiveTable<TRow, TKey> table,
+        IObservable<OrderedWindowRequest<TRow>> requests);
 }
 
 internal sealed class RegisteredTableIndex<TRow, TKey, TValue>(
@@ -1417,59 +1843,126 @@ internal sealed class RegisteredTableIndex<TRow, TKey, TValue>(
     public bool IsBuiltOn(ILiveTable<TRow, TKey> table) =>
         LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect).IsBuilt;
 
-    public bool TryBindEquality(object? rawValue, bool isNullLookup, out object lookupToken)
+    public bool TryPlanWhere(ColumnClauseGroup group, out RegisteredIndexWherePlan plan)
     {
+        plan = default;
         if (!SupportsAutomaticRouting)
         {
-            lookupToken = default!;
             return false;
         }
 
-        if (isNullLookup || rawValue is null)
+        for (var i = 0; i < group.Clauses.Count; i++)
         {
-            // If TValue is a non-nullable value type (e.g. int), IS NULL matches 0 rows (Slot.None).
-            lookupToken = _canHoldNull
-                ? LiveIndexHost<TRow, TKey, TValue>.Slot.Null
-                : LiveIndexHost<TRow, TKey, TValue>.Slot.None;
-            return true;
-        }
-
-        if (rawValue is TValue direct)
-        {
-            lookupToken = LiveIndexHost<TRow, TKey, TValue>.Slot.Of(direct);
-            return true;
-        }
-
-        try
-        {
-            var converted = LiveSubsetTranslator.ConvertValue(rawValue, _underlyingType);
-            if (converted is TValue typed
-                && Equals(LiveSubsetTranslator.ConvertValue(converted, rawValue.GetType()), rawValue))
+            var c = group.Clauses[i];
+            switch (c.Kind)
             {
-                lookupToken = LiveIndexHost<TRow, TKey, TValue>.Slot.Of(typed);
-                return true;
+                case InMemoryClauseKind.IsNull:
+                    plan = new RegisteredIndexWherePlan(
+                        _canHoldNull
+                            ? LiveIndexHost<TRow, TKey, TValue>.SlotQuery.OfSingle(LiveIndexHost<TRow, TKey, TValue>.Slot.Null)
+                            : LiveIndexHost<TRow, TKey, TValue>.SlotQuery.Empty,
+                        IndexPlanPriority.ExactPoint,
+                        CoveredClauseCount: 1,
+                        IsExact: true);
+                    return true;
+
+                case InMemoryClauseKind.Comparison when c.ComparisonOperator == LiveComparisonOperator.Equal:
+                    if (c.Value is null)
+                    {
+                        plan = new RegisteredIndexWherePlan(
+                            _canHoldNull
+                                ? LiveIndexHost<TRow, TKey, TValue>.SlotQuery.OfSingle(LiveIndexHost<TRow, TKey, TValue>.Slot.Null)
+                                : LiveIndexHost<TRow, TKey, TValue>.SlotQuery.Empty,
+                            IndexPlanPriority.ExactPoint,
+                            CoveredClauseCount: 1,
+                            IsExact: true);
+                        return true;
+                    }
+
+                    if (RegisteredIndexScalarBinder.TryBindNonNullScalar<TValue>(c.Value, _underlyingType, out var singleVal))
+                    {
+                        plan = new RegisteredIndexWherePlan(
+                            LiveIndexHost<TRow, TKey, TValue>.SlotQuery.OfSingle(LiveIndexHost<TRow, TKey, TValue>.Slot.Of(singleVal)),
+                            IndexPlanPriority.ExactPoint,
+                            CoveredClauseCount: 1,
+                            IsExact: true);
+                        return true;
+                    }
+
+                    break;
+
+                case InMemoryClauseKind.In when c.InValues is not null:
+                {
+                    var slots = new List<LiveIndexHost<TRow, TKey, TValue>.Slot>(c.InValues.Count);
+                    var allBound = true;
+                    for (var j = 0; j < c.InValues.Count; j++)
+                    {
+                        if (!RegisteredIndexScalarBinder.TryBindNonNullScalar<TValue>(c.InValues[j], _underlyingType, out var v))
+                        {
+                            allBound = false;
+                            break;
+                        }
+
+                        var s = LiveIndexHost<TRow, TKey, TValue>.Slot.Of(v);
+                        if (!slots.Contains(s))
+                        {
+                            slots.Add(s);
+                        }
+                    }
+
+                    if (!allBound)
+                    {
+                        break;
+                    }
+
+                    var sq = slots.Count == 0
+                        ? LiveIndexHost<TRow, TKey, TValue>.SlotQuery.Empty
+                        : new LiveIndexHost<TRow, TKey, TValue>.SlotQuery([.. slots]);
+                    var prio = slots.Count <= 1 ? IndexPlanPriority.ExactPoint : IndexPlanPriority.ExactMultiPoint;
+                    plan = new RegisteredIndexWherePlan(sq, prio, CoveredClauseCount: 1, IsExact: true);
+                    return true;
+                }
             }
         }
-#pragma warning disable CA1031
-        catch (Exception)
-#pragma warning restore CA1031
-        {
-        }
 
-        lookupToken = default!;
+        return false;
+    }
+
+    public bool TryPlanOrderedWindow(
+        LiveSortDirection direction,
+        object? customOrderComparer,
+        ColumnClauseGroup? sameColumnWhere,
+        out object windowPlan)
+    {
+        windowPlan = default!;
         return false;
     }
 
     public IObservable<IChangeSet<TRow, TKey>> LookupConstant(ILiveTable<TRow, TKey> table, object lookupToken)
     {
-        var slot = (LiveIndexHost<TRow, TKey, TValue>.Slot)lookupToken;
-        return LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect)
-            .LookupSlots(Observable.Return(slot));
+        var sq = (LiveIndexHost<TRow, TKey, TValue>.SlotQuery)lookupToken;
+        var host = LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect);
+        if (sq.Slots.Length == 1)
+        {
+            return host.LookupSlots(Observable.Return(sq.Slots[0]));
+        }
+
+        if (sq.Slots.Length == 0)
+        {
+            return host.LookupSlots(Observable.Return(LiveIndexHost<TRow, TKey, TValue>.Slot.None));
+        }
+
+        return host.LookupQueries(Observable.Return(sq));
     }
 
     public IObservable<IChangeSet<TRow, TKey>> LookupReactive(ILiveTable<TRow, TKey> table, IObservable<object> lookupTokens)
     {
         var host = LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect);
-        return host.LookupSlots(lookupTokens.Select(static tok => (LiveIndexHost<TRow, TKey, TValue>.Slot)tok));
+        return host.LookupQueries(lookupTokens.Select(static tok => (LiveIndexHost<TRow, TKey, TValue>.SlotQuery)tok));
     }
+
+    public IObservable<IChangeSet<TRow, TKey>> WatchOrderedWindow(
+        ILiveTable<TRow, TKey> table,
+        IObservable<OrderedWindowRequest<TRow>> requests) =>
+        throw new NotSupportedException();
 }
