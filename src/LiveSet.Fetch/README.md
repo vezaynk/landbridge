@@ -1,7 +1,7 @@
 # LiveSet.Fetch
 
-Pull LiveSet tables from an async delegate, like TanStack DB's `queryCollectionOptions`. HTTP is the caller's
-`HttpClient`; the package is not tied to one client.
+Pull [LiveSet](https://github.com/vezaynk/landbridge/blob/master/src/LiveSet/README.md) tables from an async delegate, like TanStack DB's `queryCollectionOptions`. HTTP is the caller's
+`HttpClient`; the package is not tied to one client. See the [LiveSet User Guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md).
 
 ```csharp
 builder.Services.AddLiveSet()
