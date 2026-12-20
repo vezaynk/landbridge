@@ -322,13 +322,6 @@ public sealed class LiveDraftTransaction : IDisposable
         public sealed record RolledBack(Exception Error) : DraftPhase;
     }
 
-    private enum CallbackCollectState : byte
-    {
-        Idle = 0,
-        Collecting = 1,
-        DisposedWhileCollecting = 2,
-    }
-
     private readonly LiveTransactionRunner _runner;
     private readonly LiveScope _scope;
     private readonly IServiceProvider _services;
@@ -342,11 +335,11 @@ public sealed class LiveDraftTransaction : IDisposable
     private readonly List<LiveTransactionRunner.IDraftTableState> _tableStates = [];
     private readonly Dictionary<object, LiveTransactionRunner.IDraftTableState> _tableStateByTable = new(ReferenceEqualityComparer.Instance);
     private readonly Queue<(ILiveTransactionParticipant Participant, LiveTransaction StepTx)> _pendingPublishes = [];
+    private readonly HashSet<int> _collectingThreads = [];
 
     private DraftPhase _phase = new DraftPhase.Pending();
     private LiveContext? _originContext;
     private ClaimsPrincipal? _originUser;
-    private CallbackCollectState _collectState = CallbackCollectState.Idle;
 
     internal LiveDraftTransaction(
         LiveTransactionRunner runner,
@@ -410,20 +403,20 @@ public sealed class LiveDraftTransaction : IDisposable
         ArgumentNullException.ThrowIfNull(mutate);
         _runner.ThrowIfDisposed();
 
+        var currentThread = Environment.CurrentManagedThreadId;
         using (_scope.Enter())
         {
-            if (_collectState != CallbackCollectState.Idle)
+            if (_collectingThreads.Contains(currentThread))
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
 
             FlushPendingPublishesUnderGate();
             EnsurePendingForMutateUnderGate();
-            _collectState = CallbackCollectState.Collecting;
+            _collectingThreads.Add(currentThread);
         }
 
         LiveTransactionRunner.Builder builder;
-        var finishDeferredDispose = false;
         try
         {
             builder = new LiveTransactionRunner.Builder(_services);
@@ -433,31 +426,17 @@ public sealed class LiveDraftTransaction : IDisposable
         {
             using (_scope.Enter())
             {
-                var wasDisposed = _collectState == CallbackCollectState.DisposedWhileCollecting;
-                _collectState = CallbackCollectState.Idle;
-                if (wasDisposed && _phase is DraftPhase.Pending)
-                {
-                    AbortDraftUnderGate(new LiveDraftRolledBackException());
-                    finishDeferredDispose = true;
-                }
-            }
-
-            if (finishDeferredDispose)
-            {
-                FinishParticipantsAfterRollback(initiatingParticipant: null);
-            }
-        }
-
-        if (finishDeferredDispose)
-        {
-            using (_scope.Enter())
-            {
-                EnsurePendingForMutateUnderGate();
+                _collectingThreads.Remove(currentThread);
             }
         }
 
         if (builder.Plans.Count == 0)
         {
+            using (_scope.Enter())
+            {
+                EnsurePendingForMutateUnderGate();
+            }
+
             return;
         }
 
@@ -466,8 +445,7 @@ public sealed class LiveDraftTransaction : IDisposable
             IsMultiTable = true,
         };
         stepTx.SetState(LiveTransactionState.Pending);
-        var stepCts = CancellationTokenSource.CreateLinkedTokenSource(_abortCts.Token);
-        stepTx.ConfigureCoordinator(stepCts, (error, initiator) => OnStepExternallyAborted(error, initiator));
+        CancellationTokenSource? stepCts = null;
 
         var holds = new List<IDisposable>(builder.Plans.Count);
         var stepParticipants = new List<ILiveTransactionParticipant>(builder.Plans.Count);
@@ -490,10 +468,13 @@ public sealed class LiveDraftTransaction : IDisposable
                     if (_abortCts.IsCancellationRequested)
                     {
                         externalAbortError = new LiveContextChangedException();
-                        AbortDraftUnderGate(externalAbortError);
+                        AbortDraftUnderGate(externalAbortError, disposeCts: true);
                     }
                     else
                     {
+                        stepCts = CancellationTokenSource.CreateLinkedTokenSource(_abortCts.Token);
+                        stepTx.ConfigureCoordinator(stepCts, (error, initiator) => OnStepExternallyAborted(error, initiator));
+
                         var stepMutations = new List<(LiveTransactionRunner.ITablePlan Plan, object Mutations)>(builder.Plans.Count);
                         LiveContext? stepContext = _originContext;
                         ClaimsPrincipal? stepUser = _originUser;
@@ -536,7 +517,7 @@ public sealed class LiveDraftTransaction : IDisposable
 
                             externalAbortError = stepTx.AbortError ?? new LiveContextChangedException();
                             stepTx.TryFail(externalAbortError);
-                            AbortDraftUnderGate(externalAbortError);
+                            AbortDraftUnderGate(externalAbortError, disposeCts: true);
                         }
                         else
                         {
@@ -604,7 +585,7 @@ public sealed class LiveDraftTransaction : IDisposable
         {
             if (!acceptedStep)
             {
-                stepCts.Dispose();
+                stepCts?.Dispose();
             }
 
             for (var i = holds.Count - 1; i >= 0; i--)
@@ -634,11 +615,12 @@ public sealed class LiveDraftTransaction : IDisposable
         Dictionary<object, object> mutationsByTable;
         LiveContext? originContext;
         ClaimsPrincipal? originUser;
+        CancellationToken commitToken = default;
 
         Exception? commitCancelledError = null;
         using (_scope.Enter())
         {
-            if (_collectState != CallbackCollectState.Idle)
+            if (_collectingThreads.Contains(Environment.CurrentManagedThreadId))
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
@@ -688,7 +670,7 @@ public sealed class LiveDraftTransaction : IDisposable
             if (_abortCts.IsCancellationRequested)
             {
                 commitCancelledError = new LiveContextChangedException();
-                AbortDraftUnderGate(commitCancelledError);
+                AbortDraftUnderGate(commitCancelledError, disposeCts: true);
                 participantsSnapshot = [];
                 stepsSnapshot = [];
                 mutationsByTable = [];
@@ -697,6 +679,7 @@ public sealed class LiveDraftTransaction : IDisposable
             }
             else
             {
+                commitToken = _abortCts.Token;
                 _phase = new DraftPhase.Persisting();
                 Transaction.SetState(LiveTransactionState.Persisting);
                 for (var i = 0; i < _steps.Count; i++)
@@ -734,7 +717,7 @@ public sealed class LiveDraftTransaction : IDisposable
 
         originContext ??= _runner.ResolveCurrentContext();
         originUser ??= originContext?.User ?? Anonymous;
-        var context = new LiveTransactionContext(Transaction, _services, originUser, mutationsByTable, _abortCts.Token)
+        var context = new LiveTransactionContext(Transaction, _services, originUser, mutationsByTable, commitToken)
         {
             OriginContext = originContext,
             AllTransactions = stepsSnapshot.Count > 0 ? stepsSnapshot : [Transaction],
@@ -745,7 +728,7 @@ public sealed class LiveDraftTransaction : IDisposable
         {
             persistTask = (effectivePersist is not null
                 ? effectivePersist(context)
-                : LiveTransactionRunner.PersistAllParticipantsDefaultAsync(participantsSnapshot, Transaction, stepsSnapshot, _abortCts.Token))
+                : LiveTransactionRunner.PersistAllParticipantsDefaultAsync(participantsSnapshot, Transaction, stepsSnapshot, commitToken))
                 ?? Task.CompletedTask;
         }
 #pragma warning disable CA1031
@@ -780,7 +763,7 @@ public sealed class LiveDraftTransaction : IDisposable
         var didRollback = false;
         using (_scope.Enter())
         {
-            if (_collectState != CallbackCollectState.Idle)
+            if (_collectingThreads.Contains(Environment.CurrentManagedThreadId))
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
@@ -793,7 +776,7 @@ public sealed class LiveDraftTransaction : IDisposable
                 case DraftPhase.Completed:
                     throw new InvalidOperationException("Cannot manually roll back a draft transaction after Commit has started.");
                 case DraftPhase.Pending:
-                    AbortDraftUnderGate(new LiveDraftRolledBackException());
+                    AbortDraftUnderGate(new LiveDraftRolledBackException(), disposeCts: true);
                     didRollback = true;
                     break;
             }
@@ -814,15 +797,9 @@ public sealed class LiveDraftTransaction : IDisposable
         var didRollback = false;
         using (_scope.Enter())
         {
-            if (_collectState == CallbackCollectState.Collecting)
-            {
-                _collectState = CallbackCollectState.DisposedWhileCollecting;
-                return;
-            }
-
             if (_phase is DraftPhase.Pending)
             {
-                AbortDraftUnderGate(new LiveDraftRolledBackException());
+                AbortDraftUnderGate(new LiveDraftRolledBackException(), disposeCts: true);
                 didRollback = true;
             }
         }
@@ -886,7 +863,7 @@ public sealed class LiveDraftTransaction : IDisposable
         {
             if (_phase is DraftPhase.Pending or DraftPhase.Persisting)
             {
-                AbortDraftUnderGate(error);
+                AbortDraftUnderGate(error, disposeCts: _phase is DraftPhase.Pending);
                 didAbort = true;
             }
         }
@@ -897,7 +874,7 @@ public sealed class LiveDraftTransaction : IDisposable
         }
     }
 
-    private void AbortDraftUnderGate(Exception error)
+    private void AbortDraftUnderGate(Exception error, bool disposeCts)
     {
         _phase = new DraftPhase.RolledBack(error);
         _pendingPublishes.Clear();
@@ -915,7 +892,14 @@ public sealed class LiveDraftTransaction : IDisposable
         _tableStates.Clear();
         _tableStateByTable.Clear();
         Transaction.TryFail(error);
-        DisposeAbortCtsSafe();
+        if (disposeCts)
+        {
+            DisposeAbortCtsSafe();
+        }
+        else
+        {
+            CancelAbortCtsSafe();
+        }
     }
 
     private void FinishParticipantsAfterRollback(object? initiatingParticipant)
@@ -963,16 +947,12 @@ public sealed class LiveDraftTransaction : IDisposable
 
     private void CompleteCommittedDraft(List<ILiveTransactionParticipant> participants, List<LiveTransaction> steps)
     {
-        if (Transaction.State == LiveTransactionState.Failed)
-        {
-            return;
-        }
-
         var completed = false;
         using (_scope.Enter())
         {
             if (_phase is not DraftPhase.Persisting || Transaction.State == LiveTransactionState.Failed)
             {
+                DisposeAbortCtsSafe();
                 return;
             }
 
@@ -1010,6 +990,7 @@ public sealed class LiveDraftTransaction : IDisposable
         {
             if (_phase is DraftPhase.RolledBack or DraftPhase.Completed)
             {
+                DisposeAbortCtsSafe();
                 return;
             }
 
@@ -1042,7 +1023,7 @@ public sealed class LiveDraftTransaction : IDisposable
         }
     }
 
-    private void DisposeAbortCtsSafe()
+    private void CancelAbortCtsSafe()
     {
         try
         {
@@ -1054,6 +1035,11 @@ public sealed class LiveDraftTransaction : IDisposable
         catch (AggregateException)
         {
         }
+    }
+
+    private void DisposeAbortCtsSafe()
+    {
+        CancelAbortCtsSafe();
 
         for (var i = 0; i < _stepCtsList.Count; i++)
         {

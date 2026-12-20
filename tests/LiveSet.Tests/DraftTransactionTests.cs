@@ -470,4 +470,72 @@ public sealed class DraftTransactionTests
         Assert.Equal("committed-from-subscriber", todosCache.Lookup(4).Value.Title);
         Assert.Equal(2, projectsCache.Lookup(10).Value.OpenCount);
     }
+
+    [Fact]
+    public async Task BeginDraft_DisposeDuringInFlightMutateCallback_SameThreadDoubleDisposeAndCrossThread_RevertsImmediatelyBeforeReturning()
+    {
+        using var host = Host.Create();
+        host.Todos.Default.Reset([new Todo(1, "synced")]);
+
+        using var scope = host.CreateScope();
+        var txRunner = scope.Services.GetRequiredService<ILiveTransactions>();
+        using var cache = scope.Todos.Connect().AsObservableCache();
+
+        // 1. Same-thread Dispose() (called twice for idempotency) inside a Mutate callback reverts earlier steps BEFORE Dispose() returns
+        //    and causes Mutate to throw InvalidOperationException (wrapping LiveDraftRolledBackException, never ObjectDisposedException):
+        var sameThreadDraft = txRunner.BeginDraft(_ => Task.CompletedTask);
+        sameThreadDraft.Mutate(tx => tx.Update(scope.Todos, 1, t => t with { Title = "step-1-overlay" }));
+        Assert.Equal("step-1-overlay", cache.Lookup(1).Value.Title);
+        Assert.Equal(1, scope.Todos.PendingCount);
+
+        var sameThreadEx = Assert.Throws<InvalidOperationException>(() => sameThreadDraft.Mutate(tx =>
+        {
+            tx.Insert(scope.Todos, new Todo(2, "never-staged"));
+            sameThreadDraft.Dispose();
+
+            // Immediately upon Dispose() returning, the draft is already rolled back and overlays are already cleared!
+            Assert.Equal(LiveTransactionState.Failed, sameThreadDraft.State);
+            Assert.Equal(0, scope.Todos.PendingCount);
+            Assert.Equal("synced", cache.Lookup(1).Value.Title);
+
+            // Second Dispose() during the same callback is a safe idempotent no-op:
+            sameThreadDraft.Dispose();
+        }));
+
+        Assert.IsType<LiveDraftRolledBackException>(sameThreadEx.InnerException);
+        Assert.False(cache.Lookup(2).HasValue);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => sameThreadDraft.Transaction.IsPersisted);
+
+        // 2. Cross-thread Dispose() while another thread's Mutate callback is blocked reverts overlays BEFORE Dispose() returns:
+        var crossThreadDraft = txRunner.BeginDraft(_ => Task.CompletedTask);
+        crossThreadDraft.Mutate(tx => tx.Update(scope.Todos, 1, t => t with { Title = "cross-thread-overlay" }));
+        Assert.Equal("cross-thread-overlay", cache.Lookup(1).Value.Title);
+        Assert.Equal(1, scope.Todos.PendingCount);
+
+        var callbackEntered = new ManualResetEventSlim(false);
+        var releaseCallback = new ManualResetEventSlim(false);
+
+        var mutateTask = Task.Run(() => crossThreadDraft.Mutate(tx =>
+        {
+            tx.Insert(scope.Todos, new Todo(3, "blocked-insert"));
+            callbackEntered.Set();
+            Assert.True(releaseCallback.Wait(TimeSpan.FromSeconds(5)));
+        }));
+
+        Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Dispose from this thread while the Mutate callback is still blocked on mutateTask:
+        crossThreadDraft.Dispose();
+        Assert.Equal(LiveTransactionState.Failed, crossThreadDraft.State);
+        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal("synced", cache.Lookup(1).Value.Title);
+        Assert.False(cache.Lookup(3).HasValue);
+
+        // Now unblock the Mutate callback -> Mutate observes the aborted draft and throws InvalidOperationException without staging row 3:
+        releaseCallback.Set();
+        var crossEx = await Assert.ThrowsAsync<InvalidOperationException>(() => mutateTask);
+        Assert.IsType<LiveDraftRolledBackException>(crossEx.InnerException);
+        Assert.False(cache.Lookup(3).HasValue);
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
 }
