@@ -230,7 +230,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         if (operation is IArgumentOperation arg &&
             arg.Parent is IInvocationOperation { TargetMethod: { Name: "Where" } whereMethod } &&
-            state.Known.IsExpressionTreeType(arg.Parameter?.Type) &&
+            state.Known.IsTableWherePredicateParameterType(arg.Parameter?.Type) &&
             state.Known.IsLiveTableWhereHost(whereMethod.ContainingType))
         {
             inTableWhereArg = true;
@@ -1714,6 +1714,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
 
         private readonly INamedTypeSymbol? _injectAttribute = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.InjectAttribute");
         private readonly INamedTypeSymbol? _reactiveVar = compilation.GetTypeByMetadataName("LiveSet.ReactiveVar`1")?.OriginalDefinition;
+        private readonly INamedTypeSymbol? _iObservableOfT = compilation.GetTypeByMetadataName("System.IObservable`1")?.OriginalDefinition;
         private readonly INamedTypeSymbol? _expressionOfT = compilation.GetTypeByMetadataName("System.Linq.Expressions.Expression`1")?.OriginalDefinition;
         private readonly INamedTypeSymbol? _liveQueryExtensions = compilation.GetTypeByMetadataName("LiveSet.LiveQueryExtensions");
         private readonly INamedTypeSymbol? _liveTableQuery = compilation.GetTypeByMetadataName("LiveSet.LiveTableQuery`2")?.OriginalDefinition;
@@ -1760,6 +1761,13 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public bool IsExpressionTreeType(ITypeSymbol? type) =>
             type is INamedTypeSymbol named && _expressionOfT is not null &&
             SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, _expressionOfT);
+
+        public bool IsTableWherePredicateParameterType(ITypeSymbol? type) =>
+            IsExpressionTreeType(type) ||
+            (type is INamedTypeSymbol { TypeArguments.Length: 1 } named &&
+             _iObservableOfT is not null &&
+             SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, _iObservableOfT) &&
+             IsExpressionTreeType(UnwrapNullable(named.TypeArguments[0])));
 
         public bool IsLiveTableWhereHost(INamedTypeSymbol? containingType) =>
             containingType?.OriginalDefinition is { } original &&

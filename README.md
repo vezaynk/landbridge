@@ -2,6 +2,15 @@
 
 Multi-(model | harness | machine) agent control plane built on **MCP**, **ACP**, **Postgres**, **ElectricSQL**, and **.NET 10**.
 
+## NuGet Libraries (`LiveSet` & `ElectricSql`)
+
+This repository also hosts the standalone, AOT-compatible **`LiveSet`** and **`ElectricSql`** libraries published to NuGet.org (zero Landbridge dependencies):
+
+- 📖 **[LiveSet User & Connector Guide](docs/liveset-guide.md)** — quickstart, connectors, `.OnDemand()` / `.Progressive()` query pushdown, `LiveSubset` ASTs, joins, `LiveIndex`, optimistic transactions, paced mutations, Blazor hooks, and custom connector authoring.
+- 📐 **[LiveSet Architecture Spec](docs/liveset-spec.md)** · **[ElectricSql.AspNetCore Spec](docs/electricsql-aspnetcore-spec.md)**
+- 📦 **Packages:** [`LiveSet`](src/LiveSet/README.md) · [`LiveSet.Blazor`](src/LiveSet.Blazor/README.md) · [`LiveSet.ElectricSql`](src/LiveSet.ElectricSql/README.md) · [`LiveSet.Fetch`](src/LiveSet.Fetch/README.md) · [`LiveSet.BrowserStorage`](src/LiveSet.BrowserStorage/README.md) · [`ElectricSql`](src/ElectricSql/README.md) · [`ElectricSql.AspNetCore`](src/ElectricSql.AspNetCore/README.md)
+- 🧪 **Samples:** [`LiveSet.TodoMvc`](samples/LiveSet.TodoMvc/README.md) · [`LiveSet.Sample`](samples/LiveSet.Sample/README.md) · [`LiveSet.Benchmarks`](benchmarks/LiveSet.Benchmarks/README.md)
+
 ## System Topology, Actors & Message Types
 
 ```mermaid

@@ -131,9 +131,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private int _reconcilingDepth;
     private int _attachingDepth;
     private int _switchingContextDepth;
+    private enum QueuedAttachmentCheck
+    {
+        None,
+        DetachOnly,
+        Full,
+    }
+
     private bool _needsRecompute;
-    private bool _attachmentCheckQueued;
-    private bool _fullAttachmentCheckQueued;
+    private QueuedAttachmentCheck _queuedAttachmentCheck;
     private TaskCompletionSource? _deferredAttachDone;
     private readonly TaskCompletionSource _contextReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -730,7 +736,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 {
                     waiting = _contextReady.Task;
                 }
-                else if (_attachmentCheckQueued && (attachment is null || (attachment is { IsTerminated: true } && _reconnectTerminated)))
+                else if (_queuedAttachmentCheck != QueuedAttachmentCheck.None
+                         && (attachment is null || (attachment is { IsTerminated: true } && _reconnectTerminated)))
                 {
                     waiting = (_deferredAttachDone ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 }
@@ -821,16 +828,39 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Func<object?, TTarget> resolveTarget,
         Func<TTarget, (TBatch Batch, HashSet<TKey> TouchedKeys, HashSet<TKey> UpsertedKeys)?> collectOutsideGate,
         Func<TTarget, TBatch, Func<bool>> prepareDelivery,
+        Func<TTarget, TBatch, TResult?> deliver) =>
+        ExecuteDirectSourceWrite(
+            transaction is null ? null : [transaction],
+            originContext,
+            contextKey,
+            resolveTarget,
+            collectOutsideGate,
+            prepareDelivery,
+            deliver);
+
+    internal TResult? ExecuteDirectSourceWrite<TTarget, TBatch, TResult>(
+        IReadOnlyList<LiveTransaction>? transactions,
+        LiveContext? originContext,
+        Optional<TKey> contextKey,
+        Func<object?, TTarget> resolveTarget,
+        Func<TTarget, (TBatch Batch, HashSet<TKey> TouchedKeys, HashSet<TKey> UpsertedKeys)?> collectOutsideGate,
+        Func<TTarget, TBatch, Func<bool>> prepareDelivery,
         Func<TTarget, TBatch, TResult?> deliver)
     {
-        if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+        if (transactions is { Count: > 0 })
         {
-            throw transaction.AbortError ?? new LiveContextChangedException();
+            for (var i = 0; i < transactions.Count; i++)
+            {
+                if (transactions[i].State == LiveTransactionState.Failed)
+                {
+                    throw transactions[i].AbortError ?? new LiveContextChangedException();
+                }
+            }
         }
 
         using (_scope.Enter())
         {
-            ValidateDirectWriteStateUnderGate(transaction, originContext);
+            ValidateDirectWriteStateUnderGate(transactions, originContext);
             if (IsCurrent(_attachment) && _attachment!.IsTerminated)
             {
                 _reconnectTerminated = true;
@@ -842,7 +872,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Attachment expectedAttachment;
         using (_scope.Enter())
         {
-            ValidateDirectWriteStateUnderGate(transaction, originContext);
+            ValidateDirectWriteStateUnderGate(transactions, originContext);
             expectedAttachment = RequireLiveAttachmentUnderGate();
             target = resolveTarget(expectedAttachment.Created.Fence);
         }
@@ -856,7 +886,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         List<TKey>? extraRecomputeKeys = null;
         using (_scope.Enter())
         {
-            ValidateDirectWriteStateUnderGate(transaction, originContext);
+            ValidateDirectWriteStateUnderGate(transactions, originContext);
             var currentAttachment = RequireLiveAttachmentUnderGate();
             if (!ReferenceEquals(currentAttachment, expectedAttachment))
             {
@@ -864,9 +894,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
 
             var probe = prepareDelivery(target, c.Batch);
-            if (transaction is not null)
+            if (transactions is { Count: > 0 })
             {
-                extraRecomputeKeys = AddDirectWriteProbeUnderGate(transaction, c.TouchedKeys, c.UpsertedKeys, contextKey, probe);
+                extraRecomputeKeys = AddDirectWriteProbeUnderGate(transactions, c.TouchedKeys, c.UpsertedKeys, contextKey, probe);
             }
         }
 
@@ -874,7 +904,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         using (_scope.Enter())
         {
-            if (transaction is not null && extraRecomputeKeys is { Count: > 0 })
+            if (transactions is { Count: > 0 } && extraRecomputeKeys is { Count: > 0 })
             {
                 Recompute(extraRecomputeKeys);
             }
@@ -900,12 +930,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
-    private void ValidateDirectWriteStateUnderGate(LiveTransaction? transaction, LiveContext? originContext)
+    private void ValidateDirectWriteStateUnderGate(IReadOnlyList<LiveTransaction>? transactions, LiveContext? originContext)
     {
         ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
-        if (transaction is not null && transaction.State == LiveTransactionState.Failed)
+        if (transactions is { Count: > 0 })
         {
-            throw transaction.AbortError ?? new LiveContextChangedException();
+            for (var i = 0; i < transactions.Count; i++)
+            {
+                if (transactions[i].State == LiveTransactionState.Failed)
+                {
+                    throw transactions[i].AbortError ?? new LiveContextChangedException();
+                }
+            }
         }
 
         if (originContext is not null && _resolved is not null)
@@ -1156,19 +1192,25 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         break;
                 }
 
+                DiffBaseline baseline = expectedDiffs is not null
+                    ? new DiffBaseline.Synced { ExpectedDiffs = expectedDiffs }
+                    : (epochDiffs is not null || epochOwnPropDiffs is not null
+                        ? new DiffBaseline.InsertEpoch { EpochDiffs = epochDiffs, EpochOwnPropDiffs = epochOwnPropDiffs }
+                        : DiffBaseline.None.Instance);
                 var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
                 {
                     OptimisticBefore = visibleBefore,
                     ExpectedPostImage = expectedPostImage,
-                    ExpectedDiffs = expectedDiffs,
-                    EpochDiffs = epochDiffs,
-                    EpochOwnPropDiffs = epochOwnPropDiffs,
+                    Baseline = baseline,
                     SupersedesPendingInsert = supersedesInsert,
                 };
                 if (internalKind == MutationKind.Update && attachment.Rows.TryGetValue(op.Key, out var initOpSynced))
                 {
                     entry.ExpectedMatchesInitialSynced = MatchesExpected(entry, initOpSynced);
-                    entry.EpochMatchesInitialSynced = MatchesPropertyDiffs(initOpSynced, entry.EpochDiffs);
+                    if (entry.Baseline is DiffBaseline.InsertEpoch epInit)
+                    {
+                        epInit.EpochMatchesInitialSynced = MatchesPropertyDiffs(initOpSynced, epInit.EpochDiffs);
+                    }
                 }
 
                 AddTransaction(entry);
@@ -1258,11 +1300,27 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     {
                         if (syncedBaseByKey.TryGetValue(staged.Key, out var syncedBase) && syncedBase.HasValue)
                         {
-                            staged.FinalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: false);
+                            var finalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: false);
+                            if (staged.Baseline is DiffBaseline.Synced sb)
+                            {
+                                sb.FinalDiffs = finalDiffs;
+                            }
+                            else if (finalDiffs is not null)
+                            {
+                                staged.Baseline = new DiffBaseline.Synced { FinalDiffs = finalDiffs };
+                            }
                         }
                         else if (insertEpochBaseByKey.TryGetValue(staged.Key, out var epochBase) && epochBase.HasValue)
                         {
-                            staged.EpochFinalDiffs = ComputeFinalPropertyDiffs(epochBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: true);
+                            var epochFinalDiffs = ComputeFinalPropertyDiffs(epochBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: true);
+                            if (staged.Baseline is DiffBaseline.InsertEpoch eb)
+                            {
+                                eb.EpochFinalDiffs = epochFinalDiffs;
+                            }
+                            else if (epochFinalDiffs is not null)
+                            {
+                                staged.Baseline = new DiffBaseline.InsertEpoch { EpochFinalDiffs = epochFinalDiffs };
+                            }
                         }
                     }
 
@@ -1270,8 +1328,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     {
                         staged.ExpectedMatchesInitialSynced = MatchesExpected(staged, initSynced);
                         staged.FinalMatchesInitialSynced = MatchesFinal(staged, initSynced);
-                        staged.EpochMatchesInitialSynced = MatchesPropertyDiffs(initSynced, staged.EpochDiffs);
-                        staged.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(initSynced, staged.EpochFinalDiffs);
+                        if (staged.Baseline is DiffBaseline.InsertEpoch ebSync)
+                        {
+                            ebSync.EpochMatchesInitialSynced = MatchesPropertyDiffs(initSynced, ebSync.EpochDiffs);
+                            ebSync.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(initSynced, ebSync.EpochFinalDiffs);
+                        }
                     }
                 }
             }
@@ -1633,16 +1694,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 ? ComputeOwnEpochPropDiffs(insertEpochBase, initSyncedOpt, original.Value.Value, expectedPostImage.Value)
                 : null;
             var supersedesInsert = kind == MutationKind.Delete && HasUncompletedInsertUnderGate(key);
+            DiffBaseline singleBaseline = hasSyncedBase && expectedDiffs is not null
+                ? new DiffBaseline.Synced { ExpectedDiffs = expectedDiffs, FinalDiffs = expectedDiffs }
+                : (hasInsertEpochBase && (epochDiffs is not null || epochOwnPropDiffs is not null)
+                    ? new DiffBaseline.InsertEpoch { EpochDiffs = epochDiffs, EpochFinalDiffs = epochDiffs, EpochOwnPropDiffs = epochOwnPropDiffs }
+                    : DiffBaseline.None.Instance);
             entry = new TxEntry(transaction, key, kind, row, change)
             {
                 OptimisticBefore = original.HasValue ? Optional.Some(original.Value.Value) : Optional<TRow>.None,
                 ExpectedPostImage = expectedPostImage,
                 TransactionFinalPostImage = expectedPostImage,
-                ExpectedDiffs = expectedDiffs,
-                FinalDiffs = expectedDiffs,
-                EpochDiffs = epochDiffs,
-                EpochFinalDiffs = epochDiffs,
-                EpochOwnPropDiffs = epochOwnPropDiffs,
+                Baseline = singleBaseline,
                 SupersedesPendingInsert = supersedesInsert,
                 IsLastOpForTransactionOnKey = true,
             };
@@ -1651,9 +1713,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 var matchesInit = MatchesExpected(entry, initSynced);
                 entry.ExpectedMatchesInitialSynced = matchesInit;
                 entry.FinalMatchesInitialSynced = matchesInit;
-                var matchesEpochInit = MatchesPropertyDiffs(initSynced, epochDiffs);
-                entry.EpochMatchesInitialSynced = matchesEpochInit;
-                entry.EpochFinalMatchesInitialSynced = matchesEpochInit;
+                if (entry.Baseline is DiffBaseline.InsertEpoch epSingle)
+                {
+                    var matchesEpochInit = MatchesPropertyDiffs(initSynced, epSingle.EpochDiffs);
+                    epSingle.EpochMatchesInitialSynced = matchesEpochInit;
+                    epSingle.EpochFinalMatchesInitialSynced = matchesEpochInit;
+                }
             }
             AddTransaction(entry);
             var postPoisoned = new HashSet<TKey>(_keyComparer);
@@ -1976,13 +2041,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         IsFenceSatisfiedUnderGate(entry.Transaction) || entry.DirectWriteProbe?.Invoke() == true;
 
     private List<TKey>? AddDirectWriteProbeUnderGate(
-        LiveTransaction transaction,
+        IReadOnlyList<LiveTransaction> transactions,
         HashSet<TKey> touchedKeys,
         HashSet<TKey> upsertedKeys,
         Optional<TKey> contextKey,
         Func<bool> probe)
     {
-        if (!_byTransaction.TryGetValue(transaction, out var entries))
+        List<TxEntry>? allEntries = null;
+        for (var i = 0; i < transactions.Count; i++)
+        {
+            if (_byTransaction.TryGetValue(transactions[i], out var txEntries))
+            {
+                (allEntries ??= []).AddRange(txEntries);
+            }
+        }
+
+        if (allEntries is not { Count: > 0 })
         {
             return null;
         }
@@ -1990,7 +2064,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         List<TKey>? extraRecomputeKeys = null;
         var entryKeys = new HashSet<TKey>(_keyComparer);
         var probedReplacedEntries = 0;
-        foreach (var entry in entries)
+        foreach (var entry in allEntries)
         {
             entryKeys.Add(entry.Key);
             var matchedTouched = touchedKeys.Contains(entry.Key);
@@ -2026,7 +2100,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         if (unmatchedUpserts > 0)
         {
-            foreach (var entry in entries)
+            foreach (var entry in allEntries)
             {
                 if (unmatchedUpserts == 0)
                 {
@@ -2531,7 +2605,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     if (row.HasValue)
                     {
                         var observedOwnCount = 0;
-                        var ownProps = !replacedSyncedRow ? entry.EpochOwnPropDiffs : null;
+                        var ownProps = !replacedSyncedRow && entry.Baseline is DiffBaseline.InsertEpoch ep ? ep.EpochOwnPropDiffs : null;
                         if (ownProps is { Length: > 0 })
                         {
                             for (var p = 0; p < ownProps.Length; p++)
@@ -2920,22 +2994,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     /// </summary>
     private void QueueAttachmentCheck(bool detachOnly = false)
     {
-        if (!detachOnly)
+        var requested = detachOnly ? QueuedAttachmentCheck.DetachOnly : QueuedAttachmentCheck.Full;
+        var wasQueued = _queuedAttachmentCheck != QueuedAttachmentCheck.None;
+        if (requested > _queuedAttachmentCheck)
         {
-            _fullAttachmentCheckQueued = true;
+            _queuedAttachmentCheck = requested;
         }
 
-        if (_attachmentCheckQueued)
+        if (wasQueued)
         {
             return;
         }
 
-        _attachmentCheckQueued = true;
         _scope.Defer(() =>
         {
-            var onlyDetach = !_fullAttachmentCheckQueued;
-            _attachmentCheckQueued = false;
-            _fullAttachmentCheckQueued = false;
+            var onlyDetach = _queuedAttachmentCheck == QueuedAttachmentCheck.DetachOnly;
+            _queuedAttachmentCheck = QueuedAttachmentCheck.None;
             try
             {
                 ReconcileAttachment(detachOnly: onlyDetach);
@@ -2946,7 +3020,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
             finally
             {
-                if (!_attachmentCheckQueued)
+                if (_queuedAttachmentCheck == QueuedAttachmentCheck.None)
                 {
                     var done = _deferredAttachDone;
                     _deferredAttachDone = null;
@@ -3862,6 +3936,34 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
+    private abstract record DiffBaseline
+    {
+        public sealed record None : DiffBaseline
+        {
+            public static readonly None Instance = new();
+        }
+
+        public sealed record Synced : DiffBaseline
+        {
+            public (PropertyInfo Property, object? ExpectedValue)[]? ExpectedDiffs { get; set; }
+
+            public (PropertyInfo Property, object? ExpectedValue)[]? FinalDiffs { get; set; }
+        }
+
+        public sealed record InsertEpoch : DiffBaseline
+        {
+            public (PropertyInfo Property, object? ExpectedValue)[]? EpochDiffs { get; set; }
+
+            public (PropertyInfo Property, object? ExpectedValue)[]? EpochFinalDiffs { get; set; }
+
+            public OwnPropDiff[]? EpochOwnPropDiffs { get; set; }
+
+            public bool EpochMatchesInitialSynced { get; set; }
+
+            public bool EpochFinalMatchesInitialSynced { get; set; }
+        }
+    }
+
     private sealed class TxEntry(LiveTransaction transaction, TKey key, MutationKind kind, TRow? row, Func<TRow, TRow>? change)
     {
         public LiveTransaction Transaction { get; } = transaction;
@@ -3880,25 +3982,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public Optional<TRow> TransactionFinalPostImage { get; set; }
 
-        public (PropertyInfo Property, object? ExpectedValue)[]? ExpectedDiffs { get; set; }
-
-        public (PropertyInfo Property, object? ExpectedValue)[]? FinalDiffs { get; set; }
-
-        public (PropertyInfo Property, object? ExpectedValue)[]? EpochDiffs { get; set; }
-
-        public (PropertyInfo Property, object? ExpectedValue)[]? EpochFinalDiffs { get; set; }
-
-        public OwnPropDiff[]? EpochOwnPropDiffs { get; set; }
+        public DiffBaseline Baseline { get; set; } = DiffBaseline.None.Instance;
 
         public bool IsLastOpForTransactionOnKey { get; set; }
 
         public bool ExpectedMatchesInitialSynced { get; set; }
 
         public bool FinalMatchesInitialSynced { get; set; }
-
-        public bool EpochMatchesInitialSynced { get; set; }
-
-        public bool EpochFinalMatchesInitialSynced { get; set; }
 
         public bool SupersedesPendingInsert { get; set; }
 
@@ -4101,7 +4191,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 {
                     foreach (var op in stagedEntries)
                     {
-                        var candidateDiffs = useEpochDiffs ? op.EpochDiffs : op.ExpectedDiffs;
+                        var candidateDiffs = useEpochDiffs
+                            ? (op.Baseline as DiffBaseline.InsertEpoch)?.EpochDiffs
+                            : (op.Baseline as DiffBaseline.Synced)?.ExpectedDiffs;
                         if (op.Kind == MutationKind.Update &&
                             _keyComparer.Equals(op.Key, key) &&
                             candidateDiffs is { Length: > 0 } opDiffs &&
@@ -4129,11 +4221,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     private bool MatchesExpected(TxEntry entry, TRow row) =>
         (entry.ExpectedPostImage.HasValue && _options.Comparer.Equals(row, entry.ExpectedPostImage.Value)) ||
-        MatchesPropertyDiffs(row, entry.ExpectedDiffs);
+        MatchesPropertyDiffs(row, (entry.Baseline as DiffBaseline.Synced)?.ExpectedDiffs);
 
     private bool MatchesFinal(TxEntry entry, TRow row) =>
         (entry.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(row, entry.TransactionFinalPostImage.Value)) ||
-        MatchesPropertyDiffs(row, entry.FinalDiffs);
+        MatchesPropertyDiffs(row, (entry.Baseline as DiffBaseline.Synced)?.FinalDiffs);
 
     private static bool MatchesPropertyDiffs(TRow row, (PropertyInfo Property, object? ExpectedValue)[]? diffs)
     {
@@ -4245,22 +4337,23 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     entry.ExpectedPostImage = Optional.Some(after);
                     if (syncedBase.HasValue)
                     {
-                        entry.ExpectedDiffs = ComputePropertyDiffs(syncedBase.Value, current.Value, after);
-                        entry.EpochDiffs = null;
-                        entry.EpochOwnPropDiffs = null;
+                        entry.Baseline = new DiffBaseline.Synced
+                        {
+                            ExpectedDiffs = ComputePropertyDiffs(syncedBase.Value, current.Value, after),
+                        };
                     }
                     else if (insertEpochBase.HasValue)
                     {
                         (epochBaseByEntry ??= new Dictionary<TxEntry, TRow>(ReferenceEqualityComparer.Instance))[entry] = insertEpochBase.Value;
-                        entry.ExpectedDiffs = null;
-                        entry.EpochDiffs = ComputePropertyDiffs(insertEpochBase.Value, current.Value, after);
-                        entry.EpochOwnPropDiffs = ComputeOwnEpochPropDiffs(insertEpochBase.Value, syncedOpt, current.Value, after);
+                        entry.Baseline = new DiffBaseline.InsertEpoch
+                        {
+                            EpochDiffs = ComputePropertyDiffs(insertEpochBase.Value, current.Value, after),
+                            EpochOwnPropDiffs = ComputeOwnEpochPropDiffs(insertEpochBase.Value, syncedOpt, current.Value, after),
+                        };
                     }
                     else
                     {
-                        entry.ExpectedDiffs = null;
-                        entry.EpochDiffs = null;
-                        entry.EpochOwnPropDiffs = null;
+                        entry.Baseline = DiffBaseline.None.Instance;
                     }
 
                     current = Optional.Some(after);
@@ -4309,20 +4402,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 staged.TransactionFinalPostImage = finalPost;
                 if (finalPost.HasValue && staged.OptimisticBefore.HasValue)
                 {
-                    if (syncedOpt.HasValue && staged.ExpectedDiffs is not null)
+                    if (syncedOpt.HasValue && staged.Baseline is DiffBaseline.Synced sb && sb.ExpectedDiffs is not null)
                     {
-                        staged.FinalDiffs = ComputeFinalPropertyDiffs(syncedOpt.Value, txEntries, key, finalPost.Value, useEpochDiffs: false);
-                        staged.EpochFinalDiffs = null;
+                        sb.FinalDiffs = ComputeFinalPropertyDiffs(syncedOpt.Value, txEntries, key, finalPost.Value, useEpochDiffs: false);
                     }
-                    else if (staged.EpochDiffs is not null && epochBaseByEntry is not null && epochBaseByEntry.TryGetValue(staged, out var entryEpochBase))
+                    else if (staged.Baseline is DiffBaseline.InsertEpoch eb && eb.EpochDiffs is not null && epochBaseByEntry is not null && epochBaseByEntry.TryGetValue(staged, out var entryEpochBase))
                     {
-                        staged.FinalDiffs = null;
-                        staged.EpochFinalDiffs = ComputeFinalPropertyDiffs(entryEpochBase, txEntries, key, finalPost.Value, useEpochDiffs: true);
+                        eb.EpochFinalDiffs = ComputeFinalPropertyDiffs(entryEpochBase, txEntries, key, finalPost.Value, useEpochDiffs: true);
                     }
-                    else
+                    else if (staged.Baseline is DiffBaseline.Synced sbClear)
                     {
-                        staged.FinalDiffs = null;
-                        staged.EpochFinalDiffs = null;
+                        sbClear.FinalDiffs = null;
+                    }
+                    else if (staged.Baseline is DiffBaseline.InsertEpoch ebClear)
+                    {
+                        ebClear.EpochFinalDiffs = null;
                     }
                 }
 
@@ -4330,15 +4424,21 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 {
                     staged.ExpectedMatchesInitialSynced = MatchesExpected(staged, syncedOpt.Value);
                     staged.FinalMatchesInitialSynced = MatchesFinal(staged, syncedOpt.Value);
-                    staged.EpochMatchesInitialSynced = MatchesPropertyDiffs(syncedOpt.Value, staged.EpochDiffs);
-                    staged.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(syncedOpt.Value, staged.EpochFinalDiffs);
+                    if (staged.Baseline is DiffBaseline.InsertEpoch ebRef)
+                    {
+                        ebRef.EpochMatchesInitialSynced = MatchesPropertyDiffs(syncedOpt.Value, ebRef.EpochDiffs);
+                        ebRef.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(syncedOpt.Value, ebRef.EpochFinalDiffs);
+                    }
                 }
                 else
                 {
                     staged.ExpectedMatchesInitialSynced = false;
                     staged.FinalMatchesInitialSynced = false;
-                    staged.EpochMatchesInitialSynced = false;
-                    staged.EpochFinalMatchesInitialSynced = false;
+                    if (staged.Baseline is DiffBaseline.InsertEpoch ebNoSync)
+                    {
+                        ebNoSync.EpochMatchesInitialSynced = false;
+                        ebNoSync.EpochFinalMatchesInitialSynced = false;
+                    }
                 }
             }
         }
@@ -4367,13 +4467,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             {
                 list[i].ExpectedMatchesInitialSynced = false;
                 list[i].FinalMatchesInitialSynced = false;
-                list[i].EpochMatchesInitialSynced = false;
-                list[i].EpochFinalMatchesInitialSynced = false;
-                if (list[i].EpochOwnPropDiffs is { } ownProps)
+                if (list[i].Baseline is DiffBaseline.InsertEpoch ebGone)
                 {
-                    for (var p = 0; p < ownProps.Length; p++)
+                    ebGone.EpochMatchesInitialSynced = false;
+                    ebGone.EpochFinalMatchesInitialSynced = false;
+                    if (ebGone.EpochOwnPropDiffs is { } ownProps)
                     {
-                        ownProps[p].MatchesBaseline = false;
+                        for (var p = 0; p < ownProps.Length; p++)
+                        {
+                            ownProps[p].MatchesBaseline = false;
+                        }
                     }
                 }
             }
@@ -4392,11 +4495,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
 
             var exactExpected = candidate.ExpectedPostImage.HasValue && _options.Comparer.Equals(synced, candidate.ExpectedPostImage.Value);
-            var diffExpected = MatchesPropertyDiffs(synced, candidate.ExpectedDiffs);
+            var syncedBaseline = candidate.Baseline as DiffBaseline.Synced;
+            var diffExpected = MatchesPropertyDiffs(synced, syncedBaseline?.ExpectedDiffs);
             var matchesExpected = exactExpected || diffExpected;
 
             var exactFinal = candidate.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(synced, candidate.TransactionFinalPostImage.Value);
-            var diffFinal = MatchesPropertyDiffs(synced, candidate.FinalDiffs);
+            var diffFinal = MatchesPropertyDiffs(synced, syncedBaseline?.FinalDiffs);
             var matchesFinal = exactFinal || diffFinal;
 
             if (candidate.ExpectedMatchesInitialSynced && !matchesExpected)
@@ -4409,33 +4513,36 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 candidate.FinalMatchesInitialSynced = false;
             }
 
-            if (candidate.EpochMatchesInitialSynced && !MatchesPropertyDiffs(synced, candidate.EpochDiffs))
+            if (candidate.Baseline is DiffBaseline.InsertEpoch candEpoch)
             {
-                candidate.EpochMatchesInitialSynced = false;
-            }
-
-            if (candidate.EpochFinalMatchesInitialSynced && !MatchesPropertyDiffs(synced, candidate.EpochFinalDiffs))
-            {
-                candidate.EpochFinalMatchesInitialSynced = false;
-            }
-
-            if (candidate.EpochOwnPropDiffs is { } candOwnProps)
-            {
-                for (var p = 0; p < candOwnProps.Length; p++)
+                if (candEpoch.EpochMatchesInitialSynced && !MatchesPropertyDiffs(synced, candEpoch.EpochDiffs))
                 {
-                    var d = candOwnProps[p];
-                    if (d.MatchesBaseline)
+                    candEpoch.EpochMatchesInitialSynced = false;
+                }
+
+                if (candEpoch.EpochFinalMatchesInitialSynced && !MatchesPropertyDiffs(synced, candEpoch.EpochFinalDiffs))
+                {
+                    candEpoch.EpochFinalMatchesInitialSynced = false;
+                }
+
+                if (candEpoch.EpochOwnPropDiffs is { } candOwnProps)
+                {
+                    for (var p = 0; p < candOwnProps.Length; p++)
                     {
-                        try
+                        var d = candOwnProps[p];
+                        if (d.MatchesBaseline)
                         {
-                            if (!Equals(d.Property.GetValue(synced), d.ExpectedValue))
+                            try
+                            {
+                                if (!Equals(d.Property.GetValue(synced), d.ExpectedValue))
+                                {
+                                    d.MatchesBaseline = false;
+                                }
+                            }
+                            catch
                             {
                                 d.MatchesBaseline = false;
                             }
-                        }
-                        catch
-                        {
-                            d.MatchesBaseline = false;
                         }
                     }
                 }
@@ -4513,10 +4620,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 continue;
             }
 
-            var matchesEpoch = MatchesPropertyDiffs(synced, candidate.EpochDiffs);
-            var matchesEpochFinal = MatchesPropertyDiffs(synced, candidate.EpochFinalDiffs);
-            var triggeredEpoch = !candidate.EpochMatchesInitialSynced && matchesEpoch;
-            var triggeredEpochFinal = !candidate.EpochFinalMatchesInitialSynced && matchesEpochFinal;
+            if (candidate.Baseline is not DiffBaseline.InsertEpoch epochCand)
+            {
+                continue;
+            }
+
+            var matchesEpoch = MatchesPropertyDiffs(synced, epochCand.EpochDiffs);
+            var matchesEpochFinal = MatchesPropertyDiffs(synced, epochCand.EpochFinalDiffs);
+            var triggeredEpoch = !epochCand.EpochMatchesInitialSynced && matchesEpoch;
+            var triggeredEpochFinal = !epochCand.EpochFinalMatchesInitialSynced && matchesEpochFinal;
             if (triggeredEpoch || triggeredEpochFinal)
             {
                 retireUpTo = i;
@@ -4571,7 +4683,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 continue;
             }
 
-            if (candidate.EpochOwnPropDiffs is not { Length: > 0 } ownProps)
+            if (candidate.Baseline is not DiffBaseline.InsertEpoch { EpochOwnPropDiffs: { Length: > 0 } ownProps })
             {
                 continue;
             }
@@ -4601,7 +4713,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                 for (var k = 0; k <= i; k++)
                 {
-                    if (list[k].EpochOwnPropDiffs is { } earlierProps)
+                    if (list[k].Baseline is DiffBaseline.InsertEpoch { EpochOwnPropDiffs: { } earlierProps })
                     {
                         for (var ep = 0; ep < earlierProps.Length; ep++)
                         {
@@ -4620,7 +4732,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     {
         foreach (var entry in list)
         {
-            if (entry.EpochOwnPropDiffs is { } props)
+            if (entry.Baseline is DiffBaseline.InsertEpoch { EpochOwnPropDiffs: { } props })
             {
                 foreach (var d in props)
                 {
@@ -4739,7 +4851,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var handles = new List<IDisposable>(ActiveSubsets.Count);
             foreach (var entry in ActiveSubsets.Values)
             {
-                entry.IsReleased = true;
+                entry.TransitionToReleased();
                 if (entry.UpstreamHandle is { } h)
                 {
                     entry.UpstreamHandle = null;
@@ -5079,14 +5191,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 return;
             }
 
-            for (var i = 0; i < ActiveSubsets.Count; i++)
-            {
-                // Release any subset handles before disposing the source.
-            }
-
             foreach (var entry in ActiveSubsets.Values)
             {
-                entry.IsReleased = true;
+                entry.TransitionToReleased();
                 try
                 {
                     entry.UpstreamHandle?.Dispose();
@@ -5217,13 +5324,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             existing.Leases.Add(lease);
             lease.BoundEntry = existing;
-            if (existing.HasLoaded)
+            switch (existing.State)
             {
-                lease.NotifySnapshot();
-            }
-            else if (existing.LoadError is { } loadErr)
-            {
-                lease.NotifyError(loadErr);
+                case SubsetEntryState.Loaded loaded:
+                    lease.NotifySnapshot();
+                    if (loaded.PostLoadError is { } postErr)
+                    {
+                        lease.NotifyError(postErr);
+                    }
+
+                    break;
+                case SubsetEntryState.Faulted faulted:
+                    lease.NotifyError(faulted.Error);
+                    break;
             }
 
             return;
@@ -5263,7 +5376,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
         catch (Exception ex)
         {
-            entry.LoadError = ex;
+            entry.RecordError(ex);
             SetLocalError(ex);
             lease.NotifyError(ex);
         }
@@ -5324,7 +5437,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 return;
             }
 
-            entry.IsReleased = true;
+            entry.TransitionToReleased();
             var handle = entry.UpstreamHandle;
             entry.UpstreamHandle = null;
             if (handle is not null)
@@ -5381,7 +5494,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             if (_options.SyncMode == LiveSyncMode.Progressive && attachment.IsEagerSynced)
             {
-                entry.HasLoaded = true;
+                entry.MarkLoaded();
                 foreach (var lease in entry.Leases.ToArray())
                 {
                     lease.NotifySnapshot();
@@ -5431,8 +5544,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     }
                 }
 
-                entry.HasLoaded = true;
-                entry.LoadError = null;
+                entry.MarkLoaded();
                 attachment.MarkSubsetDelivered();
             }
             catch (Exception ex)
@@ -5551,7 +5663,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 return;
             }
 
-            entry.LoadError = error;
+            entry.RecordError(error);
             if (ReferenceEquals(attachment, _attachment))
             {
                 SetLocalError(error);
@@ -5611,6 +5723,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
+    private abstract record SubsetEntryState
+    {
+        public sealed record Loading : SubsetEntryState;
+
+        public sealed record Loaded(Exception? PostLoadError = null) : SubsetEntryState;
+
+        public sealed record Faulted(Exception Error) : SubsetEntryState;
+
+        public sealed record Released : SubsetEntryState;
+    }
+
     private sealed class ActiveSubsetEntry(LiveSubset subset, EqualityComparer<TKey> keyComparer)
     {
         public LiveSubset Subset { get; } = subset;
@@ -5623,11 +5746,31 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public IDisposable? UpstreamHandle { get; set; }
 
-        public bool HasLoaded { get; set; }
+        public SubsetEntryState State { get; private set; } = new SubsetEntryState.Loading();
 
-        public Exception? LoadError { get; set; }
+        public bool HasLoaded => State is SubsetEntryState.Loaded;
 
-        public bool IsReleased { get; set; }
+        public bool IsReleased => State is SubsetEntryState.Released;
+
+        public void MarkLoaded()
+        {
+            if (State is not SubsetEntryState.Released)
+            {
+                State = new SubsetEntryState.Loaded();
+            }
+        }
+
+        public void RecordError(Exception error)
+        {
+            State = State switch
+            {
+                SubsetEntryState.Released => State,
+                SubsetEntryState.Loaded => new SubsetEntryState.Loaded(error),
+                _ => new SubsetEntryState.Faulted(error),
+            };
+        }
+
+        public void TransitionToReleased() => State = new SubsetEntryState.Released();
     }
 
     private sealed class SetComparer : IEqualityComparer<IReadOnlySet<TKey>>

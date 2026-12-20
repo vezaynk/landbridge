@@ -396,11 +396,32 @@ internal sealed class FetchLiveSync<TRow, TKey>
     private readonly Dictionary<TKey, DirectWriteOverride> _directWrites = new(EqualityComparer<TKey>.Default);
     private readonly bool _seeded;
 
-    private IReadOnlyList<TRow>? _currentRows;
+    private const string FetchResumeToken = "fetch";
+
+    private abstract record SyncLifecycle
+    {
+        public bool IsDisposed => this is Disposing or Disposed;
+
+        public bool IsTerminated => this is Faulted or Disposing or Disposed;
+
+        public Exception? TerminalError => this is Faulted f ? f.Error : null;
+
+        public sealed record NotStarted : SyncLifecycle;
+
+        public sealed record Starting : SyncLifecycle;
+
+        public sealed record Running(Task Loop) : SyncLifecycle;
+
+        public sealed record Faulted(Exception Error, bool LoopExited = false) : SyncLifecycle;
+
+        public sealed record Disposing(Task? Loop = null) : SyncLifecycle;
+
+        public sealed record Disposed : SyncLifecycle;
+    }
+
+    private IReadOnlyList<TRow>? _syncedRows;
     private HashSet<TKey>? _knownOffsetPageKeys;
     private bool _lastServerPageFull;
-    private string? _resumeToken;
-    private bool _hasSyncedOnce;
     private long _lastCompleted;
     private long _deliveringStart;
     private long _reservedNextStart;
@@ -408,14 +429,10 @@ internal sealed class FetchLiveSync<TRow, TKey>
     private long _deliveringDirectWriteSeq;
     private long _pendingMin;
     private TaskCompletionSource<bool>? _wake;
-    private Exception? _terminated;
-    private bool _disposed;
-    private bool _loopFinished;
 
     // A pull is running whose result every current subscriber will get (success or failure). Guarded by _gate.
     private bool _fetching;
-    private bool _ctsDisposed;
-    private Task? _loop;
+    private SyncLifecycle _lifecycle = new SyncLifecycle.NotStarted();
 
     public FetchLiveSync(
         Func<FetchRequest> request,
@@ -463,7 +480,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
         {
             lock (_gate)
             {
-                return _hasSyncedOnce;
+                return _syncedRows is not null;
             }
         }
     }
@@ -474,7 +491,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
         {
             lock (_gate)
             {
-                return _terminated is not null || _disposed;
+                return _lifecycle.IsTerminated;
             }
         }
     }
@@ -485,7 +502,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
         {
             lock (_gate)
             {
-                return _disposed;
+                return _lifecycle.IsDisposed;
             }
         }
     }
@@ -494,7 +511,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
     {
         lock (_gate)
         {
-            return !_disposed && _terminated is null && _pendingMin >= minStart && _lastCompleted < minStart;
+            return !_lifecycle.IsTerminated && _pendingMin >= minStart && _lastCompleted < minStart;
         }
     }
 
@@ -502,19 +519,19 @@ internal sealed class FetchLiveSync<TRow, TKey>
     {
         lock (_gate)
         {
-            if (!_hasSyncedOnce || _terminated is not null || _currentRows is null)
+            if (_lifecycle.IsTerminated || _syncedRows is not { } currentRows)
             {
                 return null;
             }
 
-            var rows = new List<LiveSeedRow<TRow>>(_currentRows.Count);
-            foreach (var row in _currentRows)
+            var rows = new List<LiveSeedRow<TRow>>(currentRows.Count);
+            foreach (var row in currentRows)
             {
                 var keyText = Convert.ToString(_keySelector(row), CultureInfo.InvariantCulture) ?? string.Empty;
                 rows.Add(new LiveSeedRow<TRow>(keyText, row));
             }
 
-            return new LiveSeed<TRow>(string.Empty, _resumeToken, rows);
+            return new LiveSeed<TRow>(string.Empty, FetchResumeToken, rows);
         }
     }
 
@@ -538,7 +555,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
     {
         lock (_gate)
         {
-            if (_disposed || _terminated is not null || _hasSyncedOnce || _directWrites.Count == 0)
+            if (_lifecycle.IsTerminated || _syncedRows is not null || _directWrites.Count == 0)
             {
                 return null;
             }
@@ -592,9 +609,9 @@ internal sealed class FetchLiveSync<TRow, TKey>
             bool isSynced;
             lock (_gate)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
+                ObjectDisposedException.ThrowIf(_lifecycle.IsDisposed, this);
 
-                if (_terminated is { } err)
+                if (_lifecycle.TerminalError is { } err)
                 {
                     throw new InvalidOperationException("The Fetch source has terminated.", err);
                 }
@@ -604,12 +621,12 @@ internal sealed class FetchLiveSync<TRow, TKey>
                     _directWrites[change.Key] = new DirectWriteOverride(writeSeq, change.HasRow, change.Row);
                 }
 
-                if (_hasSyncedOnce && _currentRows is not null)
+                if (_syncedRows is { } synced)
                 {
-                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
+                    _syncedRows = PatchRows(synced, orderedChanges, changeMap, _keySelector, _windowSnapshot);
                 }
 
-                isSynced = _hasSyncedOnce;
+                isSynced = _syncedRows is not null;
                 _deliveringDirectWriteSeq = writeSeq;
                 observers = [.. _observers];
             }
@@ -669,7 +686,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
         {
             lock (_gate)
             {
-                if (_disposed || _terminated is not null)
+                if (_lifecycle.IsTerminated)
                 {
                     return false;
                 }
@@ -679,14 +696,14 @@ internal sealed class FetchLiveSync<TRow, TKey>
                     _directWrites[change.Key] = new DirectWriteOverride(writeSeq, change.HasRow, change.Row);
                 }
 
-                if (_hasSyncedOnce && _currentRows is not null)
+                if (_syncedRows is { } currentRows)
                 {
                     var mayHaveTruncatedServerRows = _subsetLimit is { } lim
-                        && (_lastServerPageFull || _currentRows.Count >= lim);
+                        && (_lastServerPageFull || currentRows.Count >= lim);
                     var sortKeyWorsened = false;
                     if (mayHaveTruncatedServerRows && _didSortKeyWorsen is { } checkWorsened)
                     {
-                        foreach (var existing in _currentRows)
+                        foreach (var existing in currentRows)
                         {
                             if (changeMap.TryGetValue(_keySelector(existing), out var ch)
                                 && ch.HasRow
@@ -698,8 +715,9 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         }
                     }
 
-                    _currentRows = PatchRows(_currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
-                    var shrankBelowLimit = mayHaveTruncatedServerRows && _currentRows.Count < _subsetLimit!.Value;
+                    var patched = PatchRows(currentRows, orderedChanges, changeMap, _keySelector, _windowSnapshot);
+                    _syncedRows = patched;
+                    var shrankBelowLimit = mayHaveTruncatedServerRows && patched.Count < _subsetLimit!.Value;
                     if (shrankBelowLimit || sortKeyWorsened)
                     {
                         needsRefresh = true;
@@ -711,7 +729,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         wake = _wake;
                     }
                 }
-                else if (!_hasSyncedOnce && _subsetLimit is not null)
+                else if (_subsetLimit is not null)
                 {
                     needsRefresh = true;
                     if (_pendingMin < writeSeq)
@@ -749,16 +767,16 @@ internal sealed class FetchLiveSync<TRow, TKey>
         {
             lock (_gate)
             {
-                if (_disposed || _terminated is not null)
+                if (_lifecycle.IsTerminated)
                 {
                     return false;
                 }
 
                 Dictionary<TKey, TRow>? currentByKey = null;
-                if (_hasSyncedOnce && _currentRows is not null)
+                if (_syncedRows is { } currentRows)
                 {
-                    currentByKey = new Dictionary<TKey, TRow>(_currentRows.Count, EqualityComparer<TKey>.Default);
-                    foreach (var existing in _currentRows)
+                    currentByKey = new Dictionary<TKey, TRow>(currentRows.Count, EqualityComparer<TKey>.Default);
+                    foreach (var existing in currentRows)
                     {
                         currentByKey[_keySelector(existing)] = existing;
                     }
@@ -784,7 +802,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         _directWrites[change.Key] = new DirectWriteOverride(writeSeq, false, default);
                         (pageOrdered ??= []).Add(new FetchDirectWriteChange<TRow, TKey>(change.Key, false, default));
                         (pageMap ??= new(EqualityComparer<TKey>.Default))[change.Key] = (false, default);
-                        if (knownOnPage || !_hasSyncedOnce)
+                        if (knownOnPage || _syncedRows is null)
                         {
                             hasWindowAffectingChange = true;
                         }
@@ -808,9 +826,9 @@ internal sealed class FetchLiveSync<TRow, TKey>
                     }
                 }
 
-                if (_hasSyncedOnce && _currentRows is not null && pageOrdered is not null && pageMap is not null)
+                if (_syncedRows is { } syncedBeforePatch && pageOrdered is not null && pageMap is not null)
                 {
-                    _currentRows = PatchRows(_currentRows, pageOrdered, pageMap, _keySelector, _windowSnapshot);
+                    _syncedRows = PatchRows(syncedBeforePatch, pageOrdered, pageMap, _keySelector, _windowSnapshot);
                 }
 
                 if (hasWindowAffectingChange)
@@ -847,12 +865,12 @@ internal sealed class FetchLiveSync<TRow, TKey>
         TaskCompletionSource<bool>? wake;
         lock (_gate)
         {
-            if (_terminated is { } error)
+            if (_lifecycle.TerminalError is { } error)
             {
                 return Task.FromException(error);
             }
 
-            if (_disposed)
+            if (_lifecycle.IsDisposed)
             {
                 return Task.FromException(new ObjectDisposedException(nameof(FetchLiveSync<TRow, TKey>)));
             }
@@ -880,28 +898,45 @@ internal sealed class FetchLiveSync<TRow, TKey>
     {
         List<TaskCompletionSource> waiters;
         TaskCompletionSource<bool>? wake;
-        bool cancel;
-        bool disposeCts;
+        var cancel = false;
+        var disposeCts = false;
         lock (_gate)
         {
-            if (_disposed)
+            switch (_lifecycle)
             {
-                return;
+                case SyncLifecycle.Disposing or SyncLifecycle.Disposed:
+                    return;
+                case SyncLifecycle.NotStarted:
+                    // Loop never started: we own _disposeCts outright.
+                    _lifecycle = new SyncLifecycle.Disposed();
+                    disposeCts = true;
+                    break;
+                case SyncLifecycle.Faulted { LoopExited: true }:
+                    // RunLoopAsync already exited and disposed _disposeCts in its finally block.
+                    _lifecycle = new SyncLifecycle.Disposed();
+                    break;
+                case SyncLifecycle.Faulted { LoopExited: false }:
+                    // HandleFailure notified OnError before RunLoopAsync's finally ran; let finally transition to Disposed and dispose _disposeCts.
+                    _lifecycle = new SyncLifecycle.Disposing();
+                    break;
+                case SyncLifecycle.Starting:
+                    // Subscribe is between _gate and Task.Run: transition to Disposing(null); either Subscribe's
+                    // post-start lock or RunLoopAsync's finally will transition to Disposed and dispose _disposeCts.
+                    _lifecycle = new SyncLifecycle.Disposing();
+                    cancel = true;
+                    break;
+                case SyncLifecycle.Running running:
+                    _lifecycle = new SyncLifecycle.Disposing(running.Loop);
+                    cancel = true;
+                    break;
             }
 
-            _disposed = true;
             _observers.Clear();
             _directWrites.Clear();
             _knownOffsetPageKeys = null;
             waiters = _waiters.ConvertAll(w => w.Tcs);
             _waiters.Clear();
             wake = _wake;
-            cancel = !_ctsDisposed;
-            disposeCts = (_loop is null || _loopFinished) && !_ctsDisposed;
-            if (disposeCts)
-            {
-                _ctsDisposed = true;
-            }
         }
 
         if (cancel)
@@ -955,21 +990,21 @@ internal sealed class FetchLiveSync<TRow, TKey>
             SyncBatch<TRow, TKey>? preSyncDirectBatch = null;
             lock (_gate)
             {
-                if (_disposed)
+                if (_lifecycle.IsDisposed)
                 {
                     return new ActionDisposable(static () => { });
                 }
 
-                if (_terminated is { } error)
+                if (_lifecycle.TerminalError is { } error)
                 {
                     immediate = error;
                 }
                 else
                 {
                     _observers.Add(observer);
-                    if (_hasSyncedOnce && _currentRows is not null)
+                    if (_syncedRows is { } currentRows)
                     {
-                        snapshot = _currentRows;
+                        snapshot = currentRows;
                     }
                     else
                     {
@@ -1016,9 +1051,9 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         }
                     }
 
-                    if (_loop is null)
+                    if (_lifecycle is SyncLifecycle.NotStarted)
                     {
-                        _loop = Task.CompletedTask;
+                        _lifecycle = new SyncLifecycle.Starting();
                         startLoop = true;
                         if (!(_seeded && !_options.RevalidateSeed) && _reservedNextStart == 0)
                         {
@@ -1050,23 +1085,53 @@ internal sealed class FetchLiveSync<TRow, TKey>
         {
             // The pull serves every scope on its key: it must not carry the first subscriber's execution context
             // (AsyncLocal values such as IHttpContextAccessor's) into every later poll.
-            var initialSeedDelay = _seeded && !_options.RevalidateSeed ? ArmPollDelay() : null;
-            var token = _disposeCts.Token;
-            Task running;
-            if (ExecutionContext.IsFlowSuppressed())
+            (CancellationTokenSource Cts, Task Delay)? initialSeedDelay = null;
+            try
             {
-                running = Task.Run(() => RunLoopAsync(initialSeedDelay, token));
-            }
-            else
-            {
-                using (ExecutionContext.SuppressFlow())
+                initialSeedDelay = _seeded && !_options.RevalidateSeed ? ArmPollDelay() : null;
+                var token = _disposeCts.Token;
+                Task running;
+                if (ExecutionContext.IsFlowSuppressed())
                 {
                     running = Task.Run(() => RunLoopAsync(initialSeedDelay, token));
                 }
+                else
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        running = Task.Run(() => RunLoopAsync(initialSeedDelay, token));
+                    }
+                }
+
+                lock (_gate)
+                {
+                    _lifecycle = _lifecycle switch
+                    {
+                        SyncLifecycle.Starting => new SyncLifecycle.Running(running),
+                        SyncLifecycle.Disposing d => d with { Loop = running },
+                        _ => _lifecycle,
+                    };
+                }
             }
-            lock (_gate)
+            catch
             {
-                _loop = running;
+                _ = DisposePollDelayAsync(initialSeedDelay);
+                var disposeCtsOnStartFail = false;
+                lock (_gate)
+                {
+                    if (_lifecycle is SyncLifecycle.Starting or SyncLifecycle.Disposing)
+                    {
+                        _lifecycle = new SyncLifecycle.Disposed();
+                        disposeCtsOnStartFail = true;
+                    }
+                }
+
+                if (disposeCtsOnStartFail)
+                {
+                    _disposeCts.Dispose();
+                }
+
+                throw;
             }
         }
 
@@ -1127,7 +1192,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
                 long start;
                 lock (_gate)
                 {
-                    if (_disposed)
+                    if (_lifecycle.IsTerminated)
                     {
                         return;
                     }
@@ -1181,14 +1246,25 @@ internal sealed class FetchLiveSync<TRow, TKey>
         }
         finally
         {
-            bool disposeCts;
+            var disposeCts = false;
             lock (_gate)
             {
-                _loopFinished = true;
-                disposeCts = _disposed && !_ctsDisposed;
-                if (disposeCts)
+                switch (_lifecycle)
                 {
-                    _ctsDisposed = true;
+                    case SyncLifecycle.Disposing:
+                        _lifecycle = new SyncLifecycle.Disposed();
+                        disposeCts = true;
+                        break;
+                    case SyncLifecycle.Faulted faulted:
+                        // Loop ended permanently due to terminal failure; release _disposeCts now and record that finally ran.
+                        _lifecycle = faulted with { LoopExited = true };
+                        disposeCts = true;
+                        break;
+                    case SyncLifecycle.Starting or SyncLifecycle.Running:
+                        // Exited via cancellation before _lifecycle flipped, or completed cleanly.
+                        _lifecycle = new SyncLifecycle.Disposed();
+                        disposeCts = true;
+                        break;
                 }
             }
 
@@ -1224,15 +1300,13 @@ internal sealed class FetchLiveSync<TRow, TKey>
             lock (_gate)
             {
                 _fetching = false;
-                if (_disposed || _terminated is not null)
+                if (_lifecycle.IsTerminated)
                 {
                     return;
                 }
 
                 snapshot = MergeAndPruneDirectWritesUnderGate(start, rows, out wakeForFollowUp);
-                _currentRows = snapshot;
-                _resumeToken = "fetch";
-                _hasSyncedOnce = true;
+                _syncedRows = snapshot;
                 _deliveringStart = start;
                 observers = [.. _observers];
             }
@@ -1288,7 +1362,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
                 _fetching = false;
                 if (_options.KeepStaleOnPollError)
                 {
-                    if (_hasSyncedOnce)
+                    if (_syncedRows is not null)
                     {
                         // Every subscriber has the last snapshot (replayed on subscribe): keep it.
                         keep = true;
@@ -1360,7 +1434,11 @@ internal sealed class FetchLiveSync<TRow, TKey>
             IObserver<SyncBatch<TRow, TKey>>[] observers;
             lock (_gate)
             {
-                _terminated = error;
+                if (!_lifecycle.IsDisposed)
+                {
+                    _lifecycle = new SyncLifecycle.Faulted(error);
+                }
+
                 observers = [.. _observers];
                 _observers.Clear();
                 all = _waiters.ConvertAll(w => w.Tcs);
@@ -1386,7 +1464,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
         TaskCompletionSource<bool> wake;
         lock (_gate)
         {
-            if (_disposed || _terminated is not null || cancellationToken.IsCancellationRequested)
+            if (_lifecycle.IsTerminated || cancellationToken.IsCancellationRequested)
             {
                 _ = DisposePollDelayAsync(armedDelay);
                 return false;

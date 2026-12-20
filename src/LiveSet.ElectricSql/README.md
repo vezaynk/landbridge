@@ -1,6 +1,6 @@
 # LiveSet.ElectricSql
 
-ElectricSQL connector for LiveSet. See `docs/liveset-spec.md` §9.
+ElectricSQL connector for [LiveSet](https://github.com/vezaynk/landbridge/blob/master/src/LiveSet/README.md) ([User Guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md) · [Spec §9](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-spec.md)).
 
 ```csharp
 builder.Services.AddElectricSql(/* ... */);

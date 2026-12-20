@@ -29,4 +29,4 @@ app.MapElectricShapes("/electric/v1/shape", shapes => shapes
   (for example while prerendering) can be resumed by the browser through the proxy.
 - Subset snapshots (`subset__*`) are rejected unless a shape opts in with `ElectricSubsetPolicy`.
 
-Specification: `docs/electricsql-aspnetcore-spec.md` in the repository.
+Specification: [`docs/electricsql-aspnetcore-spec.md`](https://github.com/vezaynk/landbridge/blob/master/docs/electricsql-aspnetcore-spec.md) · [LiveSet User Guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md).

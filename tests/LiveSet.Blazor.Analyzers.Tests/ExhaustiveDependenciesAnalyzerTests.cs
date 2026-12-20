@@ -19,6 +19,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         #nullable enable
         using System;
         using System.Collections.Generic;
+        using System.Linq.Expressions;
         using System.Reactive.Linq;
         using System.Reactive.Subjects;
         using System.Threading;
@@ -1846,6 +1847,51 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
         Assert.Equal(25, diagnostics.Length);
         Assert.All(diagnostics, d => Assert.Contains("'Search'", d.GetMessage(), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WhereObservableExpressionStream_AllowsReactiveVarValueInsideExpressionTree_AndWarnsOutside()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class DynamicWhereExpressionComponent : LiveComponentBase
+            {
+                [Inject] public required ILiveTable<Todo, int> Todos { get; init; }
+                [Parameter] public int ProjectId { get; set; }
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    var minPriority = UseReactiveVar(1);
+                    var includeDone = UseReactiveVar(false);
+                    var dynamicFilter = UseReactiveVar<Expression<Func<Todo, bool>>?>(t => !t.Done);
+
+                    // 1. Passing ReactiveVar<Expression<Func<Todo, bool>>?> directly -> clean
+                    _ = UseLiveQuery(() => Todos.Where(dynamicFilter));
+
+                    // 2. Building Expression<Func<Todo, bool>> inside an observable stream while reading ReactiveVar.Value inside the expression tree -> clean
+                    _ = UseLiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                        all => all ? t => t.Priority >= minPriority.Value : t => !t.Done && t.Priority >= minPriority.Value)));
+
+                    // 3. Chained LiveTableQuery.Where(IObservable<Expression<Func<Todo, bool>>?>) via single-assigned local -> clean
+                    IObservable<Expression<Func<Todo, bool>>?> localPredicates = includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                        all => all ? null : t => t.Priority >= minPriority.Value);
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Title != "").Where(localPredicates));
+
+                    // 4. Reading ReactiveVar.Value OUTSIDE the expression tree (eagerly in the Select delegate) -> warns LIVESET001 on minPriority.Value!
+                    _ = UseLiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                        all => minPriority.Value > 0 ? t => t.Done == all : null)));
+
+                    // 5. Capturing untracked [Parameter] ProjectId inside the emitted expression tree without dependencies -> warns LIVESET001 on ProjectId!
+                    _ = UseLiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                        _ => t => t.ProjectId == ProjectId)));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(2, diagnostics.Length);
+        Assert.Contains("'minPriority.Value'", diagnostics[0].GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("'ProjectId'", diagnostics[1].GetMessage(), StringComparison.Ordinal);
     }
 
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(

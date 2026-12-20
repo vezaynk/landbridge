@@ -1,7 +1,7 @@
 # LiveSet.BrowserStorage
 
-Local LiveSet tables persisted in the browser's `localStorage`, `sessionStorage` or IndexedDB, like TanStack DB's
-`localStorageCollectionOptions` and `indexedDBCollectionOptions`, with cross-tab sync.
+Local [LiveSet](https://github.com/vezaynk/landbridge/blob/master/src/LiveSet/README.md) tables persisted in the browser's `localStorage`, `sessionStorage` or IndexedDB, like TanStack DB's
+`localStorageCollectionOptions` and `indexedDBCollectionOptions`, with cross-tab sync. See the [LiveSet User Guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md).
 
 ```csharp
 builder.Services.AddLiveSet()

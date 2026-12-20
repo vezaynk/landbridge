@@ -1,4 +1,6 @@
 using DynamicData;
+using LiveSet.Testing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Tests;
 
@@ -941,5 +943,69 @@ public sealed class IndexTests
         Assert.Equal(9, whereProject2.Value);
         Assert.Empty(indexRecorder2.Items);
         Assert.Empty(whereRecorder2.Items);
+    }
+
+    [Fact]
+    public async Task OnDemandTable_RejectsDelegateIndex_AndPushesDownExpressionIndexWithStaleWhileRevalidate()
+    {
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        source.Default.Reset([
+            new Todo(1, "p1-a", ProjectId: 1),
+            new Todo(2, "p2-a", ProjectId: 2),
+            new Todo(3, "p1-b", ProjectId: 1),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(source).OnDemand());
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        // 1. Delegate-only LiveIndex throws InvalidOperationException immediately on OnDemand instead of returning 0 rows:
+        Assert.Throws<InvalidOperationException>(() => { _ = table.Where(ByProject.Is(1)); });
+
+        // 2. Expression-backed LiveIndex.By pushes down ProjectId == value and stale-while-revalidates on reactive switches:
+        var exprIndex = LiveIndex.By((Todo t) => t.ProjectId);
+        var nullableIndex = LiveIndex.By((Todo t) => (int?)t.ProjectId);
+        using var selectedProject = new ReactiveVar<int?>(1);
+
+        source.Default.DeferSubsetLoads = true;
+        var stream = table.Where(nullableIndex.Is(selectedProject));
+        var queryStatus = Assert.Single(stream.Sources);
+        using var cache = stream.AsObservableCache();
+
+        Assert.False(queryStatus.IsSynced);
+        var subset1 = Assert.Single(source.Default.ActiveSubsets);
+        Assert.Equal(
+            new LiveSubset(where: LiveWhereNode.Compare(nameof(Todo.ProjectId), LiveComparisonOperator.Equal, 1, columnCanBeNull: false)),
+            subset1);
+
+        source.Default.CompleteDeferredSubsets();
+        Assert.True(queryStatus.IsSynced);
+        Assert.Equal([1, 3], cache.Keys.OrderBy(static k => k));
+
+        // Switch reactive lookup from 1 -> 2 while deferred: keeps displaying project 1 until project 2 subset finishes loading!
+        selectedProject.Value = 2;
+        Assert.Equal([1, 3], cache.Keys.OrderBy(static k => k));
+        Assert.Equal(2, source.Default.ActiveSubsets.Count);
+
+        source.Default.CompleteDeferredSubsets();
+        Assert.Equal([2], cache.Keys.OrderBy(static k => k));
+        Assert.True(SpinWait.SpinUntil(() => source.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.Single(source.Default.ActiveSubsets);
+
+        // Switching to null releases subset lease and emits empty immediately without requesting a new server subset:
+        var loadsBeforeNull = source.Default.SubsetLoadCount;
+        selectedProject.Value = null;
+        Assert.Empty(cache.Keys);
+        Assert.Empty(source.Default.ActiveSubsets);
+        Assert.Equal(loadsBeforeNull, source.Default.SubsetLoadCount);
+
+        // Constant non-nullable index lookup also pushes down cleanly:
+        source.Default.DeferSubsetLoads = false;
+        using var p1Cache = table.Where(exprIndex.Is(1)).AsObservableCache();
+        Assert.Equal([1, 3], p1Cache.Keys.OrderBy(static k => k));
     }
 }

@@ -237,7 +237,7 @@ internal sealed class PreparedPredicate<TRow>
             initialVars);
     }
 
-    private sealed class ParameterRebinder(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
+    internal sealed class ParameterRebinder(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
     {
         public static Expression Replace(Expression body, ParameterExpression from, ParameterExpression to) =>
             from == to ? body : new ParameterRebinder(from, to).Visit(body);
@@ -439,6 +439,78 @@ internal static class LiveSubsetTranslator
         clause = null;
         untranslated = new LiveUntranslatedFragment(keySelector.Body, "OrderBy expression is not a direct mapped row property");
         return false;
+    }
+
+    public static Expression ReplaceParameter(Expression body, ParameterExpression from, ParameterExpression to) =>
+        PreparedPredicate<object>.ParameterRebinder.Replace(body, from, to);
+
+    public static void ValidateIndexSelector<TRow, TValue>(
+        Expression<Func<TRow, TValue>> selector,
+        LiveColumnResolver<TRow> resolver,
+        LiveSubsetOptions? options)
+        where TRow : notnull
+    {
+        if (options is null || (!options.Strict && options.OnUntranslated is null))
+        {
+            return;
+        }
+
+        if (!resolver.TryResolveColumnAccess(selector.Body, selector.Parameters[0], out _, out _, out _))
+        {
+            ReportUntranslated(
+                [new LiveUntranslatedFragment(selector.Body, "LiveIndex selector is not a direct mapped row property")],
+                options);
+        }
+    }
+
+    public static LiveSubset BuildIndexSubset<TRow, TValue>(
+        Expression<Func<TRow, TValue>> selector,
+        TValue value,
+        LiveColumnResolver<TRow> resolver,
+        LiveSubsetOptions? options,
+        bool reportUntranslated = true)
+        where TRow : notnull
+    {
+        if (!resolver.TryResolveColumnAccess(selector.Body, selector.Parameters[0], out var column, out var columnType, out var canBeNull))
+        {
+            if (reportUntranslated)
+            {
+                ReportUntranslated(
+                    [new LiveUntranslatedFragment(selector.Body, "LiveIndex selector is not a direct mapped row property")],
+                    options);
+            }
+
+            return LiveSubset.All;
+        }
+
+        object? normalized = value;
+        if (normalized is not null)
+        {
+            try
+            {
+                normalized = ConvertValue(normalized, columnType);
+            }
+#pragma warning disable CA1031
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+            }
+        }
+
+        if ((normalized is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+            || (normalized is double d && (double.IsNaN(d) || double.IsInfinity(d))))
+        {
+            if (reportUntranslated)
+            {
+                ReportUntranslated(
+                    [new LiveUntranslatedFragment(selector.Body, "NaN/Infinity floating-point comparisons cannot be pushed down safely")],
+                    options);
+            }
+
+            return LiveSubset.All;
+        }
+
+        return new LiveSubset(where: LiveWhereNode.Compare(column, LiveComparisonOperator.Equal, normalized, canBeNull));
     }
 
     internal static bool IsPushableOrderType(Type columnType, bool trustSourceOrdering = false)
@@ -1613,7 +1685,7 @@ internal static class LiveSubsetEvaluator
 
     public static bool EvaluateNode<TRow>(TRow row, LiveWhereNode node, LiveColumnResolver<TRow> resolver)
         where TRow : notnull =>
-        EvaluateNode3VL(row, node, resolver) == true;
+        EvaluateNode3VL(row, node, resolver, negated: false) == true;
 
     public static int CompareOrder<TRow>(
         TRow a,
@@ -1648,63 +1720,52 @@ internal static class LiveSubsetEvaluator
     private static bool? EvaluateNode3VL<TRow>(
         TRow row,
         LiveWhereNode node,
-        LiveColumnResolver<TRow> resolver)
+        LiveColumnResolver<TRow> resolver,
+        bool negated)
         where TRow : notnull
     {
         switch (node)
         {
             case LiveWhereConstant c:
-                return c.Value;
+                return negated ? !c.Value : c.Value;
 
             case LiveWhereNot not:
-            {
-                var inner = EvaluateNode3VL(row, not.Operand, resolver);
-                return inner.HasValue ? !inner.Value : null;
-            }
+                return EvaluateNode3VL(row, not.Operand, resolver, !negated);
 
             case LiveWhereAnd and:
             {
-                var sawUnknown = false;
-                for (var i = 0; i < and.Clauses.Count; i++)
+                // Push negation down via Kleene De Morgan: !(A && B) === (!A) || (!B) so unresolved leaf columns are
+                // always evaluated in positive monotone position and broaden conservatively to true instead of narrowing.
+                if (negated)
                 {
-                    var res = EvaluateNode3VL(row, and.Clauses[i], resolver);
-                    if (res == false)
-                    {
-                        return false;
-                    }
-
-                    if (res is null)
-                    {
-                        sawUnknown = true;
-                    }
+                    return EvaluateDisjunction3VL(row, and.Clauses, resolver, negated: true);
                 }
 
-                return sawUnknown ? null : true;
+                return EvaluateConjunction3VL(row, and.Clauses, resolver, negated: false);
             }
 
             case LiveWhereOr or:
             {
-                var sawUnknown = false;
-                for (var i = 0; i < or.Clauses.Count; i++)
+                // Kleene De Morgan: !(A || B) === (!A) && (!B).
+                if (negated)
                 {
-                    var res = EvaluateNode3VL(row, or.Clauses[i], resolver);
-                    if (res == true)
-                    {
-                        return true;
-                    }
-
-                    if (res is null)
-                    {
-                        sawUnknown = true;
-                    }
+                    return EvaluateConjunction3VL(row, or.Clauses, resolver, negated: true);
                 }
 
-                return sawUnknown ? null : false;
+                return EvaluateDisjunction3VL(row, or.Clauses, resolver, negated: false);
             }
 
             case LiveWhereIsNull isNull:
-                // Conservatively return true if column cannot be resolved so we never narrow.
-                return !resolver.TryGetColumnValue(row, isNull.Column, out var nullVal) || nullVal is null;
+            {
+                // Conservatively return true in NNF position if column cannot be resolved so we never narrow.
+                if (!resolver.TryGetColumnValue(row, isNull.Column, out var nullVal))
+                {
+                    return true;
+                }
+
+                var isNullResult = nullVal is null;
+                return negated ? !isNullResult : isNullResult;
+            }
 
             case LiveWhereComparison cmp:
             {
@@ -1716,27 +1777,29 @@ internal static class LiveSubsetEvaluator
                 if (actual is null)
                 {
                     return cmp.Operator == LiveComparisonOperator.NotEqual && cmp.ColumnCanBeNull
-                        ? true
+                        ? !negated
                         : null;
                 }
 
                 if (TryEvaluateFloatingPointComparison(actual, cmp.Value, cmp.Operator, out var fpResult))
                 {
-                    return fpResult;
+                    return negated ? !fpResult : fpResult;
                 }
 
                 if (cmp.Operator == LiveComparisonOperator.Equal)
                 {
-                    return ScalarCompareEquals(actual, cmp.Value);
+                    var eq = ScalarCompareEquals(actual, cmp.Value);
+                    return negated ? !eq : eq;
                 }
 
                 if (cmp.Operator == LiveComparisonOperator.NotEqual)
                 {
-                    return !ScalarCompareEquals(actual, cmp.Value);
+                    var neq = !ScalarCompareEquals(actual, cmp.Value);
+                    return negated ? !neq : neq;
                 }
 
                 var c = CompareBoxed(actual, cmp.Value);
-                return cmp.Operator switch
+                var cmpResult = cmp.Operator switch
                 {
                     LiveComparisonOperator.LessThan => c < 0,
                     LiveComparisonOperator.LessThanOrEqual => c <= 0,
@@ -1744,6 +1807,7 @@ internal static class LiveSubsetEvaluator
                     LiveComparisonOperator.GreaterThanOrEqual => c >= 0,
                     _ => true,
                 };
+                return negated ? !cmpResult : cmpResult;
             }
 
             case LiveWhereIn inNode:
@@ -1758,15 +1822,17 @@ internal static class LiveSubsetEvaluator
                     return null;
                 }
 
+                var matched = false;
                 for (var i = 0; i < inNode.Values.Count; i++)
                 {
                     if (ScalarCompareEquals(actual, inNode.Values[i]))
                     {
-                        return true;
+                        matched = true;
+                        break;
                     }
                 }
 
-                return false;
+                return negated ? !matched : matched;
             }
 
             case LiveWhereString strNode:
@@ -1781,7 +1847,7 @@ internal static class LiveSubsetEvaluator
                     return null;
                 }
 
-                return strNode.Operator switch
+                var strResult = strNode.Operator switch
                 {
                     LiveStringOperator.StartsWith => s.StartsWith(strNode.Value, strNode.Comparison),
                     LiveStringOperator.Contains => s.Contains(strNode.Value, strNode.Comparison),
@@ -1789,11 +1855,62 @@ internal static class LiveSubsetEvaluator
                     LiveStringOperator.Equals => string.Equals(s, strNode.Value, strNode.Comparison),
                     _ => true,
                 };
+                return negated ? !strResult : strResult;
             }
 
             default:
                 return true;
         }
+    }
+
+    private static bool? EvaluateConjunction3VL<TRow>(
+        TRow row,
+        IReadOnlyList<LiveWhereNode> clauses,
+        LiveColumnResolver<TRow> resolver,
+        bool negated)
+        where TRow : notnull
+    {
+        var sawUnknown = false;
+        for (var i = 0; i < clauses.Count; i++)
+        {
+            var res = EvaluateNode3VL(row, clauses[i], resolver, negated);
+            if (res == false)
+            {
+                return false;
+            }
+
+            if (res is null)
+            {
+                sawUnknown = true;
+            }
+        }
+
+        return sawUnknown ? null : true;
+    }
+
+    private static bool? EvaluateDisjunction3VL<TRow>(
+        TRow row,
+        IReadOnlyList<LiveWhereNode> clauses,
+        LiveColumnResolver<TRow> resolver,
+        bool negated)
+        where TRow : notnull
+    {
+        var sawUnknown = false;
+        for (var i = 0; i < clauses.Count; i++)
+        {
+            var res = EvaluateNode3VL(row, clauses[i], resolver, negated);
+            if (res == true)
+            {
+                return true;
+            }
+
+            if (res is null)
+            {
+                sawUnknown = true;
+            }
+        }
+
+        return sawUnknown ? null : false;
     }
 
     private static bool TryEvaluateFloatingPointComparison(

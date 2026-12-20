@@ -1,6 +1,6 @@
 # LiveSet.Blazor
 
-Blazor integration for LiveSet (spec: `docs/liveset-spec.md` §8). Blazor Server, WebAssembly and Auto; `net10.0`.
+Blazor integration for [LiveSet](https://github.com/vezaynk/landbridge/blob/master/src/LiveSet/README.md) ([User Guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md#6-blazor-integration-livesetblazor) · [Spec §8](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-spec.md)). Blazor Server, WebAssembly and Auto; `net10.0`.
 
 ## Registration
 
@@ -43,6 +43,7 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 - `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
+- `UsePacedMutations(transactions, onMutate, persist, strategy)` creates a component-lifetime `LivePacedMutations<TInput>` (`Debounce`, `Throttle`, `Queue`) that updates callbacks across renders and flushes pending edits on unmount.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
   `UseLiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue`
   (`value`, `initial`) and warns

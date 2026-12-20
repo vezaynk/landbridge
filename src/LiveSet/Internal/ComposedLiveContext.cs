@@ -44,6 +44,19 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 {
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
 
+    private abstract record LifecycleState
+    {
+        public sealed record Cold : LifecycleState;
+
+        public sealed record WarmingUp(IDisposable[]? Inputs = null) : LifecycleState;
+
+        public sealed record Ready(IDisposable[]? Inputs = null, LiveContext? Latest = null) : LifecycleState;
+
+        public sealed record Faulted(Exception Error) : LifecycleState;
+
+        public sealed record Disposed : LifecycleState;
+    }
+
     private readonly ILiveUser _user;
     private readonly IReadOnlyList<LiveContextBinding> _bindings;
     private readonly IServiceProvider _services;
@@ -55,14 +68,9 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     private ClaimsPrincipal _principal = Anonymous;
     private bool _userSeen;
     private int _seenCount;
-    private bool _ready;
-    private bool _faulted;
-    private Exception? _error;
-    private LiveContext? _latest;
     private long _epoch;
     private long _claimed;
-    private int _disposed;
-    private IDisposable[]? _inputs;
+    private LifecycleState _state = new LifecycleState.Cold();
 
     public ComposedLiveContext(ILiveUser user, IEnumerable<LiveContextBinding> bindings, IServiceProvider services)
     {
@@ -85,29 +93,27 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
         EnsureInputs();
 
         ObserverSlot? slot = null;
-        LiveContext? initial = null;
         Exception? error = null;
         var disposed = false;
         lock (_gate)
         {
-            if (_disposed != 0)
+            switch (_state)
             {
-                disposed = true;
-            }
-            else if (_faulted)
-            {
-                error = _error;
-            }
-            else
-            {
-                slot = new ObserverSlot(observer);
-                initial = _latest;
-                if (initial is not null)
-                {
-                    slot.EnqueueNext(initial);
-                }
-
-                _observers.Add(slot);
+                case LifecycleState.Disposed:
+                    disposed = true;
+                    break;
+                case LifecycleState.Faulted faulted:
+                    error = faulted.Error;
+                    break;
+                case LifecycleState.Ready { Latest: { } latest }:
+                    slot = new ObserverSlot(observer);
+                    slot.EnqueueNext(latest);
+                    _observers.Add(slot);
+                    break;
+                default:
+                    slot = new ObserverSlot(observer);
+                    _observers.Add(slot);
+                    break;
             }
         }
 
@@ -137,18 +143,23 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
     public void Dispose()
     {
-        IDisposable[]? inputs;
+        IDisposable[]? inputs = null;
         ObserverSlot[] slots;
         lock (_gate)
         {
-            if (_disposed != 0)
+            switch (_state)
             {
-                return;
+                case LifecycleState.Disposed:
+                    return;
+                case LifecycleState.WarmingUp warming:
+                    inputs = warming.Inputs;
+                    break;
+                case LifecycleState.Ready ready:
+                    inputs = ready.Inputs;
+                    break;
             }
 
-            _disposed = 1;
-            inputs = _inputs;
-            _inputs = null;
+            _state = new LifecycleState.Disposed();
             slots = [.. _observers];
             _observers.Clear();
         }
@@ -173,7 +184,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     {
         lock (_gate)
         {
-            if (_inputs is not null || _disposed != 0)
+            if (_state is not LifecycleState.Cold)
             {
                 return;
             }
@@ -183,10 +194,12 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
         {
             lock (_gate)
             {
-                if (_inputs is not null || _disposed != 0)
+                if (_state is not LifecycleState.Cold)
                 {
                     return;
                 }
+
+                _state = new LifecycleState.WarmingUp();
             }
 
             var subs = new IDisposable[_bindings.Count + 1];
@@ -210,36 +223,33 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
                     sub?.Dispose();
                 }
 
-                lock (_gate)
-                {
-                    if (_disposed == 0)
-                    {
-                        _inputs = [];
-                    }
-                }
-
                 OnInputError(ex);
                 return;
             }
 
-            var disposedNow = false;
+            var releaseImmediately = false;
             lock (_gate)
             {
-                if (_disposed != 0)
+                switch (_state)
                 {
-                    disposedNow = true;
-                }
-                else
-                {
-                    _inputs = subs;
+                    case LifecycleState.WarmingUp warming:
+                        _state = warming with { Inputs = subs };
+                        break;
+                    case LifecycleState.Ready ready:
+                        _state = ready with { Inputs = subs };
+                        break;
+                    default:
+                        // Disposed or Faulted while inputs were subscribing synchronously.
+                        releaseImmediately = true;
+                        break;
                 }
             }
 
-            if (disposedNow)
+            if (releaseImmediately)
             {
                 foreach (var sub in subs)
                 {
-                    sub?.Dispose();
+                    sub.Dispose();
                 }
             }
         }
@@ -249,7 +259,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     {
         lock (_gate)
         {
-            if (_disposed != 0 || _faulted)
+            if (_state is LifecycleState.Disposed or LifecycleState.Faulted)
             {
                 return;
             }
@@ -272,7 +282,7 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
 
         lock (_gate)
         {
-            if (_disposed != 0 || _faulted)
+            if (_state is LifecycleState.Disposed or LifecycleState.Faulted)
             {
                 return;
             }
@@ -293,12 +303,12 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     /// <summary>Called under <see cref="_gate"/>.</summary>
     private void NoteChange()
     {
-        if (!_ready)
+        if (_state is LifecycleState.WarmingUp warming && _userSeen && _seenCount == _bindings.Count)
         {
-            _ready = _userSeen && _seenCount == _bindings.Count;
+            _state = new LifecycleState.Ready(warming.Inputs);
         }
 
-        if (_ready)
+        if (_state is LifecycleState.Ready)
         {
             _epoch++;
         }
@@ -310,13 +320,14 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
         ObserverSlot[] slots;
         lock (_gate)
         {
-            if (_disposed != 0 || _faulted || !_ready || _epoch <= _claimed)
+            if (_state is not LifecycleState.Ready ready || _epoch <= _claimed)
             {
                 return;
             }
 
             var epoch = _claimed = _epoch;
-            snapshot = _latest = Build(epoch);
+            snapshot = Build(epoch);
+            _state = ready with { Latest = snapshot };
             slots = [.. _observers];
         }
 
@@ -348,17 +359,32 @@ internal sealed class ComposedLiveContext : ILiveContext, IObservable<LiveContex
     private void OnInputError(Exception error)
     {
         ObserverSlot[] slots;
+        IDisposable[]? inputs = null;
         lock (_gate)
         {
-            if (_disposed != 0 || _faulted)
+            switch (_state)
             {
-                return;
+                case LifecycleState.Disposed or LifecycleState.Faulted:
+                    return;
+                case LifecycleState.WarmingUp warming:
+                    inputs = warming.Inputs;
+                    break;
+                case LifecycleState.Ready ready:
+                    inputs = ready.Inputs;
+                    break;
             }
 
-            _faulted = true;
-            _error = error;
+            _state = new LifecycleState.Faulted(error);
             slots = [.. _observers];
             _observers.Clear();
+        }
+
+        if (inputs is not null)
+        {
+            foreach (var input in inputs)
+            {
+                input?.Dispose();
+            }
         }
 
         foreach (var slot in slots)
