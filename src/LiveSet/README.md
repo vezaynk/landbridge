@@ -194,21 +194,31 @@ var enriched = todos
     .InnerJoin(users, v => v.Todo.OwnerId, (view, owner) => view with { OwnerName = owner.DisplayName });
 ```
 
-### Equality indexes (`.AddIndex(...)` & `LiveIndex`)
+### Client indexes (`.AddIndex(...)`, `LiveIndexer` & `LiveIndex`)
 
-Register property indexes directly on a table with `.AddIndex(t => t.ProjectId)` (or `.AddIndex(TodosByProject)`) so standard `Where` predicates (including compound filters like `t => t.ProjectId == pid && !t.Done`, `null` checks, reactive `ReactiveVar<T>` parameters, and `Query(LiveSubset)` ASTs) automatically route through shared $O(1)$ hash buckets on `Eager` tables without changing query call sites:
+Register client-side indexes directly on a table with `.AddIndex(...)` so standard `Where` predicates, `OrderBy` + `Take`/`Skip` Top-K slices, reactive `ReactiveVar<T>` parameters, and `Query(LiveSubset)` ASTs automatically route through lazy, reference-counted in-memory indexes on `Eager` and synced `.Progressive()` tables without changing query call sites:
 
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Todo, Guid>(t => t.Id, table => table
         .Fetch(...)
-        .AddIndex(t => t.ProjectId));
+        .AddIndex(t => t.ProjectId)                                                // O(1) hash (==, is null, multi-item IN)
+        .AddIndex(t => t.OwnerEmail, LiveIndexer.Hash(StringComparer.OrdinalIgnoreCase))
+        .AddIndex(t => t.CreatedAt, LiveIndexer.Ordered)                           // SortedSet (<, <=, >, >=, intervals, OrderBy + Take)
+        .AddIndex(t => t.Tags, LiveIndexer.Elements<string>())                     // Inverted multi-value (t.Tags.Contains(tag))
+        .AddIndex(t => t.Title, LiveIndexer.Prefix)                                // SortedSet prefix slice (StartsWith / Equals)
+        .AddIndex(t => t.Title, LiveIndexer.Trigram));                             // Span-probed 3-gram index (Contains >= 3 chars)
 
-// Automatically routes equality lookups on ProjectId through the shared O(1) index:
-LiveTableQuery<Todo, Guid> openInProject = todos.Where(t => t.ProjectId == selectedProject.Value && !t.Done);
+// Automatically routes through the optimal registered index (and runs Top-K directly off Ordered cursors):
+LiveTableQuery<Todo, Guid> recent = todos
+    .Where(t => t.CreatedAt >= since.Value && !t.Done)
+    .OrderByDescending(t => t.CreatedAt)
+    .Take(25);
 ```
 
-You can also declare a standalone `LiveIndex<TRow, TValue>` with `LiveIndex.By(...)` (or `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` for computed C# keys on `Eager` / `.Progressive()` tables) and query it explicitly via `todos.Where(TodosByProject.Is(selectedProjectId))`.
+Consumers can also plug in custom single-threaded data structures (with zero Rx, locking, or AST parsing) by implementing `ILiveEqualityIndexer<TValue>`, `ILiveRangeIndexer<TValue>`, `ILiveMultiValueIndexer<TCollection, TElement>`, or `ILiveTextIndexer` (setting `IsCandidateOnly => true` for candidate/approximate stores so LiveSet verifies the exact C# predicate over returned keys).
+
+You can still declare a standalone `LiveIndex<TRow, TValue>` with `LiveIndex.By(...)` (or `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` for computed C# keys on `Eager` / `.Progressive()` tables) and query it explicitly via `todos.Where(TodosByProject.Is(selectedProjectId))`.
 
 ### Runtime expression streams, filter ASTs & dynamic columns
 

@@ -309,6 +309,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var hasCustomComparer = comparer is not null
             && !ReferenceEquals(comparer, Comparer<TProp>.Default);
 
+        LiveOrderClause? inMemoryOrderClause = null;
+        if (resolver.TryResolveColumnAccess(keySelector.Body, keySelector.Parameters[0], out var resolvedOrderColumn, out _, out _))
+        {
+            inMemoryOrderClause = new LiveOrderClause(resolvedOrderColumn, direction);
+        }
+
         LiveSubsetTranslator.TryTranslateOrderClause(
             keySelector,
             direction,
@@ -332,7 +338,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 : prev.ThenBy(compiled, comparer);
         };
 
-        return new OrderSpec(clause, untranslated, apply);
+        return new OrderSpec(clause, untranslated, apply, inMemoryOrderClause, hasCustomComparer ? comparer : null);
     }
 
     private static IComparer<TRow>? BuildEffectiveOrder(
@@ -501,7 +507,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         _ = BuildSubsetAndFilter(snap, _inMemoryFilter, subsetTable.ColumnResolver, options, directSubset: _directSubset, dynamicWhere: dynPrep, dynamicWhereSnap: dynSnap);
     }
 
-    private (LiveSubset Subset, Func<TRow, bool>? Filter) BuildSubsetAndFilter(
+    private (LiveSubset Subset, Func<TRow, bool>? Filter, IReadOnlyList<InMemoryColumnClause>? ExtraClauses) BuildSubsetAndFilter(
         object?[] snapshot,
         Func<TRow, bool>? extraFilter,
         LiveColumnResolver<TRow> resolver,
@@ -516,6 +522,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
         LiveWhereNode? whereNode = null;
         Func<TRow, bool>? wherePred = null;
+        List<InMemoryColumnClause>? extraClauses = null;
         if (directSubset?.Where is { } dsWhere)
         {
             var directUntranslated = new List<LiveUntranslatedFragment>();
@@ -539,6 +546,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             {
                 whereWasBroadened = true;
             }
+
+            if (bound.ExtraInMemoryClauses is { Count: > 0 } bExtra)
+            {
+                (extraClauses ??= []).AddRange(bExtra);
+            }
         }
 
         if (dynamicWhere is not null)
@@ -550,6 +562,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             if (dynBound.Untranslated.Count > 0)
             {
                 whereWasBroadened = true;
+            }
+
+            if (dynBound.ExtraInMemoryClauses is { Count: > 0 } dExtra)
+            {
+                (extraClauses ??= []).AddRange(dExtra);
             }
         }
 
@@ -676,87 +693,61 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             pushOffset = effectiveOffset;
         }
 
-        return (new LiveSubset(whereNode, pushOrder, pushLimit, pushOffset), combinedFilter);
+        return (new LiveSubset(whereNode, pushOrder, pushLimit, pushOffset), combinedFilter, extraClauses);
     }
 
-    private static bool TryExtractIndexedLookup(
-        LiveWhereNode? whereNode,
+    private bool TryResolveSingleInMemoryPrimaryOrder(
         ILiveSubsetTable<TRow, TKey>? subsetTable,
-        out IRegisteredTableIndex<TRow, TKey> index,
-        out object lookupToken,
-        out bool exactSingleClause)
+        LiveSubset? activeDirectSubset,
+        out LiveOrderClause? primaryOrder,
+        out object? customOrderComparer)
     {
-        index = default!;
-        lookupToken = default!;
-        exactSingleClause = false;
-
-        if (whereNode is null || subsetTable is not { HasRegisteredIndexes: true })
+        primaryOrder = null;
+        customOrderComparer = null;
+        if (_explicitOrder is not null)
         {
             return false;
         }
 
-        if (TryMatchSingleIndexedClause(whereNode, subsetTable, out index, out lookupToken))
+        if (_orders.Count == 1)
         {
-            exactSingleClause = true;
+            if (_orders[0].InMemoryOrderClause is { } single)
+            {
+                primaryOrder = single;
+                customOrderComparer = _orders[0].CustomComparer;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (_orders.Count == 2
+            && _orders[0].InMemoryOrderClause is { } first
+            && _orders[1].InMemoryOrderClause is { Direction: LiveSortDirection.Ascending } second
+            && _orders[1].CustomComparer is null
+            && subsetTable?.KeyColumn is { } pkCol
+            && string.Equals(second.Column, pkCol, StringComparison.Ordinal))
+        {
+            primaryOrder = first;
+            customOrderComparer = _orders[0].CustomComparer;
             return true;
         }
 
-        if (whereNode is LiveWhereAnd andNode)
+        if (_orders.Count == 0 && activeDirectSubset is { OrderBy: [var dsSingle] })
         {
-            for (var i = 0; i < andNode.Clauses.Count; i++)
-            {
-                if (TryMatchSingleIndexedClause(andNode.Clauses[i], subsetTable, out index, out lookupToken))
-                {
-                    exactSingleClause = false;
-                    return true;
-                }
-            }
+            primaryOrder = dsSingle;
+            return true;
         }
 
-        return false;
-    }
-
-    private static bool TryMatchSingleIndexedClause(
-        LiveWhereNode clause,
-        ILiveSubsetTable<TRow, TKey> subsetTable,
-        out IRegisteredTableIndex<TRow, TKey> index,
-        out object lookupToken)
-    {
-        switch (clause)
+        if (_orders.Count == 0
+            && activeDirectSubset is { OrderBy: [var dsFirst, { Direction: LiveSortDirection.Ascending } dsSecond] }
+            && subsetTable?.KeyColumn is { } dsPkCol
+            && string.Equals(dsSecond.Column, dsPkCol, StringComparison.Ordinal))
         {
-            case LiveWhereComparison { Operator: LiveComparisonOperator.Equal } cmp:
-                if (subsetTable.TryGetRegisteredIndex(cmp.Column) is { } eqIdx
-                    && eqIdx.TryBindEquality(cmp.Value, isNullLookup: false, out lookupToken))
-                {
-                    index = eqIdx;
-                    return true;
-                }
-
-                break;
-
-            case LiveWhereIsNull isNull:
-                if (subsetTable.TryGetRegisteredIndex(isNull.Column) is { } nullIdx
-                    && nullIdx.TryBindEquality(null, isNullLookup: true, out lookupToken))
-                {
-                    index = nullIdx;
-                    return true;
-                }
-
-                break;
-
-            case LiveWhereIn { Values: [var singleValue] } singleIn:
-                if (subsetTable.TryGetRegisteredIndex(singleIn.Column) is { } inIdx
-                    && inIdx.TryBindEquality(singleValue, isNullLookup: false, out lookupToken))
-                {
-                    index = inIdx;
-                    return true;
-                }
-
-                break;
+            primaryOrder = dsFirst;
+            return true;
         }
 
-        index = default!;
-        lookupToken = default!;
         return false;
     }
 
@@ -772,7 +763,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         if (_reactiveSubset is not null
             || (subsetTable is { HasRegisteredIndexes: true }
-                && ((_where is { IsReactive: true }) || _reactiveWhere is not null)))
+                && ((_where is { IsReactive: true }) || _reactiveWhere is not null || _reactiveInMemoryFilter is not null)))
         {
             return BuildCoordinatedReactiveEagerPipeline(subsetTable, resolver, options);
         }
@@ -801,12 +792,54 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
 
+        var effectiveLimit = _limit ?? _directSubset?.Limit;
+        var effectiveOffset = _offset ?? _directSubset?.Offset;
+        TryResolveSingleInMemoryPrimaryOrder(subsetTable, _directSubset, out var primaryOrder, out var customOrderComparer);
+
         IObservable<IChangeSet<TRow, TKey>> stream;
         var combinedStaticWhere = LiveWhereNode.And(normalizedDirectWhere, staticBoundWhere?.Where);
-        if (TryExtractIndexedLookup(combinedStaticWhere, subsetTable, out var registeredIndex, out var lookupToken, out var exactSingleClause))
+        if (InMemoryIndexPlanner.TrySelectBestIndexPlan(
+            combinedStaticWhere,
+            staticBoundWhere?.ExtraInMemoryClauses,
+            subsetTable,
+            primaryOrder,
+            customOrderComparer,
+            hasLimit: effectiveLimit is not null,
+            allowOrderedWindow: _reactiveInMemoryFilter is null,
+            out var registeredIndex,
+            out var planToken,
+            out var isOrderedWindow,
+            out var requiresResidualWhere))
         {
-            stream = registeredIndex.LookupConstant(_table, lookupToken);
-            if (!exactSingleClause || hasUntranslated)
+            if (isOrderedWindow)
+            {
+                Func<TRow, bool>? residual = null;
+                if (requiresResidualWhere || hasUntranslated)
+                {
+                    if (_directSubset?.Where is { } dsWhere)
+                    {
+                        residual = row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver);
+                    }
+
+                    if (staticBoundWhere is { } bw)
+                    {
+                        var bwPred = bw.Predicate;
+                        residual = residual is null ? bwPred : row => residual(row) && bwPred(row);
+                    }
+                }
+
+                if (_inMemoryFilter is not null)
+                {
+                    var imf = _inMemoryFilter;
+                    residual = residual is null ? imf : row => residual(row) && imf(row);
+                }
+
+                var winReq = new OrderedWindowRequest<TRow>(planToken, effectiveOffset ?? 0, effectiveLimit!.Value, residual);
+                return registeredIndex.WatchOrderedWindow(_table, Observable.Return(winReq));
+            }
+
+            stream = registeredIndex.LookupConstant(_table, planToken);
+            if (requiresResidualWhere || hasUntranslated)
             {
                 if (_directSubset?.Where is { } dsWhere)
                 {
@@ -866,8 +899,6 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             stream = stream.Filter(_reactiveInMemoryFilter);
         }
 
-        var effectiveLimit = _limit ?? _directSubset?.Limit;
-        var effectiveOffset = _offset ?? _directSubset?.Offset;
         if (effectiveLimit is not null || effectiveOffset is > 0)
         {
             var keySelector = subsetTable?.KeySelector;
@@ -883,6 +914,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         Unattached = 0,
         FullTable = 1,
         RegisteredIndex = 2,
+        RegisteredOrderedWindow = 3,
     }
 
     private IObservable<IChangeSet<TRow, TKey>> BuildCoordinatedReactiveEagerPipeline(
@@ -919,12 +951,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
             Func<TRow, bool>? boundPredicate = null;
             LiveSubset? boundSubset = null;
+            IReadOnlyList<InMemoryColumnClause>? boundExtraClauses = null;
             var isBoundReady = false;
             var suppressUpstreamAutoEmit = false;
 
             var activeKind = EagerUpstreamKind.Unattached;
             IRegisteredTableIndex<TRow, TKey>? activeIndex = null;
             BehaviorSubject<object>? activeTokenSubject = null;
+            BehaviorSubject<OrderedWindowRequest<TRow>>? activeWindowSubject = null;
             IDisposable? activeUpstreamSub = null;
             long activeUpstreamId = 0;
             long nextUpstreamId = 0;
@@ -971,6 +1005,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             {
                 IDisposable? subToDispose;
                 BehaviorSubject<object>? subjToDispose;
+                BehaviorSubject<OrderedWindowRequest<TRow>>? winSubjToDispose;
                 lock (gate)
                 {
                     activeUpstreamId = -1;
@@ -980,10 +1015,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     activeUpstreamSub = null;
                     subjToDispose = activeTokenSubject;
                     activeTokenSubject = null;
+                    winSubjToDispose = activeWindowSubject;
+                    activeWindowSubject = null;
                 }
 
                 subToDispose?.Dispose();
                 subjToDispose?.Dispose();
+                winSubjToDispose?.Dispose();
             }
 
             void Drain()
@@ -1095,6 +1133,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     return null;
                 }
 
+                if (activeKind == EagerUpstreamKind.RegisteredOrderedWindow)
+                {
+                    // WatchOrderedWindow already enforces range, residual predicate, ordering, offset, and limit!
+                    var windowTarget = new Dictionary<TKey, TRow>(all, keyComparer);
+                    return DiffSnapshots(emitted, windowTarget, rowComparer);
+                }
+
                 var pred = boundPredicate;
                 var activeDs = latestSubset;
                 var effLimit = _limit ?? activeDs?.Limit;
@@ -1140,11 +1185,15 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     EagerUpstreamKind desiredKind;
                     IRegisteredTableIndex<TRow, TKey>? desiredIndex = null;
                     object? desiredToken = null;
+                    OrderedWindowRequest<TRow> desiredWindowReq = default;
                     var sameRegisteredIndex = false;
+                    var sameRegisteredWindow = false;
                     var sameFullTable = false;
                     BehaviorSubject<object>? existingTokenSubject = null;
+                    BehaviorSubject<OrderedWindowRequest<TRow>>? existingWindowSubject = null;
                     IDisposable? oldSubToDispose = null;
                     BehaviorSubject<object>? oldSubjToDispose = null;
+                    BehaviorSubject<OrderedWindowRequest<TRow>>? oldWinSubjToDispose = null;
 
                     lock (gate)
                     {
@@ -1163,7 +1212,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                             var effectiveOptions = skipInitialReport ? SuppressDuplicateInitialReport(options) : options;
                             skipInitialReport = false;
-                            var (subset, pred) = BuildSubsetAndFilter(
+                            var (subset, pred, extra) = BuildSubsetAndFilter(
                                 latestSnap,
                                 latestDynFilter,
                                 resolver,
@@ -1173,6 +1222,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                 dynamicWhereSnap: latestDynWhereSnap);
                             boundSubset = subset;
                             boundPredicate = pred;
+                            boundExtraClauses = extra;
                             isBoundReady = true;
                         }
                         catch (Exception ex)
@@ -1181,11 +1231,35 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             goto DrainNow;
                         }
 
-                        if (TryExtractIndexedLookup(boundSubset!.Where, subsetTable, out var matchedIndex, out var matchedToken, out _))
+                        var effLimit = _limit ?? latestSubset?.Limit;
+                        var effOffset = _offset ?? latestSubset?.Offset;
+                        TryResolveSingleInMemoryPrimaryOrder(subsetTable, latestSubset, out var primaryOrd, out var customOrdCmp);
+
+                        if (InMemoryIndexPlanner.TrySelectBestIndexPlan(
+                            boundSubset!.Where,
+                            boundExtraClauses,
+                            subsetTable,
+                            primaryOrd,
+                            customOrdCmp,
+                            hasLimit: effLimit is not null,
+                            allowOrderedWindow: true,
+                            out var matchedIndex,
+                            out var matchedTokenOrPlan,
+                            out var isOrderedWin,
+                            out _))
                         {
-                            desiredKind = EagerUpstreamKind.RegisteredIndex;
-                            desiredIndex = matchedIndex;
-                            desiredToken = matchedToken;
+                            if (isOrderedWin)
+                            {
+                                desiredKind = EagerUpstreamKind.RegisteredOrderedWindow;
+                                desiredIndex = matchedIndex;
+                                desiredWindowReq = new OrderedWindowRequest<TRow>(matchedTokenOrPlan, effOffset ?? 0, effLimit!.Value, boundPredicate);
+                            }
+                            else
+                            {
+                                desiredKind = EagerUpstreamKind.RegisteredIndex;
+                                desiredIndex = matchedIndex;
+                                desiredToken = matchedTokenOrPlan;
+                            }
                         }
                         else
                         {
@@ -1201,6 +1275,15 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             existingTokenSubject = activeTokenSubject;
                             suppressUpstreamAutoEmit = true;
                         }
+                        else if (desiredKind == EagerUpstreamKind.RegisteredOrderedWindow
+                            && activeKind == EagerUpstreamKind.RegisteredOrderedWindow
+                            && ReferenceEquals(desiredIndex, activeIndex)
+                            && activeWindowSubject is not null)
+                        {
+                            sameRegisteredWindow = true;
+                            existingWindowSubject = activeWindowSubject;
+                            suppressUpstreamAutoEmit = true;
+                        }
                         else if (desiredKind == EagerUpstreamKind.FullTable && activeKind == EagerUpstreamKind.FullTable)
                         {
                             sameFullTable = true;
@@ -1211,8 +1294,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         {
                             oldSubToDispose = activeUpstreamSub;
                             oldSubjToDispose = activeTokenSubject;
+                            oldWinSubjToDispose = activeWindowSubject;
                             activeUpstreamSub = null;
                             activeTokenSubject = null;
+                            activeWindowSubject = null;
                             activeKind = EagerUpstreamKind.Unattached;
                             activeIndex = null;
                             activeUpstreamId = -1;
@@ -1235,21 +1320,44 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             }
                         }
                     }
+                    else if (sameRegisteredWindow)
+                    {
+                        try
+                        {
+                            existingWindowSubject!.OnNext(desiredWindowReq);
+                        }
+                        finally
+                        {
+                            lock (gate)
+                            {
+                                suppressUpstreamAutoEmit = false;
+                                var diff = RecomputeFromCandidatesUnderGate();
+                                EnqueueDelivery(diff);
+                            }
+                        }
+                    }
                     else if (!sameFullTable)
                     {
                         oldSubToDispose?.Dispose();
                         oldSubjToDispose?.Dispose();
+                        oldWinSubjToDispose?.Dispose();
 
                         var myId = ++nextUpstreamId;
                         var stagedInitial = new Dictionary<TKey, TRow>(keyComparer);
                         var attached = false;
                         BehaviorSubject<object>? newTokenSubject = null;
+                        BehaviorSubject<OrderedWindowRequest<TRow>>? newWindowSubject = null;
                         IObservable<IChangeSet<TRow, TKey>> upstreamStream;
 
                         if (desiredKind == EagerUpstreamKind.RegisteredIndex)
                         {
                             newTokenSubject = new BehaviorSubject<object>(desiredToken!);
                             upstreamStream = desiredIndex!.LookupReactive(_table, newTokenSubject);
+                        }
+                        else if (desiredKind == EagerUpstreamKind.RegisteredOrderedWindow)
+                        {
+                            newWindowSubject = new BehaviorSubject<OrderedWindowRequest<TRow>>(desiredWindowReq);
+                            upstreamStream = desiredIndex!.WatchOrderedWindow(_table, newWindowSubject);
                         }
                         else
                         {
@@ -1300,6 +1408,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         {
                             newSub?.Dispose();
                             newTokenSubject?.Dispose();
+                            newWindowSubject?.Dispose();
                             EnqueueDelivery(null, error: ex);
                             goto DrainNow;
                         }
@@ -1318,6 +1427,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                 activeKind = desiredKind;
                                 activeIndex = desiredIndex;
                                 activeTokenSubject = newTokenSubject;
+                                activeWindowSubject = newWindowSubject;
                                 activeUpstreamSub = newSub;
                                 all = stagedInitial;
                                 attached = true;
@@ -1330,6 +1440,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         {
                             newSub.Dispose();
                             newTokenSubject?.Dispose();
+                            newWindowSubject?.Dispose();
                         }
                     }
                 }
@@ -1404,7 +1515,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         });
     }
 
-    private readonly record struct BoundSubsetLease(IDisposable Handle, LiveSubset Subset, Func<TRow, bool>? Filter);
+    private readonly record struct BoundSubsetLease(
+        IDisposable Handle,
+        LiveSubset Subset,
+        Func<TRow, bool>? Filter,
+        IReadOnlyList<InMemoryColumnClause>? ExtraClauses = null,
+        LiveSubset? DirectSubset = null);
 
     private abstract record SubsetPipelinePhase
     {
@@ -1457,6 +1573,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         IDisposable? paramsSub = null;
         SubsetPipelinePhase leasePhase = new SubsetPipelinePhase.Unbound();
 
+        var activeRowSourceKind = EagerUpstreamKind.Unattached;
+        IRegisteredTableIndex<TRow, TKey>? activeRowSourceIndex = null;
+        BehaviorSubject<object>? activeRowTokenSubject = null;
+        BehaviorSubject<OrderedWindowRequest<TRow>>? activeRowWindowSubject = null;
+        var suppressRowSourceReconcile = false;
+        long activeRowSourceId = 0;
+        long nextRowSourceId = 0;
+
         object?[]? lastParamSnapshot = null;
         PreparedPredicate<TRow>? lastDynWhere = null;
         object?[]? lastDynWhereSnap = null;
@@ -1505,6 +1629,256 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
 
+        void AttachFullTableRowsUnderGate()
+        {
+            var myId = ++nextRowSourceId;
+            activeRowSourceId = myId;
+            activeRowSourceKind = EagerUpstreamKind.FullTable;
+            activeRowSourceIndex = null;
+            upstreamRows.Clear();
+
+            var prevSuppress = suppressRowSourceReconcile;
+            suppressRowSourceReconcile = true;
+            try
+            {
+                rowsSub = table.SubscribeEffectiveRowsUnderGate(new RowsObserver(
+                    changes =>
+                    {
+                        using (scope.Enter())
+                        {
+                            if (Volatile.Read(ref stopped) || myId != activeRowSourceId)
+                            {
+                                return;
+                            }
+
+                            foreach (var c in changes)
+                            {
+                                if (c.Reason == ChangeReason.Remove)
+                                {
+                                    upstreamRows.Remove(c.Key);
+                                }
+                                else
+                                {
+                                    upstreamRows[c.Key] = c.Current;
+                                }
+                            }
+
+                            if (!suppressRowSourceReconcile)
+                            {
+                                ReconcileUnderGate();
+                                Drain();
+                            }
+                        }
+                    },
+                    OnTerminalError,
+                    () =>
+                    {
+                        using (scope.Enter())
+                        {
+                            if (myId != activeRowSourceId)
+                            {
+                                return;
+                            }
+
+                            EnqueueCompleted();
+                            Drain();
+                        }
+                    }));
+            }
+            finally
+            {
+                suppressRowSourceReconcile = prevSuppress;
+            }
+        }
+
+        void SyncRowSourceToCurrentLeaseUnderGate()
+        {
+            if (!table.HasRegisteredIndexes)
+            {
+                return;
+            }
+
+            if (leasePhase.CurrentLease is not { } active)
+            {
+                return;
+            }
+
+            var activeDs = active.DirectSubset ?? lastDirectSubset;
+            var effLimit = _limit ?? activeDs?.Limit;
+            var effOffset = _offset ?? activeDs?.Offset;
+            TryResolveSingleInMemoryPrimaryOrder(table, activeDs, out var primaryOrd, out var customOrdCmp);
+
+            EagerUpstreamKind desiredKind;
+            IRegisteredTableIndex<TRow, TKey>? desiredIndex = null;
+            object? desiredToken = null;
+            OrderedWindowRequest<TRow> desiredWinReq = default;
+
+            if (InMemoryIndexPlanner.TrySelectBestIndexPlan(
+                active.Subset.Where,
+                active.ExtraClauses,
+                table,
+                primaryOrd,
+                customOrdCmp,
+                hasLimit: effLimit is not null,
+                allowOrderedWindow: table.IsEagerSyncedUnderGate,
+                out var matchedIdx,
+                out var matchedTokenOrPlan,
+                out var isOrderedWin,
+                out _))
+            {
+                if (isOrderedWin)
+                {
+                    desiredKind = EagerUpstreamKind.RegisteredOrderedWindow;
+                    desiredIndex = matchedIdx;
+                    desiredWinReq = new OrderedWindowRequest<TRow>(matchedTokenOrPlan, effOffset ?? 0, effLimit!.Value, active.Filter);
+                }
+                else
+                {
+                    desiredKind = EagerUpstreamKind.RegisteredIndex;
+                    desiredIndex = matchedIdx;
+                    desiredToken = matchedTokenOrPlan;
+                }
+            }
+            else
+            {
+                desiredKind = EagerUpstreamKind.FullTable;
+            }
+
+            if (desiredKind == EagerUpstreamKind.RegisteredIndex
+                && activeRowSourceKind == EagerUpstreamKind.RegisteredIndex
+                && ReferenceEquals(desiredIndex, activeRowSourceIndex)
+                && activeRowTokenSubject is not null)
+            {
+                var prevSuppress = suppressRowSourceReconcile;
+                suppressRowSourceReconcile = true;
+                try
+                {
+                    activeRowTokenSubject.OnNext(desiredToken!);
+                }
+                finally
+                {
+                    suppressRowSourceReconcile = prevSuppress;
+                }
+
+                return;
+            }
+
+            if (desiredKind == EagerUpstreamKind.RegisteredOrderedWindow
+                && activeRowSourceKind == EagerUpstreamKind.RegisteredOrderedWindow
+                && ReferenceEquals(desiredIndex, activeRowSourceIndex)
+                && activeRowWindowSubject is not null)
+            {
+                var prevSuppress = suppressRowSourceReconcile;
+                suppressRowSourceReconcile = true;
+                try
+                {
+                    activeRowWindowSubject.OnNext(desiredWinReq);
+                }
+                finally
+                {
+                    suppressRowSourceReconcile = prevSuppress;
+                }
+
+                return;
+            }
+
+            if (desiredKind == EagerUpstreamKind.FullTable && activeRowSourceKind == EagerUpstreamKind.FullTable)
+            {
+                return;
+            }
+
+            var oldSub = rowsSub;
+            var oldTok = activeRowTokenSubject;
+            var oldWin = activeRowWindowSubject;
+            rowsSub = null;
+            activeRowTokenSubject = null;
+            activeRowWindowSubject = null;
+            activeRowSourceKind = EagerUpstreamKind.Unattached;
+            activeRowSourceIndex = null;
+            activeRowSourceId = -1;
+
+            oldSub?.Dispose();
+            oldTok?.Dispose();
+            oldWin?.Dispose();
+
+            if (desiredKind == EagerUpstreamKind.FullTable)
+            {
+                AttachFullTableRowsUnderGate();
+                return;
+            }
+
+            var myId = ++nextRowSourceId;
+            activeRowSourceId = myId;
+            activeRowSourceKind = desiredKind;
+            activeRowSourceIndex = desiredIndex;
+            upstreamRows.Clear();
+
+            IObservable<IChangeSet<TRow, TKey>> idxStream;
+            if (desiredKind == EagerUpstreamKind.RegisteredIndex)
+            {
+                activeRowTokenSubject = new BehaviorSubject<object>(desiredToken!);
+                idxStream = desiredIndex!.LookupReactive(table, activeRowTokenSubject);
+            }
+            else
+            {
+                activeRowWindowSubject = new BehaviorSubject<OrderedWindowRequest<TRow>>(desiredWinReq);
+                idxStream = desiredIndex!.WatchOrderedWindow(table, activeRowWindowSubject);
+            }
+
+            var prevSup = suppressRowSourceReconcile;
+            suppressRowSourceReconcile = true;
+            try
+            {
+                rowsSub = idxStream.Subscribe(
+                    changes =>
+                    {
+                        using (scope.Enter())
+                        {
+                            if (Volatile.Read(ref stopped) || myId != activeRowSourceId)
+                            {
+                                return;
+                            }
+
+                            foreach (var c in changes)
+                            {
+                                if (c.Reason == ChangeReason.Remove)
+                                {
+                                    upstreamRows.Remove(c.Key);
+                                }
+                                else
+                                {
+                                    upstreamRows[c.Key] = c.Current;
+                                }
+                            }
+
+                            if (!suppressRowSourceReconcile)
+                            {
+                                ReconcileUnderGate();
+                                Drain();
+                            }
+                        }
+                    },
+                    OnTerminalError,
+                    () =>
+                    {
+                        using (scope.Enter())
+                        {
+                            if (myId != activeRowSourceId)
+                            {
+                                return;
+                            }
+
+                            EnqueueCompleted();
+                            Drain();
+                        }
+                    });
+            }
+            finally
+            {
+                suppressRowSourceReconcile = prevSup;
+            }
+        }
+
         void ReconcileUnderGate()
         {
             if (Volatile.Read(ref stopped) || leasePhase.CurrentLease is not { } active)
@@ -1512,10 +1886,23 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 return;
             }
 
+            if (activeRowSourceKind == EagerUpstreamKind.RegisteredOrderedWindow)
+            {
+                var winTarget = new Dictionary<TKey, TRow>(upstreamRows, keyComparer);
+                var winDiff = DiffSnapshots(emitted, winTarget, rowComparer);
+                if (winDiff is { Count: > 0 })
+                {
+                    EnqueueChanges(winDiff);
+                }
+
+                return;
+            }
+
             var activeSubset = active.Subset;
             var activeFilter = active.Filter;
-            var currentLimit = _limit ?? lastDirectSubset?.Limit;
-            var currentOffset = _offset ?? lastDirectSubset?.Offset;
+            var activeDs = active.DirectSubset ?? lastDirectSubset;
+            var currentLimit = _limit ?? activeDs?.Limit;
+            var currentOffset = _offset ?? activeDs?.Offset;
             var currentHasWindow = currentLimit is not null || currentOffset is > 0;
 
             Dictionary<TKey, TRow> target;
@@ -1703,6 +2090,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                 LiveSubset nextSubset;
                 Func<TRow, bool>? nextFilter;
+                IReadOnlyList<InMemoryColumnClause>? nextExtraClauses;
                 try
                 {
                     LiveSubsetOptions? opt;
@@ -1718,7 +2106,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                     var currentHasWindow = (_limit ?? lastDirectSubset?.Limit) is not null || (_offset ?? lastDirectSubset?.Offset) is > 0;
                     var overlayCount = currentHasWindow ? table.ActiveOverlayKeyCountUnderGate : 0;
-                    (nextSubset, nextFilter) = BuildSubsetAndFilter(
+                    (nextSubset, nextFilter, nextExtraClauses) = BuildSubsetAndFilter(
                         snap,
                         dynamicFilter,
                         resolver,
@@ -1768,6 +2156,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                         return;
                                     }
 
+                                    SyncRowSourceToCurrentLeaseUnderGate();
                                     ReconcileUnderGate();
                                     Drain();
                                 }
@@ -1781,10 +2170,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             out var alreadyLoaded);
 
                         box.Handle = acquired;
-                        var bound = new BoundSubsetLease(acquired, nextSubset, nextFilter);
+                        var bound = new BoundSubsetLease(acquired, nextSubset, nextFilter, nextExtraClauses, lastDirectSubset);
                         leasePhase = alreadyLoaded
                             ? new SubsetPipelinePhase.Active(bound)
                             : new SubsetPipelinePhase.InitialLoading(bound);
+                        SyncRowSourceToCurrentLeaseUnderGate();
                         ReconcileUnderGate();
                         break;
                     }
@@ -1792,8 +2182,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     case SubsetPipelinePhase.Active active when Equals(nextSubset, active.Current.Subset):
                     {
                         active.Revalidating?.Handle.Dispose();
-                        leasePhase = new SubsetPipelinePhase.Active(active.Current with { Filter = nextFilter });
+                        leasePhase = new SubsetPipelinePhase.Active(active.Current with
+                        {
+                            Filter = nextFilter,
+                            ExtraClauses = nextExtraClauses,
+                            DirectSubset = lastDirectSubset,
+                        });
                         PublishActiveReactiveOrder(lastDirectSubset, resolver);
+                        SyncRowSourceToCurrentLeaseUnderGate();
                         ReconcileUnderGate();
                         break;
                     }
@@ -1807,6 +2203,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         var box = new LeaseHandleBox();
                         var capturedSubset = nextSubset;
                         var capturedFilter = nextFilter;
+                        var capturedExtra = nextExtraClauses;
                         var capturedDirectOrderSubset = lastDirectSubset;
                         var candidateHandle = table.AcquireSubsetUnderGate(
                             capturedSubset,
@@ -1825,12 +2222,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                         var old = activeNow.Current.Handle;
                                         leasePhase = new SubsetPipelinePhase.Active(rev);
                                         PublishActiveReactiveOrder(capturedDirectOrderSubset, resolver);
+                                        SyncRowSourceToCurrentLeaseUnderGate();
                                         ReconcileUnderGate();
                                         old.Dispose();
                                     }
                                     else if (leasePhase is SubsetPipelinePhase.Active activeSame
                                              && ReferenceEquals(activeSame.Current.Handle, box.Handle))
                                     {
+                                        SyncRowSourceToCurrentLeaseUnderGate();
                                         ReconcileUnderGate();
                                     }
                                     else
@@ -1845,12 +2244,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                             out var alreadyLoaded);
 
                         box.Handle = candidateHandle;
-                        var candidate = new BoundSubsetLease(candidateHandle, capturedSubset, capturedFilter);
+                        var candidate = new BoundSubsetLease(candidateHandle, capturedSubset, capturedFilter, capturedExtra, capturedDirectOrderSubset);
                         if (alreadyLoaded)
                         {
                             var old = active.Current.Handle;
                             leasePhase = new SubsetPipelinePhase.Active(candidate);
                             PublishActiveReactiveOrder(capturedDirectOrderSubset, resolver);
+                            SyncRowSourceToCurrentLeaseUnderGate();
                             ReconcileUnderGate();
                             old.Dispose();
                         }
@@ -1882,6 +2282,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             overlaySub = null;
             rowsSub?.Dispose();
             rowsSub = null;
+            activeRowTokenSubject?.Dispose();
+            activeRowTokenSubject = null;
+            activeRowWindowSubject?.Dispose();
+            activeRowWindowSubject = null;
 
             IDisposable? p = null;
             IDisposable? a = null;
@@ -1913,41 +2317,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         {
             using (scope.Enter())
             {
-                rowsSub = table.SubscribeEffectiveRowsUnderGate(new RowsObserver(
-                    changes =>
-                    {
-                        using (scope.Enter())
-                        {
-                            if (Volatile.Read(ref stopped))
-                            {
-                                return;
-                            }
-
-                            foreach (var c in changes)
-                            {
-                                if (c.Reason == ChangeReason.Remove)
-                                {
-                                    upstreamRows.Remove(c.Key);
-                                }
-                                else
-                                {
-                                    upstreamRows[c.Key] = c.Current;
-                                }
-                            }
-
-                            ReconcileUnderGate();
-                            Drain();
-                        }
-                    },
-                    OnTerminalError,
-                    () =>
-                    {
-                        using (scope.Enter())
-                        {
-                            EnqueueCompleted();
-                            Drain();
-                        }
-                    }));
+                if (!table.HasRegisteredIndexes)
+                {
+                    AttachFullTableRowsUnderGate();
+                }
 
                 if (canHaveWindow)
                 {
@@ -2167,7 +2540,9 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     internal sealed record OrderSpec(
         LiveOrderClause? PushdownClause,
         LiveUntranslatedFragment? Untranslated,
-        Func<LiveOrder<TRow>?, LiveOrder<TRow>> ApplyComparer);
+        Func<LiveOrder<TRow>?, LiveOrder<TRow>> ApplyComparer,
+        LiveOrderClause? InMemoryOrderClause = null,
+        object? CustomComparer = null);
 
     private sealed class RowsObserver(
         Action<IChangeSet<TRow, TKey>> onNext,

@@ -252,22 +252,45 @@ LiveStream<IssueCardView, Guid> cards = issues
 - **Automatic batched `IN (...)` foreign-key pushdown:** When joining against an `.OnDemand()` or Phase-1 `.Progressive()` `ILiveTable<TRight, TRightKey>`, LiveSet collects the distinct non-null foreign keys currently present in the left stream, sorts them deterministically so identical sets across components collapse onto a single shared subset request, and leases `LiveWhereNode.In(pkColumn, keys)` on the parent table — retaining overlapping parent keys via stale-while-revalidate when the left stream paginates or changes filters, and evicting unused parent rows when released.
 - `cards.Sources` automatically tracks `[issues, projects, users]` (waiting for both child and parent FK subset loads before clearing `IsLoading`).
 
-### Equality Indexes (`.AddIndex(...)` & `LiveIndex<TRow, TValue>`)
+### Client Indexes (`.AddIndex(...)`, `LiveIndexer` & `LiveIndex<TRow, TValue>`)
 
-Register equality indexes directly on `LiveTableBuilder<TRow, TKey>` with `.AddIndex(i => i.Status)` (or `.AddIndex(IssuesByStatus)`) so standard `Where` expressions and `Query(LiveSubset)` ASTs automatically route equality predicates (`==`, `IS NULL`, and single-item `IN`, alone or inside `&&` conjunctions) through shared $O(1)$ hash buckets on `Eager` tables:
+Register client-side secondary indexes directly on `LiveTableBuilder<TRow, TKey>` with `.AddIndex(...)`. Indexes are **lazy and reference-counted** (built on the first matching subscription and freed when the last subscriber disposes) and accelerate queries automatically on `Eager` and synced `.Progressive()` tables without changing query call sites:
+
+| Indexer | Registration | Auto-Routed Operations & Complexity |
+|---|---|---|
+| **Hash (default)** | `.AddIndex(i => i.Status)` or `.AddIndex(i => i.Email, LiveIndexer.Hash(StringComparer.OrdinalIgnoreCase))` | `==`, `string.Equals(..., cmp)`, `== null`, and multi-item `ids.Contains(i.Prop)` / `IN` (`O(1 + K)`) |
+| **Ordered (`SortedSet`)** | `.AddIndex(i => i.CreatedAt, LiveIndexer.Ordered)` or `LiveIndexer.Ordered(comparer)` | `<`, `<=`, `>`, `>=`, `[min, max)` intervals (`O(log N + K)`, `O(log N + Δ)` on window pan), `==`, `!= null`, `IN`, and watermarked `OrderBy` / `OrderByDescending` + `Take` / `Skip` (`O(log N + Offset + Limit)`) |
+| **Elements (GIN-style)** | `.AddIndex(i => i.Tags, LiveIndexer.Elements<string>())` or `LiveIndexer.Elements(comparer)` | `i.Tags.Contains(tag)` across arrays, lists, sets, and `IEnumerable<T>` (`O(1 + K)`) |
+| **Prefix (`SortedSet`)** | `.AddIndex(i => i.Title, LiveIndexer.Prefix)` or `LiveIndexer.Prefix(StringComparison.Ordinal)` | `StartsWith` and `Equals` via `StringComparer` range slices (`O(log N + K)`) |
+| **Trigram (3-gram)** | `.AddIndex(i => i.Title, LiveIndexer.Trigram)` or `LiveIndexer.Trigram(StringComparison.Ordinal)` | `Contains`, `StartsWith`, `EndsWith`, and `Equals` for patterns of 3+ chars (`ReadOnlySpan<char>` alternate-lookup intersection + exact C# verification) |
+
+Multiple distinct indexers can coexist on the same property (for example `.AddIndex(i => i.Title, LiveIndexer.Prefix).AddIndex(i => i.Title, LiveIndexer.Trigram)`), and LiveSet's cost-based planner automatically picks the highest-selectivity matching index (`ExactPoint` > `ExactMultiPoint` > `ExactRangeOrPrefix` > `Candidate`).
 
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Issue, Guid>(i => i.Id, table => table
         .Fetch(...)
+        .Progressive()
         .AddIndex(i => i.Status)
-        .AddIndex(i => i.AssigneeId));
+        .AddIndex(i => i.CreatedAt, LiveIndexer.Ordered)
+        .AddIndex(i => i.Tags, LiveIndexer.Elements(StringComparer.OrdinalIgnoreCase))
+        .AddIndex(i => i.Title, LiveIndexer.Prefix)
+        .AddIndex(i => i.Title, LiveIndexer.Trigram));
 
-// Standard LINQ Where automatically uses the registered Status index in O(1) (including ReactiveVar switches!):
-var activeColumn = issues.Where(i => i.Status == selectedStatus.Value && !i.IsArchived);
+// Routes through CreatedAt's Ordered reverse cursor, stopping as soon as 20 open issues are collected:
+var newestOpen = issues
+    .Where(i => !i.IsArchived && i.CreatedAt >= cutoff.Value)
+    .OrderByDescending(i => i.CreatedAt)
+    .Take(20);
 ```
 
-You can also declare and query a `LiveIndex` explicitly with `LiveIndex.By(...)`:
+#### Bring-Your-Own Index Data Structure (`ILiveIndexer<TValue>`)
+
+To plug in a custom in-memory data structure (such as a specialized trie, bitmap index, or external search structure) without writing any Rx, locking, or AST-parsing code, implement one of the typed capability interfaces — `ILiveEqualityIndexer<TValue>`, `ILiveRangeIndexer<TValue>`, `ILiveMultiValueIndexer<TCollection, TElement>`, or `ILiveTextIndexer` — and pass it to `.AddIndex(selector, myIndexer)`. Set `IsCandidateOnly => true` whenever your store returns a candidate superset so LiveSet runs the exact C# `Where` predicate over matched keys.
+
+#### Explicit `LiveIndex<TRow, TValue>` Lookups
+
+You can also declare and query an equality `LiveIndex` explicitly with `LiveIndex.By(...)`:
 
 ```csharp
 public static readonly LiveIndex<Issue, string> IssuesByStatus = LiveIndex.By((Issue i) => i.Status);

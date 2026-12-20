@@ -29,7 +29,7 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     bool HasRegisteredIndexes { get; }
 
-    IRegisteredTableIndex<TRow, TKey>? TryGetRegisteredIndex(string columnName);
+    IReadOnlyList<IRegisteredTableIndex<TRow, TKey>> GetRegisteredIndexes(string columnName);
 
     bool HasClientVisibilityFilter { get; }
 
@@ -122,7 +122,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private bool _keyColumnResolved;
     private string? _equalityKeyColumn;
     private bool _equalityKeyColumnResolved;
-    private Dictionary<string, IRegisteredTableIndex<TRow, TKey>>? _registeredIndexesByColumn;
+    private Dictionary<string, List<IRegisteredTableIndex<TRow, TKey>>>? _registeredIndexesByColumn;
     private bool _registeredIndexesResolved;
     private int _lastNotifiedOverlayCount;
     private bool _notifyingOverlayCount;
@@ -274,23 +274,30 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     internal IReadOnlyList<IRegisteredTableIndex<TRow, TKey>> RegisteredIndexes =>
         _options.RegisteredIndexes ?? [];
 
-    IRegisteredTableIndex<TRow, TKey>? ILiveSubsetTable<TRow, TKey>.TryGetRegisteredIndex(string columnName)
+    IReadOnlyList<IRegisteredTableIndex<TRow, TKey>> ILiveSubsetTable<TRow, TKey>.GetRegisteredIndexes(string columnName)
     {
         if (_options.RegisteredIndexes is not { Count: > 0 } registered)
         {
-            return null;
+            return [];
         }
 
         if (!_registeredIndexesResolved)
         {
             var resolver = ColumnResolver;
-            var map = new Dictionary<string, IRegisteredTableIndex<TRow, TKey>>(registered.Count, StringComparer.Ordinal);
+            var map = new Dictionary<string, List<IRegisteredTableIndex<TRow, TKey>>>(registered.Count, StringComparer.Ordinal);
             for (var i = 0; i < registered.Count; i++)
             {
                 var item = registered[i];
                 if (item.SupportsAutomaticRouting)
                 {
-                    map[resolver.ResolveProperty(item.Property)] = item;
+                    var col = resolver.ResolveProperty(item.Property);
+                    if (!map.TryGetValue(col, out var list))
+                    {
+                        list = [];
+                        map.Add(col, list);
+                    }
+
+                    list.Add(item);
                 }
             }
 
@@ -300,7 +307,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         return _registeredIndexesByColumn is not null && _registeredIndexesByColumn.TryGetValue(columnName, out var found)
             ? found
-            : null;
+            : [];
     }
 
     bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;

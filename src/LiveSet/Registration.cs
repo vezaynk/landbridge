@@ -381,8 +381,8 @@ public sealed class LiveTableBuilder<TRow, TKey>
     /// <summary>
     /// Registers an expression-backed equality index on <paramref name="selector"/> so standard <c>Where</c> predicates
     /// (including reactive <see cref="ReactiveVar{T}"/> and <see cref="IObservable{T}"/> parameters) and <see cref="LiveSubset"/>
-    /// queries automatically route equality lookups on that property through a shared $O(1)$ in-memory index on
-    /// <see cref="LiveSyncMode.Eager"/> tables.
+    /// queries automatically route equality and <c>IN</c> lookups on that property through a shared <c>O(1)</c> in-memory
+    /// index on <see cref="LiveSyncMode.Eager"/> and synced <see cref="LiveSyncMode.Progressive"/> tables.
     /// </summary>
     public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(Expression<Func<TRow, TValue>> selector)
     {
@@ -393,7 +393,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     /// <summary>
     /// Registers an expression-backed <see cref="LiveIndex{TRow, TValue}"/> (created with
     /// <see cref="LiveIndex.By{TRow, TValue}(Expression{Func{TRow, TValue}})"/>) on this table so standard <c>Where</c>
-    /// equality predicates and <c>table.Where(index.Is(...))</c> share the exact same $O(1)$ index buckets.
+    /// equality predicates and <c>table.Where(index.Is(...))</c> share the exact same <c>O(1)</c> index buckets.
     /// </summary>
     public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(LiveIndex<TRow, TValue> index)
     {
@@ -405,18 +405,13 @@ public sealed class LiveTableBuilder<TRow, TKey>
                 nameof(index));
         }
 
-        var body = LiveColumnResolver<TRow>.StripConvert(selector.Body);
-        if (body is not MemberExpression { Member: PropertyInfo prop, Expression: { } target }
-            || LiveColumnResolver<TRow>.StripConvert(target) != selector.Parameters[0])
-        {
-            throw new ArgumentException("Index selector must access a direct public property of the row.", nameof(index));
-        }
-
+        var prop = ExtractDirectProperty(selector, nameof(index));
         var registered = new RegisteredTableIndex<TRow, TKey, TValue>(prop, index);
         var list = Options.RegisteredIndexes ??= [];
         for (var i = 0; i < list.Count; i++)
         {
-            if (string.Equals(list[i].Property.Name, prop.Name, StringComparison.Ordinal))
+            if (string.Equals(list[i].Property.Name, prop.Name, StringComparison.Ordinal)
+                && list[i] is RegisteredTableIndex<TRow, TKey, TValue>)
             {
                 list[i] = registered;
                 return this;
@@ -425,6 +420,153 @@ public sealed class LiveTableBuilder<TRow, TKey>
 
         list.Add(registered);
         return this;
+    }
+
+    /// <summary>
+    /// Registers a client-side secondary index on <paramref name="selector"/> using the specified typed
+    /// <paramref name="indexer"/> (such as <see cref="LiveIndexer.Ordered{TValue}(LiveIndexField{TValue})"/>,
+    /// <see cref="LiveIndexer.Hash{TValue}(IEqualityComparer{TValue})"/>, <see cref="LiveIndexer.Prefix()"/>,
+    /// <see cref="LiveIndexer.Trigram()"/>, or a custom <see cref="ILiveIndexer{TValue}"/> implementation).
+    /// Multiple distinct indexers may be registered on the same property.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(
+        Expression<Func<TRow, TValue>> selector,
+        ILiveIndexer<TValue> indexer)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(indexer);
+
+        // Default uncustomized LiveIndexer.Hash<TValue>() shares LiveIndexHost directly:
+        if (ReferenceEquals(indexer, HashLiveIndexer<TValue>.Default))
+        {
+            return AddIndex(LiveIndex.By(selector));
+        }
+
+        var prop = ExtractDirectProperty(selector, nameof(selector));
+        var compiled = selector.Compile();
+        var addedAny = false;
+
+        if (indexer is IMultiValueRegisteredIndexFactory<TValue> mvFactory)
+        {
+            RegisterOrReplaceCapability(mvFactory.CreateRegistered<TRow, TKey>(prop, compiled));
+            addedAny = true;
+        }
+
+        if (indexer is ILiveRangeIndexer<TValue> rangeIndexer)
+        {
+            RegisterOrReplaceCapability(new RegisteredRangeTableIndex<TRow, TKey, TValue>(prop, compiled, rangeIndexer));
+            addedAny = true;
+        }
+
+        if (indexer is ILiveEqualityIndexer<TValue> eqIndexer)
+        {
+            RegisterOrReplaceCapability(new RegisteredEqualityTableIndex<TRow, TKey, TValue>(prop, compiled, eqIndexer));
+            addedAny = true;
+        }
+
+        if (typeof(TValue) == typeof(string) && indexer is ILiveTextIndexer textIndexer)
+        {
+            var stringSelector = (Func<TRow, string?>)(object)compiled;
+            RegisterOrReplaceCapability(new RegisteredTextTableIndex<TRow, TKey>(prop, stringSelector, textIndexer));
+            addedAny = true;
+        }
+
+        if (!addedAny)
+        {
+            throw new ArgumentException(
+                $"Indexer '{indexer.GetType().Name}' must implement at least one typed capability interface (ILiveEqualityIndexer<T>, ILiveRangeIndexer<T>, ILiveMultiValueIndexer<TCollection, TElement>, or ILiveTextIndexer).",
+                nameof(indexer));
+        }
+
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a client-side secondary index on <paramref name="selector"/> using a zero-argument
+    /// <paramref name="indexerFactory"/> (for example <c>t.AddIndex(r =&gt; r.Title, LiveIndexer.Trigram)</c>).
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(
+        Expression<Func<TRow, TValue>> selector,
+        Func<ILiveIndexer<TValue>> indexerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(indexerFactory);
+        var indexer = indexerFactory() ?? throw new ArgumentException("Indexer factory returned null.", nameof(indexerFactory));
+        return AddIndex(selector, indexer);
+    }
+
+    /// <summary>
+    /// Registers a client-side secondary index on <paramref name="selector"/> using a generic method-group factory
+    /// (for example <c>t.AddIndex(r =&gt; r.CreatedAt, LiveIndexer.Ordered)</c>).
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(
+        Expression<Func<TRow, TValue>> selector,
+        Func<LiveIndexField<TValue>, ILiveIndexer<TValue>> indexerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(indexerFactory);
+        var indexer = indexerFactory(default) ?? throw new ArgumentException("Indexer factory returned null.", nameof(indexerFactory));
+        return AddIndex(selector, indexer);
+    }
+
+    /// <summary>
+    /// Registers an inverted multi-value collection index on <paramref name="selector"/> (such as
+    /// <c>t.AddIndex(r =&gt; r.Tags, LiveIndexer.Elements&lt;string&gt;())</c> or a custom
+    /// <see cref="ILiveMultiValueIndexer{TCollection, TElement}"/>) so <c>row.Tags.Contains(value)</c> predicates
+    /// execute in <c>O(1)</c>.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TCollection, TElement>(
+        Expression<Func<TRow, TCollection>> selector,
+        ILiveMultiValueIndexer<TCollection, TElement> indexer)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(indexer);
+        var prop = ExtractDirectProperty(selector, nameof(selector));
+        var compiled = selector.Compile();
+        RegisterOrReplaceCapability(new RegisteredMultiValueTableIndex<TRow, TKey, TCollection, TElement>(prop, compiled, indexer));
+        return this;
+    }
+
+    /// <summary>
+    /// Registers an inverted multi-value collection index on <paramref name="selector"/> using a factory delegate.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TCollection, TElement>(
+        Expression<Func<TRow, TCollection>> selector,
+        Func<ILiveMultiValueIndexer<TCollection, TElement>> indexerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(indexerFactory);
+        var indexer = indexerFactory() ?? throw new ArgumentException("Indexer factory returned null.", nameof(indexerFactory));
+        return AddIndex(selector, indexer);
+    }
+
+    private static PropertyInfo ExtractDirectProperty<TValue>(Expression<Func<TRow, TValue>> selector, string paramName)
+    {
+        var body = LiveColumnResolver<TRow>.StripConvert(selector.Body);
+        if (body is not MemberExpression { Member: PropertyInfo prop, Expression: { } target }
+            || LiveColumnResolver<TRow>.StripConvert(target) != selector.Parameters[0])
+        {
+            throw new ArgumentException("Index selector must access a direct public property of the row.", paramName);
+        }
+
+        return prop;
+    }
+
+    private void RegisterOrReplaceCapability(IRegisteredTableIndex<TRow, TKey> registered)
+    {
+        var list = Options.RegisteredIndexes ??= [];
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i].Property.Name, registered.Property.Name, StringComparison.Ordinal)
+                && list[i].GetType() == registered.GetType()
+                && ReferenceEquals(list[i].IndexInstance, registered.IndexInstance))
+            {
+                list[i] = registered;
+                return;
+            }
+        }
+
+        list.Add(registered);
     }
 }
 

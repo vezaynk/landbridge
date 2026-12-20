@@ -34,6 +34,11 @@ services.AddLiveSet()
     .AddTable<Item, int>(row => row.Id, table => table
         .InMemory(items)
         .AddIndex(row => row.ProjectId)
+        .AddIndex(row => row.Id, LiveIndexer.Ordered)
+        .AddIndex(row => row.Title, LiveIndexer.Hash(StringComparer.OrdinalIgnoreCase))
+        .AddIndex(row => row.Title, LiveIndexer.Prefix)
+        .AddIndex(row => row.Title, LiveIndexer.Trigram)
+        .AddIndex(row => row.Tags, LiveIndexer.Elements<string>())
         .Persist(AotJson.Default.Item)
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
     .AddTable<Project, int>(row => row.Id, table => table
@@ -98,7 +103,7 @@ var projectTable = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, 
 _ = scope.ServiceProvider.GetRequiredService<ILiveTable<ShapeProbe, int>>();
 
 projects.Default.Reset([new Project(1, "One")]);
-items.Default.Reset([new Item(1, "alpha", 1), new Item(2, "beta", 1), new Item(3, "hidden", 2)]);
+items.Default.Reset([new Item(1, "alpha", 1, ["core"]), new Item(2, "beta", 1, ["ui"]), new Item(3, "hidden", 2, ["bg"])]);
 var search = new ReactiveVar<string>("a");
 var shown = new List<(int Id, string Title, string? Name)>();
 using var subscription = todos
@@ -119,8 +124,17 @@ var byProject = new LiveIndex<Item, int>(row => row.ProjectId);
 using var projectPick = new ReactiveVar<int>(1);
 using var indexed = todos.Where(byProject.Is(projectPick)).AsObservableCache();
 using var autoIndexed = todos.Where(row => row.ProjectId == projectPick.Value).AsObservableCache();
+using var rangeIndexed = todos.Where(row => row.Id >= 2).OrderByDescending(row => row.Id).Take(1).AsObservableCache();
+using var tagIndexed = todos.Where(row => row.Tags != null && row.Tags.Contains("core")).AsObservableCache();
+using var trigramIndexed = todos.Where(row => row.Title.Contains("hid", StringComparison.OrdinalIgnoreCase)).AsObservableCache();
 projectPick.Value = 2;
-if (indexed.Count != 1 || indexed.Items.Single().Id != 3 || autoIndexed.Count != 1 || autoIndexed.Items.Single().Id != 3)
+if (indexed.Count != 1
+    || indexed.Items.Single().Id != 3
+    || autoIndexed.Count != 1
+    || autoIndexed.Items.Single().Id != 3
+    || rangeIndexed.Items.Single().Id != 3
+    || tagIndexed.Items.Single().Id != 1
+    || trigramIndexed.Items.Single().Id != 3)
 {
     throw new InvalidOperationException("Index lookup failed under AOT.");
 }
@@ -430,7 +444,7 @@ await using (var clientProvider = clientServices.BuildServiceProvider())
 
 Console.WriteLine("LiveSet AOT check ok");
 
-internal sealed record Item(int Id, string Title, int ProjectId);
+internal sealed record Item(int Id, string Title, int ProjectId, string[]? Tags = null);
 
 internal sealed record Project(int Id, string Name);
 

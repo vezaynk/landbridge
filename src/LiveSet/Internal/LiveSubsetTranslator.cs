@@ -9,7 +9,8 @@ namespace LiveSet;
 internal readonly record struct BoundPredicate<TRow>(
     Func<TRow, bool> Predicate,
     LiveWhereNode? Where,
-    IReadOnlyList<LiveUntranslatedFragment> Untranslated)
+    IReadOnlyList<LiveUntranslatedFragment> Untranslated,
+    IReadOnlyList<InMemoryColumnClause>? ExtraInMemoryClauses = null)
     where TRow : notnull;
 
 /// <summary>
@@ -166,10 +167,18 @@ internal sealed class PreparedPredicate<TRow>
             snapshot,
             untranslated);
 
+        var extraClauses = LiveSubsetTranslator.ExtractInMemoryExtraClauses(
+            _body,
+            _rowParam,
+            resolver,
+            _reactiveNodeSlots,
+            _paramSlots,
+            snapshot);
+
         LiveSubsetTranslator.ReportUntranslated(untranslated, options);
         var snapCopy = snapshot.Length == 0 ? Array.Empty<object?>() : snapshot;
         var compiled = _compiled;
-        return new BoundPredicate<TRow>(row => compiled(row, snapCopy), where, untranslated);
+        return new BoundPredicate<TRow>(row => compiled(row, snapCopy), where, untranslated, extraClauses);
     }
 
     private static PreparedPredicate<TRow> Build(
@@ -443,6 +452,344 @@ internal static class LiveSubsetTranslator
 
     public static Expression ReplaceParameter(Expression body, ParameterExpression from, ParameterExpression to) =>
         PreparedPredicate<object>.ParameterRebinder.Replace(body, from, to);
+
+    internal static IReadOnlyList<InMemoryColumnClause>? ExtractInMemoryExtraClauses<TRow>(
+        Expression body,
+        ParameterExpression rowParam,
+        LiveColumnResolver<TRow> resolver,
+        IReadOnlyDictionary<Expression, int> reactiveNodeSlots,
+        IReadOnlyDictionary<ParameterExpression, int> paramSlots,
+        object?[] snapshot)
+        where TRow : notnull
+    {
+        List<InMemoryColumnClause>? extra = null;
+        VisitConjunct(body, negated: false);
+        return extra;
+
+        bool TryEvalLocal(Expression expr, out object? val) =>
+            TryEvaluateValue(expr, reactiveNodeSlots, paramSlots, snapshot, out val);
+
+        void VisitConjunct(Expression expr, bool negated)
+        {
+            expr = LiveColumnResolver<TRow>.StripConvert(expr);
+            if (!ContainsParameter(expr, rowParam))
+            {
+                return;
+            }
+
+            switch (expr)
+            {
+                case UnaryExpression { NodeType: ExpressionType.Not } notExpr:
+                    VisitConjunct(notExpr.Operand, !negated);
+                    return;
+
+                case BinaryExpression { NodeType: ExpressionType.AndAlso or ExpressionType.And } andExpr
+                    when andExpr.Type == typeof(bool) && !negated:
+                    VisitConjunct(andExpr.Left, negated: false);
+                    VisitConjunct(andExpr.Right, negated: false);
+                    return;
+
+                case BinaryExpression { NodeType: ExpressionType.OrElse or ExpressionType.Or } orExpr
+                    when orExpr.Type == typeof(bool) && negated:
+                    VisitConjunct(orExpr.Left, negated: true);
+                    VisitConjunct(orExpr.Right, negated: true);
+                    return;
+
+                case ConditionalExpression conditional when conditional.Type == typeof(bool)
+                    && !ContainsParameter(conditional.Test, rowParam)
+                    && TryEvalLocal(conditional.Test, out var testVal)
+                    && testVal is bool taken:
+                    VisitConjunct(taken ? conditional.IfTrue : conditional.IfFalse, negated);
+                    return;
+
+                case BinaryExpression binary when IsExtraComparisonNode(binary.NodeType):
+                    TryExtractExtraBinary(binary, negated);
+                    return;
+
+                case MethodCallExpression call when !negated && call.Method.Name == nameof(Enumerable.Contains):
+                    TryExtractElementContains(call);
+                    return;
+            }
+        }
+
+        static bool IsExtraComparisonNode(ExpressionType t) =>
+            t is ExpressionType.Equal
+                or ExpressionType.LessThan
+                or ExpressionType.LessThanOrEqual
+                or ExpressionType.GreaterThan
+                or ExpressionType.GreaterThanOrEqual;
+
+        static LiveComparisonOperator MapExtraOp(ExpressionType t, bool reversed) =>
+            (t, reversed) switch
+            {
+                (ExpressionType.Equal, _) => LiveComparisonOperator.Equal,
+                (ExpressionType.LessThan, false) => LiveComparisonOperator.LessThan,
+                (ExpressionType.LessThan, true) => LiveComparisonOperator.GreaterThan,
+                (ExpressionType.LessThanOrEqual, false) => LiveComparisonOperator.LessThanOrEqual,
+                (ExpressionType.LessThanOrEqual, true) => LiveComparisonOperator.GreaterThanOrEqual,
+                (ExpressionType.GreaterThan, false) => LiveComparisonOperator.GreaterThan,
+                (ExpressionType.GreaterThan, true) => LiveComparisonOperator.LessThan,
+                (ExpressionType.GreaterThanOrEqual, false) => LiveComparisonOperator.GreaterThanOrEqual,
+                (ExpressionType.GreaterThanOrEqual, true) => LiveComparisonOperator.LessThanOrEqual,
+                _ => LiveComparisonOperator.Equal,
+            };
+
+        static LiveComparisonOperator InvertExtraOp(LiveComparisonOperator op) =>
+            op switch
+            {
+                LiveComparisonOperator.LessThan => LiveComparisonOperator.GreaterThanOrEqual,
+                LiveComparisonOperator.LessThanOrEqual => LiveComparisonOperator.GreaterThan,
+                LiveComparisonOperator.GreaterThan => LiveComparisonOperator.LessThanOrEqual,
+                LiveComparisonOperator.GreaterThanOrEqual => LiveComparisonOperator.LessThan,
+                _ => op,
+            };
+
+        void TryExtractExtraBinary(BinaryExpression binary, bool negated)
+        {
+            var leftHasRow = ContainsParameter(binary.Left, rowParam);
+            var rightHasRow = ContainsParameter(binary.Right, rowParam);
+            if (leftHasRow == rightHasRow)
+            {
+                return;
+            }
+
+            var rowSide = leftHasRow ? binary.Left : binary.Right;
+            var valSide = leftHasRow ? binary.Right : binary.Left;
+
+            // 1. string.Compare(r.Prop, val[, StringComparison]) <op> 0 or r.Prop.CompareTo(val) <op> 0:
+            var strippedRowSide = LiveColumnResolver<TRow>.StripConvert(rowSide);
+            if (strippedRowSide is MethodCallExpression cmpCall
+                && TryEvalLocal(valSide, out var zeroObj)
+                && zeroObj is 0)
+            {
+                var op = MapExtraOp(binary.NodeType, reversed: !leftHasRow);
+                if (negated)
+                {
+                    if (op == LiveComparisonOperator.Equal)
+                    {
+                        return;
+                    }
+
+                    op = InvertExtraOp(op);
+                }
+
+                TryExtractCompareToZero(cmpCall, op);
+                return;
+            }
+
+            // 2. Relational `<`, `<=`, `>`, `>=` on enum or char (dropped by SQL pushdown for collation/representation safety):
+            if (binary.NodeType == ExpressionType.Equal)
+            {
+                return; // Already translated by TranslateWhere!
+            }
+
+            if (!resolver.TryResolveColumnAccess(rowSide, rowParam, out var column, out var columnType, out var canBeNull))
+            {
+                return;
+            }
+
+            var nonNullColType = Nullable.GetUnderlyingType(columnType) ?? columnType;
+            if (!nonNullColType.IsEnum && nonNullColType != typeof(char) && nonNullColType != typeof(string))
+            {
+                return;
+            }
+
+            if (negated && canBeNull)
+            {
+                // !(nullableCol < x) is true when nullableCol is null (OR IS NULL), not a pure non-null range.
+                return;
+            }
+
+            if (!TryEvalLocal(valSide, out var rawVal) || rawVal is null)
+            {
+                return;
+            }
+
+            object? normVal;
+            try
+            {
+                normVal = ConvertValue(rawVal, nonNullColType);
+            }
+#pragma warning disable CA1031
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+                return;
+            }
+
+            if (normVal is null)
+            {
+                return;
+            }
+
+            var relOp = MapExtraOp(binary.NodeType, reversed: !leftHasRow);
+            if (negated)
+            {
+                relOp = InvertExtraOp(relOp);
+            }
+
+            (extra ??= []).Add(new InMemoryColumnClause(column, InMemoryClauseKind.Comparison, relOp, Value: normVal));
+        }
+
+        void TryExtractCompareToZero(MethodCallExpression cmpCall, LiveComparisonOperator op)
+        {
+            var m = cmpCall.Method;
+
+            // Instance `r.Prop.CompareTo(val)` (throws NRE if reference r.Prop is null, so null rows never match):
+            if (cmpCall.Object is not null
+                && m.Name == nameof(IComparable.CompareTo)
+                && cmpCall.Arguments is [var arg]
+                && !ContainsParameter(arg, rowParam)
+                && resolver.TryResolveColumnAccess(cmpCall.Object, rowParam, out var instCol, out var instColType, out _)
+                && TryEvalLocal(arg, out var instVal)
+                && instVal is not null)
+            {
+                var nonNullType = Nullable.GetUnderlyingType(instColType) ?? instColType;
+                // Only emit if TranslateWhere didn't already emit this expression (CompareTo is never translated by TranslateWhere):
+                object? converted;
+                try
+                {
+                    converted = ConvertValue(instVal, nonNullType);
+                }
+#pragma warning disable CA1031
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                    return;
+                }
+
+                if (converted is not null)
+                {
+                    (extra ??= []).Add(new InMemoryColumnClause(instCol, InMemoryClauseKind.Comparison, op, Value: converted));
+                }
+
+                return;
+            }
+
+            // Static `string.Compare(a, b[, StringComparison])` or `string.CompareOrdinal(a, b)`:
+            if (cmpCall.Object is null
+                && m.DeclaringType == typeof(string)
+                && m.Name is nameof(string.Compare) or nameof(string.CompareOrdinal)
+                && cmpCall.Arguments.Count is 2 or 3)
+            {
+                var aHasRow = ContainsParameter(cmpCall.Arguments[0], rowParam);
+                var bHasRow = ContainsParameter(cmpCall.Arguments[1], rowParam);
+                if (!(aHasRow ^ bHasRow))
+                {
+                    return;
+                }
+
+                var colArg = aHasRow ? cmpCall.Arguments[0] : cmpCall.Arguments[1];
+                var valArg = aHasRow ? cmpCall.Arguments[1] : cmpCall.Arguments[0];
+                if (!resolver.TryResolveColumnAccess(colArg, rowParam, out var strCol, out var strColType, out var strCanBeNull)
+                    || (Nullable.GetUnderlyingType(strColType) ?? strColType) != typeof(string)
+                    || !TryEvalLocal(valArg, out var rawStr)
+                    || rawStr is not string targetStr)
+                {
+                    return;
+                }
+
+                var sc = m.Name == nameof(string.CompareOrdinal)
+                    ? StringComparison.Ordinal
+                    : StringComparison.CurrentCulture;
+                if (cmpCall.Arguments.Count == 3)
+                {
+                    if (ContainsParameter(cmpCall.Arguments[2], rowParam)
+                        || !TryEvalLocal(cmpCall.Arguments[2], out var cmpArg)
+                        || cmpArg is not StringComparison parsedSc)
+                    {
+                        return;
+                    }
+
+                    sc = parsedSc;
+                }
+
+                var effOp = aHasRow ? op : MapExtraOp(
+                    op switch
+                    {
+                        LiveComparisonOperator.LessThan => ExpressionType.LessThan,
+                        LiveComparisonOperator.LessThanOrEqual => ExpressionType.LessThanOrEqual,
+                        LiveComparisonOperator.GreaterThan => ExpressionType.GreaterThan,
+                        LiveComparisonOperator.GreaterThanOrEqual => ExpressionType.GreaterThanOrEqual,
+                        _ => ExpressionType.Equal,
+                    },
+                    reversed: true);
+
+                // string.Compare(null, "M") returns -1 (< 0), so `<` / `<=` matches null rows if the column can hold null!
+                // Only `>`, `>=`, and `==` exclude null rows unconditionally when targetStr != null.
+                if (strCanBeNull && effOp is LiveComparisonOperator.LessThan or LiveComparisonOperator.LessThanOrEqual)
+                {
+                    return;
+                }
+
+                (extra ??= []).Add(new InMemoryColumnClause(
+                    strCol,
+                    InMemoryClauseKind.Comparison,
+                    effOp,
+                    Value: targetStr,
+                    StringComparison: sc));
+            }
+        }
+
+        void TryExtractElementContains(MethodCallExpression call)
+        {
+            Expression? collectionExpr = null;
+            Expression? itemExpr = null;
+            object? customComparer = null;
+
+            if (call.Object is not null && call.Arguments.Count == 1 && call.Object.Type != typeof(string))
+            {
+                collectionExpr = call.Object;
+                itemExpr = call.Arguments[0];
+            }
+            else if (call.Object is null && call.Arguments.Count is 2 or 3)
+            {
+                var arg0 = call.Arguments[0];
+                if (call.Method.DeclaringType == typeof(MemoryExtensions))
+                {
+                    TryUnwrapSpanSource(arg0, out arg0);
+                }
+
+                if (arg0.Type == typeof(string))
+                {
+                    return;
+                }
+
+                if (call.Arguments.Count == 3)
+                {
+                    if (ContainsParameter(call.Arguments[2], rowParam)
+                        || !TryEvalLocal(call.Arguments[2], out customComparer))
+                    {
+                        return;
+                    }
+                }
+
+                collectionExpr = arg0;
+                itemExpr = call.Arguments[1];
+            }
+
+            if (collectionExpr is null
+                || itemExpr is null
+                || ContainsParameter(itemExpr, rowParam)
+                || !resolver.TryResolveColumnAccess(collectionExpr, rowParam, out var colName, out var colType, out _)
+                || colType == typeof(string)
+                || !typeof(IEnumerable).IsAssignableFrom(colType))
+            {
+                return;
+            }
+
+            if (!TryEvalLocal(itemExpr, out var elemValue))
+            {
+                return;
+            }
+
+            (extra ??= []).Add(new InMemoryColumnClause(
+                colName,
+                InMemoryClauseKind.ElementContains,
+                Value: elemValue,
+                CustomComparer: customComparer));
+        }
+    }
 
     public static void ValidateIndexSelector<TRow, TValue>(
         Expression<Func<TRow, TValue>> selector,
