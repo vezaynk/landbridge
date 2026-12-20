@@ -29,11 +29,11 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     bool HasClientVisibilityFilter { get; }
 
+    bool SupportsServerOnlyCustomWhere { get; }
+
     bool IsEagerSyncedUnderGate { get; }
 
     int ActiveOverlayKeyCountUnderGate { get; }
-
-    bool HasPendingTransactionUnderGate(TKey key);
 
     IDisposable SubscribeOverlayKeyCountUnderGate(Action<int> onChanged);
 
@@ -260,13 +260,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;
 
+    bool ILiveSubsetTable<TRow, TKey>.SupportsServerOnlyCustomWhere =>
+        _options.SyncMode == LiveSyncMode.OnDemand
+        && _registration.Factory is not IClientEvaluatedSubsetSourceFactory;
+
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;
 
     int ILiveSubsetTable<TRow, TKey>.ActiveOverlayKeyCountUnderGate => _transactions.Count;
-
-    bool ILiveSubsetTable<TRow, TKey>.HasPendingTransactionUnderGate(TKey key) =>
-        _transactions.ContainsKey(key);
 
     IDisposable ILiveSubsetTable<TRow, TKey>.SubscribeOverlayKeyCountUnderGate(Action<int> onChanged)
     {
@@ -4878,7 +4879,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             candidates[key] = row;
                         }
 
-                        var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver);
+                        var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
+                            Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
+                        var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver, keyTieBreaker);
                         var nextRetained = new HashSet<TKey>(table._keyComparer);
                         foreach (var row in windowed)
                         {

@@ -8,7 +8,7 @@ namespace LiveSet.Testing;
 /// persists across creates and is shared by every table on the key; tests prepare data through
 /// <see cref="this[string]"/> before or after a table connects.
 /// </summary>
-public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
+public sealed class InMemoryLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IClientEvaluatedSubsetSourceFactory
     where TRow : notnull
     where TKey : notnull
 {

@@ -63,11 +63,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         if (_directSubset?.Where is { } initialDirectWhere
             && LiveWhereNode.ContainsServerOnlyCustom(initialDirectWhere)
-            && _table is not ILiveSubsetTable<TRow, TKey> { SyncMode: LiveSyncMode.OnDemand })
+            && _table is not ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true })
         {
             throw new NotSupportedException(
-                "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand table; " +
-                "supply a localPredicate for Eager or Progressive tables.");
+                "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader; " +
+                "supply a localPredicate for Eager, Progressive, Electric, or InMemory tables.");
         }
 
         if (_table is ILiveSubsetTable<TRow, TKey> subsetTable)
@@ -381,11 +381,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         {
             if (LiveWhereNode.ContainsServerOnlyCustom(dsWhere))
             {
-                if (_table is not ILiveSubsetTable<TRow, TKey> { SyncMode: LiveSyncMode.OnDemand })
+                if (_table is not ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true })
                 {
                     throw new NotSupportedException(
-                        "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand table; " +
-                        "supply a localPredicate for Eager or Progressive tables.");
+                        "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader; " +
+                        "supply a localPredicate for Eager, Progressive, Electric, or InMemory tables.");
                 }
 
                 wherePred = row => LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, dsWhere, resolver);
@@ -857,7 +857,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 target = new Dictionary<TKey, TRow>(keyComparer);
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (requiresServerMembership && !table.HasPendingTransactionUnderGate(k) && (serverRetained is null || !serverRetained.Contains(k)))
+                    if (requiresServerMembership && (serverRetained is null || !serverRetained.Contains(k)))
                     {
                         continue;
                     }
@@ -879,7 +879,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 var matching = new List<(TKey Key, TRow Row)>();
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (requiresServerMembership && !table.HasPendingTransactionUnderGate(k) && (retained is null || !retained.Contains(k)))
+                    if (requiresServerMembership && (retained is null || !retained.Contains(k)))
                     {
                         continue;
                     }
@@ -1013,6 +1013,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         void OnSubsetError(Exception ex)
         {
+            if (ex is NotSupportedException)
+            {
+                OnTerminalError(ex);
+                return;
+            }
+
             // Surface on queryStatus (and table.Error) without tearing down Rx observer unless strict translation failed.
             queryStatus.SetLocalError(ex);
         }

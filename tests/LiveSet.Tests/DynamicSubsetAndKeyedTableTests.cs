@@ -272,6 +272,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
         };
 
         var customFactory = new TagPayloadSubsetSourceFactory(serverRows);
+        var pendingGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var inMemorySource = new InMemoryLiveSource<DynamicEntity, string>(e => e.Id);
         inMemorySource.Default.Reset(serverRows);
 
@@ -280,7 +281,13 @@ public sealed class DynamicSubsetAndKeyedTableTests
             .AddTable<DynamicEntity, string>("serverOnDemand", e => e.Id, t => t
                 .DynamicColumns(static e => e.Fields)
                 .OnDemand(o => o.TrustSourceOrdering = true)
-                .Source(_ => customFactory))
+                .Source(_ => customFactory)
+                .OnInsert(ctx => pendingGate.Task)
+                .OnUpdate(ctx => pendingGate.Task))
+            .AddTable<DynamicEntity, string>("inMemoryOnDemand", e => e.Id, t => t
+                .InMemory(inMemorySource)
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand())
             .AddTable<DynamicEntity, string>("progressiveClient", e => e.Id, t => t
                 .InMemory(inMemorySource)
                 .DynamicColumns(static e => e.Fields)
@@ -290,6 +297,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
         using var scope = root.CreateScope();
 
         var serverTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("serverOnDemand");
+        var inMemoryOnDemandTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("inMemoryOnDemand");
         var progressiveTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("progressiveClient");
 
         // 1. Server-backed OnDemand subset with predicate-less Custom("tag=erp") & Limit(2) returns ONLY matching rows
@@ -304,9 +312,56 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Equal(["item:3"], otherCache.Keys);
         Assert.Equal(["item:2", "item:4"], erpTop2Cache.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
 
-        // 2. Progressive / client-evaluated tables reject predicate-less Custom(...) instead of matching non-matching rows.
+        // 2. Pending optimistic insert without a localPredicate does NOT falsely leak into predicate-less Custom("tag=erp"),
+        //    while pending optimistic update on an already server-retained row ("item:2") applies immediately!
+        var nonMatchingInsertTx = serverTable.Insert(new DynamicEntity(
+            "item:0",
+            "Ticket",
+            EntityLifecycle.Active,
+            new Dictionary<string, object?> { ["rank"] = "0|0", ["tag"] = "other" }));
+        Assert.False(erpTop2Cache.Lookup("item:0").HasValue);
+
+        var retainedUpdateTx = serverTable.Update("item:2", r => r with
+        {
+            Fields = new Dictionary<string, object?>(r.Fields) { ["rank"] = "0|00" },
+        });
+        Assert.Equal("0|00", erpTop2Cache.Lookup("item:2").Value.Fields["rank"]);
+
+        pendingGate.SetResult();
+        await nonMatchingInsertTx.IsPersisted;
+        await retainedUpdateTx.IsPersisted;
+
+        // 3. Progressive and InMemory OnDemand tables reject predicate-less Custom(...) instead of matching non-matching rows.
         Assert.Throws<NotSupportedException>(() =>
             progressiveTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
+        Assert.Throws<NotSupportedException>(() =>
+            inMemoryOnDemandTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
+
+        // 4. LiveSubsetEvaluator.Evaluate preserves stable input ordering when equal sort keys have no tieBreaker,
+        //    and applies key tieBreaker deterministically when provided.
+        var tiedRows = new[]
+        {
+            new DynamicEntity("item:z", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|same" }),
+            new DynamicEntity("item:a", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|same" }),
+            new DynamicEntity("item:m", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|same" }),
+        };
+        var resolver = new LiveColumnResolver<DynamicEntity>(
+            typeof(DynamicEntity).GetProperties(),
+            explicitMappings: null,
+            typeInfo: null,
+            dynamicColumns: static (r, col) => r.Fields.TryGetValue(col, out var v) ? (true, v) : (true, null));
+        var equalOrderSubset = new LiveSubset(
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 2);
+        var stableNoTieBreaker = LiveSubsetEvaluator.Evaluate(tiedRows, equalOrderSubset, resolver);
+        Assert.Equal(["item:z", "item:a"], stableNoTieBreaker.Select(static r => r.Id));
+
+        var keyTieBroken = LiveSubsetEvaluator.Evaluate(
+            tiedRows,
+            equalOrderSubset,
+            resolver,
+            Comparer<DynamicEntity>.Create(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id)));
+        Assert.Equal(["item:a", "item:m"], keyTieBroken.Select(static r => r.Id));
     }
 
     private sealed class TagPayloadSubsetSourceFactory(IReadOnlyList<DynamicEntity> rows)

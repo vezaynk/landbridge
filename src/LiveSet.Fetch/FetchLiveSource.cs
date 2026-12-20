@@ -1702,12 +1702,15 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
         foreach (var (subset, pull) in active)
         {
             bool needsRefresh;
-            if (subset.Offset is > 0)
+            var hasServerOnlyCustom = LiveWhereNode.ContainsServerOnlyCustom(subset.Where);
+            if (hasServerOnlyCustom || subset.Offset is > 0)
             {
                 needsRefresh = pull.RecordDirectWriteOverrideForOffsetPageQuietly(
                     writeSeq,
                     orderedChanges,
-                    row => subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, subset.Where, columnResolver));
+                    row => subset.Where is null || (hasServerOnlyCustom
+                        ? LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, subset.Where, columnResolver)
+                        : LiveSubsetEvaluator.EvaluateNode(row, subset.Where, columnResolver)));
             }
             else
             {
@@ -1769,11 +1772,12 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                 }
 
                 var isOffsetPage = subset.Offset is > 0;
-                var localWindow = isOffsetPage
-                    ? new LiveSubset(subset.Where, subset.OrderBy, subset.Limit, offset: null)
-                    : subset;
+                var localWhere = LiveWhereNode.ContainsServerOnlyCustom(subset.Where) ? null : subset.Where;
+                var localWindow = new LiveSubset(localWhere, subset.OrderBy, subset.Limit, offset: null);
+                var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
+                    Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
                 Func<List<TRow>, List<TRow>>? windowSnapshot = localWindow.OrderBy.Count > 0 || localWindow.Limit is not null
-                    ? candidates => [.. LiveSubsetEvaluator.Evaluate(candidates, localWindow, columnResolver)]
+                    ? candidates => [.. LiveSubsetEvaluator.Evaluate(candidates, localWindow, columnResolver, keyTieBreaker)]
                     : null;
                 Func<TRow, TRow, bool>? didSortKeyWorsen = !isOffsetPage && subset.Limit is not null && subset.OrderBy.Count > 0
                     ? (oldRow, newRow) =>

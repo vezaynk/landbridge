@@ -72,6 +72,117 @@ public sealed class ElectricSubsetTests
         // 5. Statically false subset short-circuits with IsAlwaysEmpty = true.
         var (alwaysEmpty, _) = ElectricSubsetTranslator.Translate(new LiveSubset(new LiveWhereConstant(false)));
         Assert.True(alwaysEmpty);
+
+        // 6. Predicate-less LiveWhereNode.Custom is rejected by ElectricSubsetTranslator instead of dropping the filter.
+        Assert.Throws<NotSupportedException>(() =>
+            ElectricSubsetTranslator.Translate(new LiveSubset(where: LiveWhereNode.Custom("opaque-server-filter"))));
+        Assert.Throws<NotSupportedException>(() =>
+            ElectricSubsetTranslator.Translate(new LiveSubset(where: LiveWhereNode.And(
+                LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+                LiveWhereNode.Custom("opaque-server-filter")))));
+    }
+
+    [Fact]
+    public async Task OnDemand_CustomWhere_RejectsWithoutLocalPredicate_AndWithholdsLimitAndFiltersIncrementalInsertsWithLocalPredicate()
+    {
+        var busySkipTop = Guid.NewGuid();
+        var busyWorker1 = Guid.NewGuid();
+        var busyWorker2 = Guid.NewGuid();
+        var liveSkipHuge = Guid.NewGuid();
+        var liveTopWorker = Guid.NewGuid();
+        var liveLog = new FakeElectricLiveLog("h-custom");
+        var snapshotRequests = new ConcurrentQueue<HttpRequestSnapshot>();
+        var db = new ConcurrentDictionary<Guid, FakeRunnerRow>
+        {
+            // Higher active_count than worker-1, but rejected by localPredicate (`worker-` prefix):
+            // Electric MUST withhold subset__limit so this row cannot truncate worker-1 on the server!
+            [busySkipTop] = new(busySkipTop, "skip-top", "busy", 99),
+            [busyWorker1] = new(busyWorker1, "worker-1", "busy", 10),
+            [busyWorker2] = new(busyWorker2, "worker-2", "busy", 5),
+        };
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query.ContainsKey("subset__where") || ctx.Request.Query.ContainsKey("subset__order_by") || ctx.Request.Query.ContainsKey("subset__limit"))
+            {
+                snapshotRequests.Enqueue(new HttpRequestSnapshot(
+                    ctx.Request.Method,
+                    ctx.Request.Query.ToDictionary(q => q.Key, q => q.Value.ToString()),
+                    []));
+                ctx.Response.Headers["electric-handle"] = "h-custom";
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                ctx.Response.ContentType = "application/json";
+
+                IEnumerable<FakeRunnerRow> rows = db.Values
+                    .Where(r => r.Status == "busy")
+                    .OrderByDescending(r => r.ActiveCount)
+                    .ThenBy(r => r.Id);
+                if (int.TryParse(ctx.Request.Query["subset__limit"], out var parsedLim))
+                {
+                    rows = rows.Take(parsedLim);
+                }
+
+                var dataJson = string.Join(',', rows.Select(r => FakeElectric.Insert($"r/{r.Id}", r.Id, r.Label, r.Status, r.ActiveCount)));
+                await ctx.Response.WriteAsync(
+                    $$$"""{"metadata":{"snapshot_mark":1,"database_lsn":"1","xmin":"1","xmax":"10","xip_list":[]},"data":[{{{dataJson}}}]}""");
+                return;
+            }
+
+            await liveLog.ServePollAsync(ctx);
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var services = new ServiceCollection();
+        services.AddSingleton<IElectricClient>(client);
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t
+            .Shape(Runners)
+            .OnDemand());
+
+        await using var sp = services.BuildServiceProvider();
+        await using var scope = sp.CreateAsyncScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
+
+        // 1. Electric OnDemand rejects predicate-less LiveWhereNode.Custom synchronously (including inside AND and reactive queries).
+        Assert.Throws<NotSupportedException>(() =>
+            table.Query(new LiveSubset(where: LiveWhereNode.Custom("worker-only"))));
+        Assert.Throws<NotSupportedException>(() =>
+            table.Query(new LiveSubset(
+                where: LiveWhereNode.And(
+                    LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+                    LiveWhereNode.Custom("worker-only")),
+                limit: 1)));
+
+        // 2. With a localPredicate, Electric pushes the translatable `"status" = $1` clause, withholds `subset__limit` because
+        //    the Custom clause broadened the SQL WHERE, filters out `skip-top` locally, and returns `worker-1` for Limit(1).
+        var customWithLocal = LiveWhereNode.Custom<FakeRunnerRow, string>(
+            "worker-only",
+            static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
+        var query = table.Query(new LiveSubset(
+            where: LiveWhereNode.And(
+                LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+                customWithLocal),
+            orderBy: [new LiveOrderClause("active_count", LiveSortDirection.Descending)],
+            limit: 1));
+        var queryStatus = Assert.Single(query.Sources);
+        using var cache = query.AsObservableCache();
+
+        await TestExtensions.WaitUntilAsync(() => queryStatus.IsSynced && cache.Count == 1);
+        Assert.Equal(busyWorker1, cache.Items.Single().Id);
+
+        var initialReq = Assert.Single(snapshotRequests);
+        Assert.Equal("\"status\" = $1", initialReq["subset__where"]);
+        Assert.False(initialReq.Query.ContainsKey("subset__limit"));
+
+        // 3. Incremental live insert failing localPredicate (`skip-huge`, active_count=999) is ignored;
+        //    incremental live insert passing localPredicate (`worker-top`, active_count=50) displaces `worker-1` in Limit(1)!
+        db[liveSkipHuge] = new(liveSkipHuge, "skip-huge", "busy", 999);
+        liveLog.Append(FakeElectric.Insert($"r/{liveSkipHuge}", liveSkipHuge, "skip-huge", status: "busy", active: 999));
+        db[liveTopWorker] = new(liveTopWorker, "worker-top", "busy", 50);
+        liveLog.Append(FakeElectric.Insert($"r/{liveTopWorker}", liveTopWorker, "worker-top", status: "busy", active: 50));
+
+        await TestExtensions.WaitUntilAsync(() => cache.Count == 1 && cache.Lookup(liveTopWorker).HasValue);
+        Assert.False(cache.Lookup(liveSkipHuge).HasValue);
+        Assert.Equal("worker-top", cache.Lookup(liveTopWorker).Value.Label);
     }
 
     [Fact]

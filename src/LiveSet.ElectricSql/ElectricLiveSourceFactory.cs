@@ -9,7 +9,7 @@ namespace LiveSet.ElectricSql;
 /// </summary>
 /// <typeparam name="TRow">The row type.</typeparam>
 /// <typeparam name="TKey">The table's key.</typeparam>
-public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
+public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IClientEvaluatedSubsetSourceFactory
     where TRow : notnull
     where TKey : notnull
 {

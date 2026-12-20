@@ -122,3 +122,10 @@ public sealed record LiveSeed<TRow>(string SourceKey, string? ResumeToken, IRead
 
 /// <summary>One seeded row with the source's own id for it.</summary>
 public readonly record struct LiveSeedRow<TRow>(string SourceRowKey, TRow Row);
+
+/// <summary>
+/// Marker for source factories whose <see cref="LiveSyncMode.OnDemand"/> subset pipeline still requires a client-side
+/// <c>localPredicate</c> for <see cref="LiveWhereCustom{TPayload}"/> clauses (for example <see cref="Testing.InMemoryLiveSource{TRow, TKey}"/>
+/// and Electric's <c>changes_only</c> live WAL stream).
+/// </summary>
+internal interface IClientEvaluatedSubsetSourceFactory;

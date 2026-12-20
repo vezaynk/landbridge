@@ -184,7 +184,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         ArgumentNullException.ThrowIfNull(onSnapshot);
         ArgumentNullException.ThrowIfNull(onError);
 
-        var (alwaysEmpty, subsetParams) = ElectricSubsetTranslator.Translate(subset);
+        var (alwaysEmpty, isWhereExact, subsetParams) = ElectricSubsetTranslator.TranslateCore(subset);
         if (alwaysEmpty)
         {
             onSnapshot([]);
@@ -210,7 +210,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 {
                     if (!_subsets.TryGetValue(subset, out slot))
                     {
-                        slot = new SubsetSlot(subset, subsetParams);
+                        slot = new SubsetSlot(subset, subsetParams, isWhereExact);
                         _subsets[subset] = slot;
                         if (TryClaimSlotLoadLocked(slot))
                         {
@@ -418,6 +418,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                             if (TryDeserialize(change.Value, out var parsed))
                             {
+                                if (!slot.IsWhereExact && !MatchesSlotWhereLocked(slot, parsed))
+                                {
+                                    continue;
+                                }
+
                                 // Always prefer the fresh full row from the snapshot, claiming its ref-count below.
                                 _materializedRows[change.Key] = parsed;
                                 nextKeys.Add(change.Key);
@@ -425,6 +430,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             }
                             else if (_materializedRows.TryGetValue(change.Key, out var materialized))
                             {
+                                if (!slot.IsWhereExact && !MatchesSlotWhereLocked(slot, materialized))
+                                {
+                                    continue;
+                                }
+
                                 nextKeys.Add(change.Key);
                                 rows.Add(materialized);
                             }
@@ -1108,11 +1118,13 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     private sealed record SubsetListener(Action<IReadOnlyList<TRow>> OnSnapshot, Action<Exception> OnError);
 
-    private sealed class SubsetSlot(LiveSubset subset, SubsetParams parameters)
+    private sealed class SubsetSlot(LiveSubset subset, SubsetParams parameters, bool isWhereExact)
     {
         public LiveSubset Subset { get; } = subset;
 
         public SubsetParams Params { get; } = parameters;
+
+        public bool IsWhereExact { get; } = isWhereExact;
 
         public bool IsWindowed => Subset.Limit.HasValue || Subset.Offset is > 0;
 

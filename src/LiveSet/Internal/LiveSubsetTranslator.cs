@@ -1398,13 +1398,12 @@ internal static class LiveSubsetEvaluator
 
         if (subset.OrderBy.Count > 0)
         {
-            var list = query.ToList();
-            list.Sort((a, b) =>
+            var comparer = Comparer<TRow>.Create((a, b) =>
             {
                 var cmp = CompareOrder(a, b, subset.OrderBy, resolver, out _);
                 return cmp != 0 || tieBreaker is null ? cmp : tieBreaker.Compare(a, b);
             });
-            query = list;
+            query = query.OrderBy(static r => r, comparer);
         }
         else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
         {
