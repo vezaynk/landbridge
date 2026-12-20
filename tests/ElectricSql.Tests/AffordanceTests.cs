@@ -957,45 +957,47 @@ public sealed class AffordanceTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
         var emissions = new List<System.Collections.Immutable.ImmutableDictionary<string, FakeRunnerRow>>();
-        var states = new List<ShapeState<FakeRunnerRow>>();
         using var sub = shape.IndexBy(r => r.Status).Subscribe(new RecordingObserver<System.Collections.Immutable.ImmutableDictionary<string, FakeRunnerRow>>(emissions));
-        using var stateSub = shape.Subscribe(new RecordingObserver<ShapeState<FakeRunnerRow>>(states));
 
-        Task WaitForDeliveredOffsetAsync(string expected) =>
+        Task WaitForEmissionCountAsync(int expectedCount) =>
             TestExtensions.WaitUntilAsync(() =>
             {
-                lock (states)
+                lock (emissions)
                 {
-                    return states.Count > 0 && states[^1].LastOffset == new Offset(expected);
+                    return emissions.Count >= expectedCount;
                 }
             });
 
-        await WaitForDeliveredOffsetAsync("0_1");
+        await WaitForEmissionCountAsync(1);
         lock (emissions)
         {
+            Assert.Single(emissions);
             Assert.Equal("runner-one", emissions[^1]["idle"].Label);
         }
 
         stepGate1.SetResult();
-        await WaitForDeliveredOffsetAsync("0_2");
+        await WaitForEmissionCountAsync(2);
         lock (emissions)
         {
+            Assert.Equal(2, emissions.Count);
             Assert.Equal("runner-three", emissions[^1]["idle"].Label);
         }
 
         // Deleting hidden duplicate e1 among 3 duplicates must NOT replace the displayed "runner-three"!
         stepGate2.SetResult();
-        await WaitForDeliveredOffsetAsync("0_3");
+        await WaitForEmissionCountAsync(3);
         lock (emissions)
         {
+            Assert.Equal(3, emissions.Count);
             Assert.Equal("runner-three", emissions[^1]["idle"].Label);
         }
 
         // Moving hidden duplicate e2 to "busy" keeps "runner-three" on "idle" and adds "runner-two" on "busy"!
         stepGate3.SetResult();
-        await WaitForDeliveredOffsetAsync("0_4");
+        await WaitForEmissionCountAsync(4);
         lock (emissions)
         {
+            Assert.Equal(4, emissions.Count);
             var dict = emissions[^1];
             Assert.Equal("runner-three", dict["idle"].Label);
             Assert.Equal("runner-two", dict["busy"].Label);
@@ -1003,9 +1005,10 @@ public sealed class AffordanceTests
 
         // Deleting displayed e4 falls back to surviving e2 ("runner-two")!
         stepGate4.SetResult();
-        await WaitForDeliveredOffsetAsync("0_5");
+        await WaitForEmissionCountAsync(5);
         lock (emissions)
         {
+            Assert.Equal(5, emissions.Count);
             var dict = emissions[^1];
             Assert.Equal("runner-three", dict["idle"].Label);
             Assert.Equal("runner-two", dict["busy"].Label);
@@ -1013,9 +1016,10 @@ public sealed class AffordanceTests
 
         // Deleting the last "idle" row (e3) removes "idle"!
         stepGate5.SetResult();
-        await WaitForDeliveredOffsetAsync("0_6");
+        await WaitForEmissionCountAsync(6);
         lock (emissions)
         {
+            Assert.Equal(6, emissions.Count);
             var dict = emissions[^1];
             Assert.False(dict.ContainsKey("idle"));
             Assert.Equal("runner-two", dict["busy"].Label);
