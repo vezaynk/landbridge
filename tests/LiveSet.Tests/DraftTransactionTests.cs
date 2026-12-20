@@ -341,4 +341,133 @@ public sealed class DraftTransactionTests
         await todos.Insert(new Todo(99, "reused-id", ProjectId: 10)).IsPersisted;
         Assert.Equal("reused-id", todosCache.Lookup(99).Value.Title);
     }
+
+    [Fact]
+    public async Task BeginDraft_SubscriberDrivenRollbackDisposeAndCommit_DuringMutatePublish_NeverTearDraftState()
+    {
+        var todosSource = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        var projectsSource = new InMemoryLiveSource<Project, int>(p => p.Id);
+        todosSource.Default.Reset([new Todo(1, "original", Done: false, ProjectId: 10)]);
+        projectsSource.Default.Reset([new Project(10, "Alpha", OpenCount: 1)]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t.InMemory(todosSource))
+            .AddTable<Project, int>(p => p.Id, p => p.InMemory(projectsSource));
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+        using var todosCache = todos.Connect().AsObservableCache();
+        using var projectsCache = projects.Connect().AsObservableCache();
+
+        // 1. Subscriber calls Rollback() synchronously during the 2nd step's publish (across both todos & projects):
+        var rollbackDraft = txRunner.BeginDraft(_ => Task.CompletedTask);
+        rollbackDraft.Mutate(tx => tx.Update(todos, 1, t => t with { Title = "step-1-edit" }));
+
+        using (var sub = todos.Connect().Subscribe(changes =>
+               {
+                   if (changes.Any(c => c.Key == 2 && c.Reason == ChangeReason.Add))
+                   {
+                       Assert.False(rollbackDraft.IsEmpty);
+                       Assert.Equal(2, rollbackDraft.MutationsFor(todos).Count);
+                       rollbackDraft.Rollback();
+                   }
+               }))
+        {
+            rollbackDraft.Mutate(tx =>
+            {
+                tx.Insert(todos, new Todo(2, "step-2-insert", ProjectId: 10));
+                tx.Update(projects, 10, p => p with { OpenCount = 2 });
+            });
+        }
+
+        Assert.Equal(LiveTransactionState.Failed, rollbackDraft.State);
+        Assert.Equal(0, todos.PendingCount);
+        Assert.Equal(0, projects.PendingCount);
+        Assert.False(todosCache.Lookup(2).HasValue);
+        Assert.Equal("original", todosCache.Lookup(1).Value.Title);
+        Assert.Equal(1, projectsCache.Lookup(10).Value.OpenCount);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => rollbackDraft.Transaction.IsPersisted);
+
+        // 2. Subscriber calls Dispose() synchronously during Mutate publish:
+        var disposeDraft = txRunner.BeginDraft(_ => Task.CompletedTask);
+        using (var sub = todos.Connect().Subscribe(changes =>
+               {
+                   if (changes.Any(c => c.Key == 3 && c.Reason == ChangeReason.Add))
+                   {
+                       disposeDraft.Dispose();
+                   }
+               }))
+        {
+            disposeDraft.Mutate(tx =>
+            {
+                tx.Insert(todos, new Todo(3, "disposed-on-publish", ProjectId: 10));
+                tx.Update(projects, 10, p => p with { OpenCount = 99 });
+            });
+        }
+
+        Assert.Equal(LiveTransactionState.Failed, disposeDraft.State);
+        Assert.Equal(0, todos.PendingCount);
+        Assert.Equal(0, projects.PendingCount);
+        Assert.False(todosCache.Lookup(3).HasValue);
+        Assert.Equal(1, projectsCache.Lookup(10).Value.OpenCount);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => disposeDraft.Transaction.IsPersisted);
+
+        // 3. Subscriber calls Commit() synchronously during the first step's multi-table publish:
+        var persistedTodoCount = 0;
+        var persistedProjectCount = 0;
+        var commitDraft = txRunner.BeginDraft(ctx =>
+        {
+            var todoMuts = ctx.MutationsFor(todos);
+            var projMuts = ctx.MutationsFor(projects);
+            persistedTodoCount = todoMuts.Count;
+            persistedProjectCount = projMuts.Count;
+
+            foreach (var m in todoMuts)
+            {
+                if (m.Modified is { } r)
+                {
+                    todosSource.Default.Upsert(r);
+                }
+            }
+
+            foreach (var m in projMuts)
+            {
+                if (m.Modified is { } p)
+                {
+                    projectsSource.Default.Upsert(p);
+                }
+            }
+
+            return Task.CompletedTask;
+        });
+
+        using (var sub = todos.Connect().Subscribe(changes =>
+               {
+                   if (changes.Any(c => c.Key == 4 && c.Reason == ChangeReason.Add))
+                   {
+                       commitDraft.Commit();
+                   }
+               }))
+        {
+            commitDraft.Mutate(tx =>
+            {
+                tx.Insert(todos, new Todo(4, "committed-from-subscriber", ProjectId: 10));
+                tx.Update(projects, 10, p => p with { OpenCount = 2 });
+            });
+        }
+
+        await AsyncAssert.Within(commitDraft.Transaction.IsPersisted);
+        Assert.Equal(LiveTransactionState.Completed, commitDraft.State);
+        Assert.Equal(1, persistedTodoCount);
+        Assert.Equal(1, persistedProjectCount);
+        Assert.Equal(0, todos.PendingCount);
+        Assert.Equal(0, projects.PendingCount);
+        Assert.Equal("committed-from-subscriber", todosCache.Lookup(4).Value.Title);
+        Assert.Equal(2, projectsCache.Lookup(10).Value.OpenCount);
+    }
 }

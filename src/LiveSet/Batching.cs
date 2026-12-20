@@ -322,6 +322,13 @@ public sealed class LiveDraftTransaction : IDisposable
         public sealed record RolledBack(Exception Error) : DraftPhase;
     }
 
+    private enum CallbackCollectState : byte
+    {
+        Idle = 0,
+        Collecting = 1,
+        DisposedWhileCollecting = 2,
+    }
+
     private readonly LiveTransactionRunner _runner;
     private readonly LiveScope _scope;
     private readonly IServiceProvider _services;
@@ -334,11 +341,12 @@ public sealed class LiveDraftTransaction : IDisposable
     private readonly HashSet<ILiveTransactionParticipant> _participantSet = new(ReferenceEqualityComparer.Instance);
     private readonly List<LiveTransactionRunner.IDraftTableState> _tableStates = [];
     private readonly Dictionary<object, LiveTransactionRunner.IDraftTableState> _tableStateByTable = new(ReferenceEqualityComparer.Instance);
+    private readonly Queue<(ILiveTransactionParticipant Participant, LiveTransaction StepTx)> _pendingPublishes = [];
 
     private DraftPhase _phase = new DraftPhase.Pending();
     private LiveContext? _originContext;
     private ClaimsPrincipal? _originUser;
-    private bool _inMutateCallback;
+    private CallbackCollectState _collectState = CallbackCollectState.Idle;
 
     internal LiveDraftTransaction(
         LiveTransactionRunner runner,
@@ -404,16 +412,18 @@ public sealed class LiveDraftTransaction : IDisposable
 
         using (_scope.Enter())
         {
-            if (_inMutateCallback)
+            if (_collectState != CallbackCollectState.Idle)
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
 
+            FlushPendingPublishesUnderGate();
             EnsurePendingForMutateUnderGate();
-            _inMutateCallback = true;
+            _collectState = CallbackCollectState.Collecting;
         }
 
         LiveTransactionRunner.Builder builder;
+        var finishDeferredDispose = false;
         try
         {
             builder = new LiveTransactionRunner.Builder(_services);
@@ -423,7 +433,26 @@ public sealed class LiveDraftTransaction : IDisposable
         {
             using (_scope.Enter())
             {
-                _inMutateCallback = false;
+                var wasDisposed = _collectState == CallbackCollectState.DisposedWhileCollecting;
+                _collectState = CallbackCollectState.Idle;
+                if (wasDisposed && _phase is DraftPhase.Pending)
+                {
+                    AbortDraftUnderGate(new LiveDraftRolledBackException());
+                    finishDeferredDispose = true;
+                }
+            }
+
+            if (finishDeferredDispose)
+            {
+                FinishParticipantsAfterRollback(initiatingParticipant: null);
+            }
+        }
+
+        if (finishDeferredDispose)
+        {
+            using (_scope.Enter())
+            {
+                EnsurePendingForMutateUnderGate();
             }
         }
 
@@ -511,9 +540,11 @@ public sealed class LiveDraftTransaction : IDisposable
                         }
                         else
                         {
+                            // Record the step into _participants, _steps, and _tableStates BEFORE publishing to table caches,
+                            // so any synchronous Connect() observer reading MutationsFor/IsEmpty or calling Commit/Rollback/Dispose
+                            // sees a complete, untorn draft that includes this step.
                             foreach (var participant in stepParticipants)
                             {
-                                participant.PublishStagedParticipantUnderGate(stepTx);
                                 if (_participantSet.Add(participant))
                                 {
                                     _participants.Add(participant);
@@ -537,11 +568,18 @@ public sealed class LiveDraftTransaction : IDisposable
 
                                 state.AppendFrom(plan, mutations);
                             }
+
+                            foreach (var participant in stepParticipants)
+                            {
+                                _pendingPublishes.Enqueue((participant, stepTx));
+                            }
+
+                            FlushPendingPublishesUnderGate();
                         }
                     }
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!acceptedStep)
             {
                 using (_scope.Enter())
                 {
@@ -600,10 +638,12 @@ public sealed class LiveDraftTransaction : IDisposable
         Exception? commitCancelledError = null;
         using (_scope.Enter())
         {
-            if (_inMutateCallback)
+            if (_collectState != CallbackCollectState.Idle)
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
+
+            FlushPendingPublishesUnderGate();
 
             switch (_phase)
             {
@@ -740,7 +780,7 @@ public sealed class LiveDraftTransaction : IDisposable
         var didRollback = false;
         using (_scope.Enter())
         {
-            if (_inMutateCallback)
+            if (_collectState != CallbackCollectState.Idle)
             {
                 throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
             }
@@ -774,7 +814,13 @@ public sealed class LiveDraftTransaction : IDisposable
         var didRollback = false;
         using (_scope.Enter())
         {
-            if (_phase is DraftPhase.Pending && !_inMutateCallback)
+            if (_collectState == CallbackCollectState.Collecting)
+            {
+                _collectState = CallbackCollectState.DisposedWhileCollecting;
+                return;
+            }
+
+            if (_phase is DraftPhase.Pending)
             {
                 AbortDraftUnderGate(new LiveDraftRolledBackException());
                 didRollback = true;
@@ -784,6 +830,39 @@ public sealed class LiveDraftTransaction : IDisposable
         if (didRollback)
         {
             FinishParticipantsAfterRollback(initiatingParticipant: null);
+        }
+    }
+
+    private void FlushPendingPublishesUnderGate()
+    {
+        if (_pendingPublishes.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            while (_phase is DraftPhase.Pending && _pendingPublishes.TryDequeue(out var pending))
+            {
+                pending.Participant.PublishStagedParticipantUnderGate(pending.StepTx);
+            }
+        }
+        finally
+        {
+            // If a Connect() subscriber threw an exception while the draft is still Pending, finish publishing any
+            // remaining tables of the already-recorded step so _pendingStagedKeys stays consistent across tables.
+            while (_phase is DraftPhase.Pending && _pendingPublishes.TryDequeue(out var remaining))
+            {
+                try
+                {
+                    remaining.Participant.PublishStagedParticipantUnderGate(remaining.StepTx);
+                }
+#pragma warning disable CA1031
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                }
+            }
         }
     }
 
@@ -821,6 +900,7 @@ public sealed class LiveDraftTransaction : IDisposable
     private void AbortDraftUnderGate(Exception error)
     {
         _phase = new DraftPhase.RolledBack(error);
+        _pendingPublishes.Clear();
         for (var i = _steps.Count - 1; i >= 0; i--)
         {
             var stepTx = _steps[i];
