@@ -34,14 +34,14 @@ public sealed class LiveIndexerTests
     private readonly record struct MetricSample(int Id, long Timestamp, string Series, double Value);
 
     // =================================================================================================================
-    // 1. LiveBTree 10,000-op Randomized Property Test Against Sorted Oracle
+    // 1. LiveSortedRangeStore (BCL SortedSet) 3,500-op Randomized Property Test Against Sorted Oracle
     // =================================================================================================================
 
     [Fact]
-    public void LiveBTree_RandomizedInsertsDuplicatesSplitsDeletesAndBidirectionalRanges_MatchSortedOracle()
+    public void LiveSortedRangeStore_RandomizedInsertsDuplicatesDeletesAndBidirectionalRanges_MatchSortedOracle()
     {
         var rng = new Random(20261220);
-        var btree = new LiveBTree<int, int>(Comparer<int>.Default);
+        var btree = new LiveSortedRangeStore<int, int>(Comparer<int>.Default);
         var oracle = new Dictionary<int, int>(); // key -> value
 
         void VerifyRange(bool hasLo, int lo, bool loInc, bool hasHi, int hi, bool hiInc, bool desc)
@@ -254,9 +254,9 @@ public sealed class LiveIndexerTests
 
         public ILiveRangeIndexStore<int, TKey> CreateRangeStore<TKey>()
             where TKey : notnull =>
-            new SpyStore<TKey>(this, new LiveBTree<int, TKey>(Comparer<int>.Default));
+            new SpyStore<TKey>(this, new LiveSortedRangeStore<int, TKey>(Comparer<int>.Default));
 
-        private sealed class SpyStore<TKey>(SpyRangeIndexer owner, LiveBTree<int, TKey> inner) : ILiveRangeIndexStore<int, TKey>
+        private sealed class SpyStore<TKey>(SpyRangeIndexer owner, LiveSortedRangeStore<int, TKey> inner) : ILiveRangeIndexStore<int, TKey>
             where TKey : notnull
         {
             public void Set(TKey key, int value) => inner.Set(key, value);
@@ -500,6 +500,73 @@ public sealed class LiveIndexerTests
         Assert.False(trigramReg.IsBuiltOn(table));
     }
 
+    [Fact]
+    public void PrefixAndTrigramIndexers_NonAsciiLongSAndSurrogatePairs_MatchExactOrdinalIgnoreCaseSemantics()
+    {
+        // Regression for U+017F LATIN SMALL LETTER LONG S ('ſ', which ToUpperInvariant maps to 'S' whereas
+        // StringComparison.OrdinalIgnoreCase does NOT), U+212A KELVIN SIGN ('K'), and supplementary Deseret
+        // surrogate pairs (U+10400 '𐐀' uppercase vs U+10428 '𐐨' lowercase).
+        var source = new InMemoryLiveSource<RichTask, int>(t => t.Id);
+        source.Default.Reset([
+            new RichTask(1, 1, 10, TaskPriority.Low, null, "\u017Fervice", null),
+            new RichTask(2, 1, 20, TaskPriority.Low, null, "Service", null),
+            new RichTask(3, 1, 30, TaskPriority.Low, null, "\u212Aelvin", null),
+            new RichTask(4, 1, 40, TaskPriority.Low, null, "Kelvin", null),
+            new RichTask(5, 1, 50, TaskPriority.Low, null, "\uD801\uDC28eseret", null),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<RichTask, int>(t => t.Id, t => t
+                .InMemory(source)
+                .AddIndex(r => r.Title, LiveIndexer.Prefix)
+                .AddIndex(r => r.Title, LiveIndexer.Trigram));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<RichTask, int>>();
+
+        // 1. Where StartsWith("S", OrdinalIgnoreCase) matches ONLY "Service" (row 2), never "\u017Fervice" (row 1):
+        using var startsWithS = table
+            .Where(r => r.Title.StartsWith("S", StringComparison.OrdinalIgnoreCase))
+            .AsObservableCache();
+        Assert.Equal([2], startsWithS.Keys);
+
+        // 2. Where Equals("Service", OrdinalIgnoreCase) matches ONLY "Service" (row 2):
+        using var equalsService = table
+            .Where(r => r.Title.Equals("Service", StringComparison.OrdinalIgnoreCase))
+            .AsObservableCache();
+        Assert.Equal([2], equalsService.Keys);
+
+        // 3. Query(LiveSubset) with LiveWhereNode.StringMatch StartsWith("S", OrdinalIgnoreCase) matches ONLY row 2:
+        using var subsetStartsWithS = table
+            .Query(new LiveSubset(where: LiveWhereNode.StringMatch(
+                nameof(RichTask.Title),
+                LiveStringOperator.StartsWith,
+                "S",
+                StringComparison.OrdinalIgnoreCase)))
+            .AsObservableCache();
+        Assert.Equal([2], subsetStartsWithS.Keys);
+
+        // 4. Kelvin U+212A vs ASCII "K":
+        using var startsWithK = table
+            .Where(r => r.Title.StartsWith("K", StringComparison.OrdinalIgnoreCase))
+            .AsObservableCache();
+        Assert.Equal([4], startsWithK.Keys);
+
+        // 5. Supplementary-plane Deseret uppercase U+10400 ('\uD801\uDC00') matches lowercase U+10428 ('\uD801\uDC28')
+        // across both Prefix (StartsWith) and Trigram (Contains):
+        using var deseretPrefix = table
+            .Where(r => r.Title.StartsWith("\uD801\uDC00", StringComparison.OrdinalIgnoreCase))
+            .AsObservableCache();
+        Assert.Equal([5], deseretPrefix.Keys);
+
+        using var deseretTrigram = table
+            .Where(r => r.Title.Contains("\uD801\uDC00es", StringComparison.OrdinalIgnoreCase))
+            .AsObservableCache();
+        Assert.Equal([5], deseretTrigram.Keys);
+    }
+
     // =================================================================================================================
     // 6. Custom Consumer Indexer Over Value-Type Struct Rows + Progressive Table Phase-2 Index Routing
     // =================================================================================================================
@@ -625,6 +692,11 @@ public sealed class LiveIndexerTests
             "Authorizer Worker",
             "Billing Ledger",
             "auth-token-rotator",
+            "\u017Fervice",
+            "Service",
+            "\u212Aelvin",
+            "Kelvin",
+            "\uD801\uDC28eseret",
             "ab",
             "a",
             "",
@@ -746,8 +818,8 @@ public sealed class LiveIndexerTests
                     {
                         emailVar.Value = emailPools[rng.Next(emailPools.Length)];
                         tagVar.Value = (new[] { "bug", "api", "ui", "urgent", "missing" })[rng.Next(5)];
-                        prefixVar.Value = (new[] { "a", "au", "auth", "bil", "zzz", "" })[rng.Next(6)];
-                        searchVar.Value = (new[] { "auth", "gate", "work", "bi", "a", "none" })[rng.Next(6)];
+                        prefixVar.Value = (new[] { "a", "au", "auth", "S", "K", "\uD801\uDC00", "zzz", "" })[rng.Next(8)];
+                        searchVar.Value = (new[] { "auth", "Service", "Kelvin", "\uD801\uDC00es", "bi", "a", "none" })[rng.Next(7)];
                     }
                     else if (op == 8)
                     {

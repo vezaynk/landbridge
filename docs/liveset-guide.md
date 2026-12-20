@@ -259,10 +259,10 @@ Register client-side secondary indexes directly on `LiveTableBuilder<TRow, TKey>
 | Indexer | Registration | Auto-Routed Operations & Complexity |
 |---|---|---|
 | **Hash (default)** | `.AddIndex(i => i.Status)` or `.AddIndex(i => i.Email, LiveIndexer.Hash(StringComparer.OrdinalIgnoreCase))` | `==`, `string.Equals(..., cmp)`, `== null`, and multi-item `ids.Contains(i.Prop)` / `IN` (`O(1 + K)`) |
-| **Ordered (B+Tree)** | `.AddIndex(i => i.CreatedAt, LiveIndexer.Ordered)` or `LiveIndexer.Ordered(comparer)` | `<`, `<=`, `>`, `>=`, `[min, max)` intervals (`O(log N + K)`, `O(log N + Δ)` on window pan), `==`, `!= null`, `IN`, and watermarked `OrderBy` / `OrderByDescending` + `Take` / `Skip` (`O(log N + Offset + Limit)`) |
+| **Ordered (`SortedSet`)** | `.AddIndex(i => i.CreatedAt, LiveIndexer.Ordered)` or `LiveIndexer.Ordered(comparer)` | `<`, `<=`, `>`, `>=`, `[min, max)` intervals (`O(log N + K)`, `O(log N + Δ)` on window pan), `==`, `!= null`, `IN`, and watermarked `OrderBy` / `OrderByDescending` + `Take` / `Skip` (`O(log N + Offset + Limit)`) |
 | **Elements (GIN-style)** | `.AddIndex(i => i.Tags, LiveIndexer.Elements<string>())` or `LiveIndexer.Elements(comparer)` | `i.Tags.Contains(tag)` across arrays, lists, sets, and `IEnumerable<T>` (`O(1 + K)`) |
-| **Prefix (Trie)** | `.AddIndex(i => i.Title, LiveIndexer.Prefix)` or `LiveIndexer.Prefix(StringComparison.Ordinal)` | `StartsWith` and `Equals` (`O(L + K)`) |
-| **Trigram (3-gram)** | `.AddIndex(i => i.Title, LiveIndexer.Trigram)` or `LiveIndexer.Trigram(StringComparison.Ordinal)` | `Contains`, `StartsWith`, `EndsWith`, and `Equals` for patterns of 3+ chars (smallest-posting-list intersection + exact C# verification) |
+| **Prefix (`SortedSet`)** | `.AddIndex(i => i.Title, LiveIndexer.Prefix)` or `LiveIndexer.Prefix(StringComparison.Ordinal)` | `StartsWith` and `Equals` via `StringComparer` range slices (`O(log N + K)`) |
+| **Trigram (3-gram)** | `.AddIndex(i => i.Title, LiveIndexer.Trigram)` or `LiveIndexer.Trigram(StringComparison.Ordinal)` | `Contains`, `StartsWith`, `EndsWith`, and `Equals` for patterns of 3+ chars (`ReadOnlySpan<char>` alternate-lookup intersection + exact C# verification) |
 
 Multiple distinct indexers can coexist on the same property (for example `.AddIndex(i => i.Title, LiveIndexer.Prefix).AddIndex(i => i.Title, LiveIndexer.Trigram)`), and LiveSet's cost-based planner automatically picks the highest-selectivity matching index (`ExactPoint` > `ExactMultiPoint` > `ExactRangeOrPrefix` > `Candidate`).
 
@@ -277,7 +277,7 @@ builder.Services.AddLiveSet()
         .AddIndex(i => i.Title, LiveIndexer.Prefix)
         .AddIndex(i => i.Title, LiveIndexer.Trigram));
 
-// Routes through CreatedAt's B+Tree reverse cursor, stopping as soon as 20 open issues are collected:
+// Routes through CreatedAt's Ordered reverse cursor, stopping as soon as 20 open issues are collected:
 var newestOpen = issues
     .Where(i => !i.IsArchived && i.CreatedAt >= cutoff.Value)
     .OrderByDescending(i => i.CreatedAt)

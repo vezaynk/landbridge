@@ -204,12 +204,12 @@ builder.Services.AddLiveSet()
         .Fetch(...)
         .AddIndex(t => t.ProjectId)                                                // O(1) hash (==, is null, multi-item IN)
         .AddIndex(t => t.OwnerEmail, LiveIndexer.Hash(StringComparer.OrdinalIgnoreCase))
-        .AddIndex(t => t.CreatedAt, LiveIndexer.Ordered)                           // B+Tree (<, <=, >, >=, intervals, OrderBy + Take)
+        .AddIndex(t => t.CreatedAt, LiveIndexer.Ordered)                           // SortedSet (<, <=, >, >=, intervals, OrderBy + Take)
         .AddIndex(t => t.Tags, LiveIndexer.Elements<string>())                     // Inverted multi-value (t.Tags.Contains(tag))
-        .AddIndex(t => t.Title, LiveIndexer.Prefix)                                // Character trie (StartsWith / Equals)
-        .AddIndex(t => t.Title, LiveIndexer.Trigram));                             // 3-gram substring index (Contains >= 3 chars)
+        .AddIndex(t => t.Title, LiveIndexer.Prefix)                                // SortedSet prefix slice (StartsWith / Equals)
+        .AddIndex(t => t.Title, LiveIndexer.Trigram));                             // Span-probed 3-gram index (Contains >= 3 chars)
 
-// Automatically routes through the optimal registered index (and runs Top-K directly off Ordered B+Tree cursors):
+// Automatically routes through the optimal registered index (and runs Top-K directly off Ordered cursors):
 LiveTableQuery<Todo, Guid> recent = todos
     .Where(t => t.CreatedAt >= since.Value && !t.Done)
     .OrderByDescending(t => t.CreatedAt)

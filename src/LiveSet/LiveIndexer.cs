@@ -287,7 +287,7 @@ public static class LiveIndexer
     }
 
     /// <summary>
-    /// Creates a leaf-linked B+Tree ordered range indexer using <see cref="Comparer{T}.Default"/> (accelerating
+    /// Creates an ordered range indexer backed by <see cref="SortedSet{T}"/> using <see cref="Comparer{T}.Default"/> (accelerating
     /// <c>&lt;</c>, <c>&lt;=</c>, <c>&gt;</c>, <c>&gt;=</c>, closed/open intervals, <c>==</c>, <c>IN</c>, and
     /// index-ordered <c>OrderBy</c>/<c>OrderByDescending</c> + <c>Take</c>/<c>Skip</c>).
     /// </summary>
@@ -295,7 +295,7 @@ public static class LiveIndexer
         OrderedLiveIndexer<TValue>.Default;
 
     /// <summary>
-    /// Creates a leaf-linked B+Tree ordered range indexer using <paramref name="comparer"/>.
+    /// Creates an ordered range indexer backed by <see cref="SortedSet{T}"/> using <paramref name="comparer"/>.
     /// </summary>
     public static ILiveRangeIndexer<TValue> Ordered<TValue>(IComparer<TValue> comparer)
     {
@@ -325,15 +325,15 @@ public static class LiveIndexer
     }
 
     /// <summary>
-    /// Creates a character-trie prefix indexer using <see cref="StringComparison.OrdinalIgnoreCase"/> (accelerating
-    /// <c>StartsWith</c> and <c>Equals</c> for both <see cref="StringComparison.OrdinalIgnoreCase"/> and
+    /// Creates a prefix indexer backed by <see cref="SortedSet{T}"/> and <see cref="StringComparer.OrdinalIgnoreCase"/>
+    /// (accelerating <c>StartsWith</c> and <c>Equals</c> for both <see cref="StringComparison.OrdinalIgnoreCase"/> and
     /// <see cref="StringComparison.Ordinal"/>).
     /// </summary>
     public static ILiveTextIndexer Prefix() =>
         PrefixLiveIndexer.OrdinalIgnoreCase;
 
     /// <summary>
-    /// Creates a character-trie prefix indexer using <paramref name="comparison"/>
+    /// Creates a prefix indexer backed by <see cref="SortedSet{T}"/> using <paramref name="comparison"/>
     /// (<see cref="StringComparison.Ordinal"/> or <see cref="StringComparison.OrdinalIgnoreCase"/>).
     /// </summary>
     public static ILiveTextIndexer Prefix(StringComparison comparison) =>
@@ -502,7 +502,7 @@ internal sealed class OrderedLiveIndexer<TValue> : ILiveRangeIndexer<TValue>
 
     public ILiveRangeIndexStore<TValue, TKey> CreateRangeStore<TKey>()
         where TKey : notnull =>
-        new LiveBTree<TValue, TKey>(_comparer);
+        new LiveSortedRangeStore<TValue, TKey>(_comparer);
 }
 
 internal sealed class ElementsLiveIndexer<TElement>
@@ -592,16 +592,22 @@ internal sealed class PrefixLiveIndexer : ILiveTextIndexer
     public static PrefixLiveIndexer OrdinalIgnoreCase { get; } = new(ignoreCase: true);
 
     private readonly bool _ignoreCase;
+    private readonly StringComparer _comparer;
+    private readonly StringComparison _configuredComparison;
 
-    private PrefixLiveIndexer(bool ignoreCase) => _ignoreCase = ignoreCase;
+    private PrefixLiveIndexer(bool ignoreCase)
+    {
+        _ignoreCase = ignoreCase;
+        _comparer = ignoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        _configuredComparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    }
 
-    public StringComparison ConfiguredComparison =>
-        _ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    public StringComparison ConfiguredComparison => _configuredComparison;
 
     public bool CanHandle(LiveTextQuery query, out bool isExact)
     {
         isExact = false;
-        if (query.Pattern.Length == 0)
+        if (query.Pattern.Length == 0 || HasUnpairedSurrogate(query.Pattern))
         {
             return false;
         }
@@ -624,9 +630,10 @@ internal sealed class PrefixLiveIndexer : ILiveTextIndexer
 
         if (query.Comparison == StringComparison.OrdinalIgnoreCase)
         {
-            // Fold with ToUpperInvariant; mark candidate-only if pattern contains non-ASCII chars so full ICU
-            // OrdinalIgnoreCase semantics are always verified exactly.
-            isExact = IsAscii(query.Pattern);
+            // Mark non-surrogate patterns exact (SortedSet uses StringComparer.OrdinalIgnoreCase directly,
+            // matching StringComparison.OrdinalIgnoreCase on U+017F 'ſ', U+212A 'K', etc.); keep surrogate
+            // patterns candidate-only as extra defense against stored unpaired surrogates.
+            isExact = !ContainsSurrogate(query.Pattern);
             return true;
         }
 
@@ -644,7 +651,7 @@ internal sealed class PrefixLiveIndexer : ILiveTextIndexer
 
     public ILiveTextIndexStore<TKey> CreateTextStore<TKey>()
         where TKey : notnull =>
-        new Store<TKey>(_ignoreCase);
+        new Store<TKey>(_comparer, _configuredComparison);
 
     internal static bool EvaluateExactStringQuery(string value, LiveTextQuery query) =>
         query.Kind switch
@@ -656,149 +663,123 @@ internal sealed class PrefixLiveIndexer : ILiveTextIndexer
             _ => false,
         };
 
-    private static bool IsAscii(string s)
+    private static bool ContainsSurrogate(string s)
     {
         for (var i = 0; i < s.Length; i++)
         {
-            if (s[i] > 0x7F)
+            if (char.IsSurrogate(s[i]))
             {
-                return false;
+                return true;
             }
         }
 
-        return true;
+        return false;
     }
 
-    private sealed class Store<TKey>(bool ignoreCase) : ILiveTextIndexStore<TKey>
+    private static bool HasUnpairedSurrogate(string s)
+    {
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (char.IsHighSurrogate(s[i]))
+            {
+                if (i + 1 >= s.Length || !char.IsLowSurrogate(s[i + 1]))
+                {
+                    return true;
+                }
+
+                i++;
+            }
+            else if (char.IsLowSurrogate(s[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class Store<TKey>(StringComparer comparer, StringComparison configuredComparison) : ILiveTextIndexStore<TKey>
         where TKey : notnull
     {
-        private readonly TrieNode _root = new();
+        private readonly SortedSet<PrefixBucket> _sorted = new(new PrefixBucketComparer(comparer));
 
         public void Set(TKey key, string value)
         {
-            var node = _root;
-            node.SubtreeCount++;
-            for (var i = 0; i < value.Length; i++)
+            var probe = new PrefixBucket(value);
+            if (_sorted.TryGetValue(probe, out var existing))
             {
-                var ch = Fold(value[i]);
-                node.Children ??= [];
-                if (!node.Children.TryGetValue(ch, out var child))
-                {
-                    child = new TrieNode();
-                    node.Children.Add(ch, child);
-                }
-
-                child.SubtreeCount++;
-                node = child;
+                existing.Keys.Add(key);
+                return;
             }
 
-            (node.TerminalKeys ??= []).Add(key);
+            probe.Keys.Add(key);
+            _sorted.Add(probe);
         }
 
         public void Remove(TKey key, string value)
         {
-            var path = new (TrieNode Parent, char Char, TrieNode Child)[value.Length];
-            var node = _root;
-            for (var i = 0; i < value.Length; i++)
+            var probe = new PrefixBucket(value);
+            if (_sorted.TryGetValue(probe, out var existing) && existing.Keys.Remove(key) && existing.Keys.Count == 0)
             {
-                var ch = Fold(value[i]);
-                if (node.Children is null || !node.Children.TryGetValue(ch, out var child))
-                {
-                    return;
-                }
-
-                path[i] = (node, ch, child);
-                node = child;
-            }
-
-            if (node.TerminalKeys is null || !node.TerminalKeys.Remove(key))
-            {
-                return;
-            }
-
-            if (node.TerminalKeys.Count == 0)
-            {
-                node.TerminalKeys = null;
-            }
-
-            _root.SubtreeCount--;
-            for (var i = path.Length - 1; i >= 0; i--)
-            {
-                var (parent, ch, child) = path[i];
-                child.SubtreeCount--;
-                if (child.SubtreeCount <= 0)
-                {
-                    parent.Children!.Remove(ch);
-                    if (parent.Children.Count == 0)
-                    {
-                        parent.Children = null;
-                    }
-                }
+                _sorted.Remove(probe);
             }
         }
 
         public IEnumerable<TKey> Lookup(LiveTextQuery query)
         {
-            var node = _root;
-            var pattern = query.Pattern;
-            for (var i = 0; i < pattern.Length; i++)
+            if (_sorted.Count == 0 || query.Pattern.Length == 0)
             {
-                var ch = Fold(pattern[i]);
-                if (node.Children is null || !node.Children.TryGetValue(ch, out var child))
-                {
-                    return [];
-                }
-
-                node = child;
+                return [];
             }
 
+            var probe = new PrefixBucket(query.Pattern);
             if (query.Kind == LiveTextMatchKind.Equals)
             {
-                return node.TerminalKeys is { Count: > 0 } exact ? exact : [];
+                return _sorted.TryGetValue(probe, out var exact) ? exact.Keys : [];
             }
 
-            return EnumerateSubtree(node);
-        }
-
-        public void Clear()
-        {
-            _root.Children = null;
-            _root.TerminalKeys = null;
-            _root.SubtreeCount = 0;
-        }
-
-        private char Fold(char c) => ignoreCase ? char.ToUpperInvariant(c) : c;
-
-        private static IEnumerable<TKey> EnumerateSubtree(TrieNode start)
-        {
-            var stack = new Stack<TrieNode>();
-            stack.Push(start);
-            while (stack.Count > 0)
+            var max = _sorted.Max!;
+            if (comparer.Compare(query.Pattern, max.Representative) > 0)
             {
-                var n = stack.Pop();
-                if (n.TerminalKeys is { Count: > 0 } keys)
+                return [];
+            }
+
+            return EnumeratePrefixMatches(probe, max, query.Pattern);
+        }
+
+        public void Clear() => _sorted.Clear();
+
+        private IEnumerable<TKey> EnumeratePrefixMatches(PrefixBucket lower, PrefixBucket max, string pattern)
+        {
+            foreach (var bucket in _sorted.GetViewBetween(lower, max))
+            {
+                if (!bucket.Representative.StartsWith(pattern, configuredComparison))
                 {
-                    foreach (var k in keys)
-                    {
-                        yield return k;
-                    }
+                    yield break;
                 }
 
-                if (n.Children is { Count: > 0 } children)
+                foreach (var k in bucket.Keys)
                 {
-                    foreach (var child in children.Values)
-                    {
-                        stack.Push(child);
-                    }
+                    yield return k;
                 }
             }
         }
 
-        private sealed class TrieNode
+        private sealed class PrefixBucket(string representative)
         {
-            public Dictionary<char, TrieNode>? Children;
-            public HashSet<TKey>? TerminalKeys;
-            public int SubtreeCount;
+            public string Representative { get; } = representative;
+            public HashSet<TKey> Keys { get; } = [];
+        }
+
+        private sealed class PrefixBucketComparer(StringComparer inner) : IComparer<PrefixBucket>
+        {
+            public int Compare(PrefixBucket? x, PrefixBucket? y)
+            {
+                if (ReferenceEquals(x, y)) return 0;
+                if (x is null) return -1;
+                if (y is null) return 1;
+                return inner.Compare(x.Representative, y.Representative);
+            }
         }
     }
 }
@@ -810,15 +791,20 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
     public static TrigramLiveIndexer OrdinalIgnoreCase { get; } = new(ignoreCase: true);
 
     private readonly bool _ignoreCase;
+    private readonly StringComparer _comparer;
 
-    private TrigramLiveIndexer(bool ignoreCase) => _ignoreCase = ignoreCase;
+    private TrigramLiveIndexer(bool ignoreCase)
+    {
+        _ignoreCase = ignoreCase;
+        _comparer = ignoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    }
 
     public bool IsCandidateOnly => true;
 
     public bool CanHandle(LiveTextQuery query, out bool isExact)
     {
         isExact = false;
-        if (query.Pattern.Length < 3)
+        if (query.Pattern.Length < 3 || !HasAnyWellFormedTrigram(query.Pattern))
         {
             return false;
         }
@@ -836,14 +822,45 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
 
     public ILiveTextIndexStore<TKey> CreateTextStore<TKey>()
         where TKey : notnull =>
-        new Store<TKey>(_ignoreCase);
+        new Store<TKey>(_comparer);
 
-    private readonly record struct TrigramKey(char C0, char C1, char C2);
+    private static bool IsWellFormedTrigramWindow(ReadOnlySpan<char> w)
+    {
+        var c0 = w[0];
+        var c1 = w[1];
+        var c2 = w[2];
+        if (!char.IsSurrogate(c0) && !char.IsSurrogate(c1) && !char.IsSurrogate(c2))
+        {
+            return true;
+        }
 
-    private sealed class Store<TKey>(bool ignoreCase) : ILiveTextIndexStore<TKey>
+        if (char.IsHighSurrogate(c0) && char.IsLowSurrogate(c1) && !char.IsSurrogate(c2))
+        {
+            return true;
+        }
+
+        return !char.IsSurrogate(c0) && char.IsHighSurrogate(c1) && char.IsLowSurrogate(c2);
+    }
+
+    private static bool HasAnyWellFormedTrigram(string text)
+    {
+        var span = text.AsSpan();
+        var count = span.Length - 2;
+        for (var i = 0; i < count; i++)
+        {
+            if (IsWellFormedTrigramWindow(span.Slice(i, 3)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class Store<TKey>(StringComparer comparer) : ILiveTextIndexStore<TKey>
         where TKey : notnull
     {
-        private readonly Dictionary<TrigramKey, HashSet<TKey>> _postings = [];
+        private readonly Dictionary<string, HashSet<TKey>> _postings = new(comparer);
 
         public void Set(TKey key, string value)
         {
@@ -852,12 +869,21 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
                 return;
             }
 
-            foreach (var tri in ExtractUniqueTrigrams(value))
+            var lookup = _postings.GetAlternateLookup<ReadOnlySpan<char>>();
+            var span = value.AsSpan();
+            var count = span.Length - 2;
+            for (var i = 0; i < count; i++)
             {
-                if (!_postings.TryGetValue(tri, out var set))
+                var window = span.Slice(i, 3);
+                if (!IsWellFormedTrigramWindow(window))
+                {
+                    continue;
+                }
+
+                if (!lookup.TryGetValue(window, out var set))
                 {
                     set = [];
-                    _postings.Add(tri, set);
+                    lookup[window] = set;
                 }
 
                 set.Add(key);
@@ -866,16 +892,25 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
 
         public void Remove(TKey key, string value)
         {
-            if (value.Length < 3)
+            if (value.Length < 3 || _postings.Count == 0)
             {
                 return;
             }
 
-            foreach (var tri in ExtractUniqueTrigrams(value))
+            var lookup = _postings.GetAlternateLookup<ReadOnlySpan<char>>();
+            var span = value.AsSpan();
+            var count = span.Length - 2;
+            for (var i = 0; i < count; i++)
             {
-                if (_postings.TryGetValue(tri, out var set) && set.Remove(key) && set.Count == 0)
+                var window = span.Slice(i, 3);
+                if (!IsWellFormedTrigramWindow(window))
                 {
-                    _postings.Remove(tri);
+                    continue;
+                }
+
+                if (lookup.TryGetValue(window, out var set) && set.Remove(key) && set.Count == 0)
+                {
+                    lookup.Remove(window);
                 }
             }
         }
@@ -883,20 +918,33 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
         public IEnumerable<TKey> Lookup(LiveTextQuery query)
         {
             var pattern = query.Pattern;
-            if (pattern.Length < 3)
+            if (pattern.Length < 3 || _postings.Count == 0)
             {
                 return [];
             }
 
-            var trigrams = ExtractUniqueTrigrams(pattern);
+            var lookup = _postings.GetAlternateLookup<ReadOnlySpan<char>>();
+            var span = pattern.AsSpan();
+            var count = span.Length - 2;
             HashSet<TKey>? smallest = null;
             List<HashSet<TKey>>? others = null;
 
-            foreach (var tri in trigrams)
+            for (var i = 0; i < count; i++)
             {
-                if (!_postings.TryGetValue(tri, out var posting) || posting.Count == 0)
+                var window = span.Slice(i, 3);
+                if (!IsWellFormedTrigramWindow(window))
+                {
+                    continue;
+                }
+
+                if (!lookup.TryGetValue(window, out var posting) || posting.Count == 0)
                 {
                     return [];
+                }
+
+                if (ReferenceEquals(posting, smallest) || (others is not null && ContainsReference(others, posting)))
+                {
+                    continue;
                 }
 
                 if (smallest is null)
@@ -919,29 +967,22 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
                 return [];
             }
 
-            if (others is null)
-            {
-                return smallest;
-            }
-
-            return IntersectSmallest(smallest, others);
+            return others is null ? smallest : IntersectSmallest(smallest, others);
         }
 
         public void Clear() => _postings.Clear();
 
-        private HashSet<TrigramKey> ExtractUniqueTrigrams(string text)
+        private static bool ContainsReference(List<HashSet<TKey>> list, HashSet<TKey> target)
         {
-            var count = text.Length - 2;
-            var set = new HashSet<TrigramKey>(count);
-            for (var i = 0; i < count; i++)
+            for (var i = 0; i < list.Count; i++)
             {
-                var c0 = ignoreCase ? char.ToUpperInvariant(text[i]) : text[i];
-                var c1 = ignoreCase ? char.ToUpperInvariant(text[i + 1]) : text[i + 1];
-                var c2 = ignoreCase ? char.ToUpperInvariant(text[i + 2]) : text[i + 2];
-                set.Add(new TrigramKey(c0, c1, c2));
+                if (ReferenceEquals(list[i], target))
+                {
+                    return true;
+                }
             }
 
-            return set;
+            return false;
         }
 
         private static IEnumerable<TKey> IntersectSmallest(HashSet<TKey> smallest, List<HashSet<TKey>> others)
@@ -968,62 +1009,48 @@ internal sealed class TrigramLiveIndexer : ILiveTextIndexer
 }
 
 /// <summary>
-/// Leaf-linked distinct-value B+Tree mapping ordered <typeparamref name="TValue"/> entries to tie-ordered
-/// <typeparamref name="TKey"/> buckets, supporting <c>O(log N + K)</c> forward and reverse range scans and <c>O(1)</c>
-/// unbounded min/max cursor starts.
+/// Distinct-value ordered range store backed by .NET BCL <see cref="SortedSet{T}"/> (<c>GetViewBetween</c> and
+/// <c>Reverse</c>), mapping ordered <typeparamref name="TValue"/> entries to tie-ordered <typeparamref name="TKey"/>
+/// buckets without requiring <typeparamref name="TKey"/> to implement <see cref="IComparable{T}"/>.
 /// </summary>
-internal sealed class LiveBTree<TValue, TKey> : ILiveRangeIndexStore<TValue, TKey>
+internal sealed class LiveSortedRangeStore<TValue, TKey>(IComparer<TValue> comparer) : ILiveRangeIndexStore<TValue, TKey>
     where TKey : notnull
 {
-    private const int MaxEntries = 32;
     private static readonly bool KeyIsComparable =
         typeof(IComparable<TKey>).IsAssignableFrom(typeof(TKey))
         || typeof(IComparable).IsAssignableFrom(typeof(TKey));
 
-    private readonly IComparer<TValue> _comparer;
-    private Node _root;
-    private LeafNode _firstLeaf;
-    private LeafNode _lastLeaf;
-
-    public LiveBTree(IComparer<TValue> comparer)
-    {
-        _comparer = comparer;
-        var leaf = new LeafNode();
-        _root = leaf;
-        _firstLeaf = leaf;
-        _lastLeaf = leaf;
-    }
+    private readonly SortedSet<ValueBucket> _sorted = new(new ValueBucketComparer(comparer));
 
     public void Set(TKey key, TValue value)
     {
-        var split = InsertRecursive(_root, value, key);
-        if (split is { } s)
+        var probe = new ValueBucket(value);
+        if (_sorted.TryGetValue(probe, out var existing))
         {
-            var newRoot = new InternalNode();
-            newRoot.Children[0] = _root;
-            newRoot.Children[1] = s.RightNode;
-            newRoot.Separators[0] = s.Separator;
-            newRoot.ChildCount = 2;
-            _root = newRoot;
+            existing.Keys.Add(key);
+            return;
         }
+
+        probe.Keys = KeyBucket.Create(key);
+        _sorted.Add(probe);
     }
 
     public void Remove(TKey key, TValue value)
     {
-        var becameEmpty = RemoveRecursive(_root, value, key);
-        if (becameEmpty)
+        var probe = new ValueBucket(value);
+        if (!_sorted.TryGetValue(probe, out var existing))
         {
-            ResetEmptyRoot();
             return;
         }
 
-        while (_root is InternalNode { ChildCount: 1 } singleRoot)
+        existing.Keys.Remove(key);
+        if (existing.Keys.IsEmpty)
         {
-            _root = singleRoot.Children[0]!;
+            _sorted.Remove(probe);
         }
     }
 
-    public void Clear() => ResetEmptyRoot();
+    public void Clear() => _sorted.Clear();
 
     public IEnumerable<TKey> EnumerateRange(
         bool hasLower,
@@ -1034,457 +1061,111 @@ internal sealed class LiveBTree<TValue, TKey> : ILiveRangeIndexStore<TValue, TKe
         bool upperInclusive,
         bool descending = false)
     {
+        if (_sorted.Count == 0)
+        {
+            return [];
+        }
+
         if (hasLower && hasUpper)
         {
-            var boundCmp = _comparer.Compare(lower!, upper!);
+            var boundCmp = comparer.Compare(lower!, upper!);
             if (boundCmp > 0 || (boundCmp == 0 && (!lowerInclusive || !upperInclusive)))
             {
                 return [];
             }
         }
 
-        return descending
-            ? EnumerateDescending(hasLower, lower!, lowerInclusive, hasUpper, upper!, upperInclusive)
-            : EnumerateAscending(hasLower, lower!, lowerInclusive, hasUpper, upper!, upperInclusive);
-    }
-
-    private void ResetEmptyRoot()
-    {
-        var leaf = new LeafNode();
-        _root = leaf;
-        _firstLeaf = leaf;
-        _lastLeaf = leaf;
-    }
-
-    private IEnumerable<TKey> EnumerateAscending(
-        bool hasLower,
-        TValue lower,
-        bool lowerInclusive,
-        bool hasUpper,
-        TValue upper,
-        bool upperInclusive)
-    {
-        LeafNode? leaf;
-        int index;
-
+        ValueBucket lowerProbe;
         if (!hasLower)
         {
-            leaf = _firstLeaf;
-            index = 0;
+            lowerProbe = _sorted.Min!;
         }
         else
         {
-            leaf = FindLeaf(_root, lower);
-            index = FindFirstSlot(leaf, lower, lowerInclusive);
-        }
-
-        while (leaf is not null)
-        {
-            while (index < leaf.Count)
+            var maxCmp = comparer.Compare(lower!, _sorted.Max!.Value);
+            if (maxCmp > 0 || (maxCmp == 0 && !lowerInclusive))
             {
-                if (hasUpper)
-                {
-                    var cmp = _comparer.Compare(leaf.Values[index], upper);
-                    if (cmp > 0 || (cmp == 0 && !upperInclusive))
-                    {
-                        yield break;
-                    }
-                }
-
-                var bucket = leaf.Buckets[index];
-                if (bucket.HasSingle)
-                {
-                    yield return bucket.Single!;
-                }
-                else if (bucket.Multi is not null)
-                {
-                    foreach (var k in bucket.Multi)
-                    {
-                        yield return k;
-                    }
-                }
-
-                index++;
+                return [];
             }
 
-            leaf = leaf.Next;
-            index = 0;
+            lowerProbe = new ValueBucket(lower!);
         }
+
+        ValueBucket upperProbe;
+        if (!hasUpper)
+        {
+            upperProbe = _sorted.Max!;
+        }
+        else
+        {
+            var minCmp = comparer.Compare(upper!, _sorted.Min!.Value);
+            if (minCmp < 0 || (minCmp == 0 && !upperInclusive))
+            {
+                return [];
+            }
+
+            upperProbe = new ValueBucket(upper!);
+        }
+
+        return EnumerateView(_sorted.GetViewBetween(lowerProbe, upperProbe), hasLower, lower!, lowerInclusive, hasUpper, upper!, upperInclusive, descending);
     }
 
-    private IEnumerable<TKey> EnumerateDescending(
+    private IEnumerable<TKey> EnumerateView(
+        SortedSet<ValueBucket> view,
         bool hasLower,
         TValue lower,
         bool lowerInclusive,
         bool hasUpper,
         TValue upper,
-        bool upperInclusive)
+        bool upperInclusive,
+        bool descending)
     {
-        LeafNode? leaf;
-        int index;
-
-        if (!hasUpper)
+        var sequence = descending ? view.Reverse() : view;
+        foreach (var entry in sequence)
         {
-            leaf = _lastLeaf;
-            index = leaf.Count - 1;
-        }
-        else
-        {
-            leaf = FindLeaf(_root, upper);
-            index = FindLastSlot(leaf, upper, upperInclusive);
-        }
-
-        while (leaf is not null)
-        {
-            while (index >= 0)
+            if (hasLower && !lowerInclusive && comparer.Compare(entry.Value, lower) == 0)
             {
-                if (hasLower)
+                continue;
+            }
+
+            if (hasUpper && !upperInclusive && comparer.Compare(entry.Value, upper) == 0)
+            {
+                continue;
+            }
+
+            var bucket = entry.Keys;
+            if (bucket.HasSingle)
+            {
+                yield return bucket.Single!;
+            }
+            else if (bucket.Multi is not null)
+            {
+                foreach (var k in bucket.Multi)
                 {
-                    var cmp = _comparer.Compare(leaf.Values[index], lower);
-                    if (cmp < 0 || (cmp == 0 && !lowerInclusive))
-                    {
-                        yield break;
-                    }
+                    yield return k;
                 }
-
-                // Ties within a single value bucket always yield in ascending TKey order to match SliceWindow!
-                var bucket = leaf.Buckets[index];
-                if (bucket.HasSingle)
-                {
-                    yield return bucket.Single!;
-                }
-                else if (bucket.Multi is not null)
-                {
-                    foreach (var k in bucket.Multi)
-                    {
-                        yield return k;
-                    }
-                }
-
-                index--;
-            }
-
-            leaf = leaf.Prev;
-            index = leaf is not null ? leaf.Count - 1 : -1;
-        }
-    }
-
-    private readonly record struct SplitResult(TValue Separator, Node RightNode);
-
-    private SplitResult? InsertRecursive(Node node, TValue value, TKey key)
-    {
-        if (node is LeafNode leaf)
-        {
-            var pos = BinarySearchLeaf(leaf, value, out var found);
-            if (found)
-            {
-                leaf.Buckets[pos].Add(key);
-                return null;
-            }
-
-            if (leaf.Count < MaxEntries)
-            {
-                InsertIntoLeaf(leaf, pos, value, KeyBucket.Create(key));
-                return null;
-            }
-
-            return SplitAndInsertLeaf(leaf, pos, value, KeyBucket.Create(key));
-        }
-
-        var internalNode = (InternalNode)node;
-        var childIndex = FindChildIndex(internalNode, value);
-        var childSplit = InsertRecursive(internalNode.Children[childIndex]!, value, key);
-        if (childSplit is not { } split)
-        {
-            return null;
-        }
-
-        if (internalNode.ChildCount <= MaxEntries)
-        {
-            InsertChildIntoInternal(internalNode, childIndex, split.Separator, split.RightNode);
-            return null;
-        }
-
-        return SplitAndInsertInternal(internalNode, childIndex, split.Separator, split.RightNode);
-    }
-
-    private bool RemoveRecursive(Node node, TValue value, TKey key)
-    {
-        if (node is LeafNode leaf)
-        {
-            var pos = BinarySearchLeaf(leaf, value, out var found);
-            if (!found)
-            {
-                return leaf.Count == 0;
-            }
-
-            leaf.Buckets[pos].Remove(key);
-            if (!leaf.Buckets[pos].IsEmpty)
-            {
-                return false;
-            }
-
-            var last = leaf.Count - 1;
-            if (pos < last)
-            {
-                Array.Copy(leaf.Values, pos + 1, leaf.Values, pos, last - pos);
-                Array.Copy(leaf.Buckets, pos + 1, leaf.Buckets, pos, last - pos);
-            }
-
-            leaf.Values[last] = default!;
-            leaf.Buckets[last] = default;
-            leaf.Count = last;
-            return last == 0;
-        }
-
-        var internalNode = (InternalNode)node;
-        var childIndex = FindChildIndex(internalNode, value);
-        var child = internalNode.Children[childIndex]!;
-        var childEmpty = RemoveRecursive(child, value, key);
-        if (!childEmpty)
-        {
-            return false;
-        }
-
-        if (child is LeafNode emptyLeaf)
-        {
-            UnlinkLeaf(emptyLeaf);
-        }
-
-        RemoveChildFromInternal(internalNode, childIndex);
-        return internalNode.ChildCount == 0;
-    }
-
-    private void UnlinkLeaf(LeafNode leaf)
-    {
-        if (leaf.Prev is not null)
-        {
-            leaf.Prev.Next = leaf.Next;
-        }
-        else if (leaf.Next is not null)
-        {
-            _firstLeaf = leaf.Next;
-        }
-
-        if (leaf.Next is not null)
-        {
-            leaf.Next.Prev = leaf.Prev;
-        }
-        else if (leaf.Prev is not null)
-        {
-            _lastLeaf = leaf.Prev;
-        }
-
-        leaf.Prev = null;
-        leaf.Next = null;
-    }
-
-    private LeafNode FindLeaf(Node node, TValue value)
-    {
-        var current = node;
-        while (current is InternalNode internalNode)
-        {
-            current = internalNode.Children[FindChildIndex(internalNode, value)]!;
-        }
-
-        return (LeafNode)current;
-    }
-
-    private int FindChildIndex(InternalNode node, TValue value)
-    {
-        var lo = 0;
-        var hi = node.ChildCount - 2;
-        while (lo <= hi)
-        {
-            var mid = (lo + hi) >>> 1;
-            var cmp = _comparer.Compare(value, node.Separators[mid]);
-            if (cmp < 0)
-            {
-                hi = mid - 1;
-            }
-            else
-            {
-                lo = mid + 1;
             }
         }
-
-        return lo;
     }
 
-    private int BinarySearchLeaf(LeafNode leaf, TValue value, out bool found)
+    private sealed class ValueBucket(TValue value)
     {
-        var lo = 0;
-        var hi = leaf.Count - 1;
-        while (lo <= hi)
-        {
-            var mid = (lo + hi) >>> 1;
-            var cmp = _comparer.Compare(leaf.Values[mid], value);
-            if (cmp == 0)
-            {
-                found = true;
-                return mid;
-            }
-
-            if (cmp < 0)
-            {
-                lo = mid + 1;
-            }
-            else
-            {
-                hi = mid - 1;
-            }
-        }
-
-        found = false;
-        return lo;
+        public TValue Value { get; } = value;
+        public KeyBucket Keys;
     }
 
-    private int FindFirstSlot(LeafNode leaf, TValue lower, bool inclusive)
+    private sealed class ValueBucketComparer(IComparer<TValue> inner) : IComparer<ValueBucket>
     {
-        var pos = BinarySearchLeaf(leaf, lower, out var found);
-        return found && !inclusive ? pos + 1 : pos;
+        public int Compare(ValueBucket? x, ValueBucket? y)
+        {
+            if (ReferenceEquals(x, y)) return 0;
+            if (x is null) return -1;
+            if (y is null) return 1;
+            return inner.Compare(x.Value, y.Value);
+        }
     }
 
-    private int FindLastSlot(LeafNode leaf, TValue upper, bool inclusive)
-    {
-        var pos = BinarySearchLeaf(leaf, upper, out var found);
-        if (found)
-        {
-            return inclusive ? pos : pos - 1;
-        }
-
-        return pos - 1;
-    }
-
-    private static void InsertIntoLeaf(LeafNode leaf, int pos, TValue value, KeyBucket bucket)
-    {
-        if (pos < leaf.Count)
-        {
-            Array.Copy(leaf.Values, pos, leaf.Values, pos + 1, leaf.Count - pos);
-            Array.Copy(leaf.Buckets, pos, leaf.Buckets, pos + 1, leaf.Count - pos);
-        }
-
-        leaf.Values[pos] = value;
-        leaf.Buckets[pos] = bucket;
-        leaf.Count++;
-    }
-
-    private SplitResult SplitAndInsertLeaf(LeafNode left, int pos, TValue value, KeyBucket bucket)
-    {
-        var tempValues = new TValue[MaxEntries + 1];
-        var tempBuckets = new KeyBucket[MaxEntries + 1];
-
-        Array.Copy(left.Values, 0, tempValues, 0, pos);
-        Array.Copy(left.Buckets, 0, tempBuckets, 0, pos);
-        tempValues[pos] = value;
-        tempBuckets[pos] = bucket;
-        Array.Copy(left.Values, pos, tempValues, pos + 1, MaxEntries - pos);
-        Array.Copy(left.Buckets, pos, tempBuckets, pos + 1, MaxEntries - pos);
-
-        var mid = (MaxEntries + 1) / 2;
-        var rightCount = (MaxEntries + 1) - mid;
-        var right = new LeafNode();
-
-        Array.Clear(left.Values, 0, MaxEntries);
-        Array.Clear(left.Buckets, 0, MaxEntries);
-        Array.Copy(tempValues, 0, left.Values, 0, mid);
-        Array.Copy(tempBuckets, 0, left.Buckets, 0, mid);
-        left.Count = mid;
-
-        Array.Copy(tempValues, mid, right.Values, 0, rightCount);
-        Array.Copy(tempBuckets, mid, right.Buckets, 0, rightCount);
-        right.Count = rightCount;
-
-        right.Next = left.Next;
-        right.Prev = left;
-        if (left.Next is not null)
-        {
-            left.Next.Prev = right;
-        }
-        else
-        {
-            _lastLeaf = right;
-        }
-
-        left.Next = right;
-        return new SplitResult(right.Values[0], right);
-    }
-
-    private static void InsertChildIntoInternal(InternalNode node, int leftChildIndex, TValue separator, Node rightChild)
-    {
-        var sepCount = node.ChildCount - 1;
-        if (leftChildIndex < sepCount)
-        {
-            Array.Copy(node.Separators, leftChildIndex, node.Separators, leftChildIndex + 1, sepCount - leftChildIndex);
-            Array.Copy(node.Children, leftChildIndex + 1, node.Children, leftChildIndex + 2, node.ChildCount - (leftChildIndex + 1));
-        }
-
-        node.Separators[leftChildIndex] = separator;
-        node.Children[leftChildIndex + 1] = rightChild;
-        node.ChildCount++;
-    }
-
-    private static SplitResult SplitAndInsertInternal(InternalNode left, int leftChildIndex, TValue separator, Node rightChild)
-    {
-        var totalSeps = left.ChildCount; // (ChildCount - 1) + 1
-        var totalChildren = left.ChildCount + 1;
-        var tempSeps = new TValue[totalSeps];
-        var tempChildren = new Node[totalChildren];
-
-        Array.Copy(left.Separators, 0, tempSeps, 0, leftChildIndex);
-        tempSeps[leftChildIndex] = separator;
-        Array.Copy(left.Separators, leftChildIndex, tempSeps, leftChildIndex + 1, (left.ChildCount - 1) - leftChildIndex);
-
-        Array.Copy(left.Children, 0, tempChildren, 0, leftChildIndex + 1);
-        tempChildren[leftChildIndex + 1] = rightChild;
-        Array.Copy(left.Children, leftChildIndex + 1, tempChildren, leftChildIndex + 2, left.ChildCount - (leftChildIndex + 1));
-
-        var midSepIndex = totalSeps / 2;
-        var promotedSep = tempSeps[midSepIndex];
-        var right = new InternalNode();
-
-        Array.Clear(left.Separators, 0, left.Separators.Length);
-        Array.Clear(left.Children, 0, left.Children.Length);
-        Array.Copy(tempSeps, 0, left.Separators, 0, midSepIndex);
-        Array.Copy(tempChildren, 0, left.Children, 0, midSepIndex + 1);
-        left.ChildCount = midSepIndex + 1;
-
-        var rightSepCount = totalSeps - (midSepIndex + 1);
-        Array.Copy(tempSeps, midSepIndex + 1, right.Separators, 0, rightSepCount);
-        Array.Copy(tempChildren, midSepIndex + 1, right.Children, 0, rightSepCount + 1);
-        right.ChildCount = rightSepCount + 1;
-
-        return new SplitResult(promotedSep, right);
-    }
-
-    private static void RemoveChildFromInternal(InternalNode node, int childIndex)
-    {
-        if (node.ChildCount == 1)
-        {
-            node.Children[0] = null;
-            node.ChildCount = 0;
-            return;
-        }
-
-        var oldSepCount = node.ChildCount - 1;
-        var sepToRemove = childIndex == 0 ? 0 : childIndex - 1;
-        if (sepToRemove < oldSepCount - 1)
-        {
-            Array.Copy(node.Separators, sepToRemove + 1, node.Separators, sepToRemove, (oldSepCount - 1) - sepToRemove);
-        }
-
-        node.Separators[oldSepCount - 1] = default!;
-
-        if (childIndex < node.ChildCount - 1)
-        {
-            Array.Copy(node.Children, childIndex + 1, node.Children, childIndex, (node.ChildCount - 1) - childIndex);
-        }
-
-        node.Children[node.ChildCount - 1] = null;
-        node.ChildCount--;
-    }
-
-    internal struct KeyBucket
+    private struct KeyBucket
     {
         public bool HasSingle;
         public TKey? Single;
@@ -1546,23 +1227,5 @@ internal sealed class LiveBTree<TValue, TKey> : ILiveRangeIndexStore<TValue, TKe
                 Multi = null;
             }
         }
-    }
-
-    private abstract class Node;
-
-    private sealed class LeafNode : Node
-    {
-        public readonly TValue[] Values = new TValue[MaxEntries];
-        public readonly KeyBucket[] Buckets = new KeyBucket[MaxEntries];
-        public int Count;
-        public LeafNode? Prev;
-        public LeafNode? Next;
-    }
-
-    private sealed class InternalNode : Node
-    {
-        public readonly TValue[] Separators = new TValue[MaxEntries];
-        public readonly Node?[] Children = new Node?[MaxEntries + 1];
-        public int ChildCount;
     }
 }
