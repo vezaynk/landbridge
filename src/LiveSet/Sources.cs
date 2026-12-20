@@ -82,8 +82,9 @@ public interface ILiveSourceFactory<TRow, TKey>
 
     /// <summary>
     /// Returns <see langword="true"/> when the <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/>
-    /// created by this factory natively evaluates <see cref="LiveWhereCustom{TPayload}"/> clauses carrying
-    /// <paramref name="payload"/> on the server before applying <c>Limit</c>/<c>Offset</c>. Defaults to delegating to
+    /// created by <see cref="Create"/> natively evaluates <see cref="LiveWhereCustom{TPayload}"/> clauses carrying
+    /// <paramref name="payload"/> on the server before applying <c>Limit</c>/<c>Offset</c>. Must return the same result as
+    /// the created loader's <see cref="ILiveSubsetLoader{TRow, TKey}.SupportsCustomPayload"/>. Defaults to delegating to
     /// <c>this as ILiveSubsetLoader&lt;TRow, TKey&gt;</c> (or <see langword="false"/>).
     /// </summary>
     bool SupportsCustomPayload(object payload) =>

@@ -61,7 +61,9 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             OrderChanges = _reactiveOrder;
         }
 
-        if (_directSubset?.Where is { } initialDirectWhere
+        var initialCandidateSubset = _directSubset
+            ?? (_reactiveSubset is IReactiveVar { BoxedValue: LiveSubset rvSubset } ? rvSubset : null);
+        if (initialCandidateSubset?.Where is { } initialDirectWhere
             && LiveWhereNode.ContainsCustom(initialDirectWhere)
             && (_table is not ILiveSubsetTable<TRow, TKey> initialSubsetTable || !initialSubsetTable.SupportsCustomWhere(initialDirectWhere)))
         {
@@ -855,12 +857,37 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var currentLimit = _limit ?? lastDirectSubset?.Limit;
             var currentOffset = _offset ?? lastDirectSubset?.Offset;
             var currentHasWindow = currentLimit is not null || currentOffset is > 0;
-            var requiresServerMembership = !table.IsEagerSyncedUnderGate
+            var hasCustomWhere = !table.IsEagerSyncedUnderGate
                 && activeSubset is not null
                 && LiveWhereNode.ContainsCustom(activeSubset.Where);
-            var serverRetained = requiresServerMembership
+            var customEval = hasCustomWhere ? table.CustomPayloadEvaluatorUnderGate : null;
+            var serverRetained = hasCustomWhere
                 ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
                 : null;
+
+            bool MatchesCustomAndActiveFilter(TKey k, TRow row, IReadOnlySet<TKey>? retainedForCustom)
+            {
+                if (hasCustomWhere)
+                {
+                    var customMatched = LiveSubsetEvaluator.EvaluateNodeWithCustomLoader(
+                        row,
+                        activeSubset!.Where,
+                        resolver,
+                        customEval,
+                        out var sawUnresolvedCustom);
+                    if (!customMatched)
+                    {
+                        return false;
+                    }
+
+                    if (sawUnresolvedCustom && (retainedForCustom is null || !retainedForCustom.Contains(k)))
+                    {
+                        return false;
+                    }
+                }
+
+                return activeFilter is null || activeFilter(row);
+            }
 
             Dictionary<TKey, TRow> target;
             if (!currentHasWindow)
@@ -868,12 +895,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 target = new Dictionary<TKey, TRow>(keyComparer);
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (requiresServerMembership && (serverRetained is null || !serverRetained.Contains(k)))
-                    {
-                        continue;
-                    }
-
-                    if (activeFilter is null || activeFilter(row))
+                    if (MatchesCustomAndActiveFilter(k, row, serverRetained))
                     {
                         target[k] = row;
                     }
@@ -881,7 +903,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
             else
             {
-                var retained = (!table.IsEagerSyncedUnderGate && (activeSubset?.Offset is > 0 || requiresServerMembership))
+                var retained = (!table.IsEagerSyncedUnderGate && (activeSubset?.Offset is > 0 || hasCustomWhere))
                     ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
                     : null;
                 var serverAppliedOffset = !table.IsEagerSyncedUnderGate
@@ -890,17 +912,17 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 var matching = new List<(TKey Key, TRow Row)>();
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (requiresServerMembership && (retained is null || !retained.Contains(k)))
+                    if (!hasCustomWhere && retained is not null && !retained.Contains(k))
                     {
                         continue;
                     }
 
-                    if (!requiresServerMembership && retained is not null && !retained.Contains(k))
+                    if (serverAppliedOffset && !retained!.Contains(k))
                     {
                         continue;
                     }
 
-                    if (activeFilter is null || activeFilter(row))
+                    if (MatchesCustomAndActiveFilter(k, row, retained))
                     {
                         matching.Add((k, row));
                     }

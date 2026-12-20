@@ -358,6 +358,8 @@ public sealed class LiveSourceShare<TRow, TKey>
     {
         public bool SupportsCustomPayload(object payload) => upstream.SupportsCustomPayload(payload);
 
+        public bool? EvaluateCustomPayload(object payload, TRow row) => upstream.EvaluateCustomPayload(payload, row);
+
         public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
             (upstream as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(resolver);
 

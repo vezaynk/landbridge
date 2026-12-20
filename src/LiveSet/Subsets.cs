@@ -685,8 +685,10 @@ public interface ILiveSubsetLoader<TRow, TKey>
 {
     /// <summary>
     /// Acquires a subscription to <paramref name="subset"/>, delivering its initial snapshot (and any subsequent refreshes
-    /// of that subset, such as periodic polls or post-rotation reloads) to <paramref name="onSnapshot"/>, or reporting a
-    /// load error to <paramref name="onError"/>. Disposing the returned handle releases one reference to the subset.
+    /// of that subset, such as periodic polls, post-rotation reloads, or live membership updates for server-only
+    /// <see cref="LiveWhereCustom{TPayload}"/> clauses whose <see cref="EvaluateCustomPayload"/> returns <see langword="null"/>)
+    /// to <paramref name="onSnapshot"/>, or reporting a load error to <paramref name="onError"/>. Disposing the returned
+    /// handle releases one reference to the subset.
     /// </summary>
     IDisposable SubscribeSubset(
         LiveSubset subset,
@@ -696,9 +698,20 @@ public interface ILiveSubsetLoader<TRow, TKey>
     /// <summary>
     /// Returns <see langword="true"/> when this <see cref="LiveSyncMode.OnDemand"/> subset loader natively evaluates
     /// <see cref="LiveWhereCustom{TPayload}"/> clauses carrying <paramref name="payload"/> on the server before applying
-    /// <c>Limit</c>/<c>Offset</c>. Defaults to <see langword="false"/>.
+    /// <c>Limit</c>/<c>Offset</c>. Must agree with <see cref="ILiveSourceFactory{TRow, TKey}.SupportsCustomPayload"/>.
+    /// When <see cref="EvaluateCustomPayload"/> returns <see langword="null"/> for a supported payload, the loader must
+    /// re-deliver <c>onSnapshot</c> whenever live changes affect the custom subset's membership. Defaults to <see langword="false"/>.
     /// </summary>
     bool SupportsCustomPayload(object payload) => false;
+
+    /// <summary>
+    /// Optionally evaluates a supported <see cref="LiveWhereCustom{TPayload}"/> <paramref name="payload"/> against a single
+    /// <paramref name="row"/> in memory so incremental <see cref="ILiveSync{TRow, TKey}.Batches"/> upserts and pending
+    /// optimistic mutations can update custom subset membership without waiting for a full subset snapshot reload. Return
+    /// <see langword="null"/> (the default) when <paramref name="payload"/> depends on server-only relational state (such as
+    /// multi-hop SQL/GraphQL joins) and membership updates are delivered by re-invoking <c>onSnapshot</c>.
+    /// </summary>
+    bool? EvaluateCustomPayload(object payload, TRow row) => null;
 }
 
 internal interface IColumnAwareSubsetLoader<TRow>

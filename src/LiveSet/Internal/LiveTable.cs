@@ -31,6 +31,8 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     bool SupportsCustomWhere(LiveWhereNode node);
 
+    Func<object, TRow, bool?>? CustomPayloadEvaluatorUnderGate { get; }
+
     bool IsEagerSyncedUnderGate { get; }
 
     int ActiveOverlayKeyCountUnderGate { get; }
@@ -263,6 +265,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     bool ILiveSubsetTable<TRow, TKey>.SupportsCustomWhere(LiveWhereNode node) =>
         _options.SyncMode == LiveSyncMode.OnDemand
         && LiveWhereNode.AreAllCustomPayloadsSupported(node, _registration.Factory.SupportsCustomPayload);
+
+    Func<object, TRow, bool?>? ILiveSubsetTable<TRow, TKey>.CustomPayloadEvaluatorUnderGate =>
+        IsCurrent(_attachment) && _attachment!.Created.SubsetLoader is { } loader
+            ? loader.EvaluateCustomPayload
+            : null;
 
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;
@@ -4814,6 +4821,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 // Incremental live changes while operating on subsets: filter upserts against active subsets (or active
                 // optimistic transactions awaiting echo), respecting Limit / Offset windowing and evicting unretained rows.
                 var resolver = table._options.GetColumnResolver(table._registration.Factory.RowTypeInfo);
+                Func<object, TRow, bool?>? customEval = Created.SubsetLoader is { } activeLoader
+                    ? activeLoader.EvaluateCustomPayload
+                    : null;
                 var upsertsByKey = new Dictionary<TKey, TRow>(table._keyComparer);
                 foreach (var row in batch.Upserts)
                 {
@@ -4838,13 +4848,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         }
                     }
 
-                    if (entry.Subset.Offset is > 0 || entry.HasCustomWhere)
+                    if (entry.Subset.Offset is > 0)
                     {
-                        // Offset-paged and server-evaluated custom subsets rely on server-evaluated membership; update, restore,
-                        // or evict keys known to belong to this server snapshot so non-matching rows never leak across subsets.
+                        // Offset-paged subsets rely on server-evaluated page membership; update, restore, or evict keys
+                        // known to belong to this server page.
                         foreach (var (key, row) in upsertsByKey)
                         {
-                            if (entry.ServerPageKeys.Contains(key) && entry.MatchesNonCustomClauses(row, resolver))
+                            var matched = LiveSubsetEvaluator.EvaluateNodeWithCustomLoader(row, entry.Subset.Where, resolver, customEval, out _);
+                            if (entry.ServerPageKeys.Contains(key) && matched)
                             {
                                 entry.RetainedKeys.Add(key);
                             }
@@ -4879,36 +4890,96 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             candidates[key] = row;
                         }
 
-                        var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
-                            Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
-                        var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver, keyTieBreaker);
-                        var nextRetained = new HashSet<TKey>(table._keyComparer);
-                        foreach (var row in windowed)
+                        var anyUnresolvedCustom = false;
+                        if (entry.HasCustomWhere)
                         {
-                            nextRetained.Add(keySelector(row));
-                        }
-
-                        foreach (var oldKey in entry.RetainedKeys)
-                        {
-                            if (!nextRetained.Contains(oldKey))
+                            foreach (var row in candidates.Values)
                             {
-                                possiblyEvicted.Add(oldKey);
+                                _ = LiveSubsetEvaluator.EvaluateNodeWithCustomLoader(row, entry.Subset.Where, resolver, customEval, out var unresolved);
+                                if (unresolved)
+                                {
+                                    anyUnresolvedCustom = true;
+                                    break;
+                                }
                             }
                         }
 
-                        entry.RetainedKeys = nextRetained;
+                        if (anyUnresolvedCustom)
+                        {
+                            foreach (var (key, row) in upsertsByKey)
+                            {
+                                var matched = LiveSubsetEvaluator.EvaluateNodeWithCustomLoader(row, entry.Subset.Where, resolver, customEval, out _);
+                                if (entry.ServerPageKeys.Contains(key) && matched)
+                                {
+                                    entry.RetainedKeys.Add(key);
+                                }
+                                else if (entry.RetainedKeys.Remove(key))
+                                {
+                                    possiblyEvicted.Add(key);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
+                                Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
+                            var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver, keyTieBreaker, customEval);
+                            var nextRetained = new HashSet<TKey>(table._keyComparer);
+                            foreach (var row in windowed)
+                            {
+                                nextRetained.Add(keySelector(row));
+                            }
+
+                            foreach (var oldKey in entry.RetainedKeys)
+                            {
+                                if (!nextRetained.Contains(oldKey))
+                                {
+                                    possiblyEvicted.Add(oldKey);
+                                }
+                            }
+
+                            entry.RetainedKeys = nextRetained;
+                            if (entry.HasCustomWhere)
+                            {
+                                entry.ServerPageKeys = new HashSet<TKey>(nextRetained, table._keyComparer);
+                            }
+                        }
                     }
                     else
                     {
                         foreach (var (key, row) in upsertsByKey)
                         {
-                            if (entry.MatchesLiveRow(row, resolver))
+                            var matched = LiveSubsetEvaluator.EvaluateNodeWithCustomLoader(row, entry.Subset.Where, resolver, customEval, out var sawUnresolvedCustom);
+                            if (sawUnresolvedCustom)
+                            {
+                                if (entry.ServerPageKeys.Contains(key) && matched)
+                                {
+                                    entry.RetainedKeys.Add(key);
+                                }
+                                else if (entry.RetainedKeys.Remove(key))
+                                {
+                                    possiblyEvicted.Add(key);
+                                }
+                            }
+                            else if (matched)
                             {
                                 entry.RetainedKeys.Add(key);
+                                if (entry.HasCustomWhere)
+                                {
+                                    entry.ServerPageKeys.Add(key);
+                                }
                             }
-                            else if (entry.RetainedKeys.Remove(key))
+                            else
                             {
-                                possiblyEvicted.Add(key);
+                                if (entry.HasCustomWhere)
+                                {
+                                    entry.ServerPageKeys.Remove(key);
+                                }
+
+                                if (entry.RetainedKeys.Remove(key))
+                                {
+                                    possiblyEvicted.Add(key);
+                                }
                             }
                         }
                     }
@@ -5644,12 +5715,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public bool IsReleased { get; set; }
 
         public bool HasCustomWhere { get; } = LiveWhereNode.ContainsCustom(subset.Where);
-
-        public bool MatchesLiveRow(TRow row, LiveColumnResolver<TRow> resolver) =>
-            Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, Subset.Where, resolver);
-
-        public bool MatchesNonCustomClauses(TRow row, LiveColumnResolver<TRow> resolver) =>
-            Subset.Where is null || LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, Subset.Where, resolver);
     }
 
     private sealed class SetComparer : IEqualityComparer<IReadOnlySet<TKey>>
