@@ -82,6 +82,37 @@ internal sealed class LiveColumnResolver<TRow>
         return false;
     }
 
+    public bool IsOrderColumnPushable(string columnName, bool trustSourceOrdering, out string? unpushableReason)
+    {
+        if (_columnToProperty.TryGetValue(columnName, out var prop))
+        {
+            if (LiveSubsetTranslator.IsPushableOrderType(prop.PropertyType, trustSourceOrdering))
+            {
+                unpushableReason = null;
+                return true;
+            }
+
+            var underlying = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            unpushableReason = $"OrderBy on '{underlying.Name}' depends on database collation or representation and is evaluated in memory";
+            return false;
+        }
+
+        if (_dynamicColumns is not null)
+        {
+            if (trustSourceOrdering)
+            {
+                unpushableReason = null;
+                return true;
+            }
+
+            unpushableReason = $"OrderBy on dynamic column '{columnName}' requires TrustSourceOrdering and is evaluated in memory";
+            return false;
+        }
+
+        unpushableReason = $"OrderBy column '{columnName}' is not a direct mapped row property";
+        return false;
+    }
+
     /// <summary>
     /// Extracts a direct column reference from <paramref name="expression"/> when it accesses a public instance property on
     /// <paramref name="rowParameter"/> (including <see cref="Nullable{T}.Value"/> unwrapping).
@@ -119,16 +150,21 @@ internal sealed class LiveColumnResolver<TRow>
         if (_dynamicColumns is not null
             && UnwrapDynamicDictionaryAccess(current) is MethodCallExpression { Method.Name: "get_Item" or "GetValueOrDefault" } dictCall)
         {
-            var (dictTarget, keyArg) = dictCall switch
+            var (dictTarget, keyArg, explicitDefaultArg) = dictCall switch
             {
-                { Object: { } instance, Arguments: [var singleKey] } => (instance, singleKey),
-                { Object: null, Method.IsStatic: true, Arguments: [var extTarget, var extKey] } => (extTarget, extKey),
-                _ => ((Expression?)null, (Expression?)null),
+                { Object: { } instance, Arguments: [var singleKey] } => (instance, singleKey, (Expression?)null),
+                { Object: null, Method.IsStatic: true, Arguments: [var extTarget, var extKey] } => (extTarget, extKey, (Expression?)null),
+                { Object: null, Method.IsStatic: true, Arguments: [var extTarget, var extKey, var defArg] }
+                    when dictCall.Method.Name == "GetValueOrDefault" => (extTarget, extKey, defArg),
+                _ => ((Expression?)null, (Expression?)null, (Expression?)null),
             };
 
             var validGetValueOrDefault = dictCall.Method.Name != "GetValueOrDefault"
-                || !dictCall.Type.IsValueType
-                || Nullable.GetUnderlyingType(dictCall.Type) is not null;
+                || (explicitDefaultArg is null
+                    ? (!dictCall.Type.IsValueType || Nullable.GetUnderlyingType(dictCall.Type) is not null)
+                    : (!LiveSubsetTranslator.ContainsParameter(explicitDefaultArg, rowParameter)
+                        && LiveSubsetTranslator.TryEvaluateConstantOrClosure(explicitDefaultArg, out var defVal)
+                        && defVal is null));
 
             if (validGetValueOrDefault
                 && dictTarget is not null

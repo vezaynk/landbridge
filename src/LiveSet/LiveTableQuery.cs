@@ -412,7 +412,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         // without triggering strict mode (since `.Filter(...)` is explicitly client-side).
         List<LiveUntranslatedFragment>? orderUntranslated = null;
         List<LiveOrderClause>? pushedOrders = null;
-        var allOrdersPushable = true;
+        var allOrdersPushable = _explicitOrder is null;
 
         if (_orders.Count > 0)
         {
@@ -435,7 +435,23 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         }
         else if (directSubset is { OrderBy.Count: > 0 })
         {
-            pushedOrders = [.. directSubset.OrderBy];
+            var trustSourceOrdering = _table is ILiveSubsetTable<TRow, TKey> stTrust && stTrust.SubsetOptions.TrustSourceOrdering;
+            for (var i = 0; i < directSubset.OrderBy.Count; i++)
+            {
+                var clause = directSubset.OrderBy[i];
+                if (resolver.IsOrderColumnPushable(clause.Column, trustSourceOrdering, out var unpushableReason))
+                {
+                    (pushedOrders ??= []).Add(clause);
+                }
+                else
+                {
+                    allOrdersPushable = false;
+                    if (unpushableReason is not null)
+                    {
+                        (orderUntranslated ??= []).Add(new LiveUntranslatedFragment(Expression.Constant(clause.Column), unpushableReason));
+                    }
+                }
+            }
         }
 
         if (orderUntranslated is not null)

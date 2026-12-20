@@ -143,12 +143,13 @@ public sealed class DynamicSubsetAndKeyedTableTests
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<DynamicEntity, string>>();
 
         // 1. TrustSourceOrdering enables string + enum OrderBy + string TKey Limit/Offset pushdown in strict mode,
-        //    covering cast indexer ((string?), (int)) and static GetValueOrDefault extension forms.
+        //    covering cast indexer ((string?), (int)) and both 2-arg and 3-arg static GetValueOrDefault extension forms.
         var linqQuery = table
             .Where(e => e.Lifecycle == EntityLifecycle.Active
                 && (string?)e.Fields["tag"] == "erp"
                 && (int)e.Fields["priority"]! >= 1
-                && (string?)e.Fields.GetValueOrDefault("tag") == "erp")
+                && (string?)e.Fields.GetValueOrDefault("tag") == "erp"
+                && (string?)e.Fields.GetValueOrDefault("tag", default) == "erp")
             .OrderBy(e => (string?)e.Fields["rank"])
             .Limit(2);
 
@@ -259,6 +260,112 @@ public sealed class DynamicSubsetAndKeyedTableTests
 
         using var cache = directQuery.AsObservableCache();
         Assert.Equal(["item:a"], cache.Keys);
+    }
+
+    private sealed record IntKeyDynamicEntity(
+        int Id,
+        string Title,
+        EntityLifecycle Lifecycle,
+        int Priority,
+        IReadOnlyDictionary<string, object?> Fields);
+
+    [Fact]
+    public async Task DirectSubset_IntKey_WithholdsStringEnumAndDynamicOrderSlices_WhenTrustSourceOrderingIsFalse()
+    {
+        var rawRows = new List<IntKeyDynamicEntity>
+        {
+            new(1, "m", EntityLifecycle.Closed, 30, new Dictionary<string, object?> { ["rank"] = "0|m" }),
+            new(2, "z", EntityLifecycle.Closed, 10, new Dictionary<string, object?> { ["rank"] = "0|z" }),
+            new(3, "a", EntityLifecycle.Active, 20, new Dictionary<string, object?> { ["rank"] = "0|a" }),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<IntKeyDynamicEntity, int>("untrusted", e => e.Id, t => t
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand()
+                .Source(_ => newUnsortedLimitSource(rawRows)))
+            .AddTable<IntKeyDynamicEntity, int>("trusted", e => e.Id, t => t
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand(o => o.TrustSourceOrdering = true)
+                .Source(_ => newUnsortedLimitSource(rawRows)));
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var untrusted = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<IntKeyDynamicEntity, int>>("untrusted");
+        var trusted = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<IntKeyDynamicEntity, int>>("trusted");
+
+        // 1. On an int-keyed table with TrustSourceOrdering = false, direct Query(LiveSubset) withholds OrderBy and Limit
+        //    for string ("Title"), enum ("Lifecycle"), and dynamic ("rank") columns so an unsorted server Limit cannot truncate "a"!
+        var stringOrderQuery = untrusted.Query(new LiveSubset(
+            orderBy: [new LiveOrderClause(nameof(IntKeyDynamicEntity.Title), LiveSortDirection.Ascending)],
+            limit: 1));
+        Assert.Empty(stringOrderQuery.TranslateCurrentSubset().OrderBy);
+        Assert.Null(stringOrderQuery.TranslateCurrentSubset().Limit);
+        using var stringCache = stringOrderQuery.AsObservableCache();
+        Assert.Equal([3], stringCache.Items.Select(static r => r.Id));
+
+        var enumOrderQuery = untrusted.Query(new LiveSubset(
+            orderBy: [new LiveOrderClause(nameof(IntKeyDynamicEntity.Lifecycle), LiveSortDirection.Ascending)],
+            limit: 1));
+        Assert.Empty(enumOrderQuery.TranslateCurrentSubset().OrderBy);
+        Assert.Null(enumOrderQuery.TranslateCurrentSubset().Limit);
+        using var enumCache = enumOrderQuery.AsObservableCache();
+        Assert.Equal([3], enumCache.Items.Select(static r => r.Id));
+
+        var dynamicOrderQuery = untrusted.Query(new LiveSubset(
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 1));
+        Assert.Empty(dynamicOrderQuery.TranslateCurrentSubset().OrderBy);
+        Assert.Null(dynamicOrderQuery.TranslateCurrentSubset().Limit);
+        using var dynamicCache = dynamicOrderQuery.AsObservableCache();
+        Assert.Equal([3], dynamicCache.Items.Select(static r => r.Id));
+
+        // 2. Integer OrderBy ("Priority") on the same untrusted int-keyed table IS collation-independent and DOES push Limit=1!
+        var intOrderTranslated = untrusted.Query(new LiveSubset(
+            orderBy: [new LiveOrderClause(nameof(IntKeyDynamicEntity.Priority), LiveSortDirection.Ascending)],
+            limit: 1)).TranslateCurrentSubset();
+        Assert.Equal(["Priority", "Id"], intOrderTranslated.OrderBy.Select(static o => o.Column));
+        Assert.Equal(1, intOrderTranslated.Limit);
+
+        // 3. When TrustSourceOrdering = true, string, enum, and dynamic OrderBy columns push OrderBy + Limit=1!
+        var trustedDynamicTranslated = trusted.Query(new LiveSubset(
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 1)).TranslateCurrentSubset();
+        Assert.Equal(["rank", "Id"], trustedDynamicTranslated.OrderBy.Select(static o => o.Column));
+        Assert.Equal(1, trustedDynamicTranslated.Limit);
+
+        static UnsortedSliceSourceFactory newUnsortedLimitSource(IReadOnlyList<IntKeyDynamicEntity> rows) => new(rows);
+    }
+
+    private sealed class UnsortedSliceSourceFactory(IReadOnlyList<IntKeyDynamicEntity> rows)
+        : ILiveSourceFactory<IntKeyDynamicEntity, int>,
+          ILiveSync<IntKeyDynamicEntity, int>,
+          ILiveSubsetLoader<IntKeyDynamicEntity, int>
+    {
+        public bool IsRequestDependent => false;
+
+        public IObservable<SyncBatch<IntKeyDynamicEntity, int>> Batches =>
+            Observable.Return(new SyncBatch<IntKeyDynamicEntity, int>([], [], IsReset: true, IsSynced: true))
+                .Concat(Observable.Never<SyncBatch<IntKeyDynamicEntity, int>>());
+
+        public LiveSourceRef Resolve(LiveSourceRequest request) => new("unsorted:int");
+
+        public LiveSource<IntKeyDynamicEntity, int> Create(LiveSourceRef source, LiveSeed<IntKeyDynamicEntity>? seed) =>
+            new(this, subsetLoader: this);
+
+        public IDisposable SubscribeSubset(
+            LiveSubset subset,
+            Action<IReadOnlyList<IntKeyDynamicEntity>> onSnapshot,
+            Action<Exception> onError)
+        {
+            // Deliberately applies Limit without re-sorting to catch premature server Limit pushdown!
+            var result = subset.Limit is { } lim ? rows.Take(lim).ToArray() : rows;
+            onSnapshot(result);
+            return Disposable.Empty;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [Fact]
