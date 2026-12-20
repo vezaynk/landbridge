@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using DynamicData;
 
 namespace LiveSet;
@@ -678,30 +679,159 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         return (new LiveSubset(whereNode, pushOrder, pushLimit, pushOffset), combinedFilter);
     }
 
+    private static bool TryExtractIndexedLookup(
+        LiveWhereNode? whereNode,
+        ILiveSubsetTable<TRow, TKey>? subsetTable,
+        out IRegisteredTableIndex<TRow, TKey> index,
+        out object lookupToken,
+        out bool exactSingleClause)
+    {
+        index = default!;
+        lookupToken = default!;
+        exactSingleClause = false;
+
+        if (whereNode is null || subsetTable is not { HasRegisteredIndexes: true })
+        {
+            return false;
+        }
+
+        if (TryMatchSingleIndexedClause(whereNode, subsetTable, out index, out lookupToken))
+        {
+            exactSingleClause = true;
+            return true;
+        }
+
+        if (whereNode is LiveWhereAnd andNode)
+        {
+            for (var i = 0; i < andNode.Clauses.Count; i++)
+            {
+                if (TryMatchSingleIndexedClause(andNode.Clauses[i], subsetTable, out index, out lookupToken))
+                {
+                    exactSingleClause = false;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryMatchSingleIndexedClause(
+        LiveWhereNode clause,
+        ILiveSubsetTable<TRow, TKey> subsetTable,
+        out IRegisteredTableIndex<TRow, TKey> index,
+        out object lookupToken)
+    {
+        switch (clause)
+        {
+            case LiveWhereComparison { Operator: LiveComparisonOperator.Equal } cmp:
+                if (subsetTable.TryGetRegisteredIndex(cmp.Column) is { } eqIdx
+                    && eqIdx.TryBindEquality(cmp.Value, isNullLookup: false, out lookupToken))
+                {
+                    index = eqIdx;
+                    return true;
+                }
+
+                break;
+
+            case LiveWhereIsNull isNull:
+                if (subsetTable.TryGetRegisteredIndex(isNull.Column) is { } nullIdx
+                    && nullIdx.TryBindEquality(null, isNullLookup: true, out lookupToken))
+                {
+                    index = nullIdx;
+                    return true;
+                }
+
+                break;
+
+            case LiveWhereIn { Values: [var singleValue] } singleIn:
+                if (subsetTable.TryGetRegisteredIndex(singleIn.Column) is { } inIdx
+                    && inIdx.TryBindEquality(singleValue, isNullLookup: false, out lookupToken))
+                {
+                    index = inIdx;
+                    return true;
+                }
+
+                break;
+        }
+
+        index = default!;
+        lookupToken = default!;
+        return false;
+    }
+
+    // Avoid double-reporting OnUntranslated on the initial static bind when ValidateInitialTranslationIfPossible already ran.
+    private static LiveSubsetOptions? SuppressDuplicateInitialReport(LiveSubsetOptions? opt) =>
+        opt is { Strict: true } ? new LiveSubsetOptions { Strict = true } : null;
+
     private IObservable<IChangeSet<TRow, TKey>> BuildEagerPipeline()
     {
-        var stream = _table.Connect();
-        var resolver = _table is ILiveSubsetTable<TRow, TKey> st ? st.ColumnResolver : LiveColumnResolver<TRow>.Default;
-        var options = _table is ILiveSubsetTable<TRow, TKey> stOpt ? stOpt.SubsetOptions : null;
+        var subsetTable = _table as ILiveSubsetTable<TRow, TKey>;
+        var resolver = subsetTable is not null ? subsetTable.ColumnResolver : LiveColumnResolver<TRow>.Default;
+        var options = subsetTable?.SubsetOptions;
 
-        if (_reactiveSubset is not null)
+        if (_reactiveSubset is not null
+            || (subsetTable is { HasRegisteredIndexes: true }
+                && ((_where is { IsReactive: true }) || _reactiveWhere is not null)))
         {
-            return BuildReactiveDirectSubsetEagerPipeline(stream, resolver, options);
+            return BuildCoordinatedReactiveEagerPipeline(subsetTable, resolver, options);
         }
 
-        if (_directSubset?.Where is { } dsWhere)
-        {
-            stream = stream.Filter(row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver));
-        }
+        BoundPredicate<TRow>? staticBoundWhere = null;
+        LiveWhereNode? normalizedDirectWhere = null;
+        var hasUntranslated = false;
 
-        if (_where is not null)
+        if (_where is { IsReactive: false })
         {
-            if (!_where.IsReactive)
+            var bound = _where.Bind([], resolver, SuppressDuplicateInitialReport(options));
+            staticBoundWhere = bound;
+            if (bound.Untranslated.Count > 0)
             {
-                var bound = _where.Bind([], resolver, reportAlreadyDone(options));
-                stream = stream.Filter(bound.Predicate);
+                hasUntranslated = true;
             }
-            else
+        }
+
+        if (_directSubset?.Where is { } dsWhereNode && subsetTable is { HasRegisteredIndexes: true })
+        {
+            var directUntranslated = new List<LiveUntranslatedFragment>();
+            normalizedDirectWhere = LiveSubsetTranslator.NormalizeDirectWhere(dsWhereNode, resolver, directUntranslated);
+            if (directUntranslated.Count > 0)
+            {
+                hasUntranslated = true;
+            }
+        }
+
+        IObservable<IChangeSet<TRow, TKey>> stream;
+        var combinedStaticWhere = LiveWhereNode.And(normalizedDirectWhere, staticBoundWhere?.Where);
+        if (TryExtractIndexedLookup(combinedStaticWhere, subsetTable, out var registeredIndex, out var lookupToken, out var exactSingleClause))
+        {
+            stream = registeredIndex.LookupConstant(_table, lookupToken);
+            if (!exactSingleClause || hasUntranslated)
+            {
+                if (_directSubset?.Where is { } dsWhere)
+                {
+                    stream = stream.Filter(row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver));
+                }
+
+                if (staticBoundWhere is { } bw)
+                {
+                    stream = stream.Filter(bw.Predicate);
+                }
+            }
+        }
+        else
+        {
+            stream = _table.Connect();
+            if (_directSubset?.Where is { } dsWhere)
+            {
+                stream = stream.Filter(row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver));
+            }
+
+            if (staticBoundWhere is { } bw)
+            {
+                stream = stream.Filter(bw.Predicate);
+            }
+            else if (_where is { IsReactive: true })
             {
                 var first = _where.CanCaptureInitialSynchronously;
                 stream = stream.Filter(_where.ObserveParameters().Select(snap =>
@@ -711,19 +841,19 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     return _where.Bind(snap, resolver, opt).Predicate;
                 }));
             }
-        }
 
-        if (_reactiveWhere is not null)
-        {
-            var firstDyn = _reactiveWhere is IReactiveVar;
-            stream = stream.Filter(ObserveDynamicWhere().Select(pair =>
+            if (_reactiveWhere is not null)
             {
-                var opt = firstDyn ? reportAlreadyDone(options) : options;
-                firstDyn = false;
-                return pair.Prepared is null
-                    ? (Func<TRow, bool>)(static _ => true)
-                    : pair.Prepared.Bind(pair.Snapshot, resolver, opt).Predicate;
-            }));
+                var firstDyn = TryCaptureInitialDynamicWhere(out _, out _);
+                stream = stream.Filter(ObserveDynamicWhere().Select(pair =>
+                {
+                    var opt = firstDyn ? SuppressDuplicateInitialReport(options) : options;
+                    firstDyn = false;
+                    return pair.Prepared is null
+                        ? (Func<TRow, bool>)(static _ => true)
+                        : pair.Prepared.Bind(pair.Snapshot, resolver, opt).Predicate;
+                }));
+            }
         }
 
         if (_inMemoryFilter is not null)
@@ -740,58 +870,235 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var effectiveOffset = _offset ?? _directSubset?.Offset;
         if (effectiveLimit is not null || effectiveOffset is > 0)
         {
-            var keySelector = _table is ILiveSubsetTable<TRow, TKey> ks ? ks.KeySelector : null;
-            var rowComparer = _table is ILiveSubsetTable<TRow, TKey> rc ? rc.RowComparer : EqualityComparer<TRow>.Default;
+            var keySelector = subsetTable?.KeySelector;
+            var rowComparer = subsetTable is not null ? subsetTable.RowComparer : EqualityComparer<TRow>.Default;
             stream = ApplyWindowOperator(stream, Order, effectiveOffset ?? 0, effectiveLimit, keySelector, rowComparer);
         }
 
         return stream;
-
-        // Avoid double-reporting OnUntranslated on the initial static bind when ValidateInitialTranslationIfPossible already ran.
-        static LiveSubsetOptions? reportAlreadyDone(LiveSubsetOptions? opt) =>
-            opt is { Strict: true } ? new LiveSubsetOptions { Strict = true } : null;
     }
 
-    private IObservable<IChangeSet<TRow, TKey>> BuildReactiveDirectSubsetEagerPipeline(
-        IObservable<IChangeSet<TRow, TKey>> source,
+    private enum EagerUpstreamKind : byte
+    {
+        Unattached = 0,
+        FullTable = 1,
+        RegisteredIndex = 2,
+    }
+
+    private IObservable<IChangeSet<TRow, TKey>> BuildCoordinatedReactiveEagerPipeline(
+        ILiveSubsetTable<TRow, TKey>? subsetTable,
         LiveColumnResolver<TRow> resolver,
         LiveSubsetOptions? options)
     {
         var keyComparer = EqualityComparer<TKey>.Default;
-        var rowComparer = _table is ILiveSubsetTable<TRow, TKey> rc ? rc.RowComparer : EqualityComparer<TRow>.Default;
+        var rowComparer = subsetTable is not null ? subsetTable.RowComparer : EqualityComparer<TRow>.Default;
 
         return Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
+            var paramSwitchGate = new Lock();
             var gate = new Lock();
+            var deliveryLock = new Lock();
+            var deliveryQueue = new Queue<(ChangeSet<TRow, TKey>? Changes, Exception? Error, bool Completed)>();
+            var delivering = false;
+            var deliveringThreadId = 0;
+            var stopped = false;
+
             var all = new Dictionary<TKey, TRow>(keyComparer);
             var emitted = new Dictionary<TKey, TRow>(keyComparer);
-            LiveSubset? latestSubset = null;
+
+            LiveSubset? latestSubset = _directSubset;
             object?[] latestSnap = [];
             PreparedPredicate<TRow>? latestDynWhere = null;
             object?[] latestDynWhereSnap = [];
             Func<TRow, bool>? latestDynFilter = _inMemoryFilter;
-            var hasSubset = false;
+
+            var hasSubset = _reactiveSubset is null;
             var hasParams = _where is null;
             var hasDynWhere = _reactiveWhere is null;
             var hasDynFilter = _reactiveInMemoryFilter is null;
 
-            ChangeSet<TRow, TKey>? RecomputeUnderLock()
+            Func<TRow, bool>? boundPredicate = null;
+            LiveSubset? boundSubset = null;
+            var isBoundReady = false;
+            var suppressUpstreamAutoEmit = false;
+
+            var activeKind = EagerUpstreamKind.Unattached;
+            IRegisteredTableIndex<TRow, TKey>? activeIndex = null;
+            BehaviorSubject<object>? activeTokenSubject = null;
+            IDisposable? activeUpstreamSub = null;
+            long activeUpstreamId = 0;
+            long nextUpstreamId = 0;
+
+            var skipInitialReport = options is { OnUntranslated: not null }
+                && _reactiveSubset is null
+                && (_where is null || _where.CanCaptureInitialSynchronously)
+                && (_reactiveWhere is null || TryCaptureInitialDynamicWhere(out _, out _));
+
+            var subs = new CompositeDisposable();
+
+            static void ApplyChangesToDictionary(Dictionary<TKey, TRow> dict, IChangeSet<TRow, TKey> changes)
             {
-                if (!hasSubset || !hasParams || !hasDynWhere || !hasDynFilter)
+                foreach (var c in changes)
+                {
+                    if (c.Reason == ChangeReason.Remove)
+                    {
+                        dict.Remove(c.Key);
+                    }
+                    else
+                    {
+                        dict[c.Key] = c.Current;
+                    }
+                }
+            }
+
+            void EnqueueDelivery(ChangeSet<TRow, TKey>? changes, Exception? error = null, bool completed = false)
+            {
+                lock (deliveryLock)
+                {
+                    if (stopped)
+                    {
+                        return;
+                    }
+
+                    if (changes is { Count: > 0 } || error is not null || completed)
+                    {
+                        deliveryQueue.Enqueue((changes, error, completed));
+                    }
+                }
+            }
+
+            void CleanupUpstream()
+            {
+                IDisposable? subToDispose;
+                BehaviorSubject<object>? subjToDispose;
+                lock (gate)
+                {
+                    activeUpstreamId = -1;
+                    activeKind = EagerUpstreamKind.Unattached;
+                    activeIndex = null;
+                    subToDispose = activeUpstreamSub;
+                    activeUpstreamSub = null;
+                    subjToDispose = activeTokenSubject;
+                    activeTokenSubject = null;
+                }
+
+                subToDispose?.Dispose();
+                subjToDispose?.Dispose();
+            }
+
+            void Drain()
+            {
+                var currentThread = Environment.CurrentManagedThreadId;
+                var isRootDrain = false;
+                lock (deliveryLock)
+                {
+                    if (stopped || deliveryQueue.Count == 0)
+                    {
+                        return;
+                    }
+
+                    if (delivering)
+                    {
+                        if (deliveringThreadId != currentThread)
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        delivering = true;
+                        deliveringThreadId = currentThread;
+                        isRootDrain = true;
+                    }
+                }
+
+                try
+                {
+                    while (true)
+                    {
+                        (ChangeSet<TRow, TKey>? Changes, Exception? Error, bool Completed) item;
+                        var terminal = false;
+                        lock (deliveryLock)
+                        {
+                            if (stopped || deliveryQueue.Count == 0)
+                            {
+                                if (isRootDrain)
+                                {
+                                    delivering = false;
+                                    deliveringThreadId = 0;
+                                    isRootDrain = false;
+                                }
+
+                                return;
+                            }
+
+                            item = deliveryQueue.Dequeue();
+                            if (item.Error is not null || item.Completed)
+                            {
+                                stopped = true;
+                                terminal = true;
+                                deliveryQueue.Clear();
+                            }
+                        }
+
+                        if (terminal)
+                        {
+                            subs.Dispose();
+                            CleanupUpstream();
+                            if (item.Error is not null)
+                            {
+                                observer.OnError(item.Error);
+                            }
+                            else
+                            {
+                                observer.OnCompleted();
+                            }
+
+                            return;
+                        }
+
+                        if (item.Changes is { Count: > 0 })
+                        {
+                            observer.OnNext(item.Changes);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (isRootDrain)
+                    {
+                        lock (deliveryLock)
+                        {
+                            delivering = false;
+                            deliveringThreadId = 0;
+                        }
+                    }
+                }
+            }
+
+            void Fail(Exception ex)
+            {
+                EnqueueDelivery(null, error: ex);
+                Drain();
+            }
+
+            void CompleteUpstream()
+            {
+                EnqueueDelivery(null, completed: true);
+                Drain();
+            }
+
+            ChangeSet<TRow, TKey>? RecomputeFromCandidatesUnderGate()
+            {
+                if (!isBoundReady)
                 {
                     return null;
                 }
 
-                var (_, pred) = BuildSubsetAndFilter(
-                    latestSnap,
-                    latestDynFilter,
-                    resolver,
-                    options,
-                    directSubset: latestSubset,
-                    dynamicWhere: latestDynWhere,
-                    dynamicWhereSnap: latestDynWhereSnap);
-                var effLimit = _limit ?? latestSubset?.Limit;
-                var effOffset = _offset ?? latestSubset?.Offset;
+                var pred = boundPredicate;
+                var activeDs = latestSubset;
+                var effLimit = _limit ?? activeDs?.Limit;
+                var effOffset = _offset ?? activeDs?.Offset;
                 var hasWin = effLimit is not null || effOffset is > 0;
                 Dictionary<TKey, TRow> target;
 
@@ -817,7 +1124,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         }
                     }
 
-                    var effOrder = Order ?? (latestSubset is { OrderBy.Count: > 0 } ds
+                    var effOrder = Order ?? (activeDs is { OrderBy.Count: > 0 } ds
                         ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
                         : null);
                     target = SliceWindow(matching, effOrder, effOffset ?? 0, effLimit, keyComparer);
@@ -826,152 +1133,274 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 return DiffSnapshots(emitted, target, rowComparer);
             }
 
-            var subs = new CompositeDisposable();
-            subs.Add(source.Subscribe(
-                changes =>
+            void ApplyParameterUpdate(Action updateUnderGate, bool publishReactiveOrder = false)
+            {
+                lock (paramSwitchGate)
                 {
-                    ChangeSet<TRow, TKey>? diff;
+                    EagerUpstreamKind desiredKind;
+                    IRegisteredTableIndex<TRow, TKey>? desiredIndex = null;
+                    object? desiredToken = null;
+                    var sameRegisteredIndex = false;
+                    var sameFullTable = false;
+                    BehaviorSubject<object>? existingTokenSubject = null;
+                    IDisposable? oldSubToDispose = null;
+                    BehaviorSubject<object>? oldSubjToDispose = null;
+
                     lock (gate)
                     {
-                        foreach (var c in changes)
+                        updateUnderGate();
+                        if (!hasSubset || !hasParams || !hasDynWhere || !hasDynFilter)
                         {
-                            if (c.Reason == ChangeReason.Remove)
-                            {
-                                all.Remove(c.Key);
-                            }
-                            else
-                            {
-                                all[c.Key] = c.Current;
-                            }
+                            return;
                         }
 
-                        diff = RecomputeUnderLock();
-                    }
-
-                    if (diff is { Count: > 0 })
-                    {
-                        observer.OnNext(diff);
-                    }
-                },
-                observer.OnError,
-                observer.OnCompleted));
-
-            subs.Add(_reactiveSubset!.Subscribe(
-                ds =>
-                {
-                    ChangeSet<TRow, TKey>? diff;
-                    Exception? evalError = null;
-                    lock (gate)
-                    {
-                        latestSubset = ds;
-                        hasSubset = true;
                         try
                         {
-                            PublishActiveReactiveOrder(ds, resolver);
-                            diff = RecomputeUnderLock();
+                            if (publishReactiveOrder)
+                            {
+                                PublishActiveReactiveOrder(latestSubset, resolver);
+                            }
+
+                            var effectiveOptions = skipInitialReport ? SuppressDuplicateInitialReport(options) : options;
+                            skipInitialReport = false;
+                            var (subset, pred) = BuildSubsetAndFilter(
+                                latestSnap,
+                                latestDynFilter,
+                                resolver,
+                                effectiveOptions,
+                                directSubset: latestSubset,
+                                dynamicWhere: latestDynWhere,
+                                dynamicWhereSnap: latestDynWhereSnap);
+                            boundSubset = subset;
+                            boundPredicate = pred;
+                            isBoundReady = true;
                         }
                         catch (Exception ex)
                         {
-                            evalError = ex;
-                            diff = null;
+                            EnqueueDelivery(null, error: ex);
+                            goto DrainNow;
+                        }
+
+                        if (TryExtractIndexedLookup(boundSubset!.Where, subsetTable, out var matchedIndex, out var matchedToken, out _))
+                        {
+                            desiredKind = EagerUpstreamKind.RegisteredIndex;
+                            desiredIndex = matchedIndex;
+                            desiredToken = matchedToken;
+                        }
+                        else
+                        {
+                            desiredKind = EagerUpstreamKind.FullTable;
+                        }
+
+                        if (desiredKind == EagerUpstreamKind.RegisteredIndex
+                            && activeKind == EagerUpstreamKind.RegisteredIndex
+                            && ReferenceEquals(desiredIndex, activeIndex)
+                            && activeTokenSubject is not null)
+                        {
+                            sameRegisteredIndex = true;
+                            existingTokenSubject = activeTokenSubject;
+                            suppressUpstreamAutoEmit = true;
+                        }
+                        else if (desiredKind == EagerUpstreamKind.FullTable && activeKind == EagerUpstreamKind.FullTable)
+                        {
+                            sameFullTable = true;
+                            var diff = RecomputeFromCandidatesUnderGate();
+                            EnqueueDelivery(diff);
+                        }
+                        else
+                        {
+                            oldSubToDispose = activeUpstreamSub;
+                            oldSubjToDispose = activeTokenSubject;
+                            activeUpstreamSub = null;
+                            activeTokenSubject = null;
+                            activeKind = EagerUpstreamKind.Unattached;
+                            activeIndex = null;
+                            activeUpstreamId = -1;
                         }
                     }
 
-                    if (evalError is not null)
+                    if (sameRegisteredIndex)
                     {
-                        subs.Dispose();
-                        observer.OnError(evalError);
-                        return;
+                        try
+                        {
+                            existingTokenSubject!.OnNext(desiredToken!);
+                        }
+                        finally
+                        {
+                            lock (gate)
+                            {
+                                suppressUpstreamAutoEmit = false;
+                                var diff = RecomputeFromCandidatesUnderGate();
+                                EnqueueDelivery(diff);
+                            }
+                        }
                     }
+                    else if (!sameFullTable)
+                    {
+                        oldSubToDispose?.Dispose();
+                        oldSubjToDispose?.Dispose();
 
-                    if (diff is { Count: > 0 })
-                    {
-                        observer.OnNext(diff);
+                        var myId = ++nextUpstreamId;
+                        var stagedInitial = new Dictionary<TKey, TRow>(keyComparer);
+                        var attached = false;
+                        BehaviorSubject<object>? newTokenSubject = null;
+                        IObservable<IChangeSet<TRow, TKey>> upstreamStream;
+
+                        if (desiredKind == EagerUpstreamKind.RegisteredIndex)
+                        {
+                            newTokenSubject = new BehaviorSubject<object>(desiredToken!);
+                            upstreamStream = desiredIndex!.LookupReactive(_table, newTokenSubject);
+                        }
+                        else
+                        {
+                            upstreamStream = _table.Connect();
+                        }
+
+                        IDisposable? newSub = null;
+                        try
+                        {
+                            newSub = upstreamStream.Subscribe(
+                                changes =>
+                                {
+                                    var shouldDrain = false;
+                                    lock (gate)
+                                    {
+                                        if (!attached)
+                                        {
+                                            ApplyChangesToDictionary(stagedInitial, changes);
+                                            return;
+                                        }
+
+                                        if (myId != activeUpstreamId)
+                                        {
+                                            return;
+                                        }
+
+                                        ApplyChangesToDictionary(all, changes);
+                                        if (!suppressUpstreamAutoEmit)
+                                        {
+                                            var diff = RecomputeFromCandidatesUnderGate();
+                                            if (diff is { Count: > 0 })
+                                            {
+                                                EnqueueDelivery(diff);
+                                                shouldDrain = true;
+                                            }
+                                        }
+                                    }
+
+                                    if (shouldDrain)
+                                    {
+                                        Drain();
+                                    }
+                                },
+                                Fail,
+                                CompleteUpstream);
+                        }
+                        catch (Exception ex)
+                        {
+                            newSub?.Dispose();
+                            newTokenSubject?.Dispose();
+                            EnqueueDelivery(null, error: ex);
+                            goto DrainNow;
+                        }
+
+                        var abortNew = false;
+                        lock (gate)
+                        {
+                            lock (deliveryLock)
+                            {
+                                abortNew = stopped;
+                            }
+
+                            if (!abortNew)
+                            {
+                                activeUpstreamId = myId;
+                                activeKind = desiredKind;
+                                activeIndex = desiredIndex;
+                                activeTokenSubject = newTokenSubject;
+                                activeUpstreamSub = newSub;
+                                all = stagedInitial;
+                                attached = true;
+                                var diff = RecomputeFromCandidatesUnderGate();
+                                EnqueueDelivery(diff);
+                            }
+                        }
+
+                        if (abortNew)
+                        {
+                            newSub.Dispose();
+                            newTokenSubject?.Dispose();
+                        }
                     }
-                },
-                observer.OnError));
+                }
+
+            DrainNow:
+                Drain();
+            }
+
+            if (_reactiveSubset is not null)
+            {
+                subs.Add(_reactiveSubset.Subscribe(
+                    ds => ApplyParameterUpdate(
+                        () =>
+                        {
+                            latestSubset = ds;
+                            hasSubset = true;
+                        },
+                        publishReactiveOrder: true),
+                    Fail));
+            }
 
             if (_where is not null)
             {
                 subs.Add(_where.ObserveParameters().Subscribe(
-                    snap =>
+                    snap => ApplyParameterUpdate(() =>
                     {
-                        ChangeSet<TRow, TKey>? diff;
-                        lock (gate)
-                        {
-                            latestSnap = snap;
-                            hasParams = true;
-                            diff = RecomputeUnderLock();
-                        }
-
-                        if (diff is { Count: > 0 })
-                        {
-                            observer.OnNext(diff);
-                        }
-                    },
-                    observer.OnError));
+                        latestSnap = snap;
+                        hasParams = true;
+                    }),
+                    Fail));
             }
 
             if (_reactiveWhere is not null)
             {
                 subs.Add(ObserveDynamicWhere().Subscribe(
-                    pair =>
+                    pair => ApplyParameterUpdate(() =>
                     {
-                        ChangeSet<TRow, TKey>? diff;
-                        Exception? evalError = null;
-                        lock (gate)
-                        {
-                            latestDynWhere = pair.Prepared;
-                            latestDynWhereSnap = pair.Snapshot;
-                            hasDynWhere = true;
-                            try
-                            {
-                                diff = RecomputeUnderLock();
-                            }
-                            catch (Exception ex)
-                            {
-                                evalError = ex;
-                                diff = null;
-                            }
-                        }
-
-                        if (evalError is not null)
-                        {
-                            subs.Dispose();
-                            observer.OnError(evalError);
-                            return;
-                        }
-
-                        if (diff is { Count: > 0 })
-                        {
-                            observer.OnNext(diff);
-                        }
-                    },
-                    observer.OnError));
+                        latestDynWhere = pair.Prepared;
+                        latestDynWhereSnap = pair.Snapshot;
+                        hasDynWhere = true;
+                    }),
+                    Fail));
             }
 
             if (_reactiveInMemoryFilter is not null)
             {
                 subs.Add(_reactiveInMemoryFilter.Subscribe(
-                    rf =>
+                    rf => ApplyParameterUpdate(() =>
                     {
-                        ChangeSet<TRow, TKey>? diff;
-                        lock (gate)
-                        {
-                            latestDynFilter = _inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row);
-                            hasDynFilter = true;
-                            diff = RecomputeUnderLock();
-                        }
-
-                        if (diff is { Count: > 0 })
-                        {
-                            observer.OnNext(diff);
-                        }
-                    },
-                    observer.OnError));
+                        latestDynFilter = _inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row);
+                        hasDynFilter = true;
+                    }),
+                    Fail));
             }
 
-            return subs;
+            return Disposable.Create(() =>
+            {
+                lock (deliveryLock)
+                {
+                    if (stopped)
+                    {
+                        return;
+                    }
+
+                    stopped = true;
+                    deliveryQueue.Clear();
+                }
+
+                subs.Dispose();
+                CleanupUpstream();
+            });
         });
     }
 

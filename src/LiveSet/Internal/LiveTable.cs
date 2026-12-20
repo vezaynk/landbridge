@@ -27,6 +27,10 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     string? EqualityKeyColumn { get; }
 
+    bool HasRegisteredIndexes { get; }
+
+    IRegisteredTableIndex<TRow, TKey>? TryGetRegisteredIndex(string columnName);
+
     bool HasClientVisibilityFilter { get; }
 
     bool IsEagerSyncedUnderGate { get; }
@@ -118,6 +122,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private bool _keyColumnResolved;
     private string? _equalityKeyColumn;
     private bool _equalityKeyColumnResolved;
+    private Dictionary<string, IRegisteredTableIndex<TRow, TKey>>? _registeredIndexesByColumn;
+    private bool _registeredIndexesResolved;
     private int _lastNotifiedOverlayCount;
     private bool _notifyingOverlayCount;
 
@@ -260,6 +266,41 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             return _equalityKeyColumn;
         }
+    }
+
+    bool ILiveSubsetTable<TRow, TKey>.HasRegisteredIndexes =>
+        _options.RegisteredIndexes is { Count: > 0 };
+
+    internal IReadOnlyList<IRegisteredTableIndex<TRow, TKey>> RegisteredIndexes =>
+        _options.RegisteredIndexes ?? [];
+
+    IRegisteredTableIndex<TRow, TKey>? ILiveSubsetTable<TRow, TKey>.TryGetRegisteredIndex(string columnName)
+    {
+        if (_options.RegisteredIndexes is not { Count: > 0 } registered)
+        {
+            return null;
+        }
+
+        if (!_registeredIndexesResolved)
+        {
+            var resolver = ColumnResolver;
+            var map = new Dictionary<string, IRegisteredTableIndex<TRow, TKey>>(registered.Count, StringComparer.Ordinal);
+            for (var i = 0; i < registered.Count; i++)
+            {
+                var item = registered[i];
+                if (item.SupportsAutomaticRouting)
+                {
+                    map[resolver.ResolveProperty(item.Property)] = item;
+                }
+            }
+
+            _registeredIndexesByColumn = map;
+            _registeredIndexesResolved = true;
+        }
+
+        return _registeredIndexesByColumn is not null && _registeredIndexesByColumn.TryGetValue(columnName, out var found)
+            ? found
+            : null;
     }
 
     bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;
@@ -663,32 +704,44 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
-    public Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken)
-    {
-        BatchMutationContext<TRow, TKey>? context;
-        using (_scope.Enter())
-        {
-            _stagedBatchContexts.TryGetValue(transaction, out context);
-        }
+    public Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken) =>
+        PersistParticipantDefaultAsync(transaction, [transaction], cancellationToken);
 
+    public Task PersistParticipantDefaultAsync(
+        LiveTransaction umbrellaTransaction,
+        IReadOnlyList<LiveTransaction> transactions,
+        CancellationToken cancellationToken)
+    {
+        var context = BuildCombinedStagedBatchContext(umbrellaTransaction, transactions, cancellationToken);
         return context is null ? Task.CompletedTask : RunDefaultBatchPersistenceAsync(context, cancellationToken);
     }
 
-    public Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken)
-    {
-        BatchMutationContext<TRow, TKey>? context;
-        using (_scope.Enter())
-        {
-            _stagedBatchContexts.TryGetValue(transaction, out context);
-        }
+    public Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken) =>
+        PrepareLocalParticipantAsync(transaction, [transaction], cancellationToken);
 
+    public Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(
+        LiveTransaction umbrellaTransaction,
+        IReadOnlyList<LiveTransaction> transactions,
+        CancellationToken cancellationToken)
+    {
+        var context = BuildCombinedStagedBatchContext(umbrellaTransaction, transactions, cancellationToken);
         if (context is null || context.Mutations.Count == 0 || !_options.IsBuiltInLocalPersistence)
         {
             return Task.FromResult<ILocalPreparedBatch?>(null);
         }
 
         var localSource = (LocalLiveSource<TRow, TKey>)_registration.Factory;
-        return WrapPreparedAsync(localSource, context.Mutations, () => BeginLocalHandoff(transaction), cancellationToken);
+        return WrapPreparedAsync(
+            localSource,
+            context.Mutations,
+            () =>
+            {
+                for (var i = 0; i < transactions.Count; i++)
+                {
+                    BeginLocalHandoff(transactions[i]);
+                }
+            },
+            cancellationToken);
 
         static async Task<ILocalPreparedBatch?> WrapPreparedAsync(
             LocalLiveSource<TRow, TKey> src,
@@ -698,18 +751,80 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             await src.PrepareBatchAsync(mutations, beforePublish, ct).ConfigureAwait(false);
     }
 
+    private BatchMutationContext<TRow, TKey>? BuildCombinedStagedBatchContext(
+        LiveTransaction umbrellaTransaction,
+        IReadOnlyList<LiveTransaction> transactions,
+        CancellationToken cancellationToken)
+    {
+        using (_scope.Enter())
+        {
+            if (transactions.Count == 1)
+            {
+                return _stagedBatchContexts.TryGetValue(transactions[0], out var single) ? single : null;
+            }
+
+            List<TableMutation<TRow, TKey>>? allMutations = null;
+            BatchMutationContext<TRow, TKey>? first = null;
+            for (var i = 0; i < transactions.Count; i++)
+            {
+                if (_stagedBatchContexts.TryGetValue(transactions[i], out var step) && step.Mutations.Count > 0)
+                {
+                    first ??= step;
+                    (allMutations ??= []).AddRange(step.Mutations);
+                }
+            }
+
+            if (first is null || allMutations is null)
+            {
+                return null;
+            }
+
+            var fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : first.Fence;
+            return new BatchMutationContext<TRow, TKey>(
+                umbrellaTransaction,
+                allMutations,
+                _services,
+                first.User,
+                fence,
+                _options.FenceTimeout,
+                cancellationToken)
+            {
+                Context = first.Context,
+                AllTransactions = transactions,
+                BeforeLocalPublish = () =>
+                {
+                    for (var i = 0; i < transactions.Count; i++)
+                    {
+                        BeginLocalHandoff(transactions[i]);
+                    }
+                },
+                RegisterFenceProbe = p =>
+                {
+                    for (var i = 0; i < transactions.Count; i++)
+                    {
+                        AddFenceProbe(transactions[i], p);
+                    }
+                },
+                Participant = this,
+            };
+        }
+    }
+
     public Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken) =>
-        WaitForTokenAsync(transaction, token, cancellationToken);
+        WaitForTokenAsync([transaction], token, cancellationToken);
+
+    public Task WaitForFenceAsync<TTxToken>(IReadOnlyList<LiveTransaction> transactions, TTxToken token, CancellationToken cancellationToken) =>
+        WaitForTokenAsync(transactions, token, cancellationToken);
 
     /// <summary>A fence wait with no transaction (a connector's explicit refresh).</summary>
     internal Task WaitForTokenAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken) =>
-        WaitForTokenAsync(transaction: null, token, cancellationToken);
+        WaitForTokenAsync(transactions: null, token, cancellationToken);
 
     /// <summary>
     /// Waits for <paramref name="token"/> on the current source. A source that has already terminated is attached again,
     /// once: if that fresh source also fails, the wait fails and is not retried (spec §5).
     /// </summary>
-    private async Task WaitForTokenAsync<TTxToken>(LiveTransaction? transaction, TTxToken token, CancellationToken cancellationToken)
+    private async Task WaitForTokenAsync<TTxToken>(IReadOnlyList<LiveTransaction>? transactions, TTxToken token, CancellationToken cancellationToken)
     {
         using (_scope.Enter())
         {
@@ -770,9 +885,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
         }
 
-        if (transaction is not null && fence is ITxFenceDeliveryProbe<TTxToken> probe)
+        if (transactions is { Count: > 0 } && fence is ITxFenceDeliveryProbe<TTxToken> probe)
         {
-            AddFenceProbe(transaction, () => probe.IsDeliveringOrSeen(token));
+            Func<bool> check = () => probe.IsDeliveringOrSeen(token);
+            for (var i = 0; i < transactions.Count; i++)
+            {
+                AddFenceProbe(transactions[i], check);
+            }
         }
 
         var wait = typed.WaitForTxAsync(token, timeout, cancellationToken);

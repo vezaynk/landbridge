@@ -3,9 +3,9 @@
 Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanStack DB](https://tanstack.com/db), built on [`DynamicData`](https://github.com/reactivemarbles/DynamicData) and `System.Reactive`.
 
 - **Normalized live tables** kept in sync by pluggable connectors (ElectricSQL shapes, HTTP pull/poll, `localStorage`/`IndexedDB`, or in-memory local state).
-- **Incremental relational queries** — `Where`, `Filter`, `OrderBy`/`Limit`/`Offset`, `LeftJoin`/`InnerJoin`, and $O(1)$ `LiveIndex` lookups that recompute only on affected rows.
-- **Query-driven sync** — `Eager` (default), `.OnDemand()` (pushes predicates/sorts/slices to the source and evicts unused rows), and `.Progressive()` (fast initial subset paint while full sync completes in the background).
-- **Optimistic transactions with exact rollback** — single-row mutations, multi-row batches, cross-table transactions, reusable domain actions, and debounced/throttled/queued paced mutations with zero-flicker fence handoff.
+- **Incremental relational queries** — `Where`, `Filter`, `OrderBy`/`Limit`/`Offset`, `LeftJoin`/`LeftJoinOptional`/`InnerJoin` (with automatic batched foreign-key `IN (...)` pushdown on `.OnDemand()` / `.Progressive()` parent tables), and $O(1)$ `LiveIndex` / `.AddIndex(...)` lookups that recompute only on affected rows.
+- **Query-driven sync** — `Eager` (default), `.OnDemand()` (pushes predicates/sorts/slices and join foreign-key batches to the source and evicts unused rows), and `.Progressive()` (fast initial subset paint while full sync completes in the background).
+- **Optimistic transactions with exact rollback** — single-row mutations, multi-row batches, cross-table transactions, manual multi-step draft transactions (`BeginDraft`), reusable domain actions, and debounced/throttled/queued paced mutations with zero-flicker fence handoff.
 - **Trimming & Native AOT clean** (`net10.0`, `IsAotCompatible=true`, source-generated `System.Text.Json`).
 
 📖 **[Full User & Connector Guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md)** · **[Architecture Specification](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-spec.md)** · **[TodoMVC Sample](https://github.com/vezaynk/landbridge/tree/master/samples/LiveSet.TodoMvc)**
@@ -185,7 +185,7 @@ IObservable<Optional<Todo>> watched = todos.Watch(todoId);
 
 ### Relational joins
 
-`LeftJoin` and `InnerJoin` maintain reverse foreign-key lookup maps incrementally in $O(1)$ per parent or child delta and merge tracked loading/error sources automatically:
+`LeftJoin`, `LeftJoinOptional` (supporting both class and value-type parent rows via `Optional<TRight>`), and `InnerJoin` maintain reverse foreign-key lookup maps incrementally in $O(1)$ per parent or child delta and merge tracked loading/error sources automatically. When joining against an `.OnDemand()` or Phase-1 `.Progressive()` parent table, LiveSet automatically batches the active distinct non-null foreign keys into a sorted `LiveWhereNode.In(pkColumn, keys)` subset lease (with stale-while-revalidate retention across reactive pagination so surviving parent rows never flicker):
 
 ```csharp
 var enriched = todos
@@ -194,16 +194,21 @@ var enriched = todos
     .InnerJoin(users, v => v.Todo.OwnerId, (view, owner) => view with { OwnerName = owner.DisplayName });
 ```
 
-### Equality indexes (`LiveIndex`)
+### Equality indexes (`.AddIndex(...)` & `LiveIndex`)
 
-For hot $O(1)$ equality lookups shared across many simultaneous components, declare a `LiveIndex<TRow, TValue>` once with `LiveIndex.By(...)`. The table builds the index lazily on first subscription, updates only affected buckets per row change, pushes down `project_id = ...` equality `LiveSubset` leases automatically on `.OnDemand()` / Phase-1 `.Progressive()` tables, and drops the index when the last subscriber disposes (delegate-only `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` is also available for computed keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()`):
+Register property indexes directly on a table with `.AddIndex(t => t.ProjectId)` (or `.AddIndex(TodosByProject)`) so standard `Where` predicates (including compound filters like `t => t.ProjectId == pid && !t.Done`, `null` checks, reactive `ReactiveVar<T>` parameters, and `Query(LiveSubset)` ASTs) automatically route through shared $O(1)$ hash buckets on `Eager` tables without changing query call sites:
 
 ```csharp
-public static readonly LiveIndex<Todo, Guid?> TodosByProject = LiveIndex.By((Todo t) => t.ProjectId);
+builder.Services.AddLiveSet()
+    .AddTable<Todo, Guid>(t => t.Id, table => table
+        .Fetch(...)
+        .AddIndex(t => t.ProjectId));
 
-// Constant or reactive key lookup in O(1) (with subset pushdown on OnDemand/Progressive):
-LiveStream<Todo, Guid> projectTodos = todos.Where(TodosByProject.Is(selectedProjectId));
+// Automatically routes equality lookups on ProjectId through the shared O(1) index:
+LiveTableQuery<Todo, Guid> openInProject = todos.Where(t => t.ProjectId == selectedProject.Value && !t.Done);
 ```
+
+You can also declare a standalone `LiveIndex<TRow, TValue>` with `LiveIndex.By(...)` (or `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` for computed C# keys on `Eager` / `.Progressive()` tables) and query it explicitly via `todos.Where(TodosByProject.Is(selectedProjectId))`.
 
 ### Runtime expression streams, filter ASTs & dynamic columns
 
@@ -275,6 +280,29 @@ transactions.Execute(
         ctx.WriteUpsert(projects, resp.Project);
         ctx.WriteUpsert(todos, resp.Todo);
     });
+```
+
+### Manual draft transactions (`BeginDraft`)
+
+For multi-step wizards, modal editors, and complex forms where optimistic edits should appear immediately across live queries and joins without persisting until the user clicks **Save**, open a `LiveDraftTransaction` with `transactions.BeginDraft(...)`:
+
+```csharp
+using var draft = transactions.BeginDraft(async ctx =>
+{
+    var resp = await api.SaveWizardAsync(
+        ctx.MutationsFor(projects),
+        ctx.MutationsFor(todos),
+        ctx.CancellationToken);
+    ctx.WriteUpsert(projects, resp.Project);
+    ctx.WriteBatch(todos, b => b.UpsertRange(resp.Todos));
+});
+
+// Stage as many optimistic steps as needed while remaining in LiveTransactionState.Pending:
+draft.Mutate(tx => tx.Insert(projects, draftProject));
+draft.Mutate(tx => tx.Insert(todos, draftStarterTodo));
+
+// Persist all staged steps atomically (or call draft.Rollback(); disposing while Pending also auto-rolls back):
+await draft.CommitAsync();
 ```
 
 ### Reusable domain actions (`LiveAction<TInput>`)

@@ -74,10 +74,13 @@ public sealed class BatchMutationContext<TRow, TKey>
         _fence = fence;
         _fenceTimeout = fenceTimeout;
         CancellationToken = cancellationToken;
+        AllTransactions = [transaction];
     }
 
     /// <summary>The atomic transaction being persisted.</summary>
     public LiveTransaction Transaction { get; }
+
+    internal IReadOnlyList<LiveTransaction> AllTransactions { get; init; }
 
     /// <summary>The ordered mutations staged in this batch.</summary>
     public IReadOnlyList<TableMutation<TRow, TKey>> Mutations { get; }
@@ -141,7 +144,7 @@ public sealed class BatchMutationContext<TRow, TKey>
         var effective = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
         if (Participant is { } participant)
         {
-            return participant.WaitForFenceAsync(Transaction, token, effective);
+            return participant.WaitForFenceAsync(AllTransactions, token, effective);
         }
 
         if (_fence is not ITxFence<TTxToken> fence)
@@ -225,10 +228,13 @@ public sealed class LiveTransactionContext
         User = user;
         _mutationsByTable = mutationsByTable;
         CancellationToken = cancellationToken;
+        AllTransactions = [transaction];
     }
 
     /// <summary>The atomic transaction being persisted.</summary>
     public LiveTransaction Transaction { get; }
+
+    internal IReadOnlyList<LiveTransaction> AllTransactions { get; init; }
 
     /// <summary>The scope's service provider.</summary>
     public IServiceProvider Services { get; }
@@ -290,7 +296,896 @@ public sealed class LiveTransactionContext
         }
 
         var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
-        return participant.WaitForFenceAsync(Transaction, token, effectiveToken);
+        return participant.WaitForFenceAsync(AllTransactions, token, effectiveToken);
+    }
+}
+
+/// <summary>
+/// A manual, multi-step optimistic draft transaction (TanStack DB's <c>createTransaction({ autoCommit: false })</c>).
+/// Each <see cref="Mutate"/> call stages optimistic changes immediately in <see cref="LiveTransactionState.Pending"/>
+/// state across live queries, indexes, and joins without persisting; <see cref="Commit"/> persists every staged mutation
+/// atomically; <see cref="Rollback"/> (or <see cref="Dispose"/> while still <see cref="LiveTransactionState.Pending"/>)
+/// discards all staged changes.
+/// </summary>
+public sealed class LiveDraftTransaction : IDisposable
+{
+    private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
+
+    private abstract record DraftPhase
+    {
+        public sealed record Pending : DraftPhase;
+
+        public sealed record Persisting : DraftPhase;
+
+        public sealed record Completed : DraftPhase;
+
+        public sealed record RolledBack(Exception Error) : DraftPhase;
+    }
+
+    private sealed class OperationWaiter
+    {
+        public ManualResetEventSlim Ready { get; } = new(false);
+
+        public bool GrantedTurn { get; set; }
+    }
+
+    private readonly LiveTransactionRunner _runner;
+    private readonly LiveScope _scope;
+    private readonly IServiceProvider _services;
+    private readonly TimeProvider _time;
+    private readonly Func<LiveTransactionContext, Task>? _defaultPersist;
+    private readonly CancellationTokenSource _abortCts;
+    private readonly List<CancellationTokenSource> _stepCtsList = [];
+    private readonly List<LiveTransaction> _steps = [];
+    private readonly List<ILiveTransactionParticipant> _participants = [];
+    private readonly HashSet<ILiveTransactionParticipant> _participantSet = new(ReferenceEqualityComparer.Instance);
+    private readonly List<LiveTransactionRunner.IDraftTableState> _tableStates = [];
+    private readonly Dictionary<object, LiveTransactionRunner.IDraftTableState> _tableStateByTable = new(ReferenceEqualityComparer.Instance);
+    private readonly Queue<(ILiveTransactionParticipant Participant, LiveTransaction StepTx)> _pendingPublishes = [];
+    private readonly Queue<OperationWaiter> _operationWaiters = [];
+
+    private DraftPhase _phase = new DraftPhase.Pending();
+    private LiveContext? _originContext;
+    private ClaimsPrincipal? _originUser;
+    private bool _operationBusy;
+    private int? _collectingThreadId;
+    private int? _publishingThreadId;
+
+    internal LiveDraftTransaction(
+        LiveTransactionRunner runner,
+        LiveScope scope,
+        IServiceProvider services,
+        TimeProvider time,
+        Func<LiveTransactionContext, Task>? defaultPersist,
+        CancellationToken scopeToken)
+    {
+        _runner = runner;
+        _scope = scope;
+        _services = services;
+        _time = time;
+        _defaultPersist = defaultPersist;
+        _abortCts = CancellationTokenSource.CreateLinkedTokenSource(scopeToken);
+        Transaction = new LiveTransaction(LiveSequence.Next(), time.GetUtcNow())
+        {
+            IsMultiTable = true,
+        };
+        Transaction.SetState(LiveTransactionState.Pending);
+    }
+
+    /// <summary>The umbrella transaction handle representing this draft's lifecycle and persistence completion.</summary>
+    public LiveTransaction Transaction { get; }
+
+    /// <summary>The current lifecycle state of this draft (<see cref="LiveTransactionState.Pending"/> until committed or rolled back).</summary>
+    public LiveTransactionState State => Transaction.State;
+
+    /// <summary><see langword="true"/> when no mutations are currently staged in this draft.</summary>
+    public bool IsEmpty
+    {
+        get
+        {
+            using (_scope.Enter())
+            {
+                return _steps.Count == 0;
+            }
+        }
+    }
+
+    /// <summary>Returns an immutable snapshot of all mutations staged so far on <paramref name="table"/> in this draft.</summary>
+    public IReadOnlyList<TableMutation<TRow, TKey>> MutationsFor<TRow, TKey>(ILiveTable<TRow, TKey> table)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        using (_scope.Enter())
+        {
+            return _tableStateByTable.TryGetValue(table, out var state)
+                ? (IReadOnlyList<TableMutation<TRow, TKey>>)state.SnapshotMutations()
+                : [];
+        }
+    }
+
+    /// <summary>
+    /// Stages another step of optimistic mutations into this draft immediately without persisting. If a validation error
+    /// is thrown (such as updating a missing key), only this <see cref="Mutate"/> call unwinds and earlier draft steps stay intact.
+    /// </summary>
+    public void Mutate(Action<ILiveTransactionBuilder> mutate)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        _runner.ThrowIfDisposed();
+
+        var currentThread = Environment.CurrentManagedThreadId;
+        var ownsTurn = AcquireOperationTurn(nameof(Mutate));
+        try
+        {
+            using (_scope.Enter())
+            {
+                FlushPendingPublishesUnderGate();
+                EnsurePendingForMutateUnderGate();
+                _collectingThreadId = currentThread;
+            }
+
+            LiveTransactionRunner.Builder builder;
+            try
+            {
+                builder = new LiveTransactionRunner.Builder(_services);
+                mutate(builder);
+            }
+            finally
+            {
+                using (_scope.Enter())
+                {
+                    _collectingThreadId = null;
+                }
+            }
+
+            if (builder.Plans.Count == 0)
+            {
+                using (_scope.Enter())
+                {
+                    EnsurePendingForMutateUnderGate();
+                }
+
+                return;
+            }
+
+            var stepTx = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow())
+            {
+                IsMultiTable = true,
+            };
+            stepTx.SetState(LiveTransactionState.Pending);
+            CancellationTokenSource? stepCts = null;
+
+            var holds = new List<IDisposable>(builder.Plans.Count);
+            var stepParticipants = new List<ILiveTransactionParticipant>(builder.Plans.Count);
+            var contextMismatch = false;
+            Exception? externalAbortError = null;
+            var acceptedStep = false;
+
+            try
+            {
+                foreach (var plan in builder.Plans)
+                {
+                    holds.Add(plan.Participant.HoldParticipant());
+                }
+
+                try
+                {
+                    using (_scope.Enter())
+                    {
+                        EnsurePendingForMutateUnderGate();
+                        if (_abortCts.IsCancellationRequested)
+                        {
+                            externalAbortError = new LiveContextChangedException();
+                            AbortDraftUnderGate(externalAbortError, disposeCts: true);
+                        }
+                        else
+                        {
+                            stepCts = CancellationTokenSource.CreateLinkedTokenSource(_abortCts.Token);
+                            stepTx.ConfigureCoordinator(stepCts, (error, initiator) => OnStepExternallyAborted(error, initiator));
+
+                            var stepMutations = new List<(LiveTransactionRunner.ITablePlan Plan, object Mutations)>(builder.Plans.Count);
+                            LiveContext? stepContext = _originContext;
+                            ClaimsPrincipal? stepUser = _originUser;
+
+                            foreach (var plan in builder.Plans)
+                            {
+                                if (stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
+                                {
+                                    break;
+                                }
+
+                                stepParticipants.Add(plan.Participant);
+                                var mutations = plan.StageUnderGate(stepTx, _abortCts.Token, out var tableContext);
+                                if (tableContext is not null)
+                                {
+                                    if (stepContext is not null &&
+                                        (tableContext.Sequence != stepContext.Sequence || !ReferenceEquals(tableContext, stepContext)))
+                                    {
+                                        contextMismatch = true;
+                                        break;
+                                    }
+
+                                    stepContext = tableContext;
+                                    stepUser = tableContext.User;
+                                }
+
+                                stepMutations.Add((plan, mutations));
+                                if (stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
+                                {
+                                    break;
+                                }
+                            }
+
+                            if (contextMismatch || stepTx.State == LiveTransactionState.Failed || _abortCts.IsCancellationRequested)
+                            {
+                                foreach (var participant in stepParticipants)
+                                {
+                                    participant.DiscardUnpublishedParticipantUnderGate(stepTx);
+                                }
+
+                                externalAbortError = stepTx.AbortError ?? new LiveContextChangedException();
+                                stepTx.TryFail(externalAbortError);
+                                AbortDraftUnderGate(externalAbortError, disposeCts: true);
+                            }
+                            else
+                            {
+                                // Record the step into _participants, _steps, and _tableStates BEFORE publishing to table caches,
+                                // so any synchronous Connect() observer reading MutationsFor/IsEmpty or calling Commit/Rollback/Dispose
+                                // sees a complete, untorn draft that includes this step.
+                                foreach (var participant in stepParticipants)
+                                {
+                                    if (_participantSet.Add(participant))
+                                    {
+                                        _participants.Add(participant);
+                                    }
+                                }
+
+                                _originContext = stepContext;
+                                _originUser = stepUser;
+                                _steps.Add(stepTx);
+                                _stepCtsList.Add(stepCts);
+                                acceptedStep = true;
+
+                                foreach (var (plan, mutations) in stepMutations)
+                                {
+                                    if (!_tableStateByTable.TryGetValue(plan.TableKey, out var state))
+                                    {
+                                        state = plan.CreateDraftState();
+                                        _tableStateByTable[plan.TableKey] = state;
+                                        _tableStates.Add(state);
+                                    }
+
+                                    state.AppendFrom(plan, mutations);
+                                }
+
+                                foreach (var participant in stepParticipants)
+                                {
+                                    _pendingPublishes.Enqueue((participant, stepTx));
+                                }
+
+                                FlushPendingPublishesUnderGate();
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) when (!acceptedStep)
+                {
+                    using (_scope.Enter())
+                    {
+                        foreach (var participant in stepParticipants)
+                        {
+                            participant.DiscardUnpublishedParticipantUnderGate(stepTx);
+                        }
+                    }
+
+                    stepTx.TryFail(ex);
+                    throw;
+                }
+                finally
+                {
+                    foreach (var participant in stepParticipants)
+                    {
+                        participant.DrainParticipantAborts();
+                    }
+                }
+            }
+            finally
+            {
+                if (!acceptedStep)
+                {
+                    stepCts?.Dispose();
+                }
+
+                for (var i = holds.Count - 1; i >= 0; i--)
+                {
+                    holds[i].Dispose();
+                }
+            }
+
+            if (externalAbortError is not null)
+            {
+                FinishParticipantsAfterRollback(initiatingParticipant: null);
+                throw new InvalidOperationException("The draft transaction was aborted because the context changed.", externalAbortError);
+            }
+        }
+        finally
+        {
+            if (ownsTurn)
+            {
+                ReleaseOperationTurn();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Atomically persists all mutations staged in this draft using <paramref name="persist"/> (or the draft's default
+    /// <c>persist</c> callback, or built-in local / single-table default persistence when neither is supplied).
+    /// </summary>
+    public LiveTransaction Commit(Func<LiveTransactionContext, Task>? persist = null)
+    {
+        _runner.ThrowIfDisposed();
+        var effectivePersist = persist ?? _defaultPersist;
+
+        var ownsTurn = AcquireOperationTurn(nameof(Commit));
+        try
+        {
+            List<ILiveTransactionParticipant> participantsSnapshot;
+            List<LiveTransaction> stepsSnapshot;
+            Dictionary<object, object> mutationsByTable;
+            LiveContext? originContext;
+            ClaimsPrincipal? originUser;
+            CancellationToken commitToken = default;
+
+            Exception? commitCancelledError = null;
+            using (_scope.Enter())
+            {
+                FlushPendingPublishesUnderGate();
+
+                switch (_phase)
+                {
+                    case DraftPhase.Persisting:
+                    case DraftPhase.Completed:
+                        throw new InvalidOperationException("Commit has already been called on this draft transaction.");
+                    case DraftPhase.RolledBack rb:
+                        throw new InvalidOperationException("Cannot commit a draft transaction that has already been rolled back or aborted.", rb.Error);
+                }
+
+                if (_steps.Count == 0 && effectivePersist is null)
+                {
+                    _phase = new DraftPhase.Completed();
+                    Transaction.TryComplete();
+                    DisposeAbortCtsSafe();
+                    return Transaction;
+                }
+
+                if (effectivePersist is null)
+                {
+                    foreach (var state in _tableStates)
+                    {
+                        state.EnsureDefaultPersistence();
+                    }
+
+                    foreach (var state in _tableStates)
+                    {
+                        if (_tableStates.Count > 1 && !state.Participant.SupportsAtomicCrossTableDefaultPersist)
+                        {
+                            throw new InvalidOperationException(
+                                "Committing a multi-table draft transaction touching tables with custom persistence handlers requires an explicit 'persist' callback so earlier tables cannot commit before a later table fails.");
+                        }
+
+                        if (state.TotalOperationCount > 1 && !state.Participant.SupportsMultiMutationDefaultPersist)
+                        {
+                            throw new InvalidOperationException(
+                                "Committing multiple mutations on a table with custom item handlers requires an OnBatch handler on the table or an explicit 'persist' callback.");
+                        }
+                    }
+                }
+
+                if (_abortCts.IsCancellationRequested)
+                {
+                    commitCancelledError = new LiveContextChangedException();
+                    AbortDraftUnderGate(commitCancelledError, disposeCts: true);
+                    participantsSnapshot = [];
+                    stepsSnapshot = [];
+                    mutationsByTable = [];
+                    originContext = null;
+                    originUser = null;
+                }
+                else
+                {
+                    commitToken = _abortCts.Token;
+                    _phase = new DraftPhase.Persisting();
+                    Transaction.SetState(LiveTransactionState.Persisting);
+                    for (var i = 0; i < _steps.Count; i++)
+                    {
+                        _steps[i].SetState(LiveTransactionState.Persisting);
+                    }
+
+                    if (_steps.Count > 1)
+                    {
+                        var mergedSet = new HashSet<LiveTransaction>(_steps, ReferenceEqualityComparer.Instance);
+                        for (var i = 0; i < _participants.Count; i++)
+                        {
+                            _participants[i].ClearIntraGroupSupersedingDeletesUnderGate(mergedSet);
+                        }
+                    }
+
+                    participantsSnapshot = [.. _participants];
+                    stepsSnapshot = [.. _steps];
+                    mutationsByTable = new Dictionary<object, object>(_tableStates.Count, ReferenceEqualityComparer.Instance);
+                    foreach (var state in _tableStates)
+                    {
+                        mutationsByTable[state.TableKey] = state.SnapshotMutations();
+                    }
+
+                    originContext = _originContext;
+                    originUser = _originUser;
+                }
+            }
+
+            if (commitCancelledError is not null)
+            {
+                FinishParticipantsAfterRollback(initiatingParticipant: null);
+                throw new InvalidOperationException("Cannot commit a draft transaction that was aborted by a context change.", commitCancelledError);
+            }
+
+            originContext ??= _runner.ResolveCurrentContext();
+            originUser ??= originContext?.User ?? Anonymous;
+            var context = new LiveTransactionContext(Transaction, _services, originUser, mutationsByTable, commitToken)
+            {
+                OriginContext = originContext,
+                AllTransactions = stepsSnapshot.Count > 0 ? stepsSnapshot : [Transaction],
+            };
+
+            Task persistTask;
+            try
+            {
+                persistTask = (effectivePersist is not null
+                    ? effectivePersist(context)
+                    : LiveTransactionRunner.PersistAllParticipantsDefaultAsync(participantsSnapshot, Transaction, stepsSnapshot, commitToken))
+                    ?? Task.CompletedTask;
+            }
+#pragma warning disable CA1031
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                FailCommittedDraft(participantsSnapshot, stepsSnapshot, ex);
+                return Transaction;
+            }
+
+            if (persistTask.IsCompletedSuccessfully && !context.HasPostPersistRefreshes)
+            {
+                CompleteCommittedDraft(participantsSnapshot, stepsSnapshot);
+            }
+            else
+            {
+                _ = AwaitCommittedDraftAsync(participantsSnapshot, stepsSnapshot, persistTask, context);
+            }
+
+            return Transaction;
+        }
+        finally
+        {
+            if (ownsTurn)
+            {
+                ReleaseOperationTurn();
+            }
+        }
+    }
+
+    /// <summary>Commits this draft and awaits <see cref="LiveTransaction.IsPersisted"/>.</summary>
+    public Task CommitAsync(Func<LiveTransactionContext, Task>? persist = null) => Commit(persist).IsPersisted;
+
+    /// <summary>
+    /// Explicitly rolls back all optimistic mutations staged in this draft. Idempotent while pending or already rolled back;
+    /// throws <see cref="InvalidOperationException"/> if <see cref="Commit"/> has already started.
+    /// </summary>
+    public void Rollback()
+    {
+        var didRollback = false;
+        using (_scope.Enter())
+        {
+            if (_collectingThreadId == Environment.CurrentManagedThreadId)
+            {
+                throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
+            }
+
+            switch (_phase)
+            {
+                case DraftPhase.RolledBack:
+                    return;
+                case DraftPhase.Persisting:
+                case DraftPhase.Completed:
+                    throw new InvalidOperationException("Cannot manually roll back a draft transaction after Commit has started.");
+                case DraftPhase.Pending:
+                    AbortDraftUnderGate(new LiveDraftRolledBackException(), disposeCts: true);
+                    didRollback = true;
+                    break;
+            }
+        }
+
+        if (didRollback)
+        {
+            FinishParticipantsAfterRollback(initiatingParticipant: null);
+        }
+    }
+
+    /// <summary>
+    /// Disposes the draft handle, automatically rolling back any staged optimistic mutations if the draft is still
+    /// <see cref="LiveTransactionState.Pending"/> (leaving an already-committing or committed draft untouched).
+    /// </summary>
+    public void Dispose()
+    {
+        var didRollback = false;
+        using (_scope.Enter())
+        {
+            if (_phase is DraftPhase.Pending)
+            {
+                AbortDraftUnderGate(new LiveDraftRolledBackException(), disposeCts: true);
+                didRollback = true;
+            }
+        }
+
+        if (didRollback)
+        {
+            FinishParticipantsAfterRollback(initiatingParticipant: null);
+        }
+    }
+
+    private bool AcquireOperationTurn(string operationName)
+    {
+        var currentThread = Environment.CurrentManagedThreadId;
+        var callerAlreadyHeldScope = _scope.IsEntered;
+        OperationWaiter? waiter = null;
+
+        using (_scope.Enter())
+        {
+            if (_collectingThreadId == currentThread)
+            {
+                throw new InvalidOperationException("Cannot call Mutate, Commit, or Rollback re-entrantly from inside a draft Mutate callback.");
+            }
+
+            if (_publishingThreadId == currentThread)
+            {
+                return false;
+            }
+
+            if (!_operationBusy)
+            {
+                _operationBusy = true;
+                return true;
+            }
+
+            if (_phase is DraftPhase.RolledBack rb)
+            {
+                throw new InvalidOperationException(
+                    operationName == nameof(Commit)
+                        ? "Cannot commit a draft transaction that has already been rolled back or aborted."
+                        : "Cannot stage mutations on a draft transaction that has already been rolled back or aborted.",
+                    rb.Error);
+            }
+
+            if (callerAlreadyHeldScope)
+            {
+                throw new InvalidOperationException($"Cannot call {operationName} from inside a scope delivery callback while another thread is mutating the draft.");
+            }
+
+            waiter = new OperationWaiter();
+            _operationWaiters.Enqueue(waiter);
+        }
+
+        try
+        {
+            waiter.Ready.Wait();
+        }
+        finally
+        {
+            waiter.Ready.Dispose();
+        }
+
+        if (!waiter.GrantedTurn)
+        {
+            using (_scope.Enter())
+            {
+                if (_phase is DraftPhase.RolledBack rb)
+                {
+                    throw new InvalidOperationException(
+                        operationName == nameof(Commit)
+                            ? "Cannot commit a draft transaction that has already been rolled back or aborted."
+                            : "Cannot stage mutations on a draft transaction that has already been rolled back or aborted.",
+                        rb.Error);
+                }
+
+                throw new InvalidOperationException($"Cannot {operationName} a draft transaction after Commit has started.");
+            }
+        }
+
+        return true;
+    }
+
+    private void ReleaseOperationTurn()
+    {
+        OperationWaiter? next = null;
+        using (_scope.Enter())
+        {
+            if (_operationWaiters.TryDequeue(out next))
+            {
+                next.GrantedTurn = true;
+            }
+            else
+            {
+                _operationBusy = false;
+            }
+        }
+
+        next?.Ready.Set();
+    }
+
+    private void WakeAllWaitersWithoutTurnUnderGate()
+    {
+        while (_operationWaiters.TryDequeue(out var waiter))
+        {
+            waiter.GrantedTurn = false;
+            waiter.Ready.Set();
+        }
+    }
+
+    private void FlushPendingPublishesUnderGate()
+    {
+        if (_pendingPublishes.Count == 0)
+        {
+            return;
+        }
+
+        var prevPublishingThread = _publishingThreadId;
+        _publishingThreadId = Environment.CurrentManagedThreadId;
+        try
+        {
+            while (_phase is DraftPhase.Pending && _pendingPublishes.TryDequeue(out var pending))
+            {
+                pending.Participant.PublishStagedParticipantUnderGate(pending.StepTx);
+            }
+        }
+        finally
+        {
+            // If a Connect() subscriber threw an exception while the draft is still Pending, finish publishing any
+            // remaining tables of the already-recorded step so _pendingStagedKeys stays consistent across tables.
+            while (_phase is DraftPhase.Pending && _pendingPublishes.TryDequeue(out var remaining))
+            {
+                try
+                {
+                    remaining.Participant.PublishStagedParticipantUnderGate(remaining.StepTx);
+                }
+#pragma warning disable CA1031
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                }
+            }
+
+            _publishingThreadId = prevPublishingThread;
+        }
+    }
+
+    private void EnsurePendingForMutateUnderGate()
+    {
+        switch (_phase)
+        {
+            case DraftPhase.Pending:
+                return;
+            case DraftPhase.RolledBack rb:
+                throw new InvalidOperationException("Cannot stage mutations on a draft transaction that has already been rolled back or aborted.", rb.Error);
+            default:
+                throw new InvalidOperationException("Cannot stage mutations on a draft transaction after Commit has started.");
+        }
+    }
+
+    private void OnStepExternallyAborted(Exception error, object? initiatingParticipant)
+    {
+        var didAbort = false;
+        using (_scope.Enter())
+        {
+            if (_phase is DraftPhase.Pending or DraftPhase.Persisting)
+            {
+                AbortDraftUnderGate(error, disposeCts: _phase is DraftPhase.Pending);
+                didAbort = true;
+            }
+        }
+
+        if (didAbort)
+        {
+            FinishParticipantsAfterRollback(initiatingParticipant);
+        }
+    }
+
+    private void AbortDraftUnderGate(Exception error, bool disposeCts)
+    {
+        _phase = new DraftPhase.RolledBack(error);
+        _pendingPublishes.Clear();
+        WakeAllWaitersWithoutTurnUnderGate();
+        for (var i = _steps.Count - 1; i >= 0; i--)
+        {
+            var stepTx = _steps[i];
+            for (var p = 0; p < _participants.Count; p++)
+            {
+                _participants[p].RollBackParticipantUnderGate(stepTx, error);
+            }
+
+            stepTx.TryFail(error);
+        }
+
+        _tableStates.Clear();
+        _tableStateByTable.Clear();
+        Transaction.TryFail(error);
+        if (disposeCts)
+        {
+            DisposeAbortCtsSafe();
+        }
+        else
+        {
+            CancelAbortCtsSafe();
+        }
+    }
+
+    private void FinishParticipantsAfterRollback(object? initiatingParticipant)
+    {
+        ILiveTransactionParticipant[] snapshot;
+        using (_scope.Enter())
+        {
+            snapshot = [.. _participants];
+        }
+
+        foreach (var participant in snapshot)
+        {
+            participant.DrainParticipantAborts();
+            if (!ReferenceEquals(participant, initiatingParticipant))
+            {
+                participant.UpdateAttachmentParticipant();
+            }
+        }
+    }
+
+    private async Task AwaitCommittedDraftAsync(
+        List<ILiveTransactionParticipant> participants,
+        List<LiveTransaction> steps,
+        Task persistTask,
+        LiveTransactionContext context)
+    {
+        try
+        {
+            await persistTask.ConfigureAwait(false);
+            if (context.HasPostPersistRefreshes)
+            {
+                await context.AwaitPostPersistRefreshesAsync().ConfigureAwait(false);
+            }
+        }
+#pragma warning disable CA1031
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            FailCommittedDraft(participants, steps, ex);
+            return;
+        }
+
+        CompleteCommittedDraft(participants, steps);
+    }
+
+    private void CompleteCommittedDraft(List<ILiveTransactionParticipant> participants, List<LiveTransaction> steps)
+    {
+        var completed = false;
+        using (_scope.Enter())
+        {
+            if (_phase is not DraftPhase.Persisting || Transaction.State == LiveTransactionState.Failed)
+            {
+                DisposeAbortCtsSafe();
+                return;
+            }
+
+            _phase = new DraftPhase.Completed();
+            for (var i = 0; i < steps.Count; i++)
+            {
+                var stepTx = steps[i];
+                foreach (var participant in participants)
+                {
+                    participant.CompleteParticipantUnderGate(stepTx);
+                }
+
+                stepTx.TryComplete();
+            }
+
+            Transaction.TryComplete();
+            DisposeAbortCtsSafe();
+            completed = true;
+        }
+
+        if (completed)
+        {
+            foreach (var participant in participants)
+            {
+                participant.DrainParticipantAborts();
+                participant.UpdateAttachmentParticipant();
+            }
+        }
+    }
+
+    private void FailCommittedDraft(List<ILiveTransactionParticipant> participants, List<LiveTransaction> steps, Exception error)
+    {
+        var failedNow = false;
+        using (_scope.Enter())
+        {
+            if (_phase is DraftPhase.RolledBack or DraftPhase.Completed)
+            {
+                DisposeAbortCtsSafe();
+                return;
+            }
+
+            _phase = new DraftPhase.RolledBack(error);
+            for (var i = steps.Count - 1; i >= 0; i--)
+            {
+                var stepTx = steps[i];
+                foreach (var participant in participants)
+                {
+                    participant.RollBackParticipantUnderGate(stepTx, error);
+                }
+
+                stepTx.TryFail(error);
+            }
+
+            _tableStates.Clear();
+            _tableStateByTable.Clear();
+            Transaction.TryFail(error);
+            DisposeAbortCtsSafe();
+            failedNow = true;
+        }
+
+        if (failedNow)
+        {
+            foreach (var participant in participants)
+            {
+                participant.DrainParticipantAborts();
+                participant.UpdateAttachmentParticipant();
+            }
+        }
+    }
+
+    private void CancelAbortCtsSafe()
+    {
+        try
+        {
+            _abortCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (AggregateException)
+        {
+        }
+    }
+
+    private void DisposeAbortCtsSafe()
+    {
+        CancelAbortCtsSafe();
+
+        for (var i = 0; i < _stepCtsList.Count; i++)
+        {
+            try
+            {
+                _stepCtsList[i].Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        _stepCtsList.Clear();
+
+        try
+        {
+            _abortCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 }
 
@@ -324,6 +1219,15 @@ public interface ILiveTransactions
         Action<TInput, ILiveTransactionBuilder> onMutate,
         Func<LivePacedContext, Task> persist,
         LivePacingStrategy strategy);
+
+    /// <summary>
+    /// Opens a manual draft transaction (TanStack DB's <c>createTransaction({ autoCommit: false })</c>): each
+    /// <see cref="LiveDraftTransaction.Mutate"/> call stages optimistic changes immediately in
+    /// <see cref="LiveTransactionState.Pending"/> state without persisting, <see cref="LiveDraftTransaction.Commit"/>
+    /// persists every staged mutation atomically, and <see cref="LiveDraftTransaction.Rollback"/> (or
+    /// <see cref="LiveDraftTransaction.Dispose"/> while still pending) discards all staged mutations.
+    /// </summary>
+    LiveDraftTransaction BeginDraft(Func<LiveTransactionContext, Task>? persist = null);
 }
 
 /// <summary>
@@ -496,9 +1400,15 @@ internal interface ILiveTransactionParticipant
 
     Task PersistParticipantDefaultAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
+    Task PersistParticipantDefaultAsync(LiveTransaction umbrellaTransaction, IReadOnlyList<LiveTransaction> transactions, CancellationToken cancellationToken);
+
     Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
+    Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction umbrellaTransaction, IReadOnlyList<LiveTransaction> transactions, CancellationToken cancellationToken);
+
     Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken);
+
+    Task WaitForFenceAsync<TTxToken>(IReadOnlyList<LiveTransaction> transactions, TTxToken token, CancellationToken cancellationToken);
 }
 
 internal interface ILiveTableBatchTarget<TRow, TKey> : ILiveTransactionParticipant
@@ -552,6 +1462,14 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         ObjectDisposedException.ThrowIf(_disposed, this);
         return new LivePacedMutations<TInput>(this, onMutate, persist, strategy, time, _scope);
     }
+
+    public LiveDraftTransaction BeginDraft(Func<LiveTransactionContext, Task>? persist = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return new LiveDraftTransaction(this, _scope, services, time, persist, _scopeCts.Token);
+    }
+
+    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
 
     public LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null)
     {
@@ -796,7 +1714,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         }
     }
 
-    private LiveContext? ResolveCurrentContext()
+    internal LiveContext? ResolveCurrentContext()
     {
         LiveContext? found = null;
         using (liveContext.Context.Subscribe(c => found = c, _ => { }))
@@ -809,6 +1727,13 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
     private static Task PersistAllParticipantsDefaultAsync(
         List<ILiveTransactionParticipant> participants,
         LiveTransaction transaction,
+        CancellationToken cancellationToken) =>
+        PersistAllParticipantsDefaultAsync(participants, transaction, [transaction], cancellationToken);
+
+    internal static Task PersistAllParticipantsDefaultAsync(
+        List<ILiveTransactionParticipant> participants,
+        LiveTransaction umbrellaTransaction,
+        IReadOnlyList<LiveTransaction> transactions,
         CancellationToken cancellationToken)
     {
         if (participants.Count == 0)
@@ -818,14 +1743,15 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
 
         if (participants.Count == 1)
         {
-            return participants[0].PersistParticipantDefaultAsync(transaction, cancellationToken);
+            return participants[0].PersistParticipantDefaultAsync(umbrellaTransaction, transactions, cancellationToken);
         }
 
-        return RunTwoPhaseLocalAsync(participants, transaction, cancellationToken);
+        return RunTwoPhaseLocalAsync(participants, umbrellaTransaction, transactions, cancellationToken);
 
         static async Task RunTwoPhaseLocalAsync(
             List<ILiveTransactionParticipant> list,
             LiveTransaction tx,
+            IReadOnlyList<LiveTransaction> txs,
             CancellationToken ct)
         {
             var ordered = list.OrderBy(static p => p.ParticipantOrderId).ToArray();
@@ -834,7 +1760,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
             {
                 foreach (var participant in ordered)
                 {
-                    var item = await participant.PrepareLocalParticipantAsync(tx, ct).ConfigureAwait(false);
+                    var item = await participant.PrepareLocalParticipantAsync(tx, txs, ct).ConfigureAwait(false);
                     if (item is not null)
                     {
                         prepared.Add(item);
@@ -973,7 +1899,57 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         }
     }
 
-    private interface ITablePlan
+    internal interface IDraftTableState
+    {
+        object TableKey { get; }
+
+        int TotalOperationCount { get; }
+
+        ILiveTransactionParticipant Participant { get; }
+
+        void AppendFrom(ITablePlan plan, object mutations);
+
+        void EnsureDefaultPersistence();
+
+        object SnapshotMutations();
+    }
+
+    private sealed class DraftTableState<TRow, TKey>(ILiveTable<TRow, TKey> table, ILiveTableBatchTarget<TRow, TKey> target) : IDraftTableState
+        where TRow : notnull
+        where TKey : notnull
+    {
+        private readonly List<StagedOp<TRow, TKey>> _operations = [];
+        private readonly List<TableMutation<TRow, TKey>> _mutations = [];
+
+        public object TableKey => table;
+
+        public int TotalOperationCount => _operations.Count;
+
+        public ILiveTransactionParticipant Participant => target;
+
+        public void AppendFrom(ITablePlan plan, object mutations)
+        {
+            var typedPlan = (TablePlan<TRow, TKey>)plan;
+            _operations.AddRange(typedPlan.Operations);
+            _mutations.AddRange((IReadOnlyList<TableMutation<TRow, TKey>>)mutations);
+        }
+
+        public void EnsureDefaultPersistence()
+        {
+            if (target.FindUnpersistable(_operations) is { } kind)
+            {
+                throw new LiveMissingHandlerException(
+                    kind,
+                    $"{LiveTable<TRow, TKey>.Describe(kind)} on ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}> in BeginDraft(...) / Commit(...) has nothing to persist it: " +
+                    $"the table has no OnBatch or On{kind} handler and no persist callback was passed. Pass persist to " +
+                    "BeginDraft(...) or Commit(...), or configure the table's handlers.");
+            }
+        }
+
+        public object SnapshotMutations() => _mutations.ToArray();
+    }
+
+    internal interface ITablePlan
     {
         object TableKey { get; }
 
@@ -985,6 +1961,8 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
         void EnsureDefaultPersistence();
 
         object StageUnderGate(LiveTransaction transaction, CancellationToken cancellationToken, out LiveContext? context);
+
+        IDraftTableState CreateDraftState();
     }
 
     private sealed class TablePlan<TRow, TKey>(ILiveTable<TRow, TKey> table, ILiveTableBatchTarget<TRow, TKey> target) : ITablePlan
@@ -1013,9 +1991,11 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
 
         public object StageUnderGate(LiveTransaction transaction, CancellationToken cancellationToken, out LiveContext? context) =>
             target.StageParticipantUnderGate(transaction, Operations, cancellationToken, out context);
+
+        public IDraftTableState CreateDraftState() => new DraftTableState<TRow, TKey>(table, target);
     }
 
-    private sealed class Builder(IServiceProvider services) : ILiveTransactionBuilder
+    internal sealed class Builder(IServiceProvider services) : ILiveTransactionBuilder
     {
         private readonly Dictionary<object, ITablePlan> _byTable = new(ReferenceEqualityComparer.Instance);
 

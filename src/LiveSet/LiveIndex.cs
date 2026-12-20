@@ -3,6 +3,7 @@ using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using DynamicData;
 
@@ -499,6 +500,9 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     }
 
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<TValue?> value) =>
+        LookupSlots(value.Select(static v => v is not null ? Slot.Of(v) : Slot.None));
+
+    internal IObservable<IChangeSet<TRow, TKey>> LookupSlots(IObservable<Slot> slots) =>
         Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
             var built = Acquire();
@@ -562,7 +566,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
             try
             {
-                subscription = FollowGroups(built, value, DeliverNext, Fault, Complete);
+                subscription = FollowGroups(built, slots, DeliverNext, Fault, Complete);
                 if (Volatile.Read(ref ended) != 0)
                 {
                     subscription.Dispose();
@@ -589,7 +593,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
     // notifications are serialized and drained outside locks so downstream callbacks may freely call Lookup or mutate ReactiveVars.
     private static IDisposable FollowGroups(
         Built built,
-        IObservable<TValue?> values,
+        IObservable<Slot> slots,
         Action<IChangeSet<TRow, TKey>> onNext,
         Action<Exception> onError,
         Action onCompleted)
@@ -788,7 +792,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         {
             lock (queryGate)
             {
-                if (disposed || !watchedSlot.HasValue || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
+                if (disposed || !watchedSlot.HasGroup || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
                 {
                     return;
                 }
@@ -838,7 +842,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             Drain();
         }
 
-        void OnValue(TValue? value)
+        void OnSlot(Slot nextSlot)
         {
             lock (queryGate)
             {
@@ -847,10 +851,9 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                     return;
                 }
 
-                var nextSlot = value is not null ? Slot.Of(value) : Slot.None;
                 if (hasSeenValue &&
-                    watchedSlot.HasValue == nextSlot.HasValue &&
-                    (!nextSlot.HasValue || valueComparer.Equals(watchedSlot.Value!, nextSlot.Value!)))
+                    watchedSlot.Kind == nextSlot.Kind &&
+                    (nextSlot.Kind != SlotKind.Value || valueComparer.Equals(watchedSlot.Value!, nextSlot.Value!)))
                 {
                     return;
                 }
@@ -929,9 +932,9 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
         if (!skipValues)
         {
-            // Do not forward values.OnCompleted: Is(constant) uses Observable.Return(constant), which completes immediately
+            // Do not forward slots.OnCompleted: Is(constant) uses Observable.Return(constant), which completes immediately
             // while the query stays live until built.Completed fires on table/scope disposal.
-            subscriptions.Add(values.Subscribe(OnValue, EnqueueError));
+            subscriptions.Add(slots.Subscribe(OnSlot, EnqueueError));
         }
 
         return Disposable.Create(() =>
@@ -1049,15 +1052,27 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
         built.Dispose();
     }
 
+    internal enum SlotKind : byte
+    {
+        None = 0,
+        Null = 1,
+        Value = 2,
+    }
+
     /// <summary>
-    /// A group key: an indexed value, or <see cref="None"/> (no value, or a selector that threw), which no lookup can
-    /// produce and so no lookup matches.
+    /// A group key: an indexed non-null <see cref="SlotKind.Value"/>, <see cref="SlotKind.Null"/> (when the selector
+    /// returned <see langword="null"/>, matchable by <c>Where(r =&gt; r.Prop == null)</c> while ignored by <c>index.Is(null)</c>),
+    /// or <see cref="None"/> (a selector that threw, or an explicit <c>index.Is(null)</c> lookup, which matches no group).
     /// </summary>
-    private readonly record struct Slot(bool HasValue, TValue? Value)
+    internal readonly record struct Slot(SlotKind Kind, TValue? Value)
     {
         public static Slot None => default;
 
-        public static Slot Of(TValue value) => new(true, value);
+        public static Slot Null => new(SlotKind.Null, default);
+
+        public static Slot Of(TValue value) => new(SlotKind.Value, value);
+
+        public bool HasGroup => Kind != SlotKind.None;
     }
 
     private sealed class WatcherEntry(
@@ -1122,7 +1137,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             lock (_dataGate)
             {
                 DetachWatcherCore(previousSlot, previousWatcher);
-                if (!nextSlot.HasValue || IsTerminated)
+                if (!nextSlot.HasGroup || IsTerminated)
                 {
                     nextWatcher = null;
                     return null;
@@ -1164,7 +1179,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             }
 
             entry.Deactivate();
-            if (slot.HasValue && _watchers.TryGetValue(slot, out var list) && list.Remove(entry) && list.Count == 0)
+            if (slot.HasGroup && _watchers.TryGetValue(slot, out var list) && list.Remove(entry) && list.Count == 0)
             {
                 _watchers.Remove(slot);
             }
@@ -1189,7 +1204,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
                 void MarkTouched(Slot slot, TKey key, bool updated = false, bool refreshed = false)
                 {
-                    if (!slot.HasValue || !_watchers.ContainsKey(slot))
+                    if (!slot.HasGroup || !_watchers.ContainsKey(slot))
                     {
                         return;
                     }
@@ -1216,7 +1231,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
                 void RemoveFromGroup(Slot slot, TKey key)
                 {
-                    if (slot.HasValue && _groups.TryGetValue(slot, out var group) && group.Remove(key) && group.Count == 0)
+                    if (slot.HasGroup && _groups.TryGetValue(slot, out var group) && group.Remove(key) && group.Count == 0)
                     {
                         _groups.Remove(slot);
                     }
@@ -1224,7 +1239,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
                 void SetInGroup(Slot slot, TKey key, TRow row)
                 {
-                    if (!slot.HasValue)
+                    if (!slot.HasGroup)
                     {
                         return;
                     }
@@ -1243,7 +1258,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                     if (change.Reason == ChangeReason.Remove)
                     {
                         _failures.Remove(change.Key);
-                        if (_rows.Remove(change.Key, out var prev) && prev.Slot.HasValue)
+                        if (_rows.Remove(change.Key, out var prev) && prev.Slot.HasGroup)
                         {
                             RemoveFromGroup(prev.Slot, change.Key);
                             MarkTouched(prev.Slot, change.Key);
@@ -1257,7 +1272,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                         Slot nextSlot;
                         try
                         {
-                            nextSlot = selector(change.Current) is { } v ? Slot.Of(v) : Slot.None;
+                            nextSlot = selector(change.Current) is { } v ? Slot.Of(v) : Slot.Null;
                             _failures.Remove(change.Key);
                         }
 #pragma warning disable CA1031 // Reported to the queries on the index.
@@ -1359,5 +1374,102 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             Failure.Dispose();
             Completed.Dispose();
         }
+    }
+}
+
+internal interface IRegisteredTableIndex<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    PropertyInfo Property { get; }
+
+    object IndexInstance { get; }
+
+    bool SupportsAutomaticRouting { get; }
+
+    bool IsBuiltOn(ILiveTable<TRow, TKey> table);
+
+    bool TryBindEquality(object? rawValue, bool isNullLookup, out object lookupToken);
+
+    IObservable<IChangeSet<TRow, TKey>> LookupConstant(ILiveTable<TRow, TKey> table, object lookupToken);
+
+    IObservable<IChangeSet<TRow, TKey>> LookupReactive(ILiveTable<TRow, TKey> table, IObservable<object> lookupTokens);
+}
+
+internal sealed class RegisteredTableIndex<TRow, TKey, TValue>(
+    PropertyInfo property,
+    LiveIndex<TRow, TValue> index) : IRegisteredTableIndex<TRow, TKey>
+    where TRow : notnull
+    where TKey : notnull
+{
+    private readonly Type _underlyingType = Nullable.GetUnderlyingType(typeof(TValue)) ?? typeof(TValue);
+    private readonly bool _canHoldNull = default(TValue) is null;
+
+    public PropertyInfo Property { get; } = property;
+
+    public LiveIndex<TRow, TValue> Index { get; } = index;
+
+    public object IndexInstance => Index;
+
+    public bool SupportsAutomaticRouting =>
+        _underlyingType != typeof(float) && _underlyingType != typeof(double);
+
+    public bool IsBuiltOn(ILiveTable<TRow, TKey> table) =>
+        LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect).IsBuilt;
+
+    public bool TryBindEquality(object? rawValue, bool isNullLookup, out object lookupToken)
+    {
+        if (!SupportsAutomaticRouting)
+        {
+            lookupToken = default!;
+            return false;
+        }
+
+        if (isNullLookup || rawValue is null)
+        {
+            // If TValue is a non-nullable value type (e.g. int), IS NULL matches 0 rows (Slot.None).
+            lookupToken = _canHoldNull
+                ? LiveIndexHost<TRow, TKey, TValue>.Slot.Null
+                : LiveIndexHost<TRow, TKey, TValue>.Slot.None;
+            return true;
+        }
+
+        if (rawValue is TValue direct)
+        {
+            lookupToken = LiveIndexHost<TRow, TKey, TValue>.Slot.Of(direct);
+            return true;
+        }
+
+        try
+        {
+            var converted = LiveSubsetTranslator.ConvertValue(rawValue, _underlyingType);
+            if (converted is TValue typed
+                && Equals(LiveSubsetTranslator.ConvertValue(converted, rawValue.GetType()), rawValue))
+            {
+                lookupToken = LiveIndexHost<TRow, TKey, TValue>.Slot.Of(typed);
+                return true;
+            }
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+
+        lookupToken = default!;
+        return false;
+    }
+
+    public IObservable<IChangeSet<TRow, TKey>> LookupConstant(ILiveTable<TRow, TKey> table, object lookupToken)
+    {
+        var slot = (LiveIndexHost<TRow, TKey, TValue>.Slot)lookupToken;
+        return LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect)
+            .LookupSlots(Observable.Return(slot));
+    }
+
+    public IObservable<IChangeSet<TRow, TKey>> LookupReactive(ILiveTable<TRow, TKey> table, IObservable<object> lookupTokens)
+    {
+        var host = LiveIndexHost<TRow, TKey, TValue>.For(table, Index, table.Connect);
+        return host.LookupSlots(lookupTokens.Select(static tok => (LiveIndexHost<TRow, TKey, TValue>.Slot)tok));
     }
 }

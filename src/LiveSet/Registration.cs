@@ -377,6 +377,55 @@ public sealed class LiveTableBuilder<TRow, TKey>
         configure?.Invoke(Options.SubsetOptions);
         return this;
     }
+
+    /// <summary>
+    /// Registers an expression-backed equality index on <paramref name="selector"/> so standard <c>Where</c> predicates
+    /// (including reactive <see cref="ReactiveVar{T}"/> and <see cref="IObservable{T}"/> parameters) and <see cref="LiveSubset"/>
+    /// queries automatically route equality lookups on that property through a shared $O(1)$ in-memory index on
+    /// <see cref="LiveSyncMode.Eager"/> tables.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(Expression<Func<TRow, TValue>> selector)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        return AddIndex(LiveIndex.By(selector));
+    }
+
+    /// <summary>
+    /// Registers an expression-backed <see cref="LiveIndex{TRow, TValue}"/> (created with
+    /// <see cref="LiveIndex.By{TRow, TValue}(Expression{Func{TRow, TValue}})"/>) on this table so standard <c>Where</c>
+    /// equality predicates and <c>table.Where(index.Is(...))</c> share the exact same $O(1)$ index buckets.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> AddIndex<TValue>(LiveIndex<TRow, TValue> index)
+    {
+        ArgumentNullException.ThrowIfNull(index);
+        if (index.Expression is not { } selector)
+        {
+            throw new ArgumentException(
+                "Table-registered indexes require an expression-backed LiveIndex created with LiveIndex.By(row => row.Property) or builder.AddIndex(row => row.Property).",
+                nameof(index));
+        }
+
+        var body = LiveColumnResolver<TRow>.StripConvert(selector.Body);
+        if (body is not MemberExpression { Member: PropertyInfo prop, Expression: { } target }
+            || LiveColumnResolver<TRow>.StripConvert(target) != selector.Parameters[0])
+        {
+            throw new ArgumentException("Index selector must access a direct public property of the row.", nameof(index));
+        }
+
+        var registered = new RegisteredTableIndex<TRow, TKey, TValue>(prop, index);
+        var list = Options.RegisteredIndexes ??= [];
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i].Property.Name, prop.Name, StringComparison.Ordinal))
+            {
+                list[i] = registered;
+                return this;
+            }
+        }
+
+        list.Add(registered);
+        return this;
+    }
 }
 
 /// <summary>A table's configuration, registered as a singleton.</summary>
@@ -431,6 +480,8 @@ public sealed class LiveTableOptions<TRow, TKey>
     internal Dictionary<string, string>? ColumnMappings { get; set; }
 
     internal Func<TRow, string, (bool Found, object? Value)>? DynamicColumnGetter { get; set; }
+
+    internal List<IRegisteredTableIndex<TRow, TKey>>? RegisteredIndexes { get; set; }
 
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;

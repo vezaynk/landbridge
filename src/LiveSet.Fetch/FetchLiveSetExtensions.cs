@@ -321,7 +321,7 @@ public static class FetchLiveSetExtensions
         Func<TimeSpan, CancellationToken, Task>? refresh;
         if (context.Participant is LiveTable<TRow, TKey> live)
         {
-            refresh = ExecuteOnLiveTable(live, context.Transaction, context.Context, Optional<TKey>.None, write);
+            refresh = ExecuteOnLiveTable(live, context.AllTransactions, context.Context, Optional<TKey>.None, write);
         }
         else
         {
@@ -402,7 +402,7 @@ public static class FetchLiveSetExtensions
             throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
         }
 
-        var refresh = ExecuteOnLiveTable(live, [context.Transaction], context.OriginContext, Optional<TKey>.None, write);
+        var refresh = ExecuteOnLiveTable(live, context.AllTransactions, context.OriginContext, Optional<TKey>.None, write);
         if (refresh is not null)
         {
             context.AddPostPersistRefresh(ct => refresh(TimeSpan.FromSeconds(30), ct));

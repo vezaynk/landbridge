@@ -263,9 +263,18 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   `ILiveTransactions.CreateAction<TInput>(mutate, persist)` (and `AddLiveSet().AddAction(...)`) wraps a reusable domain
   command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
 - **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Task IsPersisted` (faults with the
-  handler's exception) and an id. Transactions auto-commit: `Insert`/`Update`/`Delete`, `Batch`,
-  `ILiveTransactions.Execute`, and `LiveAction` apply their optimistic changes atomically and start persisting
-  immediately (`Pending` is reserved for v1.1 manual `autoCommit: false` transactions; §10, §6.3).
+  handler's exception, or `LiveDraftRolledBackException` when a manual draft is rolled back) and an id. Standard
+  mutations auto-commit: `Insert`/`Update`/`Delete`, `Batch`, `ILiveTransactions.Execute`, and `LiveAction` apply their
+  optimistic changes atomically and enter `Persisting` immediately.
+- **Manual draft transactions (`BeginDraft` / `LiveDraftTransaction`).** `ILiveTransactions.BeginDraft(persist = null)`
+  mirrors TanStack DB's `createTransaction({ autoCommit: false })`. Each `draft.Mutate(Action<ILiveTransactionBuilder>)`
+  stages an optimistic step in `LiveTransactionState.Pending` (visible immediately across queries, joins, indexes, and
+  `ConnectWithMetadata()` in the current scope while isolated from other scopes); a synchronous validation error in a
+  later `Mutate` unwinds only that step while keeping earlier steps intact. `draft.Commit(persist = null)` /
+  `draft.CommitAsync(persist = null)` transitions all staged steps and `draft.Transaction` to `Persisting`, clears
+  intra-draft superseding-delete tombstones, and persists atomically via `persist`, single-table default handlers, or
+  two-phase local commit. `draft.Rollback()` (and `draft.Dispose()` while still `Pending`) reverts all steps in reverse
+  sequence order and faults `draft.Transaction.IsPersisted` with `LiveDraftRolledBackException : OperationCanceledException`.
 
 ### 6.3 Overlay rules
 
@@ -288,9 +297,9 @@ exact.
 - **Example.** Synced `{ Title = "A", Done = false }`; Tx1 sets `Done = true`; Tx2 sets `Title = "B"`; Tx1 fails. The
   overlay replays only Tx2 over the synced row: `{ Title = "B", Done = false }`.
 - **Rollback.** When a transaction fails (handler throws, fence times out, the resolved source changes), it is removed, and so is
-  every other transaction still in `Pending` state that touches any of its keys (one level, no cascade). In v1 every
-  transaction is persisting immediately, so in practice only the failing one rolls back; the rule exists for v1.1
-  manual transactions. Affected keys are then recomputed.
+  every other transaction still in `Pending` state that touches any of its keys (one level, no cascade); when a step of a
+  `LiveDraftTransaction` is cascaded this way, the draft coordinator rolls back all sibling steps of that draft across
+  every touched table so a draft never tears partially. Affected keys are then recomputed.
 - **Stacking.** Several transactions on one key coexist; each drops independently when it completes or fails.
 
 ### 6.4 Handoff
@@ -395,8 +404,15 @@ query operators so `UseLiveQuery` automatically infers which tables or subset lo
   - `LiveOrder.By` / `ByDescending` / `ThenBy` / `ThenByDescending` / `Reverse` constructs AOT-safe `IComparer<T>` chains.
 - **Incremental many-to-one joins (`LeftJoin`, `LeftJoinOptional`, `InnerJoin`):**
   Built-in O(1) per-change hash-indexed many-to-one joins keyed by the left (child) stream, handling child-before-parent
-  arrival, parent rename across all matching children in one batch, parent removal, and nullable struct foreign keys
-  (`TFk?`) without sentinel collisions:
+  arrival, parent rename across all matching children in one batch, parent removal, value-type parent rows via
+  `LeftJoinOptional` (`Optional<TRight>`), and nullable struct foreign keys (`TFk?`) without sentinel collisions. When
+  joining a `LiveStream` or `ILiveTable` against an `.OnDemand()` or Phase-1 `.Progressive()` `ILiveTable<TRight, TRightKey>`
+  whose primary key maps to an equality-pushable column (`EqualityKeyColumn`), the join operator automatically batches the
+  active distinct non-null foreign keys into a deterministically sorted `LiveWhereNode.In(keyColumn, keys)` subset lease,
+  retains the previous FK lease during reactive revalidation so surviving parent rows never flicker or evict mid-switch,
+  and tracks a dedicated per-join `ILiveStatus` in `Sources` (resolving synced immediately with zero parent requests when
+  the left side syncs with zero non-null foreign keys; reporting `OnUntranslated` / throwing in `Strict` mode and falling
+  back to `right.Query()` if the parent primary key is unpushable):
 
 ```csharp
 todos
@@ -447,7 +463,7 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
   stays subscribed for its next value). A selector that throws for a row puts it in no group and fails the queries on
   that index with the exception, as a throwing `Where` predicate fails its query; the table's own `Error` is not set,
   and new queries work again once the row changes or leaves. A query whose subscriber throws ends alone.
-- **Expression vs. delegate indexes and `.OnDemand()` pushdown.** `LiveIndex.By(Expression<Func<TRow, TValue>>)` inspects the member expression so it groups in-memory rows in O(1) across hundreds of concurrent per-key queries **and** pushes down `column = value` `LiveSubset` leases (with stale-while-revalidate on reactive lookup streams) on `.OnDemand()` and Phase-1 `.Progressive()` tables. The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown fails fast rather than returning zero rows. Automatic routing of general `table.Where(t => t.ProjectId == p)` expressions onto a registered `LiveIndex` and range/ordered indexes remain future optimizations.
+- **Expression vs. delegate indexes, `.AddIndex(...)` automatic routing, and `.OnDemand()` pushdown.** `LiveIndex.By(Expression<Func<TRow, TValue>>)` inspects the member expression so it groups in-memory rows in O(1) across hundreds of concurrent per-key queries **and** pushes down `column = value` `LiveSubset` leases (with stale-while-revalidate on reactive lookup streams) on `.OnDemand()` and Phase-1 `.Progressive()` tables. Registering an index on `LiveTableBuilder<TRow, TKey>` via `.AddIndex(row => row.Property)` or `.AddIndex(liveIndex)` automatically routes static and reactive `table.Where(...)` expressions and `table.Query(LiveSubset / IObservable<LiveSubset>)` ASTs whose normalized filter contains an equality conjunct (`==`, `IS NULL`, or single-value `IN`) on a non-floating-point indexed column through that shared `LiveIndexHost` on `Eager` tables (`Where` `== null` / `IS NULL` reads a dedicated `Slot.Null` bucket, while explicit `index.Is(null)` continues matching nothing). The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown fails fast rather than returning zero rows. Range/ordered B-tree indexes remain a future optimization.
 
 ## 8. Blazor (`LiveSet.Blazor`)
 
@@ -812,8 +828,7 @@ public snapshot and must only be fed authoritative server responses.
 
 ## 10. Non-goals for v1
 
-- Manual (`autoCommit: false`) transactions held in `Pending` before an explicit commit (v1.1; §6.3 keeps the rollback rule ready).
-- Query-driven sync follow-ups: range/pagination delta-window fetching, batched foreign-key `IN (...)` pushdown across joins, and custom query rewrite interceptors.
+- Query-driven sync follow-ups: range/pagination delta-window fetching, server-pushed `GROUP BY` / aggregate queries, and custom query rewrite interceptors.
 - SQLite WASM local persistence, and pending mutations that survive a reload (a durable outbox).
 - Browser visibility pausing in `LiveSet.Blazor` (`LiveSet.ElectricSql`'s `BrowserVisibility` /
   `AddElectricBrowserVisibility()` and `ElectricSql`'s `IRuntimeVisibility` hook pause Electric streams in hidden
