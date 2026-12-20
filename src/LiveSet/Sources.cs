@@ -124,8 +124,11 @@ public sealed record LiveSeed<TRow>(string SourceKey, string? ResumeToken, IRead
 public readonly record struct LiveSeedRow<TRow>(string SourceRowKey, TRow Row);
 
 /// <summary>
-/// Marker for source factories whose <see cref="LiveSyncMode.OnDemand"/> subset pipeline still requires a client-side
-/// <c>localPredicate</c> for <see cref="LiveWhereCustom{TPayload}"/> clauses (for example <see cref="Testing.InMemoryLiveSource{TRow, TKey}"/>
-/// and Electric's <c>changes_only</c> live WAL stream).
+/// Marker for source factories whose <see cref="LiveSyncMode.OnDemand"/> subset pipeline requires a client-side
+/// <c>localPredicate</c> for <see cref="LiveWhereCustom{TPayload}"/> clauses and cannot push slices past custom predicates
+/// (<see cref="Testing.InMemoryLiveSource{TRow, TKey}"/>, Electric's <c>changes_only</c> stream, and <c>Fetch</c>).
 /// </summary>
-internal interface IClientEvaluatedSubsetSourceFactory;
+internal interface IClientEvaluatedSubsetSourceFactory
+{
+    bool DisallowsServerOnlyCustomWhere => true;
+}

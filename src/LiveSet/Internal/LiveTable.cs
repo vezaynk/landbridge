@@ -262,7 +262,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     bool ILiveSubsetTable<TRow, TKey>.SupportsServerOnlyCustomWhere =>
         _options.SyncMode == LiveSyncMode.OnDemand
-        && _registration.Factory is not IClientEvaluatedSubsetSourceFactory;
+        && _options.SubsetOptions.TrustCustomWhere
+        && _registration.Factory is not IClientEvaluatedSubsetSourceFactory { DisallowsServerOnlyCustomWhere: true };
 
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;

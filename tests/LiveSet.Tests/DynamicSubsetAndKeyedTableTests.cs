@@ -280,10 +280,18 @@ public sealed class DynamicSubsetAndKeyedTableTests
         services.AddLiveSet()
             .AddTable<DynamicEntity, string>("serverOnDemand", e => e.Id, t => t
                 .DynamicColumns(static e => e.Fields)
-                .OnDemand(o => o.TrustSourceOrdering = true)
+                .OnDemand(o =>
+                {
+                    o.TrustSourceOrdering = true;
+                    o.TrustCustomWhere = true;
+                })
                 .Source(_ => customFactory)
                 .OnInsert(ctx => pendingGate.Task)
                 .OnUpdate(ctx => pendingGate.Task))
+            .AddTable<DynamicEntity, string>("untrustedCustomOnDemand", e => e.Id, t => t
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand(o => o.TrustSourceOrdering = true)
+                .Source(_ => customFactory))
             .AddTable<DynamicEntity, string>("inMemoryOnDemand", e => e.Id, t => t
                 .InMemory(inMemorySource)
                 .DynamicColumns(static e => e.Fields)
@@ -297,11 +305,27 @@ public sealed class DynamicSubsetAndKeyedTableTests
         using var scope = root.CreateScope();
 
         var serverTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("serverOnDemand");
+        var untrustedCustomTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("untrustedCustomOnDemand");
         var inMemoryOnDemandTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("inMemoryOnDemand");
         var progressiveTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("progressiveClient");
 
-        // 1. Server-backed OnDemand subset with predicate-less Custom("tag=erp") & Limit(2) returns ONLY matching rows
-        //    ("item:2", "item:4") — never "item:3" ("other") even when another subset loads "tag=other" into the same table!
+        // 1. Server-backed OnDemand subset with TrustCustomWhere = true pushes predicate-less Custom("tag=erp") & Limit(2),
+        //    returning ONLY matching rows ("item:2", "item:4") — never "item:3" ("other").
+        var trustedTranslated = serverTable.Query(new LiveSubset(
+            where: LiveWhereNode.Custom("tag=erp"),
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 2)).TranslateCurrentSubset();
+        Assert.Equal(2, trustedTranslated.Limit);
+
+        // Without TrustCustomWhere = true, predicate-less Custom is rejected and Custom with localPredicate withholds Limit!
+        Assert.Throws<NotSupportedException>(() =>
+            untrustedCustomTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
+        var untrustedWithLocalTranslated = untrustedCustomTable.Query(new LiveSubset(
+            where: LiveWhereNode.Custom<DynamicEntity, string>("tag=erp", static e => Equals(e.Fields.GetValueOrDefault("tag"), "erp")),
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 2)).TranslateCurrentSubset();
+        Assert.Null(untrustedWithLocalTranslated.Limit);
+
         using var otherCache = serverTable.Query(new LiveSubset(
             where: LiveWhereNode.Custom("tag=other"))).AsObservableCache();
         using var erpTop2Cache = serverTable.Query(new LiveSubset(

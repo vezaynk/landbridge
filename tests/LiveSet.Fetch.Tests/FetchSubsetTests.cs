@@ -215,6 +215,107 @@ public sealed class FetchSubsetTests
         Assert.Equal(1, Volatile.Read(ref subsetCalls));
     }
 
+    private sealed record WorkerRow(int Id, string Label, string Status, int ActiveCount);
+
+    [Fact]
+    public async Task OnDemand_CustomWhere_RejectsWithoutLocalPredicate_AndWithholdsLimitWithLocalPredicate()
+    {
+        var recordedSubsets = new ConcurrentQueue<LiveSubset?>();
+        var allWorkers = new List<WorkerRow>
+        {
+            // Higher ActiveCount than worker-1, matches Status == "busy", but rejected by Custom localPredicate ("worker-" prefix).
+            new(1, "skip-top", "busy", 99),
+            new(2, "worker-1", "busy", 10),
+            new(3, "worker-2", "busy", 5),
+            new(4, "idle-1", "idle", 50),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<WorkerRow, int>(w => w.Id, t => t
+            .OnDemand(o => o.TrustCustomWhere = true) // Ignored on Fetch: Fetch always requires localPredicate & withholds Custom slices!
+            .Fetch((request, _) =>
+            {
+                recordedSubsets.Enqueue(request.Subset);
+                IEnumerable<WorkerRow> rows = allWorkers;
+                if (TryExtractStatusEqual(request.Subset?.Where, out var status))
+                {
+                    rows = rows.Where(r => r.Status == status);
+                }
+
+                rows = rows.OrderByDescending(r => r.ActiveCount).ThenBy(r => r.Id);
+                if (request.Subset?.Limit is { } lim)
+                {
+                    rows = rows.Take(lim);
+                }
+
+                return Task.FromResult<IEnumerable<WorkerRow>>(rows.ToList());
+            })
+            .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<WorkerRow, int>>();
+
+        // 1. Predicate-less LiveWhereNode.Custom is rejected synchronously on Fetch OnDemand (standalone and inside AND).
+        Assert.Throws<NotSupportedException>(() =>
+            table.Query(new LiveSubset(where: LiveWhereNode.Custom("worker-only"))));
+        Assert.Throws<NotSupportedException>(() =>
+            table.Query(new LiveSubset(
+                where: LiveWhereNode.And(
+                    LiveWhereNode.Compare("Status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+                    LiveWhereNode.Custom("worker-only")),
+                orderBy: [new LiveOrderClause("ActiveCount", LiveSortDirection.Descending)],
+                limit: 1)));
+
+        // 2. With a localPredicate, Custom is treated as broadened so Limit/Offset are withheld from FetchRequest.Subset;
+        //    the callback returns all "busy" rows instead of truncating to "skip-top", and client slicing picks "worker-1"!
+        var customWithLocal = LiveWhereNode.Custom<WorkerRow, string>(
+            "worker-only",
+            static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
+        var query = table.Query(new LiveSubset(
+            where: LiveWhereNode.And(
+                LiveWhereNode.Compare("Status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+                customWithLocal),
+            orderBy: [new LiveOrderClause("ActiveCount", LiveSortDirection.Descending)],
+            limit: 1));
+
+        var translated = query.TranslateCurrentSubset();
+        Assert.Null(translated.Limit);
+        Assert.Null(translated.Offset);
+
+        var statusSource = Assert.Single(query.Sources);
+        using var cache = query.AsObservableCache();
+        await WaitUntil(() => statusSource.IsSynced && cache.Count == 1);
+
+        var pushedSubset = Assert.Single(recordedSubsets);
+        Assert.NotNull(pushedSubset);
+        Assert.Null(pushedSubset!.Limit);
+        Assert.Equal([2], cache.Items.Select(static r => r.Id));
+        Assert.Equal("worker-1", cache.Lookup(2).Value.Label);
+
+        static bool TryExtractStatusEqual(LiveWhereNode? node, out string? statusValue)
+        {
+            switch (node)
+            {
+                case LiveWhereComparison { Column: "Status", Operator: LiveComparisonOperator.Equal, Value: string s }:
+                    statusValue = s;
+                    return true;
+                case LiveWhereAnd and:
+                    foreach (var c in and.Clauses)
+                    {
+                        if (TryExtractStatusEqual(c, out statusValue))
+                        {
+                            return true;
+                        }
+                    }
+                    break;
+            }
+
+            statusValue = null;
+            return false;
+        }
+    }
+
     private static Circuit Open(ServiceProvider provider, string userId)
     {
         var scope = provider.CreateScope();

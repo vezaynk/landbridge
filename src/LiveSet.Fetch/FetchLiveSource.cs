@@ -6,7 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Fetch;
 
-internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
+internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IClientEvaluatedSubsetSourceFactory
     where TRow : notnull
     where TKey : notnull
 {
@@ -1702,15 +1702,12 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
         foreach (var (subset, pull) in active)
         {
             bool needsRefresh;
-            var hasServerOnlyCustom = LiveWhereNode.ContainsServerOnlyCustom(subset.Where);
-            if (hasServerOnlyCustom || subset.Offset is > 0)
+            if (subset.Offset is > 0)
             {
                 needsRefresh = pull.RecordDirectWriteOverrideForOffsetPageQuietly(
                     writeSeq,
                     orderedChanges,
-                    row => subset.Where is null || (hasServerOnlyCustom
-                        ? LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, subset.Where, columnResolver)
-                        : LiveSubsetEvaluator.EvaluateNode(row, subset.Where, columnResolver)));
+                    row => subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, subset.Where, columnResolver));
             }
             else
             {
@@ -1755,6 +1752,13 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
         ArgumentNullException.ThrowIfNull(onSnapshot);
         ArgumentNullException.ThrowIfNull(onError);
 
+        if (LiveWhereNode.ContainsServerOnlyCustom(subset.Where))
+        {
+            throw new NotSupportedException(
+                "FetchLiveSource cannot evaluate a LiveWhereCustom clause without a localPredicate; " +
+                "supply a localPredicate via LiveWhereNode.Custom<TRow, TPayload>(payload, localPredicate).");
+        }
+
         Slot? slot;
         lock (_gate)
         {
@@ -1772,8 +1776,9 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                 }
 
                 var isOffsetPage = subset.Offset is > 0;
-                var localWhere = LiveWhereNode.ContainsServerOnlyCustom(subset.Where) ? null : subset.Where;
-                var localWindow = new LiveSubset(localWhere, subset.OrderBy, subset.Limit, offset: null);
+                var localWindow = isOffsetPage
+                    ? new LiveSubset(subset.Where, subset.OrderBy, subset.Limit, offset: null)
+                    : subset;
                 var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
                     Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
                 Func<List<TRow>, List<TRow>>? windowSnapshot = localWindow.OrderBy.Count > 0 || localWindow.Limit is not null

@@ -39,6 +39,17 @@ public sealed class LiveSubsetOptions
     /// client-only collation sorting. Default <see langword="false"/>.
     /// </summary>
     public bool TrustSourceOrdering { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, a custom server-backed <see cref="LiveSyncMode.OnDemand"/> subset loader guarantees
+    /// that it evaluates <see cref="LiveWhereCustom{TPayload}"/> clauses on the server before applying <c>Limit</c>/<c>Offset</c>,
+    /// enabling predicate-less <see cref="LiveWhereNode.Custom{TPayload}(TPayload)"/> queries and server slice pushdown
+    /// alongside custom clauses. When <see langword="false"/> (default), <see cref="LiveWhereCustom{TPayload}"/> requires a
+    /// <c>localPredicate</c> and is treated as broadened so <c>Limit</c>/<c>Offset</c> stay client-side. Built-in
+    /// client-evaluated sources (<c>InMemory</c>, <c>Electric</c>, <c>Fetch</c>) always require a <c>localPredicate</c> and
+    /// withhold slices for custom clauses.
+    /// </summary>
+    public bool TrustCustomWhere { get; set; }
 }
 
 /// <summary>Describes an expression fragment that could not be translated into a pushed-down <see cref="LiveSubset"/>.</summary>
@@ -305,6 +316,16 @@ public abstract record LiveWhereNode
         return new LiveWhereCustom<TPayload>(payload, row => row is TRow typed ? localPredicate(typed) : true);
     }
 
+    internal static bool ContainsCustom(LiveWhereNode? node) => node switch
+    {
+        null => false,
+        ILiveWhereRowEvaluator => true,
+        LiveWhereNot n => ContainsCustom(n.Operand),
+        LiveWhereAnd a => AnyCustom(a.Clauses),
+        LiveWhereOr o => AnyCustom(o.Clauses),
+        _ => false,
+    };
+
     internal static bool ContainsServerOnlyCustom(LiveWhereNode? node) => node switch
     {
         null => false,
@@ -314,6 +335,19 @@ public abstract record LiveWhereNode
         LiveWhereOr o => AnyServerOnlyCustom(o.Clauses),
         _ => false,
     };
+
+    private static bool AnyCustom(IReadOnlyList<LiveWhereNode> clauses)
+    {
+        for (var i = 0; i < clauses.Count; i++)
+        {
+            if (ContainsCustom(clauses[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool AnyServerOnlyCustom(IReadOnlyList<LiveWhereNode> clauses)
     {

@@ -66,8 +66,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             && _table is not ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true })
         {
             throw new NotSupportedException(
-                "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader; " +
-                "supply a localPredicate for Eager, Progressive, Electric, or InMemory tables.");
+                "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader with LiveSubsetOptions.TrustCustomWhere = true; " +
+                "supply a localPredicate for Eager, Progressive, Fetch, Electric, or InMemory tables.");
         }
 
         if (_table is ILiveSubsetTable<TRow, TKey> subsetTable)
@@ -377,15 +377,16 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         directSubset ??= _directSubset;
         LiveWhereNode? whereNode = directSubset?.Where;
         Func<TRow, bool>? wherePred = null;
+        var trustsCustomWhere = _table is ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true };
         if (directSubset?.Where is { } dsWhere)
         {
             if (LiveWhereNode.ContainsServerOnlyCustom(dsWhere))
             {
-                if (_table is not ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true })
+                if (!trustsCustomWhere)
                 {
                     throw new NotSupportedException(
-                        "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader; " +
-                        "supply a localPredicate for Eager, Progressive, Electric, or InMemory tables.");
+                        "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader with LiveSubsetOptions.TrustCustomWhere = true; " +
+                        "supply a localPredicate for Eager, Progressive, Fetch, Electric, or InMemory tables.");
                 }
 
                 wherePred = row => LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, dsWhere, resolver);
@@ -396,7 +397,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
         var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
-        var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
+        var customBroadened = directSubset?.Where is { } cWhere
+            && LiveWhereNode.ContainsCustom(cWhere)
+            && !trustsCustomWhere;
+        var whereWasBroadened = hasClientVisibility || customBroadened || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
 
         if (_where is not null)
         {

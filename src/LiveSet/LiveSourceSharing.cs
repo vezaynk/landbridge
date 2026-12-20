@@ -63,8 +63,12 @@ public sealed class LiveSourceShare<TRow, TKey>
         return new SharedFactory(this, inner);
     }
 
-    private sealed class SharedFactory(LiveSourceShare<TRow, TKey> owner, ILiveSourceFactory<TRow, TKey> inner) : ILiveSourceFactory<TRow, TKey>
+    private sealed class SharedFactory(LiveSourceShare<TRow, TKey> owner, ILiveSourceFactory<TRow, TKey> inner)
+        : ILiveSourceFactory<TRow, TKey>, IClientEvaluatedSubsetSourceFactory
     {
+        public bool DisallowsServerOnlyCustomWhere =>
+            inner is IClientEvaluatedSubsetSourceFactory { DisallowsServerOnlyCustomWhere: true };
+
         public bool IsRequestDependent => inner.IsRequestDependent;
 
         public System.Text.Json.Serialization.Metadata.JsonTypeInfo<TRow>? RowTypeInfo => inner.RowTypeInfo;
