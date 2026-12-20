@@ -1481,7 +1481,7 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereNot not:
             {
-                if (broadenServerOnlyCustom && LiveWhereNode.ContainsServerOnlyCustom(not.Operand))
+                if (broadenServerOnlyCustom && LiveWhereNode.ContainsCustom(not.Operand))
                 {
                     return true;
                 }
@@ -1619,10 +1619,12 @@ internal static class LiveSubsetEvaluator
                 };
             }
 
-            case ILiveWhereRowEvaluator custom:
-                return broadenServerOnlyCustom && !custom.HasLocalEvaluator
+            case ILiveWhereCustomNode custom:
+                return broadenServerOnlyCustom
                     ? true
-                    : custom.EvaluateRow(row);
+                    : throw new NotSupportedException(
+                        $"LiveWhereCustom<{custom.PayloadObject.GetType().Name}> is server-evaluated and cannot be evaluated in memory; " +
+                        "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
 
             default:
                 return true;

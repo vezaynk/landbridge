@@ -171,13 +171,18 @@ if (aotEmpty || aotElectricParams.WhereExpr is null || aotElectricParams.Limit !
     throw new InvalidOperationException("ElectricSubsetTranslator failed under Native AOT.");
 }
 
-// Keyed table + direct table.Query(LiveSubset) + LiveWhereNode.Custom under Native AOT.
+// Keyed table + direct table.Query(LiveSubset, filter) + pure-data LiveWhereNode.Custom under Native AOT.
+if (!Equals(LiveWhereNode.Custom("tag:keyed"), LiveWhereNode.Custom("tag:keyed")))
+{
+    throw new InvalidOperationException("LiveWhereCustom structural equality failed under Native AOT.");
+}
+
 var keyedDrafts = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Draft, int>>("secondaryDrafts");
 var directDraftSubset = new LiveSubset(
-    where: LiveWhereNode.And(
-        LiveWhereNode.Compare("Id", LiveComparisonOperator.Equal, 2, columnCanBeNull: false),
-        LiveWhereNode.Custom<Draft, string>("tag:keyed", static d => d.Text.StartsWith("keyed", StringComparison.Ordinal))));
-using (var keyedCache = keyedDrafts.Query(directDraftSubset).AsObservableCache())
+    where: LiveWhereNode.Compare("Id", LiveComparisonOperator.Equal, 2, columnCanBeNull: false));
+using (var keyedCache = keyedDrafts.Query(
+    directDraftSubset,
+    filter: static d => d.Text.StartsWith("keyed", StringComparison.Ordinal)).AsObservableCache())
 {
     if (keyedCache.Count != 1 || keyedCache.Items.Single().Id != 2)
     {

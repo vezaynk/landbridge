@@ -30,11 +30,11 @@ public static class ElectricSubsetTranslator
             return (true, true, new SubsetParams());
         }
 
-        if (LiveWhereNode.ContainsServerOnlyCustom(subset.Where))
+        if (LiveWhereNode.ContainsCustom(subset.Where))
         {
             throw new NotSupportedException(
-                "ElectricSubsetTranslator cannot translate a LiveWhereCustom clause without a localPredicate; " +
-                "supply a localPredicate via LiveWhereNode.Custom<TRow, TPayload>(payload, localPredicate).");
+                "ElectricSubsetTranslator cannot translate a LiveWhereCustom clause; " +
+                "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
         }
 
         var parameters = new List<string>();

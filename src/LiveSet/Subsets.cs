@@ -39,16 +39,6 @@ public sealed class LiveSubsetOptions
     /// client-only collation sorting. Default <see langword="false"/>.
     /// </summary>
     public bool TrustSourceOrdering { get; set; }
-
-    /// <summary>
-    /// When <see langword="true"/>, a custom server-backed <see cref="LiveSyncMode.OnDemand"/> subset loader guarantees
-    /// that it evaluates predicate-less <see cref="LiveWhereNode.Custom{TPayload}(TPayload)"/> clauses on the server before
-    /// applying <c>Limit</c>/<c>Offset</c>, enabling server-evaluated custom filters and server slice pushdown. Clauses that
-    /// carry a client <c>localPredicate</c> always withhold <c>Limit</c>/<c>Offset</c> for client-side slicing because
-    /// <c>localPredicate</c> may narrow the server payload's rows. Built-in client-evaluated sources (<c>InMemory</c>,
-    /// <c>Electric</c>, <c>Fetch</c>) always require a <c>localPredicate</c> and withhold slices for custom clauses.
-    /// </summary>
-    public bool TrustCustomWhere { get; set; }
 }
 
 /// <summary>Describes an expression fragment that could not be translated into a pushed-down <see cref="LiveSubset"/>.</summary>
@@ -285,12 +275,13 @@ public abstract record LiveWhereNode
     }
 
     /// <summary>
-    /// Creates a server-evaluated connector filter clause carrying a value-equatable <paramref name="payload"/> (such as a
-    /// GraphQL relational filter, JSONB path predicate, or full-text search descriptor) for a server-backed
-    /// <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/>. Synced rows match only when returned by
-    /// the subset loader for this subset; evaluating the clause in memory (<see cref="LiveSyncMode.Eager"/>,
-    /// <see cref="LiveSyncMode.Progressive"/>, or in-memory test/fetch sources) throws <see cref="NotSupportedException"/> unless
-    /// a <c>localPredicate</c> is supplied via <see cref="Custom{TRow, TPayload}(TPayload, Func{TRow, bool})"/>.
+    /// Creates a pure-data, server-evaluated connector filter clause carrying a value-equatable <paramref name="payload"/>
+    /// (such as a GraphQL relational filter, JSONB path predicate, or full-text search descriptor) for a server-backed
+    /// <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/> whose
+    /// <see cref="ILiveSubsetLoader{TRow, TKey}.SupportsCustomPayload"/> returns <see langword="true"/> for
+    /// <paramref name="payload"/>. For client-side C# predicates, pass <c>filter</c> to
+    /// <see cref="LiveQueryExtensions.Query{TRow, TKey}(ILiveTable{TRow, TKey}, LiveSubset, Func{TRow, bool}?, IComparer{TRow}?)"/>
+    /// or call <c>.Filter(...)</c>.
     /// </summary>
     public static LiveWhereCustom<TPayload> Custom<TPayload>(TPayload payload)
         where TPayload : notnull
@@ -299,50 +290,24 @@ public abstract record LiveWhereNode
         return new LiveWhereCustom<TPayload>(payload);
     }
 
-    /// <summary>
-    /// Creates a connector-extensible filter clause carrying a value-equatable <paramref name="payload"/> alongside a
-    /// <paramref name="localPredicate"/> used to evaluate pending optimistic rows in memory. Structural equality compares
-    /// <paramref name="payload"/> only so identical connector predicates collapse into one <see cref="LiveSubset"/>.
-    /// </summary>
-    public static LiveWhereCustom<TPayload> Custom<TRow, TPayload>(
-        TPayload payload,
-        Func<TRow, bool> localPredicate)
-        where TRow : notnull
-        where TPayload : notnull
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(localPredicate);
-        return new LiveWhereCustom<TPayload>(payload, row => row is TRow typed ? localPredicate(typed) : true);
-    }
-
     internal static bool ContainsCustom(LiveWhereNode? node) => node switch
     {
         null => false,
-        ILiveWhereRowEvaluator => true,
+        ILiveWhereCustomNode => true,
         LiveWhereNot n => ContainsCustom(n.Operand),
         LiveWhereAnd a => AnyCustom(a.Clauses),
         LiveWhereOr o => AnyCustom(o.Clauses),
         _ => false,
     };
 
-    internal static bool ContainsLocalCustom(LiveWhereNode? node) => node switch
+    internal static bool AreAllCustomPayloadsSupported(LiveWhereNode? node, Func<object, bool> supportsPayload) => node switch
     {
-        null => false,
-        ILiveWhereRowEvaluator { HasLocalEvaluator: true } => true,
-        LiveWhereNot n => ContainsLocalCustom(n.Operand),
-        LiveWhereAnd a => AnyLocalCustom(a.Clauses),
-        LiveWhereOr o => AnyLocalCustom(o.Clauses),
-        _ => false,
-    };
-
-    internal static bool ContainsServerOnlyCustom(LiveWhereNode? node) => node switch
-    {
-        null => false,
-        ILiveWhereRowEvaluator { HasLocalEvaluator: false } => true,
-        LiveWhereNot n => ContainsServerOnlyCustom(n.Operand),
-        LiveWhereAnd a => AnyServerOnlyCustom(a.Clauses),
-        LiveWhereOr o => AnyServerOnlyCustom(o.Clauses),
-        _ => false,
+        null => true,
+        ILiveWhereCustomNode c => supportsPayload(c.PayloadObject),
+        LiveWhereNot n => AreAllCustomPayloadsSupported(n.Operand, supportsPayload),
+        LiveWhereAnd a => AllCustomClausesSupported(a.Clauses, supportsPayload),
+        LiveWhereOr o => AllCustomClausesSupported(o.Clauses, supportsPayload),
+        _ => true,
     };
 
     private static bool AnyCustom(IReadOnlyList<LiveWhereNode> clauses)
@@ -358,30 +323,17 @@ public abstract record LiveWhereNode
         return false;
     }
 
-    private static bool AnyLocalCustom(IReadOnlyList<LiveWhereNode> clauses)
+    private static bool AllCustomClausesSupported(IReadOnlyList<LiveWhereNode> clauses, Func<object, bool> supportsPayload)
     {
         for (var i = 0; i < clauses.Count; i++)
         {
-            if (ContainsLocalCustom(clauses[i]))
+            if (!AreAllCustomPayloadsSupported(clauses[i], supportsPayload))
             {
-                return true;
+                return false;
             }
         }
 
-        return false;
-    }
-
-    private static bool AnyServerOnlyCustom(IReadOnlyList<LiveWhereNode> clauses)
-    {
-        for (var i = 0; i < clauses.Count; i++)
-        {
-            if (ContainsServerOnlyCustom(clauses[i]))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return true;
     }
 
     internal static bool ScalarEquals(object? a, object? b)
@@ -583,42 +535,22 @@ public sealed record LiveWhereNot(LiveWhereNode Operand) : LiveWhereNode;
 /// <param name="Value">The boolean constant.</param>
 public sealed record LiveWhereConstant(bool Value) : LiveWhereNode;
 
-internal interface ILiveWhereRowEvaluator
+internal interface ILiveWhereCustomNode
 {
-    bool HasLocalEvaluator { get; }
-
-    bool? EvaluateRow(object row);
+    object PayloadObject { get; }
 }
 
 /// <summary>
-/// A connector-extensible filter clause carrying a value-equatable <typeparamref name="TPayload"/> alongside an optional
-/// in-memory row evaluator. Structural equality compares <see cref="Payload"/> only so identical connector queries
-/// collapse into one <see cref="LiveSubset"/> subscription.
+/// A pure-data, connector-extensible filter clause carrying a value-equatable <typeparamref name="TPayload"/> evaluated by a
+/// server-backed <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/> whose
+/// <see cref="ILiveSubsetLoader{TRow, TKey}.SupportsCustomPayload"/> returns <see langword="true"/> for <see cref="Payload"/>.
 /// </summary>
 /// <typeparam name="TPayload">The value-equatable connector predicate payload type.</typeparam>
 /// <param name="Payload">The connector-specific predicate descriptor.</param>
-/// <param name="LocalEvaluator">Optional in-memory evaluator; when <see langword="null"/>, the clause can only be evaluated by a server-backed <see cref="LiveSyncMode.OnDemand"/> subset loader.</param>
-public sealed record LiveWhereCustom<TPayload>(
-    TPayload Payload,
-    Func<object, bool?>? LocalEvaluator = null) : LiveWhereNode, ILiveWhereRowEvaluator
+public sealed record LiveWhereCustom<TPayload>(TPayload Payload) : LiveWhereNode, ILiveWhereCustomNode
     where TPayload : notnull
 {
-    /// <inheritdoc />
-    public bool Equals(LiveWhereCustom<TPayload>? other) =>
-        other is not null && EqualityComparer<TPayload>.Default.Equals(Payload, other.Payload);
-
-    /// <inheritdoc />
-    public override int GetHashCode() =>
-        HashCode.Combine(typeof(TPayload), EqualityComparer<TPayload>.Default.GetHashCode(Payload));
-
-    bool ILiveWhereRowEvaluator.HasLocalEvaluator => LocalEvaluator is not null;
-
-    bool? ILiveWhereRowEvaluator.EvaluateRow(object row) =>
-        LocalEvaluator is not null
-            ? LocalEvaluator(row)
-            : throw new NotSupportedException(
-                $"LiveWhereCustom<{typeof(TPayload).Name}> has no local row predicate and cannot be evaluated in memory. " +
-                "Pass a localPredicate to LiveWhereNode.Custom<TRow, TPayload>(...) or execute against a server-backed OnDemand subset loader.");
+    object ILiveWhereCustomNode.PayloadObject => Payload;
 }
 
 /// <summary>
@@ -760,6 +692,13 @@ public interface ILiveSubsetLoader<TRow, TKey>
         LiveSubset subset,
         Action<IReadOnlyList<TRow>> onSnapshot,
         Action<Exception> onError);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when this <see cref="LiveSyncMode.OnDemand"/> subset loader natively evaluates
+    /// <see cref="LiveWhereCustom{TPayload}"/> clauses carrying <paramref name="payload"/> on the server before applying
+    /// <c>Limit</c>/<c>Offset</c>. Defaults to <see langword="false"/>.
+    /// </summary>
+    bool SupportsCustomPayload(object payload) => false;
 }
 
 internal interface IColumnAwareSubsetLoader<TRow>

@@ -142,7 +142,7 @@ public sealed class ElectricSubsetTests
         await using var scope = sp.CreateAsyncScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
 
-        // 1. Electric OnDemand rejects predicate-less LiveWhereNode.Custom synchronously (including inside AND and reactive queries).
+        // 1. Electric OnDemand rejects LiveWhereNode.Custom synchronously (standalone and inside AND).
         Assert.Throws<NotSupportedException>(() =>
             table.Query(new LiveSubset(where: LiveWhereNode.Custom("worker-only"))));
         Assert.Throws<NotSupportedException>(() =>
@@ -152,17 +152,14 @@ public sealed class ElectricSubsetTests
                     LiveWhereNode.Custom("worker-only")),
                 limit: 1)));
 
-        // 2. With a localPredicate, Electric pushes the translatable `"status" = $1` clause, withholds `subset__limit` because
-        //    the Custom clause broadened the SQL WHERE, filters out `skip-top` locally, and returns `worker-1` for Limit(1).
-        var customWithLocal = LiveWhereNode.Custom<FakeRunnerRow, string>(
-            "worker-only",
-            static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
-        var query = table.Query(new LiveSubset(
-            where: LiveWhereNode.And(
-                LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
-                customWithLocal),
-            orderBy: [new LiveOrderClause("active_count", LiveSortDirection.Descending)],
-            limit: 1));
+        // 2. With table.Query(subset, filter: ...), Electric pushes `"status" = $1`, withholds `subset__limit` so
+        //    `skip-top` cannot starve `worker-1` on the server, and filters snapshots + incremental inserts locally.
+        var query = table.Query(
+            new LiveSubset(
+                where: LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+                orderBy: [new LiveOrderClause("active_count", LiveSortDirection.Descending)],
+                limit: 1),
+            filter: static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
         var queryStatus = Assert.Single(query.Sources);
         using var cache = query.AsObservableCache();
 
@@ -173,8 +170,8 @@ public sealed class ElectricSubsetTests
         Assert.Equal("\"status\" = $1", initialReq["subset__where"]);
         Assert.False(initialReq.Query.ContainsKey("subset__limit"));
 
-        // 3. Incremental live insert failing localPredicate (`skip-huge`, active_count=999) is ignored;
-        //    incremental live insert passing localPredicate (`worker-top`, active_count=50) displaces `worker-1` in Limit(1)!
+        // 3. Incremental live insert failing client filter (`skip-huge`, active_count=999) is ignored;
+        //    incremental live insert passing client filter (`worker-top`, active_count=50) displaces `worker-1` in Limit(1)!
         db[liveSkipHuge] = new(liveSkipHuge, "skip-huge", "busy", 999);
         liveLog.Append(FakeElectric.Insert($"r/{liveSkipHuge}", liveSkipHuge, "skip-huge", status: "busy", active: 999));
         db[liveTopWorker] = new(liveTopWorker, "worker-top", "busy", 50);

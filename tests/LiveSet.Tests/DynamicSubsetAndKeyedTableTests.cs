@@ -160,21 +160,12 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Equal(2, idOrderSlice.Limit);
         Assert.Equal(["Id"], idOrderSlice.OrderBy.Select(static o => o.Column));
 
-        // 2. Direct LiveSubset AST query + LiveWhereCustom structural deduplication + optimistic overlay matching.
-        var customA = LiveWhereNode.Custom<DynamicEntity, string>(
-            "tag=erp",
-            e => e.Fields.TryGetValue("tag", out var v) && Equals(v, "erp"));
-        var customB = LiveWhereNode.Custom<DynamicEntity, string>(
-            "tag=erp",
-            e => e.Fields.TryGetValue("tag", out var v) && Equals(v, "erp"));
-        Assert.Equal(customA, customB);
-        Assert.Equal(customA.GetHashCode(), customB.GetHashCode());
-
+        // 2. Direct LiveSubset AST query + structural deduplication + client Filter separation + optimistic overlay matching.
         var directSubset = new LiveSubset(
             where: LiveWhereNode.And(
                 LiveWhereNode.Compare("TypeName", LiveComparisonOperator.Equal, "Ticket", columnCanBeNull: false),
                 LiveWhereNode.Compare("Lifecycle", LiveComparisonOperator.Equal, EntityLifecycle.Active, columnCanBeNull: false),
-                customA),
+                LiveWhereNode.Compare("tag", LiveComparisonOperator.Equal, "erp", columnCanBeNull: true)),
             orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
             limit: 2);
 
@@ -183,14 +174,24 @@ public sealed class DynamicSubsetAndKeyedTableTests
             where: LiveWhereNode.And(
                 LiveWhereNode.Compare("TypeName", LiveComparisonOperator.Equal, "Ticket", columnCanBeNull: false),
                 LiveWhereNode.Compare("Lifecycle", LiveComparisonOperator.Equal, EntityLifecycle.Active, columnCanBeNull: false),
-                customB),
+                LiveWhereNode.Compare("tag", LiveComparisonOperator.Equal, "erp", columnCanBeNull: true)),
             orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
             limit: 2)).AsObservableCache();
 
-        // Identical custom subsets collapse to ONE upstream subscription!
+        // Identical subsets collapse to ONE upstream subscription!
         Assert.Single(source.Default.ActiveSubsets);
         Assert.Equal(["item:2", "item:4"], q1.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
         Assert.Equal(["item:2", "item:4"], q2.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
+
+        // Concurrent queries sharing the same LiveSubset with different client `filter` delegates never collide in cache!
+        var sharedBaseSubset = new LiveSubset(
+            where: LiveWhereNode.Compare("tag", LiveComparisonOperator.Equal, "erp", columnCanBeNull: true),
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 1);
+        using var filteredA = table.Query(sharedBaseSubset, filter: static e => e.Id == "item:4").AsObservableCache();
+        using var filteredB = table.Query(sharedBaseSubset).Filter(static e => e.Id == "item:1").AsObservableCache();
+        Assert.Equal(["item:4"], filteredA.Keys);
+        Assert.Equal(["item:1"], filteredB.Keys);
 
         // Optimistic insert matching dynamic columns & custom predicate enters the top-2 window immediately!
         var pendingTx = table.Insert(new DynamicEntity("item:0", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?>
@@ -261,7 +262,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
     }
 
     [Fact]
-    public async Task CustomWhere_WithoutLocalPredicate_UsesServerSubsetMembershipInOnDemand_AndRejectsClientEvaluation()
+    public async Task CustomWhere_PureDataPayload_ChecksLoaderCapability_PushesSlices_AndComposesWithClientFilter()
     {
         var serverRows = new List<DynamicEntity>
         {
@@ -280,18 +281,10 @@ public sealed class DynamicSubsetAndKeyedTableTests
         services.AddLiveSet()
             .AddTable<DynamicEntity, string>("serverOnDemand", e => e.Id, t => t
                 .DynamicColumns(static e => e.Fields)
-                .OnDemand(o =>
-                {
-                    o.TrustSourceOrdering = true;
-                    o.TrustCustomWhere = true;
-                })
+                .OnDemand(o => o.TrustSourceOrdering = true)
                 .Source(_ => customFactory)
                 .OnInsert(ctx => pendingGate.Task)
                 .OnUpdate(ctx => pendingGate.Task))
-            .AddTable<DynamicEntity, string>("untrustedCustomOnDemand", e => e.Id, t => t
-                .DynamicColumns(static e => e.Fields)
-                .OnDemand(o => o.TrustSourceOrdering = true)
-                .Source(_ => customFactory))
             .AddTable<DynamicEntity, string>("inMemoryOnDemand", e => e.Id, t => t
                 .InMemory(inMemorySource)
                 .DynamicColumns(static e => e.Fields)
@@ -305,26 +298,24 @@ public sealed class DynamicSubsetAndKeyedTableTests
         using var scope = root.CreateScope();
 
         var serverTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("serverOnDemand");
-        var untrustedCustomTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("untrustedCustomOnDemand");
         var inMemoryOnDemandTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("inMemoryOnDemand");
         var progressiveTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("progressiveClient");
 
-        // 1. Server-backed OnDemand subset with TrustCustomWhere = true pushes predicate-less Custom("tag=erp") & Limit(2),
-        //    returning ONLY matching rows ("item:2", "item:4") — never "item:3" ("other").
+        // 1. Pure value equality on LiveWhereCustom<TPayload> + server Limit(2) pushdown for supported payloads.
+        Assert.Equal(LiveWhereNode.Custom("tag=erp"), LiveWhereNode.Custom("tag=erp"));
+        Assert.NotEqual(LiveWhereNode.Custom("tag=erp"), LiveWhereNode.Custom("tag=other"));
+
         var trustedTranslated = serverTable.Query(new LiveSubset(
             where: LiveWhereNode.Custom("tag=erp"),
             orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
             limit: 2)).TranslateCurrentSubset();
         Assert.Equal(2, trustedTranslated.Limit);
 
-        // Without TrustCustomWhere = true, predicate-less Custom is rejected and Custom with localPredicate withholds Limit!
+        // Unsupported payload shapes on the same loader fail fast with NotSupportedException!
         Assert.Throws<NotSupportedException>(() =>
-            untrustedCustomTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
-        var untrustedWithLocalTranslated = untrustedCustomTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom<DynamicEntity, string>("tag=erp", static e => Equals(e.Fields.GetValueOrDefault("tag"), "erp")),
-            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-            limit: 2)).TranslateCurrentSubset();
-        Assert.Null(untrustedWithLocalTranslated.Limit);
+            serverTable.Query(new LiveSubset(where: LiveWhereNode.Custom("unsupported=1"))));
+        Assert.Throws<NotSupportedException>(() =>
+            serverTable.Query(new LiveSubset(where: LiveWhereNode.Custom(42))));
 
         using var otherCache = serverTable.Query(new LiveSubset(
             where: LiveWhereNode.Custom("tag=other"))).AsObservableCache();
@@ -336,23 +327,26 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Equal(["item:3"], otherCache.Keys);
         Assert.Equal(["item:2", "item:4"], erpTop2Cache.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
 
-        // 1b. Even when TrustCustomWhere = true, supplying a narrowing localPredicate withholds server Limit/Offset so
-        //     server-side Top-N on the payload ("tag=erp", whose top row is "item:2") cannot starve "item:4"!
-        var trustedWithLocalQuery = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom<DynamicEntity, string>("tag=erp", static e => e.Id == "item:4"),
-            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-            limit: 1));
-        Assert.Null(trustedWithLocalQuery.TranslateCurrentSubset().Limit);
-        using var trustedWithLocalCache = trustedWithLocalQuery.AsObservableCache();
-        Assert.Equal(["item:4"], trustedWithLocalCache.Keys);
+        // 1b. Client C# predicates pass via `filter:` / `.Filter(...)` outside LiveSubset, automatically withholding server
+        //     Limit/Offset and sharing one upstream Custom("tag=erp") snapshot without colliding!
+        var customWithFilterA = serverTable.Query(
+            new LiveSubset(
+                where: LiveWhereNode.Custom("tag=erp"),
+                orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+                limit: 1),
+            filter: static e => e.Id == "item:4");
+        Assert.Null(customWithFilterA.TranslateCurrentSubset().Limit);
+        using var filterCacheA = customWithFilterA.AsObservableCache();
+        using var filterCacheB = serverTable.Query(new LiveSubset(
+                where: LiveWhereNode.Custom("tag=erp"),
+                orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+                limit: 1))
+            .Filter(static e => e.Id == "item:1")
+            .AsObservableCache();
+        Assert.Equal(["item:4"], filterCacheA.Keys);
+        Assert.Equal(["item:1"], filterCacheB.Keys);
 
-        using var trustedWithSecondLocalCache = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom<DynamicEntity, string>("tag=erp", static e => e.Id == "item:1"),
-            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-            limit: 1)).AsObservableCache();
-        Assert.Equal(["item:1"], trustedWithSecondLocalCache.Keys);
-
-        // 2. Pending optimistic insert without a localPredicate does NOT falsely leak into predicate-less Custom("tag=erp"),
+        // 2. Pending optimistic insert does NOT falsely leak into server-evaluated Custom("tag=erp"),
         //    while pending optimistic update on an already server-retained row ("item:2") applies immediately!
         var nonMatchingInsertTx = serverTable.Insert(new DynamicEntity(
             "item:0",
@@ -371,7 +365,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
         await nonMatchingInsertTx.IsPersisted;
         await retainedUpdateTx.IsPersisted;
 
-        // 3. Progressive and InMemory OnDemand tables reject predicate-less Custom(...) instead of matching non-matching rows.
+        // 3. Progressive and InMemory OnDemand tables reject LiveWhereNode.Custom(...).
         Assert.Throws<NotSupportedException>(() =>
             progressiveTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
         Assert.Throws<NotSupportedException>(() =>
@@ -410,6 +404,9 @@ public sealed class DynamicSubsetAndKeyedTableTests
           ILiveSubsetLoader<DynamicEntity, string>
     {
         public bool IsRequestDependent => false;
+
+        public bool SupportsCustomPayload(object payload) =>
+            payload is string s && s.StartsWith("tag=", StringComparison.Ordinal);
 
         public IObservable<SyncBatch<DynamicEntity, string>> Batches =>
             Observable.Return(new SyncBatch<DynamicEntity, string>([], [], IsReset: true, IsSynced: true))

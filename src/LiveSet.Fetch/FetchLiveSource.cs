@@ -6,7 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Fetch;
 
-internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IClientEvaluatedSubsetSourceFactory
+internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
@@ -1752,11 +1752,11 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
         ArgumentNullException.ThrowIfNull(onSnapshot);
         ArgumentNullException.ThrowIfNull(onError);
 
-        if (LiveWhereNode.ContainsServerOnlyCustom(subset.Where))
+        if (LiveWhereNode.ContainsCustom(subset.Where))
         {
             throw new NotSupportedException(
-                "FetchLiveSource cannot evaluate a LiveWhereCustom clause without a localPredicate; " +
-                "supply a localPredicate via LiveWhereNode.Custom<TRow, TPayload>(payload, localPredicate).");
+                "FetchLiveSource cannot evaluate a LiveWhereCustom clause; " +
+                "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
         }
 
         Slot? slot;

@@ -64,14 +64,13 @@ public sealed class LiveSourceShare<TRow, TKey>
     }
 
     private sealed class SharedFactory(LiveSourceShare<TRow, TKey> owner, ILiveSourceFactory<TRow, TKey> inner)
-        : ILiveSourceFactory<TRow, TKey>, IClientEvaluatedSubsetSourceFactory
+        : ILiveSourceFactory<TRow, TKey>
     {
-        public bool DisallowsServerOnlyCustomWhere =>
-            inner is IClientEvaluatedSubsetSourceFactory { DisallowsServerOnlyCustomWhere: true };
-
         public bool IsRequestDependent => inner.IsRequestDependent;
 
         public System.Text.Json.Serialization.Metadata.JsonTypeInfo<TRow>? RowTypeInfo => inner.RowTypeInfo;
+
+        public bool SupportsCustomPayload(object payload) => inner.SupportsCustomPayload(payload);
 
         public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
 
@@ -357,6 +356,8 @@ public sealed class LiveSourceShare<TRow, TKey>
     private sealed class LeaseSubsetLoader(LeaseSync lease, ILiveSubsetLoader<TRow, TKey> upstream)
         : ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>, IPreSyncSubsetLoader<TRow>
     {
+        public bool SupportsCustomPayload(object payload) => upstream.SupportsCustomPayload(payload);
+
         public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
             (upstream as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(resolver);
 

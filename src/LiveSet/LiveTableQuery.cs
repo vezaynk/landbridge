@@ -62,12 +62,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         }
 
         if (_directSubset?.Where is { } initialDirectWhere
-            && LiveWhereNode.ContainsServerOnlyCustom(initialDirectWhere)
-            && _table is not ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true })
+            && LiveWhereNode.ContainsCustom(initialDirectWhere)
+            && (_table is not ILiveSubsetTable<TRow, TKey> initialSubsetTable || !initialSubsetTable.SupportsCustomWhere(initialDirectWhere)))
         {
             throw new NotSupportedException(
-                "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader with LiveSubsetOptions.TrustCustomWhere = true; " +
-                "supply a localPredicate for Eager, Progressive, Fetch, Electric, or InMemory tables.");
+                "LiveWhereNode.Custom requires a server-backed OnDemand ILiveSubsetLoader whose SupportsCustomPayload returns true for the payload; " +
+                "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
         }
 
         if (_table is ILiveSubsetTable<TRow, TKey> subsetTable)
@@ -92,6 +92,17 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         ArgumentNullException.ThrowIfNull(predicate);
         var nextWhere = _where is null ? PreparedPredicate<TRow>.From(predicate) : _where.And(predicate);
         return new LiveTableQuery<TRow, TKey>(_table, nextWhere, _inMemoryFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder);
+    }
+
+    /// <summary>
+    /// Adds a client-side C# delegate filter to this table query without changing the pushed-down <see cref="LiveSubset"/>
+    /// cache key, automatically withholding server <c>Limit</c>/<c>Offset</c> slicing so client filtering runs before Top-N.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Filter(Func<TRow, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        var nextFilter = _inMemoryFilter is null ? predicate : row => _inMemoryFilter(row) && predicate(row);
+        return new LiveTableQuery<TRow, TKey>(_table, _where, nextFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder);
     }
 
     /// <summary>Orders the query ascending by <paramref name="keySelector"/> (replacing any previous primary sort).</summary>
@@ -377,16 +388,15 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         directSubset ??= _directSubset;
         LiveWhereNode? whereNode = directSubset?.Where;
         Func<TRow, bool>? wherePred = null;
-        var trustsCustomWhere = _table is ILiveSubsetTable<TRow, TKey> { SupportsServerOnlyCustomWhere: true };
         if (directSubset?.Where is { } dsWhere)
         {
-            if (LiveWhereNode.ContainsServerOnlyCustom(dsWhere))
+            if (LiveWhereNode.ContainsCustom(dsWhere))
             {
-                if (!trustsCustomWhere)
+                if (_table is not ILiveSubsetTable<TRow, TKey> st || !st.SupportsCustomWhere(dsWhere))
                 {
                     throw new NotSupportedException(
-                        "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand subset loader with LiveSubsetOptions.TrustCustomWhere = true; " +
-                        "supply a localPredicate for Eager, Progressive, Fetch, Electric, or InMemory tables.");
+                        "LiveWhereNode.Custom requires a server-backed OnDemand ILiveSubsetLoader whose SupportsCustomPayload returns true for the payload; " +
+                        "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
                 }
 
                 wherePred = row => LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, dsWhere, resolver);
@@ -397,9 +407,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
         var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
-        var customBroadened = directSubset?.Where is { } cWhere
-            && (LiveWhereNode.ContainsLocalCustom(cWhere) || (!trustsCustomWhere && LiveWhereNode.ContainsCustom(cWhere)));
-        var whereWasBroadened = hasClientVisibility || customBroadened || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
+        var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
 
         if (_where is not null)
         {
@@ -849,7 +857,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var currentHasWindow = currentLimit is not null || currentOffset is > 0;
             var requiresServerMembership = !table.IsEagerSyncedUnderGate
                 && activeSubset is not null
-                && LiveWhereNode.ContainsServerOnlyCustom(activeSubset.Where);
+                && LiveWhereNode.ContainsCustom(activeSubset.Where);
             var serverRetained = requiresServerMembership
                 ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
                 : null;

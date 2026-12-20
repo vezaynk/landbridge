@@ -29,7 +29,7 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     bool HasClientVisibilityFilter { get; }
 
-    bool SupportsServerOnlyCustomWhere { get; }
+    bool SupportsCustomWhere(LiveWhereNode node);
 
     bool IsEagerSyncedUnderGate { get; }
 
@@ -260,10 +260,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;
 
-    bool ILiveSubsetTable<TRow, TKey>.SupportsServerOnlyCustomWhere =>
+    bool ILiveSubsetTable<TRow, TKey>.SupportsCustomWhere(LiveWhereNode node) =>
         _options.SyncMode == LiveSyncMode.OnDemand
-        && _options.SubsetOptions.TrustCustomWhere
-        && _registration.Factory is not IClientEvaluatedSubsetSourceFactory { DisallowsServerOnlyCustomWhere: true };
+        && LiveWhereNode.AreAllCustomPayloadsSupported(node, _registration.Factory.SupportsCustomPayload);
 
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;
@@ -4839,13 +4838,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         }
                     }
 
-                    if (entry.Subset.Offset is > 0 || entry.HasServerOnlyCustomWhere)
+                    if (entry.Subset.Offset is > 0 || entry.HasCustomWhere)
                     {
-                        // Offset-paged and server-only custom subsets rely on server-evaluated membership; update, restore,
+                        // Offset-paged and server-evaluated custom subsets rely on server-evaluated membership; update, restore,
                         // or evict keys known to belong to this server snapshot so non-matching rows never leak across subsets.
                         foreach (var (key, row) in upsertsByKey)
                         {
-                            if (entry.ServerPageKeys.Contains(key) && entry.MatchesNonServerCustomClauses(row, resolver))
+                            if (entry.ServerPageKeys.Contains(key) && entry.MatchesNonCustomClauses(row, resolver))
                             {
                                 entry.RetainedKeys.Add(key);
                             }
@@ -5213,6 +5212,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             var err = new NotSupportedException(
                 $"The source '{attachment.Created.Sync.GetType().Name}' for {typeof(TRow).Name} does not implement ILiveSubsetLoader<{typeof(TRow).Name}, {typeof(TKey).Name}> required for OnDemand sync.");
+            SetLocalError(err);
+            lease.NotifyError(err);
+            return;
+        }
+
+        if (lease.Subset.Where is { } leaseWhere
+            && !LiveWhereNode.AreAllCustomPayloadsSupported(leaseWhere, loader.SupportsCustomPayload))
+        {
+            var err = new NotSupportedException(
+                $"The subset loader '{loader.GetType().Name}' for {typeof(TRow).Name} does not support one or more LiveWhereCustom payloads in '{lease.Subset}'.");
             SetLocalError(err);
             lease.NotifyError(err);
             return;
@@ -5634,12 +5643,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public bool IsReleased { get; set; }
 
-        public bool HasServerOnlyCustomWhere { get; } = LiveWhereNode.ContainsServerOnlyCustom(subset.Where);
+        public bool HasCustomWhere { get; } = LiveWhereNode.ContainsCustom(subset.Where);
 
         public bool MatchesLiveRow(TRow row, LiveColumnResolver<TRow> resolver) =>
             Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, Subset.Where, resolver);
 
-        public bool MatchesNonServerCustomClauses(TRow row, LiveColumnResolver<TRow> resolver) =>
+        public bool MatchesNonCustomClauses(TRow row, LiveColumnResolver<TRow> resolver) =>
             Subset.Where is null || LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, Subset.Where, resolver);
     }
 

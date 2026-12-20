@@ -80,6 +80,15 @@ public interface ILiveSourceFactory<TRow, TKey>
     /// </summary>
     JsonTypeInfo<TRow>? RowTypeInfo => null;
 
+    /// <summary>
+    /// Returns <see langword="true"/> when the <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/>
+    /// created by this factory natively evaluates <see cref="LiveWhereCustom{TPayload}"/> clauses carrying
+    /// <paramref name="payload"/> on the server before applying <c>Limit</c>/<c>Offset</c>. Defaults to delegating to
+    /// <c>this as ILiveSubsetLoader&lt;TRow, TKey&gt;</c> (or <see langword="false"/>).
+    /// </summary>
+    bool SupportsCustomPayload(object payload) =>
+        (this as ILiveSubsetLoader<TRow, TKey>)?.SupportsCustomPayload(payload) == true;
+
     /// <summary>The source a request reads. Called on each context change; equal refs mean no switch (spec §4.4).</summary>
     LiveSourceRef Resolve(LiveSourceRequest request);
 
@@ -122,13 +131,3 @@ public sealed record LiveSeed<TRow>(string SourceKey, string? ResumeToken, IRead
 
 /// <summary>One seeded row with the source's own id for it.</summary>
 public readonly record struct LiveSeedRow<TRow>(string SourceRowKey, TRow Row);
-
-/// <summary>
-/// Marker for source factories whose <see cref="LiveSyncMode.OnDemand"/> subset pipeline requires a client-side
-/// <c>localPredicate</c> for <see cref="LiveWhereCustom{TPayload}"/> clauses and cannot push slices past custom predicates
-/// (<see cref="Testing.InMemoryLiveSource{TRow, TKey}"/>, Electric's <c>changes_only</c> stream, and <c>Fetch</c>).
-/// </summary>
-internal interface IClientEvaluatedSubsetSourceFactory
-{
-    bool DisallowsServerOnlyCustomWhere => true;
-}

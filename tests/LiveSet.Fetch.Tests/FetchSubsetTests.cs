@@ -232,7 +232,7 @@ public sealed class FetchSubsetTests
 
         var services = new ServiceCollection();
         services.AddLiveSet().AddTable<WorkerRow, int>(w => w.Id, t => t
-            .OnDemand(o => o.TrustCustomWhere = true) // Ignored on Fetch: Fetch always requires localPredicate & withholds Custom slices!
+            .OnDemand()
             .Fetch((request, _) =>
             {
                 recordedSubsets.Enqueue(request.Subset);
@@ -256,7 +256,7 @@ public sealed class FetchSubsetTests
         using var scope = provider.CreateScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<WorkerRow, int>>();
 
-        // 1. Predicate-less LiveWhereNode.Custom is rejected synchronously on Fetch OnDemand (standalone and inside AND).
+        // 1. LiveWhereNode.Custom is rejected synchronously on Fetch OnDemand (standalone and inside AND).
         Assert.Throws<NotSupportedException>(() =>
             table.Query(new LiveSubset(where: LiveWhereNode.Custom("worker-only"))));
         Assert.Throws<NotSupportedException>(() =>
@@ -267,17 +267,15 @@ public sealed class FetchSubsetTests
                 orderBy: [new LiveOrderClause("ActiveCount", LiveSortDirection.Descending)],
                 limit: 1)));
 
-        // 2. With a localPredicate, Custom is treated as broadened so Limit/Offset are withheld from FetchRequest.Subset;
-        //    the callback returns all "busy" rows instead of truncating to "skip-top", and client slicing picks "worker-1"!
-        var customWithLocal = LiveWhereNode.Custom<WorkerRow, string>(
-            "worker-only",
-            static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
-        var query = table.Query(new LiveSubset(
-            where: LiveWhereNode.And(
-                LiveWhereNode.Compare("Status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
-                customWithLocal),
+        // 2. Client C# predicates pass via `filter:` outside LiveSubset, withholding Limit/Offset from FetchRequest.Subset
+        //    so `skip-top` cannot starve `worker-1`, and allowing distinct client filters to share one upstream fetch!
+        var baseSubset = new LiveSubset(
+            where: LiveWhereNode.Compare("Status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
             orderBy: [new LiveOrderClause("ActiveCount", LiveSortDirection.Descending)],
-            limit: 1));
+            limit: 1);
+        var query = table.Query(
+            baseSubset,
+            filter: static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
 
         var translated = query.TranslateCurrentSubset();
         Assert.Null(translated.Limit);
@@ -285,13 +283,14 @@ public sealed class FetchSubsetTests
 
         var statusSource = Assert.Single(query.Sources);
         using var cache = query.AsObservableCache();
-        await WaitUntil(() => statusSource.IsSynced && cache.Count == 1);
+        using var secondFilterCache = table.Query(baseSubset, filter: static r => r.Label == "worker-2").AsObservableCache();
+        await WaitUntil(() => statusSource.IsSynced && cache.Count == 1 && secondFilterCache.Count == 1);
 
         var pushedSubset = Assert.Single(recordedSubsets);
         Assert.NotNull(pushedSubset);
         Assert.Null(pushedSubset!.Limit);
         Assert.Equal([2], cache.Items.Select(static r => r.Id));
-        Assert.Equal("worker-1", cache.Lookup(2).Value.Label);
+        Assert.Equal([3], secondFilterCache.Items.Select(static r => r.Id));
 
         static bool TryExtractStatusEqual(LiveWhereNode? node, out string? statusValue)
         {
