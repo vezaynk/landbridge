@@ -1752,13 +1752,6 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
         ArgumentNullException.ThrowIfNull(onSnapshot);
         ArgumentNullException.ThrowIfNull(onError);
 
-        if (LiveWhereNode.ContainsCustom(subset.Where))
-        {
-            throw new NotSupportedException(
-                "FetchLiveSource cannot evaluate a LiveWhereCustom clause; " +
-                "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
-        }
-
         Slot? slot;
         lock (_gate)
         {

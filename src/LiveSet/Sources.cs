@@ -80,16 +80,6 @@ public interface ILiveSourceFactory<TRow, TKey>
     /// </summary>
     JsonTypeInfo<TRow>? RowTypeInfo => null;
 
-    /// <summary>
-    /// Returns <see langword="true"/> when the <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/>
-    /// created by <see cref="Create"/> natively evaluates <see cref="LiveWhereCustom{TPayload}"/> clauses carrying
-    /// <paramref name="payload"/> on the server before applying <c>Limit</c>/<c>Offset</c>. Must return the same result as
-    /// the created loader's <see cref="ILiveSubsetLoader{TRow, TKey}.SupportsCustomPayload"/>. Defaults to delegating to
-    /// <c>this as ILiveSubsetLoader&lt;TRow, TKey&gt;</c> (or <see langword="false"/>).
-    /// </summary>
-    bool SupportsCustomPayload(object payload) =>
-        (this as ILiveSubsetLoader<TRow, TKey>)?.SupportsCustomPayload(payload) == true;
-
     /// <summary>The source a request reads. Called on each context change; equal refs mean no switch (spec §4.4).</summary>
     LiveSourceRef Resolve(LiveSourceRequest request);
 

@@ -61,17 +61,6 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             OrderChanges = _reactiveOrder;
         }
 
-        var initialCandidateSubset = _directSubset
-            ?? (_reactiveSubset is IReactiveVar { BoxedValue: LiveSubset rvSubset } ? rvSubset : null);
-        if (initialCandidateSubset?.Where is { } initialDirectWhere
-            && LiveWhereNode.ContainsCustom(initialDirectWhere)
-            && (_table is not ILiveSubsetTable<TRow, TKey> initialSubsetTable || !initialSubsetTable.SupportsCustomWhere(initialDirectWhere)))
-        {
-            throw new NotSupportedException(
-                "LiveWhereNode.Custom requires a server-backed OnDemand ILiveSubsetLoader whose SupportsCustomPayload returns true for the payload; " +
-                "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
-        }
-
         if (_table is ILiveSubsetTable<TRow, TKey> subsetTable)
         {
             ValidateInitialTranslationIfPossible(subsetTable);
@@ -392,21 +381,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         Func<TRow, bool>? wherePred = null;
         if (directSubset?.Where is { } dsWhere)
         {
-            if (LiveWhereNode.ContainsCustom(dsWhere))
-            {
-                if (_table is not ILiveSubsetTable<TRow, TKey> st || !st.SupportsCustomWhere(dsWhere))
-                {
-                    throw new NotSupportedException(
-                        "LiveWhereNode.Custom requires a server-backed OnDemand ILiveSubsetLoader whose SupportsCustomPayload returns true for the payload; " +
-                        "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
-                }
-
-                wherePred = row => LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, dsWhere, resolver);
-            }
-            else
-            {
-                wherePred = row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver);
-            }
+            wherePred = row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver);
         }
         var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
         var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
@@ -711,6 +686,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                     if (evalError is not null)
                     {
+                        subs.Dispose();
                         observer.OnError(evalError);
                         return;
                     }
@@ -857,37 +833,6 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var currentLimit = _limit ?? lastDirectSubset?.Limit;
             var currentOffset = _offset ?? lastDirectSubset?.Offset;
             var currentHasWindow = currentLimit is not null || currentOffset is > 0;
-            var hasCustomWhere = !table.IsEagerSyncedUnderGate
-                && activeSubset is not null
-                && LiveWhereNode.ContainsCustom(activeSubset.Where);
-            var customEval = hasCustomWhere ? table.CustomPayloadEvaluatorUnderGate : null;
-            var serverRetained = hasCustomWhere
-                ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
-                : null;
-
-            bool MatchesCustomAndActiveFilter(TKey k, TRow row, IReadOnlySet<TKey>? retainedForCustom)
-            {
-                if (hasCustomWhere)
-                {
-                    var customMatched = LiveSubsetEvaluator.EvaluateNodeWithCustomLoader(
-                        row,
-                        activeSubset!.Where,
-                        resolver,
-                        customEval,
-                        out var sawUnresolvedCustom);
-                    if (!customMatched)
-                    {
-                        return false;
-                    }
-
-                    if (sawUnresolvedCustom && (retainedForCustom is null || !retainedForCustom.Contains(k)))
-                    {
-                        return false;
-                    }
-                }
-
-                return activeFilter is null || activeFilter(row);
-            }
 
             Dictionary<TKey, TRow> target;
             if (!currentHasWindow)
@@ -895,7 +840,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 target = new Dictionary<TKey, TRow>(keyComparer);
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (MatchesCustomAndActiveFilter(k, row, serverRetained))
+                    if (activeFilter is null || activeFilter(row))
                     {
                         target[k] = row;
                     }
@@ -903,26 +848,19 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
             else
             {
-                var retained = (!table.IsEagerSyncedUnderGate && (activeSubset?.Offset is > 0 || hasCustomWhere))
+                var retained = (!table.IsEagerSyncedUnderGate && activeSubset?.Offset is > 0)
                     ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
                     : null;
-                var serverAppliedOffset = !table.IsEagerSyncedUnderGate
-                    && activeSubset?.Offset is > 0
-                    && retained is not null;
+                var serverAppliedOffset = retained is not null;
                 var matching = new List<(TKey Key, TRow Row)>();
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (!hasCustomWhere && retained is not null && !retained.Contains(k))
+                    if (retained is not null && !retained.Contains(k))
                     {
                         continue;
                     }
 
-                    if (serverAppliedOffset && !retained!.Contains(k))
-                    {
-                        continue;
-                    }
-
-                    if (MatchesCustomAndActiveFilter(k, row, retained))
+                    if (activeFilter is null || activeFilter(row))
                     {
                         matching.Add((k, row));
                     }

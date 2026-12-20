@@ -90,7 +90,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
     }
 
     [Fact]
-    public async Task OnDemand_DirectSubset_DynamicColumns_TrustSourceOrdering_AndCustomWhere()
+    public async Task OnDemand_DirectSubset_DynamicColumns_AndTrustSourceOrdering()
     {
         var source = new InMemoryLiveSource<DynamicEntity, string>(e => e.Id);
         source.Default.Reset([
@@ -262,7 +262,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
     }
 
     [Fact]
-    public async Task CustomWhere_PureDataPayload_ChecksLoaderCapability_PushesSlices_AndComposesWithClientFilter()
+    public async Task DirectSubset_ClientFilterWithholdsSlice_SharesUpstreamFetch_AndEvaluatePreservesStableTieBreaking()
     {
         var serverRows = new List<DynamicEntity>
         {
@@ -272,143 +272,36 @@ public sealed class DynamicSubsetAndKeyedTableTests
             new("item:4", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|b", ["tag"] = "erp" }),
         };
 
-        var customFactory = new TagPayloadSubsetSourceFactory(serverRows);
-        var pendingGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var inMemorySource = new InMemoryLiveSource<DynamicEntity, string>(e => e.Id);
         inMemorySource.Default.Reset(serverRows);
 
         var services = new ServiceCollection();
         services.AddLiveSet()
-            .AddTable<DynamicEntity, string>("serverOnDemand", e => e.Id, t => t
-                .DynamicColumns(static e => e.Fields)
-                .OnDemand(o => o.TrustSourceOrdering = true)
-                .Source(_ => customFactory)
-                .OnInsert(ctx => pendingGate.Task)
-                .OnUpdate(ctx => pendingGate.Task))
             .AddTable<DynamicEntity, string>("inMemoryOnDemand", e => e.Id, t => t
                 .InMemory(inMemorySource)
                 .DynamicColumns(static e => e.Fields)
-                .OnDemand())
-            .AddTable<DynamicEntity, string>("progressiveClient", e => e.Id, t => t
-                .InMemory(inMemorySource)
-                .DynamicColumns(static e => e.Fields)
-                .Progressive());
+                .OnDemand(o => o.TrustSourceOrdering = true));
 
         await using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("inMemoryOnDemand");
 
-        var serverTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("serverOnDemand");
-        var inMemoryOnDemandTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("inMemoryOnDemand");
-        var progressiveTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("progressiveClient");
-
-        // 1. Pure value equality on LiveWhereCustom<TPayload> + server Limit(2) pushdown for supported payloads.
-        Assert.Equal(LiveWhereNode.Custom("tag=erp"), LiveWhereNode.Custom("tag=erp"));
-        Assert.NotEqual(LiveWhereNode.Custom("tag=erp"), LiveWhereNode.Custom("tag=other"));
-
-        var trustedTranslated = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom("tag=erp"),
+        // 1. Client C# predicates pass via `filter:` / `.Filter(...)` outside LiveSubset, automatically withholding server
+        //    Limit/Offset so client filtering runs before Top-N!
+        var baseErpSubset = new LiveSubset(
+            where: LiveWhereNode.Compare("tag", LiveComparisonOperator.Equal, "erp", columnCanBeNull: true),
             orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-            limit: 2)).TranslateCurrentSubset();
-        Assert.Equal(2, trustedTranslated.Limit);
-
-        // Unsupported payload shapes on the same loader fail fast with NotSupportedException!
-        Assert.Throws<NotSupportedException>(() =>
-            serverTable.Query(new LiveSubset(where: LiveWhereNode.Custom("unsupported=1"))));
-        Assert.Throws<NotSupportedException>(() =>
-            serverTable.Query(new LiveSubset(where: LiveWhereNode.Custom(42))));
-
-        using var otherCache = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom("tag=other"))).AsObservableCache();
-        using var erpTop2Cache = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom("tag=erp"),
-            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-            limit: 2)).AsObservableCache();
-
-        Assert.Equal(["item:3"], otherCache.Keys);
-        Assert.Equal(["item:2", "item:4"], erpTop2Cache.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
-
-        // 1b. Client C# predicates pass via `filter:` / `.Filter(...)` outside LiveSubset, automatically withholding server
-        //     Limit/Offset and sharing one upstream Custom("tag=erp") snapshot without colliding!
-        var customWithFilterA = serverTable.Query(
-            new LiveSubset(
-                where: LiveWhereNode.Custom("tag=erp"),
-                orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-                limit: 1),
-            filter: static e => e.Id == "item:4");
-        Assert.Null(customWithFilterA.TranslateCurrentSubset().Limit);
-        using var filterCacheA = customWithFilterA.AsObservableCache();
-        using var filterCacheB = serverTable.Query(new LiveSubset(
-                where: LiveWhereNode.Custom("tag=erp"),
-                orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
-                limit: 1))
+            limit: 1);
+        var queryWithFilterA = table.Query(baseErpSubset, filter: static e => e.Id == "item:4");
+        Assert.Null(queryWithFilterA.TranslateCurrentSubset().Limit);
+        using var filterCacheA = queryWithFilterA.AsObservableCache();
+        using var filterCacheB = table.Query(baseErpSubset)
             .Filter(static e => e.Id == "item:1")
             .AsObservableCache();
         Assert.Equal(["item:4"], filterCacheA.Keys);
         Assert.Equal(["item:1"], filterCacheB.Keys);
 
-        // 2. Live incremental Batches upserts into an unlimited Custom("tag=erp") query:
-        //    - When the loader implements EvaluateCustomPayload, matching live Batches inserts ("item:5", tag="erp") enter
-        //      immediately without re-invoking onSnapshot, and non-matching live inserts ("item:6", tag="other") stay out!
-        using var unlimitedErpCache = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom("tag=erp"))).AsObservableCache();
-        Assert.Equal(["item:1", "item:2", "item:4"], unlimitedErpCache.Keys.OrderBy(static k => k));
-        var snapshotsBeforeLiveBatch = customFactory.SnapshotCallCount;
-
-        customFactory.EmitLiveUpsert(
-            new DynamicEntity("item:5", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|d", ["tag"] = "erp" }),
-            new DynamicEntity("item:6", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|e", ["tag"] = "other" }));
-        Assert.Equal(snapshotsBeforeLiveBatch, customFactory.SnapshotCallCount);
-        Assert.Equal(["item:1", "item:2", "item:4", "item:5"], unlimitedErpCache.Keys.OrderBy(static k => k));
-        Assert.False(unlimitedErpCache.Lookup("item:6").HasValue);
-
-        // 3. Pending optimistic mutations:
-        //    - Non-matching insert ("item:0", tag="other") stays out;
-        //    - Matching update ("item:2") updates immediately;
-        //    - Update moving "item:4" from tag="erp" to tag="other" immediately drops out while pending!
-        var nonMatchingInsertTx = serverTable.Insert(new DynamicEntity(
-            "item:0",
-            "Ticket",
-            EntityLifecycle.Active,
-            new Dictionary<string, object?> { ["rank"] = "0|0", ["tag"] = "other" }));
-        Assert.False(erpTop2Cache.Lookup("item:0").HasValue);
-        Assert.False(unlimitedErpCache.Lookup("item:0").HasValue);
-
-        var retainedUpdateTx = serverTable.Update("item:2", r => r with
-        {
-            Fields = new Dictionary<string, object?>(r.Fields) { ["rank"] = "0|00" },
-        });
-        Assert.Equal("0|00", erpTop2Cache.Lookup("item:2").Value.Fields["rank"]);
-
-        var demotedTagUpdateTx = serverTable.Update("item:4", r => r with
-        {
-            Fields = new Dictionary<string, object?>(r.Fields) { ["tag"] = "other" },
-        });
-        Assert.False(unlimitedErpCache.Lookup("item:4").HasValue);
-
-        pendingGate.SetResult();
-        await nonMatchingInsertTx.IsPersisted;
-        await retainedUpdateTx.IsPersisted;
-        await demotedTagUpdateTx.IsPersisted;
-
-        // 4. Server-only relational Custom payload (EvaluateCustomPayload returns null) updates unlimited Custom queries
-        //    when the loader refreshes onSnapshot on live membership changes, and gates out unconfirmed pending inserts!
-        using var relationalCache = serverTable.Query(new LiveSubset(
-            where: LiveWhereNode.Custom("rel=unblocked"))).AsObservableCache();
-        Assert.Equal(["item:2"], relationalCache.Keys);
-        customFactory.AddServerRelationalMemberAndRefresh(
-            new DynamicEntity("item:7", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|z", ["tag"] = "erp" }));
-        Assert.Equal(["item:2", "item:7"], relationalCache.Keys.OrderBy(static k => k));
-
-        // 5. Progressive, InMemory OnDemand, and ReactiveVar<LiveSubset> with unsupported Custom fail fast at construction.
-        Assert.Throws<NotSupportedException>(() =>
-            progressiveTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
-        Assert.Throws<NotSupportedException>(() =>
-            inMemoryOnDemandTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
-        using var badReactiveVar = new ReactiveVar<LiveSubset>(new LiveSubset(where: LiveWhereNode.Custom("tag=erp")));
-        Assert.Throws<NotSupportedException>(() =>
-            inMemoryOnDemandTable.Query(badReactiveVar));
-
-        // 6. LiveSubsetEvaluator.Evaluate preserves stable input ordering when equal sort keys have no tieBreaker,
+        // 2. LiveSubsetEvaluator.Evaluate preserves stable input ordering when equal sort keys have no tieBreaker,
         //    and applies key tieBreaker deterministically when provided.
         var tiedRows = new[]
         {
@@ -433,124 +326,5 @@ public sealed class DynamicSubsetAndKeyedTableTests
             resolver,
             Comparer<DynamicEntity>.Create(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id)));
         Assert.Equal(["item:a", "item:m"], keyTieBroken.Select(static r => r.Id));
-    }
-
-    private sealed class TagPayloadSubsetSourceFactory(IReadOnlyList<DynamicEntity> initialRows)
-        : ILiveSourceFactory<DynamicEntity, string>,
-          ILiveSync<DynamicEntity, string>,
-          ILiveSubsetLoader<DynamicEntity, string>
-    {
-        private readonly List<DynamicEntity> _rows = [.. initialRows];
-        private readonly HashSet<string> _unblockedRelationalIds = new(StringComparer.Ordinal) { "item:2" };
-        private readonly Subject<SyncBatch<DynamicEntity, string>> _liveBatches = new();
-        private readonly List<(LiveSubset Subset, Action<IReadOnlyList<DynamicEntity>> OnSnapshot)> _listeners = [];
-
-        public int SnapshotCallCount { get; private set; }
-
-        public bool IsRequestDependent => false;
-
-        public bool SupportsCustomPayload(object payload) =>
-            payload is string s
-            && (s.StartsWith("tag=", StringComparison.Ordinal) || string.Equals(s, "rel=unblocked", StringComparison.Ordinal));
-
-        public bool? EvaluateCustomPayload(object payload, DynamicEntity row) =>
-            payload is string s && s.StartsWith("tag=", StringComparison.Ordinal)
-                ? row.Fields.TryGetValue("tag", out var v) && Equals(v, s["tag=".Length..])
-                : null; // "rel=unblocked" is server-only relational state; refreshed via onSnapshot!
-
-        public IObservable<SyncBatch<DynamicEntity, string>> Batches =>
-            Observable.Return(new SyncBatch<DynamicEntity, string>([], [], IsReset: true, IsSynced: true))
-                .Concat(_liveBatches);
-
-        public LiveSourceRef Resolve(LiveSourceRequest request) => new("server:tags");
-
-        public LiveSource<DynamicEntity, string> Create(LiveSourceRef source, LiveSeed<DynamicEntity>? seed) =>
-            new(this, subsetLoader: this);
-
-        public void EmitLiveUpsert(params DynamicEntity[] upserts)
-        {
-            foreach (var row in upserts)
-            {
-                _rows.RemoveAll(r => r.Id == row.Id);
-                _rows.Add(row);
-            }
-
-            _liveBatches.OnNext(new SyncBatch<DynamicEntity, string>(upserts, [], IsReset: false, IsSynced: true));
-        }
-
-        public void AddServerRelationalMemberAndRefresh(DynamicEntity newMember)
-        {
-            _rows.RemoveAll(r => r.Id == newMember.Id);
-            _rows.Add(newMember);
-            _unblockedRelationalIds.Add(newMember.Id);
-            foreach (var (subset, onSnapshot) in _listeners.ToArray())
-            {
-                if (IsRelationalSubset(subset.Where))
-                {
-                    SnapshotCallCount++;
-                    onSnapshot(QueryServerSubset(subset));
-                }
-            }
-        }
-
-        public IDisposable SubscribeSubset(
-            LiveSubset subset,
-            Action<IReadOnlyList<DynamicEntity>> onSnapshot,
-            Action<Exception> onError)
-        {
-            SnapshotCallCount++;
-            var entry = (subset, onSnapshot);
-            _listeners.Add(entry);
-            onSnapshot(QueryServerSubset(subset));
-            return Disposable.Create(() => _listeners.Remove(entry));
-        }
-
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-
-        private List<DynamicEntity> QueryServerSubset(LiveSubset subset)
-        {
-            IEnumerable<DynamicEntity> query = _rows;
-            if (IsRelationalSubset(subset.Where))
-            {
-                query = query.Where(r => _unblockedRelationalIds.Contains(r.Id));
-            }
-            else if (ExtractCustomTag(subset.Where) is { } requiredTag)
-            {
-                query = query.Where(r => r.Fields.TryGetValue("tag", out var v) && Equals(v, requiredTag));
-            }
-
-            if (subset.OrderBy.Count > 0)
-            {
-                query = query
-                    .OrderBy(r => (string?)r.Fields.GetValueOrDefault(subset.OrderBy[0].Column), StringComparer.Ordinal)
-                    .ThenBy(static r => r.Id, StringComparer.Ordinal);
-            }
-
-            if (subset.Offset is > 0)
-            {
-                query = query.Skip(subset.Offset.Value);
-            }
-
-            if (subset.Limit is { } lim)
-            {
-                query = query.Take(lim);
-            }
-
-            return [.. query];
-        }
-
-        private static bool IsRelationalSubset(LiveWhereNode? node) => node switch
-        {
-            LiveWhereCustom<string> { Payload: "rel=unblocked" } => true,
-            LiveWhereAnd a => a.Clauses.Any(IsRelationalSubset),
-            _ => false,
-        };
-
-        private static string? ExtractCustomTag(LiveWhereNode? node) => node switch
-        {
-            LiveWhereCustom<string> { Payload: var p } when p.StartsWith("tag=", StringComparison.Ordinal) => p["tag=".Length..],
-            LiveWhereAnd a => a.Clauses.Select(ExtractCustomTag).FirstOrDefault(static t => t is not null),
-            _ => null,
-        };
     }
 }

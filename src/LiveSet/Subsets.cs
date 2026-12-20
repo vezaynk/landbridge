@@ -274,68 +274,6 @@ public abstract record LiveWhereNode
         };
     }
 
-    /// <summary>
-    /// Creates a pure-data, server-evaluated connector filter clause carrying a value-equatable <paramref name="payload"/>
-    /// (such as a GraphQL relational filter, JSONB path predicate, or full-text search descriptor) for a server-backed
-    /// <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/> whose
-    /// <see cref="ILiveSubsetLoader{TRow, TKey}.SupportsCustomPayload"/> returns <see langword="true"/> for
-    /// <paramref name="payload"/>. For client-side C# predicates, pass <c>filter</c> to
-    /// <see cref="LiveQueryExtensions.Query{TRow, TKey}(ILiveTable{TRow, TKey}, LiveSubset, Func{TRow, bool}?, IComparer{TRow}?)"/>
-    /// or call <c>.Filter(...)</c>.
-    /// </summary>
-    public static LiveWhereCustom<TPayload> Custom<TPayload>(TPayload payload)
-        where TPayload : notnull
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        return new LiveWhereCustom<TPayload>(payload);
-    }
-
-    internal static bool ContainsCustom(LiveWhereNode? node) => node switch
-    {
-        null => false,
-        ILiveWhereCustomNode => true,
-        LiveWhereNot n => ContainsCustom(n.Operand),
-        LiveWhereAnd a => AnyCustom(a.Clauses),
-        LiveWhereOr o => AnyCustom(o.Clauses),
-        _ => false,
-    };
-
-    internal static bool AreAllCustomPayloadsSupported(LiveWhereNode? node, Func<object, bool> supportsPayload) => node switch
-    {
-        null => true,
-        ILiveWhereCustomNode c => supportsPayload(c.PayloadObject),
-        LiveWhereNot n => AreAllCustomPayloadsSupported(n.Operand, supportsPayload),
-        LiveWhereAnd a => AllCustomClausesSupported(a.Clauses, supportsPayload),
-        LiveWhereOr o => AllCustomClausesSupported(o.Clauses, supportsPayload),
-        _ => true,
-    };
-
-    private static bool AnyCustom(IReadOnlyList<LiveWhereNode> clauses)
-    {
-        for (var i = 0; i < clauses.Count; i++)
-        {
-            if (ContainsCustom(clauses[i]))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool AllCustomClausesSupported(IReadOnlyList<LiveWhereNode> clauses, Func<object, bool> supportsPayload)
-    {
-        for (var i = 0; i < clauses.Count; i++)
-        {
-            if (!AreAllCustomPayloadsSupported(clauses[i], supportsPayload))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     internal static bool ScalarEquals(object? a, object? b)
     {
         if (ReferenceEquals(a, b))
@@ -535,24 +473,6 @@ public sealed record LiveWhereNot(LiveWhereNode Operand) : LiveWhereNode;
 /// <param name="Value">The boolean constant.</param>
 public sealed record LiveWhereConstant(bool Value) : LiveWhereNode;
 
-internal interface ILiveWhereCustomNode
-{
-    object PayloadObject { get; }
-}
-
-/// <summary>
-/// A pure-data, connector-extensible filter clause carrying a value-equatable <typeparamref name="TPayload"/> evaluated by a
-/// server-backed <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/> whose
-/// <see cref="ILiveSubsetLoader{TRow, TKey}.SupportsCustomPayload"/> returns <see langword="true"/> for <see cref="Payload"/>.
-/// </summary>
-/// <typeparam name="TPayload">The value-equatable connector predicate payload type.</typeparam>
-/// <param name="Payload">The connector-specific predicate descriptor.</param>
-public sealed record LiveWhereCustom<TPayload>(TPayload Payload) : LiveWhereNode, ILiveWhereCustomNode
-    where TPayload : notnull
-{
-    object ILiveWhereCustomNode.PayloadObject => Payload;
-}
-
 /// <summary>
 /// A normalized query subset request (filter, ordering, limit, and offset) pushed down to an <see cref="ILiveSubsetLoader{TRow, TKey}"/>
 /// in <see cref="LiveSyncMode.OnDemand"/> and <see cref="LiveSyncMode.Progressive"/> modes. Compares by value so identical
@@ -685,33 +605,13 @@ public interface ILiveSubsetLoader<TRow, TKey>
 {
     /// <summary>
     /// Acquires a subscription to <paramref name="subset"/>, delivering its initial snapshot (and any subsequent refreshes
-    /// of that subset, such as periodic polls, post-rotation reloads, or live membership updates for server-only
-    /// <see cref="LiveWhereCustom{TPayload}"/> clauses whose <see cref="EvaluateCustomPayload"/> returns <see langword="null"/>)
-    /// to <paramref name="onSnapshot"/>, or reporting a load error to <paramref name="onError"/>. Disposing the returned
-    /// handle releases one reference to the subset.
+    /// of that subset, such as periodic polls or post-rotation reloads) to <paramref name="onSnapshot"/>, or reporting a
+    /// load error to <paramref name="onError"/>. Disposing the returned handle releases one reference to the subset.
     /// </summary>
     IDisposable SubscribeSubset(
         LiveSubset subset,
         Action<IReadOnlyList<TRow>> onSnapshot,
         Action<Exception> onError);
-
-    /// <summary>
-    /// Returns <see langword="true"/> when this <see cref="LiveSyncMode.OnDemand"/> subset loader natively evaluates
-    /// <see cref="LiveWhereCustom{TPayload}"/> clauses carrying <paramref name="payload"/> on the server before applying
-    /// <c>Limit</c>/<c>Offset</c>. Must agree with <see cref="ILiveSourceFactory{TRow, TKey}.SupportsCustomPayload"/>.
-    /// When <see cref="EvaluateCustomPayload"/> returns <see langword="null"/> for a supported payload, the loader must
-    /// re-deliver <c>onSnapshot</c> whenever live changes affect the custom subset's membership. Defaults to <see langword="false"/>.
-    /// </summary>
-    bool SupportsCustomPayload(object payload) => false;
-
-    /// <summary>
-    /// Optionally evaluates a supported <see cref="LiveWhereCustom{TPayload}"/> <paramref name="payload"/> against a single
-    /// <paramref name="row"/> in memory so incremental <see cref="ILiveSync{TRow, TKey}.Batches"/> upserts and pending
-    /// optimistic mutations can update custom subset membership without waiting for a full subset snapshot reload. Return
-    /// <see langword="null"/> (the default) when <paramref name="payload"/> depends on server-only relational state (such as
-    /// multi-hop SQL/GraphQL joins) and membership updates are delivered by re-invoking <c>onSnapshot</c>.
-    /// </summary>
-    bool? EvaluateCustomPayload(object payload, TRow row) => null;
 }
 
 internal interface IColumnAwareSubsetLoader<TRow>

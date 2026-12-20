@@ -70,8 +70,6 @@ public sealed class LiveSourceShare<TRow, TKey>
 
         public System.Text.Json.Serialization.Metadata.JsonTypeInfo<TRow>? RowTypeInfo => inner.RowTypeInfo;
 
-        public bool SupportsCustomPayload(object payload) => inner.SupportsCustomPayload(payload);
-
         public LiveSourceRef Resolve(LiveSourceRequest request) => inner.Resolve(request);
 
         public void OnAccepted(LiveSourceRef source) => inner.OnAccepted(source);
@@ -356,10 +354,6 @@ public sealed class LiveSourceShare<TRow, TKey>
     private sealed class LeaseSubsetLoader(LeaseSync lease, ILiveSubsetLoader<TRow, TKey> upstream)
         : ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>, IPreSyncSubsetLoader<TRow>
     {
-        public bool SupportsCustomPayload(object payload) => upstream.SupportsCustomPayload(payload);
-
-        public bool? EvaluateCustomPayload(object payload, TRow row) => upstream.EvaluateCustomPayload(payload, row);
-
         public void SetColumnResolver(LiveColumnResolver<TRow> resolver) =>
             (upstream as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(resolver);
 

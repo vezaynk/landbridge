@@ -1387,14 +1387,13 @@ internal static class LiveSubsetEvaluator
         IEnumerable<TRow> source,
         LiveSubset subset,
         LiveColumnResolver<TRow> resolver,
-        IComparer<TRow>? tieBreaker = null,
-        Func<object, TRow, bool?>? customPayloadEvaluator = null)
+        IComparer<TRow>? tieBreaker = null)
         where TRow : notnull
     {
         IEnumerable<TRow> query = source;
         if (subset.Where is { } where)
         {
-            query = query.Where(row => EvaluateNode(row, where, resolver, customPayloadEvaluator));
+            query = query.Where(row => EvaluateNode(row, where, resolver));
         }
 
         if (subset.OrderBy.Count > 0)
@@ -1424,38 +1423,9 @@ internal static class LiveSubsetEvaluator
         return [.. query];
     }
 
-    public static bool EvaluateNode<TRow>(
-        TRow row,
-        LiveWhereNode node,
-        LiveColumnResolver<TRow> resolver,
-        Func<object, TRow, bool?>? customPayloadEvaluator = null)
+    public static bool EvaluateNode<TRow>(TRow row, LiveWhereNode node, LiveColumnResolver<TRow> resolver)
         where TRow : notnull =>
-        EvaluateNode3VL(row, node, resolver, broadenServerOnlyCustom: false, customPayloadEvaluator, out _) == true;
-
-    public static bool EvaluateNodeBroadeningServerCustom<TRow>(
-        TRow row,
-        LiveWhereNode node,
-        LiveColumnResolver<TRow> resolver,
-        Func<object, TRow, bool?>? customPayloadEvaluator = null)
-        where TRow : notnull =>
-        EvaluateNode3VL(row, node, resolver, broadenServerOnlyCustom: true, customPayloadEvaluator, out _) == true;
-
-    public static bool EvaluateNodeWithCustomLoader<TRow>(
-        TRow row,
-        LiveWhereNode? node,
-        LiveColumnResolver<TRow> resolver,
-        Func<object, TRow, bool?>? customPayloadEvaluator,
-        out bool sawUnresolvedCustom)
-        where TRow : notnull
-    {
-        if (node is null)
-        {
-            sawUnresolvedCustom = false;
-            return true;
-        }
-
-        return EvaluateNode3VL(row, node, resolver, broadenServerOnlyCustom: true, customPayloadEvaluator, out sawUnresolvedCustom) == true;
-    }
+        EvaluateNode3VL(row, node, resolver) == true;
 
     public static int CompareOrder<TRow>(
         TRow a,
@@ -1490,13 +1460,9 @@ internal static class LiveSubsetEvaluator
     private static bool? EvaluateNode3VL<TRow>(
         TRow row,
         LiveWhereNode node,
-        LiveColumnResolver<TRow> resolver,
-        bool broadenServerOnlyCustom,
-        Func<object, TRow, bool?>? customPayloadEvaluator,
-        out bool sawUnresolvedCustom)
+        LiveColumnResolver<TRow> resolver)
         where TRow : notnull
     {
-        sawUnresolvedCustom = false;
         switch (node)
         {
             case LiveWhereConstant c:
@@ -1504,13 +1470,7 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereNot not:
             {
-                var inner = EvaluateNode3VL(row, not.Operand, resolver, broadenServerOnlyCustom, customPayloadEvaluator, out var innerUnresolved);
-                if (innerUnresolved && broadenServerOnlyCustom)
-                {
-                    sawUnresolvedCustom = true;
-                    return true;
-                }
-
+                var inner = EvaluateNode3VL(row, not.Operand, resolver);
                 return inner.HasValue ? !inner.Value : null;
             }
 
@@ -1519,8 +1479,7 @@ internal static class LiveSubsetEvaluator
                 var sawUnknown = false;
                 for (var i = 0; i < and.Clauses.Count; i++)
                 {
-                    var res = EvaluateNode3VL(row, and.Clauses[i], resolver, broadenServerOnlyCustom, customPayloadEvaluator, out var childUnresolved);
-                    sawUnresolvedCustom |= childUnresolved;
+                    var res = EvaluateNode3VL(row, and.Clauses[i], resolver);
                     if (res == false)
                     {
                         return false;
@@ -1540,8 +1499,7 @@ internal static class LiveSubsetEvaluator
                 var sawUnknown = false;
                 for (var i = 0; i < or.Clauses.Count; i++)
                 {
-                    var res = EvaluateNode3VL(row, or.Clauses[i], resolver, broadenServerOnlyCustom, customPayloadEvaluator, out var childUnresolved);
-                    sawUnresolvedCustom |= childUnresolved;
+                    var res = EvaluateNode3VL(row, or.Clauses[i], resolver);
                     if (res == true)
                     {
                         return true;
@@ -1643,24 +1601,6 @@ internal static class LiveSubsetEvaluator
                     LiveStringOperator.Equals => string.Equals(s, strNode.Value, strNode.Comparison),
                     _ => true,
                 };
-            }
-
-            case ILiveWhereCustomNode custom:
-            {
-                if (customPayloadEvaluator is not null && customPayloadEvaluator(custom.PayloadObject, row) is { } evaluated)
-                {
-                    return evaluated;
-                }
-
-                if (broadenServerOnlyCustom)
-                {
-                    sawUnresolvedCustom = true;
-                    return true;
-                }
-
-                throw new NotSupportedException(
-                    $"LiveWhereCustom<{custom.PayloadObject.GetType().Name}> is server-evaluated and cannot be evaluated in memory; " +
-                    "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
             }
 
             default:

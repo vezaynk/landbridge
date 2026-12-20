@@ -72,18 +72,10 @@ public sealed class ElectricSubsetTests
         // 5. Statically false subset short-circuits with IsAlwaysEmpty = true.
         var (alwaysEmpty, _) = ElectricSubsetTranslator.Translate(new LiveSubset(new LiveWhereConstant(false)));
         Assert.True(alwaysEmpty);
-
-        // 6. Predicate-less LiveWhereNode.Custom is rejected by ElectricSubsetTranslator instead of dropping the filter.
-        Assert.Throws<NotSupportedException>(() =>
-            ElectricSubsetTranslator.Translate(new LiveSubset(where: LiveWhereNode.Custom("opaque-server-filter"))));
-        Assert.Throws<NotSupportedException>(() =>
-            ElectricSubsetTranslator.Translate(new LiveSubset(where: LiveWhereNode.And(
-                LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
-                LiveWhereNode.Custom("opaque-server-filter")))));
     }
 
     [Fact]
-    public async Task OnDemand_CustomWhere_RejectsWithoutLocalPredicate_AndWithholdsLimitAndFiltersIncrementalInsertsWithLocalPredicate()
+    public async Task OnDemand_DirectSubsetWithClientFilter_WithholdsLimitAndFiltersIncrementalInsertsLocally()
     {
         var busySkipTop = Guid.NewGuid();
         var busyWorker1 = Guid.NewGuid();
@@ -142,17 +134,7 @@ public sealed class ElectricSubsetTests
         await using var scope = sp.CreateAsyncScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
 
-        // 1. Electric OnDemand rejects LiveWhereNode.Custom synchronously (standalone and inside AND).
-        Assert.Throws<NotSupportedException>(() =>
-            table.Query(new LiveSubset(where: LiveWhereNode.Custom("worker-only"))));
-        Assert.Throws<NotSupportedException>(() =>
-            table.Query(new LiveSubset(
-                where: LiveWhereNode.And(
-                    LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
-                    LiveWhereNode.Custom("worker-only")),
-                limit: 1)));
-
-        // 2. With table.Query(subset, filter: ...), Electric pushes `"status" = $1`, withholds `subset__limit` so
+        // 1. With table.Query(subset, filter: ...), Electric pushes `"status" = $1`, withholds `subset__limit` so
         //    `skip-top` cannot starve `worker-1` on the server, and filters snapshots + incremental inserts locally.
         var query = table.Query(
             new LiveSubset(

@@ -30,13 +30,6 @@ public static class ElectricSubsetTranslator
             return (true, true, new SubsetParams());
         }
 
-        if (LiveWhereNode.ContainsCustom(subset.Where))
-        {
-            throw new NotSupportedException(
-                "ElectricSubsetTranslator cannot translate a LiveWhereCustom clause; " +
-                "use table.Query(subset, filter: ...) or .Filter(...) for client-side C# predicates.");
-        }
-
         var parameters = new List<string>();
         SubsetExpression? whereExpr = null;
         var whereExact = true;
