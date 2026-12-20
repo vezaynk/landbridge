@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.0...nuget-v0.1.1) (2026-12-20)
+
+
+### Features
+
+* **liveset:** add pluggable ILiveIndexer SPI and built-in Ordered, Elements, Prefix, and Trigram client indexes ([#448](https://github.com/vezaynk/landbridge/issues/448)) ([9f421da](https://github.com/vezaynk/landbridge/commit/9f421daf6c9867c8c17e2b795a0042e41a36c4d9))
+
 ## [0.1.0](https://github.com/vezaynk/landbridge/compare/nuget-v0.0.2...nuget-v0.1.0) (2026-12-20)
 
 
