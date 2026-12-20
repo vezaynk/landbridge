@@ -107,6 +107,8 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
         SourceKey = sourceKey;
     }
 
+    public string? Name { get; init; }
+
     public string? SourceKey { get; set; }
 
     public SubscriptionCounter RowSubscriptions { get; } = new();

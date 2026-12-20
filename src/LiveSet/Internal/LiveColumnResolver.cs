@@ -19,14 +19,17 @@ internal sealed class LiveColumnResolver<TRow>
     private readonly Dictionary<string, string> _propertyToColumn;
     private readonly Dictionary<string, PropertyInfo> _columnToProperty;
     private readonly JsonTypeInfo<TRow>? _typeInfo;
+    private readonly Func<TRow, string, (bool Found, object? Value)>? _dynamicColumns;
     private readonly ConcurrentDictionary<MemberInfo, string?> _cache = new();
 
     public LiveColumnResolver(
         PropertyInfo[] properties,
         IReadOnlyDictionary<string, string>? explicitMappings,
-        JsonTypeInfo<TRow>? typeInfo)
+        JsonTypeInfo<TRow>? typeInfo,
+        Func<TRow, string, (bool Found, object? Value)>? dynamicColumns = null)
     {
         _typeInfo = typeInfo;
+        _dynamicColumns = dynamicColumns;
         _propertyToColumn = new Dictionary<string, string>(StringComparer.Ordinal);
         _columnToProperty = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
 
@@ -35,6 +38,10 @@ internal sealed class LiveColumnResolver<TRow>
             var col = ComputeColumnName(prop, explicitMappings, typeInfo);
             _propertyToColumn[prop.Name] = col;
             _columnToProperty.TryAdd(col, prop);
+            if (explicitMappings is null || !explicitMappings.ContainsKey(prop.Name))
+            {
+                _columnToProperty.TryAdd(prop.Name, prop);
+            }
         }
 
         if (explicitMappings is not null)
@@ -56,15 +63,71 @@ internal sealed class LiveColumnResolver<TRow>
         return _cache.GetOrAdd(property, m => ComputeColumnName((PropertyInfo)m, null, _typeInfo))!;
     }
 
-    public bool TryGetPropertyGetter(string columnName, out Func<TRow, object?> getter)
+    public bool TryGetColumnValue(TRow row, string columnName, out object? value)
     {
         if (_columnToProperty.TryGetValue(columnName, out var prop))
         {
-            getter = row => prop.GetValue(row);
+            value = prop.GetValue(row);
             return true;
         }
 
-        getter = default!;
+        if (_dynamicColumns is { } dyn)
+        {
+            var (found, val) = dyn(row, columnName);
+            value = val;
+            return found;
+        }
+
+        value = null;
+        return false;
+    }
+
+    public bool TryGetColumnPushdownInfo(string columnName, out Type? propertyType)
+    {
+        if (_columnToProperty.TryGetValue(columnName, out var prop))
+        {
+            propertyType = prop.PropertyType;
+            return true;
+        }
+
+        if (_dynamicColumns is not null)
+        {
+            propertyType = null;
+            return true;
+        }
+
+        propertyType = null;
+        return false;
+    }
+
+    public bool IsOrderColumnPushable(string columnName, bool trustSourceOrdering, out string? unpushableReason)
+    {
+        if (_columnToProperty.TryGetValue(columnName, out var prop))
+        {
+            if (LiveSubsetTranslator.IsPushableOrderType(prop.PropertyType, trustSourceOrdering))
+            {
+                unpushableReason = null;
+                return true;
+            }
+
+            var underlying = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            unpushableReason = $"OrderBy on '{underlying.Name}' depends on database collation or representation and is evaluated in memory";
+            return false;
+        }
+
+        if (_dynamicColumns is not null)
+        {
+            if (trustSourceOrdering)
+            {
+                unpushableReason = null;
+                return true;
+            }
+
+            unpushableReason = $"OrderBy on dynamic column '{columnName}' requires TrustSourceOrdering and is evaluated in memory";
+            return false;
+        }
+
+        unpushableReason = $"OrderBy column '{columnName}' is not a direct mapped row property";
         return false;
     }
 
@@ -99,10 +162,96 @@ internal sealed class LiveColumnResolver<TRow>
             return true;
         }
 
+        // When `.DynamicColumns(...)` is configured, also recognize dictionary indexer / `GetValueOrDefault` access
+        // (such as `(string?)row.Fields["status"]`, `(int)row.Fields["priority"]`, or `row.Fields.GetValueOrDefault("status")`)
+        // with a constant/closure string column key.
+        if (_dynamicColumns is not null
+            && UnwrapDynamicDictionaryAccess(current) is MethodCallExpression { Method.Name: "get_Item" or "GetValueOrDefault" } dictCall)
+        {
+            var (dictTarget, keyArg, explicitDefaultArg) = dictCall switch
+            {
+                { Object: { } instance, Arguments: [var singleKey] } => (instance, singleKey, (Expression?)null),
+                { Object: null, Method.IsStatic: true, Arguments: [var extTarget, var extKey] } => (extTarget, extKey, (Expression?)null),
+                { Object: null, Method.IsStatic: true, Arguments: [var extTarget, var extKey, var defArg] }
+                    when dictCall.Method.Name == "GetValueOrDefault" => (extTarget, extKey, defArg),
+                _ => ((Expression?)null, (Expression?)null, (Expression?)null),
+            };
+
+            var validGetValueOrDefault = dictCall.Method.Name != "GetValueOrDefault"
+                || (explicitDefaultArg is null
+                    ? (!dictCall.Type.IsValueType || Nullable.GetUnderlyingType(dictCall.Type) is not null)
+                    : (!LiveSubsetTranslator.ContainsParameter(explicitDefaultArg, rowParameter)
+                        && LiveSubsetTranslator.TryEvaluateConstantOrClosure(explicitDefaultArg, out var defVal)
+                        && defVal is null));
+
+            if (validGetValueOrDefault
+                && dictTarget is not null
+                && keyArg?.Type == typeof(string)
+                && IsRowOrRowMember(dictTarget, rowParameter)
+                && !LiveSubsetTranslator.ContainsParameter(keyArg, rowParameter)
+                && LiveSubsetTranslator.TryEvaluateConstantOrClosure(keyArg, out var rawKey)
+                && rawKey is string { Length: > 0 } resolvedKey)
+            {
+                var effectiveType = UnwrapNullableValueAccess(expression).Type;
+                columnName = resolvedKey;
+                columnType = effectiveType;
+                canBeNull = !columnType.IsValueType || Nullable.GetUnderlyingType(columnType) is not null;
+                return true;
+            }
+        }
+
         columnName = string.Empty;
         columnType = typeof(object);
         canBeNull = true;
         return false;
+    }
+
+    private static bool IsRowOrRowMember(Expression expr, ParameterExpression rowParameter)
+    {
+        var stripped = StripConvert(expr);
+        if (stripped == rowParameter)
+        {
+            return true;
+        }
+
+        return stripped is MemberExpression { Expression: { } inner } && StripConvert(inner) == rowParameter;
+    }
+
+    private static Expression UnwrapNullableValueAccess(Expression expr)
+    {
+        var stripped = StripConvert(expr);
+        if (stripped is MemberExpression { Member: PropertyInfo { Name: "Value" } valueProp, Expression: { } nullableTarget }
+            && Nullable.GetUnderlyingType(nullableTarget.Type) is not null
+            && valueProp.DeclaringType == nullableTarget.Type)
+        {
+            return nullableTarget;
+        }
+
+        return expr;
+    }
+
+    private static Expression UnwrapDynamicDictionaryAccess(Expression expr)
+    {
+        while (true)
+        {
+            expr = StripConvert(expr);
+            if (expr is MemberExpression { Member: PropertyInfo { Name: "Value" } valueProp, Expression: { } nullableTarget }
+                && Nullable.GetUnderlyingType(nullableTarget.Type) is not null
+                && valueProp.DeclaringType == nullableTarget.Type)
+            {
+                expr = nullableTarget;
+                continue;
+            }
+
+            if (expr is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs } unary
+                && unary.Operand.Type == typeof(object))
+            {
+                expr = unary.Operand;
+                continue;
+            }
+
+            return expr;
+        }
     }
 
     /// <summary>Extracts <c>t.NullableProp.HasValue</c> as a column nullability check.</summary>

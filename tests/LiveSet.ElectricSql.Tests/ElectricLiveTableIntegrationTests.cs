@@ -227,7 +227,7 @@ public sealed class ElectricLiveTableIntegrationTests
     {
         var services = new ServiceCollection();
         services.AddSingleton(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, configure);
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, configure);
         services.AddScoped<UserHolder>();
         services.AddScoped<ILiveContext>(sp => new FixedLiveContext(sp.GetRequiredService<UserHolder>().User));
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });

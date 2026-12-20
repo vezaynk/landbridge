@@ -18,10 +18,16 @@ public static class ElectricSubsetTranslator
     /// </summary>
     public static (bool IsAlwaysEmpty, SubsetParams Params) Translate(LiveSubset subset)
     {
+        var (isAlwaysEmpty, _, subsetParams) = TranslateCore(subset);
+        return (isAlwaysEmpty, subsetParams);
+    }
+
+    internal static (bool IsAlwaysEmpty, bool IsWhereExact, SubsetParams Params) TranslateCore(LiveSubset subset)
+    {
         ArgumentNullException.ThrowIfNull(subset);
         if (subset.Where is LiveWhereConstant { Value: false } or LiveWhereIn { Values.Count: 0 })
         {
-            return (true, new SubsetParams());
+            return (true, true, new SubsetParams());
         }
 
         var parameters = new List<string>();
@@ -60,7 +66,7 @@ public static class ElectricSubsetTranslator
             Offset = canSlice ? subset.Offset : null,
         };
 
-        return (false, result);
+        return (false, whereExact, result);
     }
 
     private static (SubsetExpression? Expr, bool IsExact) TranslateWhere(LiveWhereNode node, List<string> parameters)

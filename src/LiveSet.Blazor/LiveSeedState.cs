@@ -78,7 +78,10 @@ public sealed class LiveSeedState : IDisposable
             return false;
         }
 
-        key ??= DefaultKey<TRow, TKey>();
+        var tableName = table.Name;
+        key ??= tableName is null
+            ? DefaultKey<TRow, TKey>()
+            : $"LiveSet:{tableName}:{typeof(TRow).FullName}/{typeof(TKey).FullName}";
         ComponentRegistration? toRegister = null;
         lock (_gate)
         {
@@ -89,7 +92,9 @@ public sealed class LiveSeedState : IDisposable
 
             if (!_tables.TryGetValue(key, out var entry))
             {
-                typeInfo ??= _services.GetService<LiveTableOptions<TRow, TKey>>()?.PersistTypeInfo;
+                typeInfo ??= tableName is null
+                    ? _services.GetService<LiveTableOptions<TRow, TKey>>()?.PersistTypeInfo
+                    : _services.GetKeyedService<LiveTableOptions<TRow, TKey>>(tableName)?.PersistTypeInfo;
                 if (typeInfo is null || table is not ILiveTableSeeding<TRow> seeding)
                 {
                     return false;

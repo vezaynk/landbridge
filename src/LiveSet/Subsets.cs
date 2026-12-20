@@ -32,6 +32,13 @@ public sealed class LiveSubsetOptions
     /// cannot be pushed down and is broadened conservatively for in-memory evaluation.
     /// </summary>
     public Action<LiveUntranslatedFragment>? OnUntranslated { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, <c>OrderBy</c>/<c>ThenBy</c> clauses and primary-key slice tie-breakers on
+    /// <see cref="string"/> and <c>enum</c> columns are pushed down to the sync source rather than withheld for
+    /// client-only collation sorting. Default <see langword="false"/>.
+    /// </summary>
+    public bool TrustSourceOrdering { get; set; }
 }
 
 /// <summary>Describes an expression fragment that could not be translated into a pushed-down <see cref="LiveSubset"/>.</summary>

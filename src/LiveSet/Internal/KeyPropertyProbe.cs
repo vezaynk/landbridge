@@ -18,7 +18,7 @@ internal static class KeyPropertyProbe
         where TRow : notnull
         where TKey : notnull
     {
-        if (!LiveSubsetTranslator.IsPushableOrderType(typeof(TKey)))
+        if (!IsProbeableKeyType(typeof(TKey)))
         {
             return null;
         }
@@ -450,6 +450,21 @@ internal static class KeyPropertyProbe
             return TimeOnly.FromTimeSpan(TimeSpan.FromSeconds(seed));
         }
 
+        if (keyType == typeof(string))
+        {
+            return $"__liveset_probe_{seed}__";
+        }
+
+        if (keyType == typeof(char))
+        {
+            return (char)(seed + 1);
+        }
+
         throw new NotSupportedException($"Unsupported probe key type '{keyType}'.");
     }
+
+    private static bool IsProbeableKeyType(Type keyType) =>
+        keyType == typeof(string)
+        || keyType == typeof(char)
+        || LiveSubsetTranslator.IsPushableOrderType(keyType);
 }

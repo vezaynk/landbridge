@@ -79,6 +79,42 @@ public static class LiveQueryExtensions
         return new LiveTableQuery<TRow, TKey>(table);
     }
 
+    /// <summary>
+    /// Starts a source-tracked query over <paramref name="table"/> driven directly by a pre-built <see cref="LiveSubset"/>
+    /// AST (filtering, ordering, and <c>Limit</c>/<c>Offset</c> slicing), with an optional additional in-memory
+    /// <paramref name="filter"/> and optional explicit sort <paramref name="order"/> override.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Query<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        LiveSubset subset,
+        Func<TRow, bool>? filter = null,
+        IComparer<TRow>? order = null)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(subset);
+        return new LiveTableQuery<TRow, TKey>(table, inMemoryFilter: filter, directSubset: subset, explicitOrder: order);
+    }
+
+    /// <summary>
+    /// Starts a reactive source-tracked query over <paramref name="table"/> driven by a stream of <see cref="LiveSubset"/>
+    /// specifications (such as a dynamic filter builder or SDUI query state), keeping previous rows displayed while a new
+    /// subset loads.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Query<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        IObservable<LiveSubset> subsets,
+        Func<TRow, bool>? filter = null,
+        IComparer<TRow>? order = null)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(subsets);
+        return new LiveTableQuery<TRow, TKey>(table, inMemoryFilter: filter, reactiveSubset: subsets, explicitOrder: order);
+    }
+
     /// <summary>Starts a source-tracked query over <paramref name="table"/>'s effective rows with optimistic metadata.</summary>
     public static LiveStream<LiveItem<TRow>, TKey> QueryWithMetadata<TRow, TKey>(this ILiveTable<TRow, TKey> table)
         where TRow : notnull
@@ -97,7 +133,6 @@ public static class LiveQueryExtensions
                 {
                     lease = subsetTable.AcquireSubsetUnderGate(
                         LiveSubset.All,
-                        wherePredicate: null,
                         onLoaded: status.MarkLoaded,
                         onError: status.SetLocalError,
                         out var loaded);
@@ -275,9 +310,25 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
-        return table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager }
-            ? table.Query().Changes.Watch(key, comparer)
+        ArgumentNullException.ThrowIfNull(key);
+        return table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager } subsetTable
+            ? BuildSingleKeyQuery(subsetTable, key).Changes.Watch(key, comparer)
             : table.Connect().Watch(key, comparer);
+    }
+
+    internal static LiveTableQuery<TRow, TKey> BuildSingleKeyQuery<TRow, TKey>(
+        ILiveSubsetTable<TRow, TKey> subsetTable,
+        TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        if (subsetTable.EqualityKeyColumn is { } keyCol)
+        {
+            var subset = new LiveSubset(where: LiveWhereNode.Compare(keyCol, LiveComparisonOperator.Equal, key, columnCanBeNull: false));
+            return subsetTable.Query(subset);
+        }
+
+        return subsetTable.Query();
     }
 
     // ---- LINQ-style Where / Select on change sets, streams and tables -------------------------------------------
@@ -336,7 +387,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Where(predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Where(predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and a reactive parameter.</summary>
@@ -346,7 +397,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variable, predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Filter(variable, predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and two reactive parameters.</summary>
@@ -358,7 +409,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Filter(variables, predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and three reactive parameters.</summary>
@@ -370,7 +421,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Filter(variables, predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> in memory by <paramref name="predicate"/>.</summary>

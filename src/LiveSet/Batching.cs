@@ -184,8 +184,8 @@ public interface ILiveTransactionBuilder
     /// <summary>The current scope's service provider.</summary>
     IServiceProvider Services { get; }
 
-    /// <summary>Resolves <see cref="ILiveTable{TRow, TKey}"/> from the current scope.</summary>
-    ILiveTable<TRow, TKey> Table<TRow, TKey>()
+    /// <summary>Resolves <see cref="ILiveTable{TRow, TKey}"/> (or the named table under <paramref name="name"/>) from the current scope.</summary>
+    ILiveTable<TRow, TKey> Table<TRow, TKey>(string? name = null)
         where TRow : notnull
         where TKey : notnull;
 
@@ -1023,10 +1023,12 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
 
         public List<ITablePlan> Plans { get; } = [];
 
-        public ILiveTable<TRow, TKey> Table<TRow, TKey>()
+        public ILiveTable<TRow, TKey> Table<TRow, TKey>(string? name = null)
             where TRow : notnull
             where TKey : notnull =>
-            services.GetRequiredService<ILiveTable<TRow, TKey>>();
+            name is null
+                ? services.GetRequiredService<ILiveTable<TRow, TKey>>()
+                : services.GetRequiredKeyedService<ILiveTable<TRow, TKey>>(name);
 
         public void Insert<TRow, TKey>(ILiveTable<TRow, TKey> table, TRow row)
             where TRow : notnull

@@ -26,10 +26,10 @@ public static class AppTables
     public static LiveSetBuilder AddAppTables(this IServiceCollection services) =>
         services.AddLiveSet()
             .AddBlazor()
-            .AddElectricTable<Project, Guid>(p => p.Id, t => t
+            .AddTable<Project, Guid>(p => p.Id, t => t
                 .Shape(Projects)
                 .Persist(AppJson.Default.Project))
-            .AddElectricTable<Todo, Guid>(t => t.Id, t => t
+            .AddTable<Todo, Guid>(t => t.Id, t => t
                 .Shape(context => TodosFor(UserId(context.User)))
                 .Persist(AppJson.Default.Todo)
                 .OnInsert(async ctx =>

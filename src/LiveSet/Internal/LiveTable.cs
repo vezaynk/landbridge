@@ -25,13 +25,13 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     string? KeyColumn { get; }
 
+    string? EqualityKeyColumn { get; }
+
     bool HasClientVisibilityFilter { get; }
 
     bool IsEagerSyncedUnderGate { get; }
 
     int ActiveOverlayKeyCountUnderGate { get; }
-
-    bool HasPendingTransactionUnderGate(TKey key);
 
     IDisposable SubscribeOverlayKeyCountUnderGate(Action<int> onChanged);
 
@@ -39,13 +39,10 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     IDisposable HoldTable();
 
-    IReadOnlyList<TRow> SnapshotEffectiveRowsUnderGate();
-
     IDisposable SubscribeEffectiveRowsUnderGate(IObserver<IChangeSet<TRow, TKey>> observer);
 
     IDisposable AcquireSubsetUnderGate(
         LiveSubset subset,
-        Func<TRow, bool>? wherePredicate,
         Action onLoaded,
         Action<Exception> onError,
         out bool alreadyLoaded);
@@ -82,6 +79,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     where TRow : notnull
     where TKey : notnull
 {
+    public string? Name => _options.TableName;
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
     private static readonly LiveContext AnonymousContext = new(Anonymous);
     private static readonly Func<object, object> ShallowCloneObject = (Func<object, object>)Delegate.CreateDelegate(
@@ -118,6 +116,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private LiveColumnResolver<TRow>? _columnResolver;
     private string? _keyColumn;
     private bool _keyColumnResolved;
+    private string? _equalityKeyColumn;
+    private bool _equalityKeyColumnResolved;
     private int _lastNotifiedOverlayCount;
     private bool _notifyingOverlayCount;
 
@@ -242,15 +242,26 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
+    string? ILiveSubsetTable<TRow, TKey>.EqualityKeyColumn
+    {
+        get
+        {
+            if (!_equalityKeyColumnResolved)
+            {
+                _equalityKeyColumn = _options.GetEqualityKeyColumn(_registration.Factory.RowTypeInfo);
+                _equalityKeyColumnResolved = true;
+            }
+
+            return _equalityKeyColumn;
+        }
+    }
+
     bool ILiveSubsetTable<TRow, TKey>.HasClientVisibilityFilter => _options.VisibleWhen is not null;
 
     bool ILiveSubsetTable<TRow, TKey>.IsEagerSyncedUnderGate =>
         IsCurrent(_attachment) && _attachment!.IsEagerSynced;
 
     int ILiveSubsetTable<TRow, TKey>.ActiveOverlayKeyCountUnderGate => _transactions.Count;
-
-    bool ILiveSubsetTable<TRow, TKey>.HasPendingTransactionUnderGate(TKey key) =>
-        _transactions.ContainsKey(key);
 
     IDisposable ILiveSubsetTable<TRow, TKey>.SubscribeOverlayKeyCountUnderGate(Action<int> onChanged)
     {
@@ -270,8 +281,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             : null;
 
     IDisposable ILiveSubsetTable<TRow, TKey>.HoldTable() => Hold();
-
-    IReadOnlyList<TRow> ILiveSubsetTable<TRow, TKey>.SnapshotEffectiveRowsUnderGate() => [.. _rows.Items];
 
     IDisposable ILiveSubsetTable<TRow, TKey>.SubscribeEffectiveRowsUnderGate(IObserver<IChangeSet<TRow, TKey>> observer) =>
         _rows.Connect().DistinctRecords(_options.Comparer).Subscribe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, ReportLocalError));
@@ -4825,16 +4834,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                     if (entry.Subset.Offset is > 0)
                     {
-                        // Offset-paged subsets rely on server-applied Offset; update, restore, or evict keys known to belong
-                        // to this server page so out-of-window rows never displace real page rows.
+                        // Offset-paged subsets rely on server-evaluated page membership; update, restore, or evict keys
+                        // known to belong to this server page.
                         foreach (var (key, row) in upsertsByKey)
                         {
-                            if (entry.MatchesLiveRow(row, resolver))
+                            var matched = entry.Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, entry.Subset.Where, resolver);
+                            if (entry.ServerPageKeys.Contains(key) && matched)
                             {
-                                if (entry.ServerPageKeys.Contains(key))
-                                {
-                                    entry.RetainedKeys.Add(key);
-                                }
+                                entry.RetainedKeys.Add(key);
                             }
                             else if (entry.RetainedKeys.Remove(key))
                             {
@@ -4867,7 +4874,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             candidates[key] = row;
                         }
 
-                        var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver);
+                        var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
+                            Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
+                        var windowed = LiveSubsetEvaluator.Evaluate(candidates.Values, entry.Subset, resolver, keyTieBreaker);
                         var nextRetained = new HashSet<TKey>(table._keyComparer);
                         foreach (var row in windowed)
                         {
@@ -4888,7 +4897,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     {
                         foreach (var (key, row) in upsertsByKey)
                         {
-                            if (entry.MatchesLiveRow(row, resolver))
+                            var matched = entry.Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, entry.Subset.Where, resolver);
+                            if (matched)
                             {
                                 entry.RetainedKeys.Add(key);
                             }
@@ -5123,12 +5133,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     IDisposable ILiveSubsetTable<TRow, TKey>.AcquireSubsetUnderGate(
         LiveSubset subset,
-        Func<TRow, bool>? wherePredicate,
         Action onLoaded,
         Action<Exception> onError,
         out bool alreadyLoaded)
     {
-        var lease = new TableSubsetLease(subset, wherePredicate, onLoaded, onError);
+        var lease = new TableSubsetLease(subset, onLoaded, onError);
         _subsetLeases.Add(lease);
         if (_life == TableLife.Live && IsCurrent(_attachment))
         {
@@ -5557,13 +5566,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     private sealed class TableSubsetLease(
         LiveSubset subset,
-        Func<TRow, bool>? wherePredicate,
         Action onLoaded,
         Action<Exception> onError)
     {
         public LiveSubset Subset { get; } = subset;
-
-        public Func<TRow, bool>? WherePredicate { get; } = wherePredicate;
 
         public ActiveSubsetEntry? BoundEntry { get; set; }
 
@@ -5622,9 +5628,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public Exception? LoadError { get; set; }
 
         public bool IsReleased { get; set; }
-
-        public bool MatchesLiveRow(TRow row, LiveColumnResolver<TRow> resolver) =>
-            Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, Subset.Where, resolver);
     }
 
     private sealed class SetComparer : IEqualityComparer<IReadOnlySet<TKey>>

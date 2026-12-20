@@ -102,6 +102,11 @@ and produced the same output as the JIT build. Each package's test run repeats t
 - **`ILiveTable<TRow, TKey>` (scoped):** for components and per-request code. Its effective view is its current
   source's rows, restricted by the optional `VisibleWhen` predicate (§4.3), with this scope's optimistic overlay (§6) on
   top. Per-scope memory is the synced rows, the overlay, and the reference indexes that DynamicData operators keep.
+  When multiple tables share the same `(TRow, TKey)` contract (such as a dynamic catalog table and an operational entity
+  table, or multiple `.Local()` draft tables), register named tables with `AddTable<TRow, TKey>(name, keySelector, configure)`:
+  each is registered as a keyed scoped `ILiveTable<TRow, TKey>` (`[FromKeyedServices(name)]`), exposes `table.Name`,
+  disambiguates SSR prerender seed keys automatically, and resolves in multi-table transactions via
+  `ILiveTransactionBuilder.Table<TRow, TKey>(name)`.
 - **Singleton code** (hosted services, background jobs, cross-user aggregates) reads the source directly (for Electric,
   `IElectricClient.GetShape(...)`), or creates a DI scope and resolves the table there. A singleton service must not
   take an `ILiveTable` dependency; DI scope validation rejects that as a captive dependency. Reading a shape from the
@@ -371,8 +376,12 @@ query operators so `UseLiveQuery` automatically infers which tables or subset lo
     - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.
     - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, and automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), and **always** evaluates the full C# predicate in memory as well.
     - Past the table head (on `LiveStream<T, TKey>` and `IObservable<IChangeSet<T, TKey>>`), both `Where(Func<T, bool>)` and `Filter(Func<T, bool>)` remain pure in-memory operators.
-  - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
-  - **Conservative translation rule:** expression translation never narrows. Untranslatable conjuncts inside `&&` are dropped from the pushed-down `LiveSubset.Where` (broadening the server request while the full C# predicate filters in memory); untranslatable disjuncts inside `||` (including De Morgan negations `!(A && Untranslated)`) broaden that branch to unconditional (`null`), with optional diagnostics via `LiveSubsetOptions.OnUntranslated` or hard failure via `.OnDemand(strict: true)`. Server `Limit`/`Offset` is pushed down only when every `Where` and `OrderBy` clause translated faithfully without broadening.
+  - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.Filter(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
+  - **Direct `LiveSubset` AST queries, `.DynamicColumns(...)`, and `TrustSourceOrdering`:**
+    - `table.Query(LiveSubset, filter, order)` and `table.Query(IObservable<LiveSubset>, filter, order)` drive subsets directly from runtime filter builders, SDUI engines, and data grids without requiring compile-time C# `Expression` trees, preserving stale-while-revalidate leasing, optimistic window widening, and reactive `OrderBy` updates (`LiveStream.OrderChanges`).
+    - `.DynamicColumns(...)` maps runtime dictionary/field-bag columns (`row.Fields["col"]` / `row.Fields.GetValueOrDefault("col")`, including cast/unboxed forms) for both `LiveSubset` pushdown and in-memory filtering/sorting, while keeping explicit `.Column(...)` overrides authoritative.
+    - `LiveSubsetOptions.TrustSourceOrdering` opts in to pushing `OrderBy` and `Limit`/`Offset` primary-key tie-breakers on `string` and `enum` columns (withheld by default because database collation can differ from ordinal C# comparison).
+  - **Conservative translation rule:** expression translation never narrows. Untranslatable conjuncts inside `&&` are dropped from the pushed-down `LiveSubset.Where` (broadening the server request while the full C# predicate filters in memory); untranslatable disjuncts inside `||` (including De Morgan negations `!(A && Untranslated)`) broaden that branch to unconditional (`null`), with optional diagnostics via `LiveSubsetOptions.OnUntranslated` or hard failure via `.OnDemand(o => o.Strict = true)`. Server `Limit`/`Offset` is pushed down only when every `Where` and `OrderBy` clause translated faithfully without broadening.
   - **Sync modes (`LiveSyncMode`):**
     - `Eager` (default): syncs the full shape/source upfront and evaluates queries in memory.
     - `.OnDemand(...)`: starts empty, collapses identical active `LiveSubset` requests across queries and scopes, reference-counts retained rows and evicts unreferenced rows on query disposal (preserving pending optimistic overlays and `VisibleWhen`), and performs **stale-while-revalidate** reactive parameter transitions (keeping the previous subset's rows displayed with zero empty flicker until the new subset's snapshot lands).
@@ -380,7 +389,9 @@ query operators so `UseLiveQuery` automatically infers which tables or subset lo
 - **Projection, single-row watch, and ordering:**
   - `Select` on tables, `LiveStream<T, TKey>`, and raw DynamicData change sets.
   - `Watch(key)` returns `IObservable<Optional<TRow>>` for one key (replaying the current `Optional` immediately and
-    suppressing unchanged updates).
+    suppressing unchanged updates); on `OnDemand` / `Progressive` tables with a discoverable non-floating-point primary
+    key (including `string`/`char`), `Watch(key)` and `UseLiveRow(table, key)` push `EqualityKeyColumn == key` rather than
+    `LiveSubset.All`.
   - `LiveOrder.By` / `ByDescending` / `ThenBy` / `ThenByDescending` / `Reverse` constructs AOT-safe `IComparer<T>` chains.
 - **Incremental many-to-one joins (`LeftJoin`, `LeftJoinOptional`, `InnerJoin`):**
   Built-in O(1) per-change hash-indexed many-to-one joins keyed by the left (child) stream, handling child-before-parent
@@ -649,9 +660,9 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
 
 ```csharp
 builder.Services.AddLiveSet()
-    .AddElectricTable<Project, Guid>(project => project.Id, t => t
+    .AddTable<Project, Guid>(project => project.Id, t => t
         .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
-    .AddElectricTable<Todo, Guid>(todo => todo.Id, t => t
+    .AddTable<Todo, Guid>(todo => todo.Id, t => t
         .Shape(context => ShapeDefinition.ForTable(
             "todos", where: "owner_id = $1", whereParams: [context.User.GetUserId().ToString()], AppJson.Default.Todo))
         .OnUpdate(async ctx =>

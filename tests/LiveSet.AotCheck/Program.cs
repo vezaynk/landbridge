@@ -39,6 +39,7 @@ services.AddLiveSet()
         .InMemory(projects)
         .Persist(AotJson.Default.Project))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
+    .AddTable<Draft, int>("secondaryDrafts", row => row.Id, table => table.Local([new Draft(2, "keyed-draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
     .AddTable<PullItem, int>(row => row.Id, table => table
@@ -73,7 +74,7 @@ services.AddLiveSet()
             return Task.FromResult(res);
         })
         .Public())
-    .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
+    .AddTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
         var draftTable = tx.Table<Draft, int>();
@@ -168,6 +169,20 @@ var (aotEmpty, aotElectricParams) = ElectricSubsetTranslator.Translate(subsetQue
 if (aotEmpty || aotElectricParams.WhereExpr is null || aotElectricParams.Limit != 1)
 {
     throw new InvalidOperationException("ElectricSubsetTranslator failed under Native AOT.");
+}
+
+// Keyed table + direct table.Query(LiveSubset, filter) under Native AOT.
+var keyedDrafts = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Draft, int>>("secondaryDrafts");
+var directDraftSubset = new LiveSubset(
+    where: LiveWhereNode.Compare("Id", LiveComparisonOperator.Equal, 2, columnCanBeNull: false));
+using (var keyedCache = keyedDrafts.Query(
+    directDraftSubset,
+    filter: static d => d.Text.StartsWith("keyed", StringComparison.Ordinal)).AsObservableCache())
+{
+    if (keyedCache.Count != 1 || keyedCache.Items.Single().Id != 2)
+    {
+        throw new InvalidOperationException("Keyed table or direct LiveSubset query failed under Native AOT.");
+    }
 }
 
 var tieBreakSubset = subsetPulled.OrderBy(r => r.GroupId).Limit(1).TranslateCurrentSubset();

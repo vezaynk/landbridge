@@ -215,6 +215,95 @@ public sealed class FetchSubsetTests
         Assert.Equal(1, Volatile.Read(ref subsetCalls));
     }
 
+    private sealed record WorkerRow(int Id, string Label, string Status, int ActiveCount);
+
+    [Fact]
+    public async Task OnDemand_DirectSubsetWithClientFilter_WithholdsLimitAndSharesUpstreamFetch()
+    {
+        var recordedSubsets = new ConcurrentQueue<LiveSubset?>();
+        var allWorkers = new List<WorkerRow>
+        {
+            // Higher ActiveCount than worker-1, matches Status == "busy", but rejected by client filter ("worker-" prefix).
+            new(1, "skip-top", "busy", 99),
+            new(2, "worker-1", "busy", 10),
+            new(3, "worker-2", "busy", 5),
+            new(4, "idle-1", "idle", 50),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<WorkerRow, int>(w => w.Id, t => t
+            .OnDemand()
+            .Fetch((request, _) =>
+            {
+                recordedSubsets.Enqueue(request.Subset);
+                IEnumerable<WorkerRow> rows = allWorkers;
+                if (TryExtractStatusEqual(request.Subset?.Where, out var status))
+                {
+                    rows = rows.Where(r => r.Status == status);
+                }
+
+                rows = rows.OrderByDescending(r => r.ActiveCount).ThenBy(r => r.Id);
+                if (request.Subset?.Limit is { } lim)
+                {
+                    rows = rows.Take(lim);
+                }
+
+                return Task.FromResult<IEnumerable<WorkerRow>>(rows.ToList());
+            })
+            .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<WorkerRow, int>>();
+
+        // Client C# predicates pass via `filter:` outside LiveSubset, withholding Limit/Offset from FetchRequest.Subset
+        // so `skip-top` cannot starve `worker-1`, and allowing distinct client filters to share one upstream fetch!
+        var baseSubset = new LiveSubset(
+            where: LiveWhereNode.Compare("Status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false),
+            orderBy: [new LiveOrderClause("ActiveCount", LiveSortDirection.Descending)],
+            limit: 1);
+        var query = table.Query(
+            baseSubset,
+            filter: static r => r.Label.StartsWith("worker-", StringComparison.Ordinal));
+
+        var translated = query.TranslateCurrentSubset();
+        Assert.Null(translated.Limit);
+        Assert.Null(translated.Offset);
+
+        var statusSource = Assert.Single(query.Sources);
+        using var cache = query.AsObservableCache();
+        using var secondFilterCache = table.Query(baseSubset, filter: static r => r.Label == "worker-2").AsObservableCache();
+        await WaitUntil(() => statusSource.IsSynced && cache.Count == 1 && secondFilterCache.Count == 1);
+
+        var pushedSubset = Assert.Single(recordedSubsets);
+        Assert.NotNull(pushedSubset);
+        Assert.Null(pushedSubset!.Limit);
+        Assert.Equal([2], cache.Items.Select(static r => r.Id));
+        Assert.Equal([3], secondFilterCache.Items.Select(static r => r.Id));
+
+        static bool TryExtractStatusEqual(LiveWhereNode? node, out string? statusValue)
+        {
+            switch (node)
+            {
+                case LiveWhereComparison { Column: "Status", Operator: LiveComparisonOperator.Equal, Value: string s }:
+                    statusValue = s;
+                    return true;
+                case LiveWhereAnd and:
+                    foreach (var c in and.Clauses)
+                    {
+                        if (TryExtractStatusEqual(c, out statusValue))
+                        {
+                            return true;
+                        }
+                    }
+                    break;
+            }
+
+            statusValue = null;
+            return false;
+        }
+    }
+
     private static Circuit Open(ServiceProvider provider, string userId)
     {
         var scope = provider.CreateScope();

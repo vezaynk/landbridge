@@ -63,7 +63,8 @@ public sealed class LiveSourceShare<TRow, TKey>
         return new SharedFactory(this, inner);
     }
 
-    private sealed class SharedFactory(LiveSourceShare<TRow, TKey> owner, ILiveSourceFactory<TRow, TKey> inner) : ILiveSourceFactory<TRow, TKey>
+    private sealed class SharedFactory(LiveSourceShare<TRow, TKey> owner, ILiveSourceFactory<TRow, TKey> inner)
+        : ILiveSourceFactory<TRow, TKey>
     {
         public bool IsRequestDependent => inner.IsRequestDependent;
 

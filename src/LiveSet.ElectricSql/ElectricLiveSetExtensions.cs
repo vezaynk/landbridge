@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using ElectricSql;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -61,21 +60,6 @@ public static class ElectricLiveSetExtensions
             shapeFactory,
             sp.GetService<TimeProvider>(),
             builder.Options.SyncMode));
-    }
-
-    /// <summary>
-    /// Registers a table that <paramref name="configure"/> binds to an Electric shape with one of the
-    /// <c>Shape(...)</c> overloads. Same as <see cref="LiveSetBuilder.AddTable{TRow, TKey}"/>.
-    /// </summary>
-    public static LiveSetBuilder AddElectricTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
-        this LiveSetBuilder builder,
-        Func<TRow, TKey> keySelector,
-        Action<LiveTableBuilder<TRow, TKey>> configure)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(builder);
-        return builder.AddTable(keySelector, configure);
     }
 
     /// <summary>

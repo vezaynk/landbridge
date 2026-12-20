@@ -407,6 +407,7 @@ internal static class LiveSubsetTranslator
         LiveSortDirection direction,
         bool hasCustomComparer,
         LiveColumnResolver<TRow> resolver,
+        bool trustSourceOrdering,
         out LiveOrderClause? clause,
         out LiveUntranslatedFragment? untranslated)
         where TRow : notnull
@@ -420,7 +421,7 @@ internal static class LiveSubsetTranslator
 
         if (resolver.TryResolveColumnAccess(keySelector.Body, keySelector.Parameters[0], out var column, out var columnType, out _))
         {
-            if (!IsPushableOrderType(columnType))
+            if (!IsPushableOrderType(columnType, trustSourceOrdering))
             {
                 var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
                 clause = null;
@@ -440,12 +441,17 @@ internal static class LiveSubsetTranslator
         return false;
     }
 
-    internal static bool IsPushableOrderType(Type columnType)
+    internal static bool IsPushableOrderType(Type columnType, bool trustSourceOrdering = false)
     {
         var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
         if (underlying.IsEnum)
         {
-            return false;
+            return trustSourceOrdering;
+        }
+
+        if (underlying == typeof(string))
+        {
+            return trustSourceOrdering;
         }
 
         // Note: IEEE 754 float/double are excluded because Comparer<float/double>.Default sorts NaN before -Infinity,
@@ -480,6 +486,194 @@ internal static class LiveSubsetTranslator
         var ctx = new TranslationContext<TRow>(rowParam, resolver, reactiveNodeSlots, paramSlots, snapshot, untranslated);
         var node = ctx.TranslateBoolean(expression, negated: false);
         return node is LiveWhereConstant { Value: true } ? null : node;
+    }
+
+    /// <summary>
+    /// Normalizes a caller-supplied direct <see cref="LiveWhereNode"/> using the exact same pushability and De Morgan
+    /// broadening rules as LINQ <see cref="TranslateWhere{TRow}"/>, withholding relational comparisons on
+    /// <c>string</c>/<c>char</c>/<c>enum</c>/<c>float</c>/<c>double</c>, <c>NaN</c>/<c>Infinity</c> floats, and unmapped columns.
+    /// </summary>
+    public static LiveWhereNode? NormalizeDirectWhere<TRow>(
+        LiveWhereNode node,
+        LiveColumnResolver<TRow> resolver,
+        List<LiveUntranslatedFragment> untranslated)
+        where TRow : notnull
+    {
+        var normalized = NormalizeDirectWhereCore(node, negated: false, resolver, untranslated);
+        return normalized is LiveWhereConstant { Value: true } ? null : normalized;
+    }
+
+    private static LiveWhereNode? NormalizeDirectWhereCore<TRow>(
+        LiveWhereNode node,
+        bool negated,
+        LiveColumnResolver<TRow> resolver,
+        List<LiveUntranslatedFragment> untranslated)
+        where TRow : notnull
+    {
+        switch (node)
+        {
+            case LiveWhereConstant c:
+            {
+                var effective = negated ? !c.Value : c.Value;
+                return effective ? null : new LiveWhereConstant(false);
+            }
+
+            case LiveWhereNot not:
+                return NormalizeDirectWhereCore(not.Operand, !negated, resolver, untranslated);
+
+            case LiveWhereAnd and:
+            {
+                var clauses = new LiveWhereNode?[and.Clauses.Count];
+                for (var i = 0; i < and.Clauses.Count; i++)
+                {
+                    clauses[i] = NormalizeDirectWhereCore(and.Clauses[i], negated, resolver, untranslated);
+                }
+
+                // De Morgan when negated: !(A && B) => !A || !B
+                return negated ? LiveWhereNode.Or(clauses) : LiveWhereNode.And(clauses);
+            }
+
+            case LiveWhereOr or:
+            {
+                var clauses = new LiveWhereNode?[or.Clauses.Count];
+                for (var i = 0; i < or.Clauses.Count; i++)
+                {
+                    clauses[i] = NormalizeDirectWhereCore(or.Clauses[i], negated, resolver, untranslated);
+                }
+
+                // De Morgan when negated: !(A || B) => !A && !B
+                return negated ? LiveWhereNode.And(clauses) : LiveWhereNode.Or(clauses);
+            }
+
+            case LiveWhereIsNull isNull:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(isNull.Column, out _))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(isNull.Column),
+                        $"Column '{isNull.Column}' is not a direct mapped row property"));
+                    return null;
+                }
+
+                return negated ? LiveWhereNode.IsNotNull(isNull.Column) : isNull;
+            }
+
+            case LiveWhereComparison cmp:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(cmp.Column, out var propType))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(cmp.Column),
+                        "Comparison target is not a direct mapped row property"));
+                    return null;
+                }
+
+                var val = cmp.Value;
+                if (propType is not null && val is not null)
+                {
+                    try
+                    {
+                        val = ConvertValue(val, propType);
+                    }
+#pragma warning disable CA1031
+                    catch (Exception)
+#pragma warning restore CA1031
+                    {
+                    }
+                }
+
+                if ((val is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+                    || (val is double d && (double.IsNaN(d) || double.IsInfinity(d))))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(cmp.Column),
+                        "NaN/Infinity floating-point comparisons cannot be pushed down safely"));
+                    return null;
+                }
+
+                if (val is not null && cmp.Operator is not (LiveComparisonOperator.Equal or LiveComparisonOperator.NotEqual))
+                {
+                    var nonNullColType = propType is not null
+                        ? (Nullable.GetUnderlyingType(propType) ?? propType)
+                        : val.GetType();
+                    if (nonNullColType == typeof(float) || nonNullColType == typeof(double) || val is float or double)
+                    {
+                        untranslated.Add(new LiveUntranslatedFragment(
+                            Expression.Constant(cmp.Column),
+                            "Relational floating-point comparisons differ on IEEE 754 NaN values and are evaluated in memory"));
+                        return null;
+                    }
+
+                    if (nonNullColType == typeof(string) || nonNullColType == typeof(char) || nonNullColType.IsEnum || val is string or char or Enum)
+                    {
+                        untranslated.Add(new LiveUntranslatedFragment(
+                            Expression.Constant(cmp.Column),
+                            "Relational string/enum ordering depends on database collation or representation and is evaluated in memory"));
+                        return null;
+                    }
+                }
+
+                var leaf = ReferenceEquals(val, cmp.Value)
+                    ? cmp
+                    : LiveWhereNode.Compare(cmp.Column, cmp.Operator, val, cmp.ColumnCanBeNull);
+                return negated ? LiveWhereNode.Not(leaf) : leaf;
+            }
+
+            case LiveWhereIn inNode:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(inNode.Column, out var propType))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(inNode.Column),
+                        $"Column '{inNode.Column}' is not a direct mapped row property"));
+                    return null;
+                }
+
+                for (var i = 0; i < inNode.Values.Count; i++)
+                {
+                    var elem = inNode.Values[i];
+                    if (propType is not null && elem is not null)
+                    {
+                        try
+                        {
+                            elem = ConvertValue(elem, propType);
+                        }
+#pragma warning disable CA1031
+                        catch (Exception)
+#pragma warning restore CA1031
+                        {
+                        }
+                    }
+
+                    if ((elem is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+                        || (elem is double d && (double.IsNaN(d) || double.IsInfinity(d))))
+                    {
+                        untranslated.Add(new LiveUntranslatedFragment(
+                            Expression.Constant(inNode.Column),
+                            "NaN/Infinity floating-point IN values cannot be pushed down safely"));
+                        return null;
+                    }
+                }
+
+                return negated ? LiveWhereNode.Not(inNode) : inNode;
+            }
+
+            case LiveWhereString strNode:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(strNode.Column, out _))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(strNode.Column),
+                        $"Column '{strNode.Column}' is not a direct mapped row property"));
+                    return null;
+                }
+
+                return negated ? LiveWhereNode.Not(strNode) : strNode;
+            }
+
+            default:
+                return null;
+        }
     }
 
     internal static bool ContainsParameter(Expression? expression, ParameterExpression target)
@@ -1392,42 +1586,12 @@ internal static class LiveSubsetEvaluator
 
         if (subset.OrderBy.Count > 0)
         {
-            IOrderedEnumerable<TRow>? ordered = null;
-            for (var i = 0; i < subset.OrderBy.Count; i++)
+            var comparer = Comparer<TRow>.Create((a, b) =>
             {
-                var clause = subset.OrderBy[i];
-                if (!resolver.TryGetPropertyGetter(clause.Column, out var getter))
-                {
-                    continue;
-                }
-
-                if (ordered is null)
-                {
-                    ordered = clause.Direction == LiveSortDirection.Descending
-                        ? query.OrderByDescending(getter, BoxedComparableComparer.Instance)
-                        : query.OrderBy(getter, BoxedComparableComparer.Instance);
-                }
-                else
-                {
-                    ordered = clause.Direction == LiveSortDirection.Descending
-                        ? ordered.ThenByDescending(getter, BoxedComparableComparer.Instance)
-                        : ordered.ThenBy(getter, BoxedComparableComparer.Instance);
-                }
-            }
-
-            if (ordered is not null)
-            {
-                if (tieBreaker is not null)
-                {
-                    ordered = ordered.ThenBy(static r => r, tieBreaker);
-                }
-
-                query = ordered;
-            }
-            else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
-            {
-                query = query.OrderBy(static r => r, tieBreaker);
-            }
+                var cmp = CompareOrder(a, b, subset.OrderBy, resolver, out _);
+                return cmp != 0 || tieBreaker is null ? cmp : tieBreaker.Compare(a, b);
+            });
+            query = query.OrderBy(static r => r, comparer);
         }
         else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
         {
@@ -1447,10 +1611,7 @@ internal static class LiveSubsetEvaluator
         return [.. query];
     }
 
-    public static bool EvaluateNode<TRow>(
-        TRow row,
-        LiveWhereNode node,
-        LiveColumnResolver<TRow> resolver)
+    public static bool EvaluateNode<TRow>(TRow row, LiveWhereNode node, LiveColumnResolver<TRow> resolver)
         where TRow : notnull =>
         EvaluateNode3VL(row, node, resolver) == true;
 
@@ -1466,13 +1627,15 @@ internal static class LiveSubsetEvaluator
         for (var i = 0; i < orderBy.Count; i++)
         {
             var clause = orderBy[i];
-            if (!resolver.TryGetPropertyGetter(clause.Column, out var getter))
+            var foundA = resolver.TryGetColumnValue(a, clause.Column, out var valA);
+            var foundB = resolver.TryGetColumnValue(b, clause.Column, out var valB);
+            if (!foundA || !foundB)
             {
                 anyUnresolvedColumn = true;
                 continue;
             }
 
-            var cmp = BoxedComparableComparer.Instance.Compare(getter(a), getter(b));
+            var cmp = BoxedComparableComparer.Instance.Compare(valA, valB);
             if (cmp != 0)
             {
                 return clause.Direction == LiveSortDirection.Descending ? -cmp : cmp;
@@ -1541,16 +1704,15 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereIsNull isNull:
                 // Conservatively return true if column cannot be resolved so we never narrow.
-                return !resolver.TryGetPropertyGetter(isNull.Column, out var nullGetter) || nullGetter(row) is null;
+                return !resolver.TryGetColumnValue(row, isNull.Column, out var nullVal) || nullVal is null;
 
             case LiveWhereComparison cmp:
             {
-                if (!resolver.TryGetPropertyGetter(cmp.Column, out var getter))
+                if (!resolver.TryGetColumnValue(row, cmp.Column, out var actual))
                 {
                     return true;
                 }
 
-                var actual = getter(row);
                 if (actual is null)
                 {
                     return cmp.Operator == LiveComparisonOperator.NotEqual && cmp.ColumnCanBeNull
@@ -1586,12 +1748,11 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereIn inNode:
             {
-                if (!resolver.TryGetPropertyGetter(inNode.Column, out var getter))
+                if (!resolver.TryGetColumnValue(row, inNode.Column, out var actual))
                 {
                     return true;
                 }
 
-                var actual = getter(row);
                 if (actual is null)
                 {
                     return null;
@@ -1610,12 +1771,12 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereString strNode:
             {
-                if (!resolver.TryGetPropertyGetter(strNode.Column, out var getter))
+                if (!resolver.TryGetColumnValue(row, strNode.Column, out var rawStr))
                 {
                     return true;
                 }
 
-                if (getter(row) is not string s)
+                if (rawStr is not string s)
                 {
                     return null;
                 }

@@ -140,14 +140,15 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         object? dependencies,
         Func<Action, Task> dispatch,
         Action changed,
-        int? limit = null)
+        int? limit = null,
+        IObservable<IComparer<TView>?>? orderChanges = null)
     {
         if (limit is <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(limit), limit, "The query limit must be positive.");
         }
 
-        _binding = new Binding(this, pipeline, waitFor, order, comparer, dependencies, dispatch, changed, limit);
+        _binding = new Binding(this, pipeline, waitFor, order, comparer, dependencies, dispatch, changed, limit, orderChanges);
         IsLoading = waitFor is { Count: > 0 };
     }
 
@@ -164,12 +165,13 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         LiveQueryBinding<TView, TKey> owner,
         Func<IObservable<DynamicData.IChangeSet<TView, TKey>>> pipeline,
         IReadOnlyList<ILiveStatus>? waitFor,
-        IComparer<TView>? order,
+        IComparer<TView>? initialOrder,
         IEqualityComparer<TView>? comparer,
         object? dependencies,
         Func<Action, Task> dispatch,
         Action changed,
-        int? limit) : LiveBinding(dependencies, dispatch, changed)
+        int? limit,
+        IObservable<IComparer<TView>?>? orderChanges) : LiveBinding(dependencies, dispatch, changed)
     {
         private readonly ILiveStatus[] _waitFor = waitFor is null ? [] : [.. waitFor];
         private readonly IEqualityComparer<TView> _viewComparer = comparer ?? EqualityComparer<TView>.Default;
@@ -179,6 +181,7 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
         private readonly Dictionary<TKey, TView> _rows = [];
         private readonly List<(TKey Key, TView View)> _sorted = [];
         private readonly EqualityComparer<TKey> _keyComparer = EqualityComparer<TKey>.Default;
+        private IComparer<TView>? order = initialOrder;
         private bool[] _synced = [];
         private Exception?[] _tableErrors = [];
         private TView[]? _lastLimitedSlice;
@@ -247,9 +250,60 @@ internal sealed class LiveQueryBinding<TView, TKey> : LiveQuery<TView>, ILiveBin
                     OnTableStreamError)));
             }
 
+            if (orderChanges is not null)
+            {
+                Track(orderChanges.Subscribe(new DelegateObserver<IComparer<TView>?>(OnOrderChanged, OnPipelineError)));
+            }
+
             var source = pipeline() ?? throw new InvalidOperationException("The query pipeline factory returned null.");
             var distinct = LiveQueryExtensions.DistinctRecords(source, comparer);
             Track(distinct.Subscribe(new DelegateObserver<DynamicData.IChangeSet<TView, TKey>>(OnChanges, OnPipelineError)));
+        }
+
+        private void OnOrderChanged(IComparer<TView>? nextOrder)
+        {
+            var shouldPublish = false;
+            lock (Gate)
+            {
+                if (IsDisposed || ReferenceEquals(order, nextOrder))
+                {
+                    return;
+                }
+
+                order = nextOrder;
+                _sorted.Clear();
+                if (order is not null && _rows.Count > 0)
+                {
+                    foreach (var (k, v) in _rows)
+                    {
+                        InsertSorted(k, v);
+                    }
+                }
+
+                if (_rows.Count > 0)
+                {
+                    if (limit is { } max)
+                    {
+                        var slice = BuildLimitedSlice(max);
+                        if (_lastLimitedSlice is null || !SliceEquals(_lastLimitedSlice, slice, _viewComparer))
+                        {
+                            _lastLimitedSlice = slice;
+                            _pendingItems = Array.AsReadOnly(slice);
+                            shouldPublish = true;
+                        }
+                    }
+                    else
+                    {
+                        _rowsDirty = true;
+                        shouldPublish = true;
+                    }
+                }
+            }
+
+            if (shouldPublish)
+            {
+                Publish();
+            }
         }
 
         protected override bool ApplyPending()

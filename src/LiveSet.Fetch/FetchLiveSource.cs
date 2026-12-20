@@ -1772,8 +1772,10 @@ internal sealed class FetchSubsetPool<TRow, TKey>(
                 var localWindow = isOffsetPage
                     ? new LiveSubset(subset.Where, subset.OrderBy, subset.Limit, offset: null)
                     : subset;
+                var keyTieBreaker = Comparer<TRow>.Create((a, b) =>
+                    Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
                 Func<List<TRow>, List<TRow>>? windowSnapshot = localWindow.OrderBy.Count > 0 || localWindow.Limit is not null
-                    ? candidates => [.. LiveSubsetEvaluator.Evaluate(candidates, localWindow, columnResolver)]
+                    ? candidates => [.. LiveSubsetEvaluator.Evaluate(candidates, localWindow, columnResolver, keyTieBreaker)]
                     : null;
                 Func<TRow, TRow, bool>? didSortKeyWorsen = !isOffsetPage && subset.Limit is not null && subset.OrderBy.Count > 0
                     ? (oldRow, newRow) =>

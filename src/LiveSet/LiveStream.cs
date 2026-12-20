@@ -14,19 +14,28 @@ public class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
     where T : notnull
     where TKey : notnull
 {
+    private readonly IComparer<T>? _order;
+
     /// <summary>Creates a stream over <paramref name="changes"/> backed by <paramref name="sources"/>.</summary>
     public LiveStream(IObservable<IChangeSet<T, TKey>> changes, params IReadOnlyList<ILiveStatus> sources)
         : this(changes, sources, order: null)
     {
     }
 
-    internal LiveStream(IObservable<IChangeSet<T, TKey>> changes, IReadOnlyList<ILiveStatus> sources, IComparer<T>? order)
+    internal LiveStream(
+        IObservable<IChangeSet<T, TKey>> changes,
+        IReadOnlyList<ILiveStatus> sources,
+        IComparer<T>? order,
+        Func<IComparer<T>?>? dynamicOrderGetter = null,
+        IObservable<IComparer<T>?>? orderChanges = null)
     {
         ArgumentNullException.ThrowIfNull(changes);
         ArgumentNullException.ThrowIfNull(sources);
         Changes = changes;
         Sources = sources;
-        Order = order;
+        _order = order;
+        DynamicOrderGetter = dynamicOrderGetter;
+        OrderChanges = orderChanges;
     }
 
     /// <summary>The underlying change-set observable.</summary>
@@ -35,8 +44,15 @@ public class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
     /// <summary>The tables (or per-query subset statuses) whose sync status and errors govern this query.</summary>
     public IReadOnlyList<ILiveStatus> Sources { get; private protected init; }
 
-    /// <summary>Optional sort comparer declared on the query (for example via <c>OrderBy</c> / <c>ThenBy</c>).</summary>
-    public IComparer<T>? Order { get; private protected init; }
+    /// <summary>Optional sort comparer declared on the query (for example via <c>OrderBy</c> / <c>ThenBy</c> or <see cref="LiveSubset.OrderBy"/>).</summary>
+    public IComparer<T>? Order => DynamicOrderGetter is not null ? DynamicOrderGetter() : _order;
+
+    internal Func<IComparer<T>?>? DynamicOrderGetter { get; private protected init; }
+
+    internal IObservable<IComparer<T>?>? OrderChanges { get; private protected init; }
+
+    internal LiveStream<T, TKey> WithFilteredChanges(IObservable<IChangeSet<T, TKey>> filteredChanges) =>
+        new(filteredChanges, Sources, _order, DynamicOrderGetter, OrderChanges);
 
     /// <inheritdoc />
     public IDisposable Subscribe(IObserver<IChangeSet<T, TKey>> observer) => Changes.Subscribe(observer);
