@@ -82,6 +82,24 @@ internal sealed class LiveColumnResolver<TRow>
         return false;
     }
 
+    public bool TryGetColumnPushdownInfo(string columnName, out Type? propertyType)
+    {
+        if (_columnToProperty.TryGetValue(columnName, out var prop))
+        {
+            propertyType = prop.PropertyType;
+            return true;
+        }
+
+        if (_dynamicColumns is not null)
+        {
+            propertyType = null;
+            return true;
+        }
+
+        propertyType = null;
+        return false;
+    }
+
     public bool IsOrderColumnPushable(string columnName, bool trustSourceOrdering, out string? unpushableReason)
     {
         if (_columnToProperty.TryGetValue(columnName, out var prop))

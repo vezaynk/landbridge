@@ -488,6 +488,194 @@ internal static class LiveSubsetTranslator
         return node is LiveWhereConstant { Value: true } ? null : node;
     }
 
+    /// <summary>
+    /// Normalizes a caller-supplied direct <see cref="LiveWhereNode"/> using the exact same pushability and De Morgan
+    /// broadening rules as LINQ <see cref="TranslateWhere{TRow}"/>, withholding relational comparisons on
+    /// <c>string</c>/<c>char</c>/<c>enum</c>/<c>float</c>/<c>double</c>, <c>NaN</c>/<c>Infinity</c> floats, and unmapped columns.
+    /// </summary>
+    public static LiveWhereNode? NormalizeDirectWhere<TRow>(
+        LiveWhereNode node,
+        LiveColumnResolver<TRow> resolver,
+        List<LiveUntranslatedFragment> untranslated)
+        where TRow : notnull
+    {
+        var normalized = NormalizeDirectWhereCore(node, negated: false, resolver, untranslated);
+        return normalized is LiveWhereConstant { Value: true } ? null : normalized;
+    }
+
+    private static LiveWhereNode? NormalizeDirectWhereCore<TRow>(
+        LiveWhereNode node,
+        bool negated,
+        LiveColumnResolver<TRow> resolver,
+        List<LiveUntranslatedFragment> untranslated)
+        where TRow : notnull
+    {
+        switch (node)
+        {
+            case LiveWhereConstant c:
+            {
+                var effective = negated ? !c.Value : c.Value;
+                return effective ? null : new LiveWhereConstant(false);
+            }
+
+            case LiveWhereNot not:
+                return NormalizeDirectWhereCore(not.Operand, !negated, resolver, untranslated);
+
+            case LiveWhereAnd and:
+            {
+                var clauses = new LiveWhereNode?[and.Clauses.Count];
+                for (var i = 0; i < and.Clauses.Count; i++)
+                {
+                    clauses[i] = NormalizeDirectWhereCore(and.Clauses[i], negated, resolver, untranslated);
+                }
+
+                // De Morgan when negated: !(A && B) => !A || !B
+                return negated ? LiveWhereNode.Or(clauses) : LiveWhereNode.And(clauses);
+            }
+
+            case LiveWhereOr or:
+            {
+                var clauses = new LiveWhereNode?[or.Clauses.Count];
+                for (var i = 0; i < or.Clauses.Count; i++)
+                {
+                    clauses[i] = NormalizeDirectWhereCore(or.Clauses[i], negated, resolver, untranslated);
+                }
+
+                // De Morgan when negated: !(A || B) => !A && !B
+                return negated ? LiveWhereNode.And(clauses) : LiveWhereNode.Or(clauses);
+            }
+
+            case LiveWhereIsNull isNull:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(isNull.Column, out _))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(isNull.Column),
+                        $"Column '{isNull.Column}' is not a direct mapped row property"));
+                    return null;
+                }
+
+                return negated ? LiveWhereNode.IsNotNull(isNull.Column) : isNull;
+            }
+
+            case LiveWhereComparison cmp:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(cmp.Column, out var propType))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(cmp.Column),
+                        "Comparison target is not a direct mapped row property"));
+                    return null;
+                }
+
+                var val = cmp.Value;
+                if (propType is not null && val is not null)
+                {
+                    try
+                    {
+                        val = ConvertValue(val, propType);
+                    }
+#pragma warning disable CA1031
+                    catch (Exception)
+#pragma warning restore CA1031
+                    {
+                    }
+                }
+
+                if ((val is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+                    || (val is double d && (double.IsNaN(d) || double.IsInfinity(d))))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(cmp.Column),
+                        "NaN/Infinity floating-point comparisons cannot be pushed down safely"));
+                    return null;
+                }
+
+                if (val is not null && cmp.Operator is not (LiveComparisonOperator.Equal or LiveComparisonOperator.NotEqual))
+                {
+                    var nonNullColType = propType is not null
+                        ? (Nullable.GetUnderlyingType(propType) ?? propType)
+                        : val.GetType();
+                    if (nonNullColType == typeof(float) || nonNullColType == typeof(double) || val is float or double)
+                    {
+                        untranslated.Add(new LiveUntranslatedFragment(
+                            Expression.Constant(cmp.Column),
+                            "Relational floating-point comparisons differ on IEEE 754 NaN values and are evaluated in memory"));
+                        return null;
+                    }
+
+                    if (nonNullColType == typeof(string) || nonNullColType == typeof(char) || nonNullColType.IsEnum || val is string or char or Enum)
+                    {
+                        untranslated.Add(new LiveUntranslatedFragment(
+                            Expression.Constant(cmp.Column),
+                            "Relational string/enum ordering depends on database collation or representation and is evaluated in memory"));
+                        return null;
+                    }
+                }
+
+                var leaf = ReferenceEquals(val, cmp.Value)
+                    ? cmp
+                    : LiveWhereNode.Compare(cmp.Column, cmp.Operator, val, cmp.ColumnCanBeNull);
+                return negated ? LiveWhereNode.Not(leaf) : leaf;
+            }
+
+            case LiveWhereIn inNode:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(inNode.Column, out var propType))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(inNode.Column),
+                        $"Column '{inNode.Column}' is not a direct mapped row property"));
+                    return null;
+                }
+
+                for (var i = 0; i < inNode.Values.Count; i++)
+                {
+                    var elem = inNode.Values[i];
+                    if (propType is not null && elem is not null)
+                    {
+                        try
+                        {
+                            elem = ConvertValue(elem, propType);
+                        }
+#pragma warning disable CA1031
+                        catch (Exception)
+#pragma warning restore CA1031
+                        {
+                        }
+                    }
+
+                    if ((elem is float f && (float.IsNaN(f) || float.IsInfinity(f)))
+                        || (elem is double d && (double.IsNaN(d) || double.IsInfinity(d))))
+                    {
+                        untranslated.Add(new LiveUntranslatedFragment(
+                            Expression.Constant(inNode.Column),
+                            "NaN/Infinity floating-point IN values cannot be pushed down safely"));
+                        return null;
+                    }
+                }
+
+                return negated ? LiveWhereNode.Not(inNode) : inNode;
+            }
+
+            case LiveWhereString strNode:
+            {
+                if (!resolver.TryGetColumnPushdownInfo(strNode.Column, out _))
+                {
+                    untranslated.Add(new LiveUntranslatedFragment(
+                        Expression.Constant(strNode.Column),
+                        $"Column '{strNode.Column}' is not a direct mapped row property"));
+                    return null;
+                }
+
+                return negated ? LiveWhereNode.Not(strNode) : strNode;
+            }
+
+            default:
+                return null;
+        }
+    }
+
     internal static bool ContainsParameter(Expression? expression, ParameterExpression target)
     {
         if (expression is null)

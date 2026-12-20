@@ -377,14 +377,22 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         LiveSubset? directSubset = null)
     {
         directSubset ??= _directSubset;
-        LiveWhereNode? whereNode = directSubset?.Where;
+        var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
+        var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
+        LiveWhereNode? whereNode = null;
         Func<TRow, bool>? wherePred = null;
         if (directSubset?.Where is { } dsWhere)
         {
+            var directUntranslated = new List<LiveUntranslatedFragment>();
+            whereNode = LiveSubsetTranslator.NormalizeDirectWhere(dsWhere, resolver, directUntranslated);
+            if (directUntranslated.Count > 0)
+            {
+                whereWasBroadened = true;
+                LiveSubsetTranslator.ReportUntranslated(directUntranslated, options);
+            }
+
             wherePred = row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver);
         }
-        var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
-        var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
 
         if (_where is not null)
         {
@@ -801,7 +809,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         Func<TRow, bool>? pendingFilter = null;
 
         var initialLoadDone = false;
-        var skipInitialReport = _where is null || _where.CanCaptureInitialSynchronously;
+        var skipInitialReport = _reactiveSubset is null && (_where is null || _where.CanCaptureInitialSynchronously);
 
         queryStatus.OnSubscriptionAdded();
 

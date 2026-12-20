@@ -368,6 +368,180 @@ public sealed class DynamicSubsetAndKeyedTableTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    private enum BadlyNamedStage
+    {
+        Draft = 0,
+        Active = 1,
+        Closed = 2,
+        // Alphabetically "Beta" < "Draft", even though numerically Beta (3) > Draft (0)!
+        Beta = 3,
+    }
+
+    private sealed record RelationalFilterEntity(
+        int Id,
+        BadlyNamedStage Stage,
+        string Title,
+        double Score,
+        int Priority,
+        IReadOnlyDictionary<string, object?> Fields);
+
+    [Fact]
+    public async Task DirectSubset_BroadensRelationalEnumStringFloatAndDynamicWhereComparisons_MatchingLinq()
+    {
+        var rawRows = new List<RelationalFilterEntity>
+        {
+            new(1, BadlyNamedStage.Draft, "m", double.NaN, 30, new Dictionary<string, object?> { ["rank"] = "0|m", ["dynScore"] = 0.5 }),
+            new(2, BadlyNamedStage.Active, "Z", 1.5, 20, new Dictionary<string, object?> { ["rank"] = "0|z", ["dynScore"] = 2.5 }),
+            new(3, BadlyNamedStage.Closed, "b", 2.0, 10, new Dictionary<string, object?> { ["rank"] = "0|b", ["dynScore"] = 3.5 }),
+            new(4, BadlyNamedStage.Beta, "a", 3.5, 5, new Dictionary<string, object?> { ["rank"] = "0|a", ["dynScore"] = 4.5 }),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<RelationalFilterEntity, int>(e => e.Id, t => t
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand(o => o.TrustSourceOrdering = true)
+                .Source(_ => new HostileCollationSubsetSourceFactory(rawRows)));
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<RelationalFilterEntity, int>>();
+
+        // 1. Enum `Stage > Draft`: source compares enum string names ("Beta" < "Draft" and "Active" < "Draft" and "Closed" < "Draft"!).
+        //    Direct Query(LiveSubset) must broaden `Stage > Draft` out of the pushed Where and withhold Limit=1, returning Beta (Id=4)
+        //    just like LINQ Where!
+        var linqEnumTop = table.Where(e => e.Stage > BadlyNamedStage.Draft).OrderBy(e => e.Priority).Limit(1);
+        var directEnumTop = table.Query(new LiveSubset(
+            where: LiveWhereNode.Compare(nameof(RelationalFilterEntity.Stage), LiveComparisonOperator.GreaterThan, BadlyNamedStage.Draft, columnCanBeNull: false),
+            orderBy: [new LiveOrderClause(nameof(RelationalFilterEntity.Priority), LiveSortDirection.Ascending)],
+            limit: 1));
+        var directEnumAll = table.Query(new LiveSubset(
+            where: LiveWhereNode.Compare(nameof(RelationalFilterEntity.Stage), LiveComparisonOperator.GreaterThan, BadlyNamedStage.Draft, columnCanBeNull: false)));
+
+        Assert.Null(directEnumTop.TranslateCurrentSubset().Where);
+        Assert.Null(directEnumTop.TranslateCurrentSubset().Limit);
+        Assert.Null(directEnumAll.TranslateCurrentSubset().Where);
+
+        using var linqEnumCache = linqEnumTop.AsObservableCache();
+        using var directEnumTopCache = directEnumTop.AsObservableCache();
+        using var directEnumAllCache = directEnumAll.AsObservableCache();
+        Assert.Equal([4], linqEnumCache.Items.Select(static r => r.Id));
+        Assert.Equal([4], directEnumTopCache.Items.Select(static r => r.Id));
+        Assert.Equal([2, 3, 4], directEnumAllCache.Keys.OrderBy(static k => k));
+
+        // 2. String `Title < "Z"`: an ASCII/C-collation database ('Z'=90 < 'a'=97) returns [] for `Title < "Z"`,
+        //    whereas C# Comparer<string>.Default (culture order) orders "a" < "b" < "m" < "Z"!
+        var directStringTop = table.Query(new LiveSubset(
+            where: LiveWhereNode.Compare(nameof(RelationalFilterEntity.Title), LiveComparisonOperator.LessThan, "Z", columnCanBeNull: false),
+            orderBy: [new LiveOrderClause(nameof(RelationalFilterEntity.Priority), LiveSortDirection.Ascending)],
+            limit: 1));
+        Assert.Null(directStringTop.TranslateCurrentSubset().Where);
+        Assert.Null(directStringTop.TranslateCurrentSubset().Limit);
+        using var directStringCache = directStringTop.AsObservableCache();
+        Assert.Equal([4], directStringCache.Items.Select(static r => r.Id));
+
+        // 3. Double `Score < 3.0`: source treats IEEE NaN as > +Infinity (Postgres semantics) or mishandles NaN; direct Query broadens
+        //    relational float/double comparisons and evaluates C# `< 3.0` (false for NaN, true for 1.5 and 2.0) in memory!
+        var directFloatTop = table.Query(new LiveSubset(
+            where: LiveWhereNode.Compare(nameof(RelationalFilterEntity.Score), LiveComparisonOperator.LessThan, 3.0, columnCanBeNull: false),
+            orderBy: [new LiveOrderClause(nameof(RelationalFilterEntity.Priority), LiveSortDirection.Ascending)],
+            limit: 1));
+        Assert.Null(directFloatTop.TranslateCurrentSubset().Where);
+        Assert.Null(directFloatTop.TranslateCurrentSubset().Limit);
+        using var directFloatCache = directFloatTop.AsObservableCache();
+        Assert.Equal([3], directFloatCache.Items.Select(static r => r.Id));
+
+        // 4. Dynamic column relational comparisons (`rank > "0|b"` and `dynScore > 2.0`) also broaden and withhold Limit.
+        var directDynQuery = table.Query(new LiveSubset(
+            where: LiveWhereNode.And(
+                LiveWhereNode.Compare(nameof(RelationalFilterEntity.Priority), LiveComparisonOperator.LessThanOrEqual, 25, columnCanBeNull: false),
+                LiveWhereNode.Compare("rank", LiveComparisonOperator.GreaterThan, "0|b", columnCanBeNull: true),
+                LiveWhereNode.Compare("dynScore", LiveComparisonOperator.GreaterThan, 2.0, columnCanBeNull: true)),
+            orderBy: [new LiveOrderClause(nameof(RelationalFilterEntity.Priority), LiveSortDirection.Ascending)],
+            limit: 1));
+        var translatedPartial = directDynQuery.TranslateCurrentSubset();
+        // Safe integer conjunct `Priority <= 25` still pushes, while dynamic relational clauses and Limit are withheld!
+        Assert.IsType<LiveWhereComparison>(translatedPartial.Where);
+        Assert.Null(translatedPartial.Limit);
+        using var directDynCache = directDynQuery.AsObservableCache();
+        Assert.Equal([2], directDynCache.Items.Select(static r => r.Id));
+
+        // 5. De Morgan negation `Not(And(Priority == 30, Stage > Draft))` broadens to unconditional instead of narrowing to `Priority != 30`!
+        var deMorganQuery = table.Query(new LiveSubset(
+            where: LiveWhereNode.Not(LiveWhereNode.And(
+                LiveWhereNode.Compare(nameof(RelationalFilterEntity.Priority), LiveComparisonOperator.Equal, 30, columnCanBeNull: false),
+                LiveWhereNode.Compare(nameof(RelationalFilterEntity.Stage), LiveComparisonOperator.GreaterThan, BadlyNamedStage.Draft, columnCanBeNull: false))!)));
+        Assert.Null(deMorganQuery.TranslateCurrentSubset().Where);
+        using var deMorganCache = deMorganQuery.AsObservableCache();
+        // All 4 rows satisfy `!(Priority == 30 && Stage > Draft)` because Id=1 has Priority==30 && Stage==Draft (false -> !false == true)!
+        Assert.Equal([1, 2, 3, 4], deMorganCache.Keys.OrderBy(static k => k));
+    }
+
+    private sealed class HostileCollationSubsetSourceFactory(IReadOnlyList<RelationalFilterEntity> rows)
+        : ILiveSourceFactory<RelationalFilterEntity, int>,
+          ILiveSync<RelationalFilterEntity, int>,
+          ILiveSubsetLoader<RelationalFilterEntity, int>
+    {
+        public bool IsRequestDependent => false;
+
+        public IObservable<SyncBatch<RelationalFilterEntity, int>> Batches =>
+            Observable.Return(new SyncBatch<RelationalFilterEntity, int>([], [], IsReset: true, IsSynced: true))
+                .Concat(Observable.Never<SyncBatch<RelationalFilterEntity, int>>());
+
+        public LiveSourceRef Resolve(LiveSourceRequest request) => new("hostile:collation");
+
+        public LiveSource<RelationalFilterEntity, int> Create(LiveSourceRef source, LiveSeed<RelationalFilterEntity>? seed) =>
+            new(this, subsetLoader: this);
+
+        public IDisposable SubscribeSubset(
+            LiveSubset subset,
+            Action<IReadOnlyList<RelationalFilterEntity>> onSnapshot,
+            Action<Exception> onError)
+        {
+            // Simulates a database whose enum comparison uses string names ("Beta" < "Draft"!) and case-insensitive text collation!
+            IEnumerable<RelationalFilterEntity> query = rows;
+            if (subset.Where is not null)
+            {
+                query = query.Where(r => MatchesHostileServerWhere(r, subset.Where));
+            }
+
+            if (subset.OrderBy.Count > 0 && subset.OrderBy[0].Column == nameof(RelationalFilterEntity.Priority))
+            {
+                query = subset.OrderBy[0].Direction == LiveSortDirection.Descending
+                    ? query.OrderByDescending(static r => r.Priority).ThenBy(static r => r.Id)
+                    : query.OrderBy(static r => r.Priority).ThenBy(static r => r.Id);
+            }
+
+            if (subset.Limit is { } lim)
+            {
+                query = query.Take(lim);
+            }
+
+            onSnapshot(query.ToArray());
+            return Disposable.Empty;
+        }
+
+        private static bool MatchesHostileServerWhere(RelationalFilterEntity row, LiveWhereNode node) => node switch
+        {
+            LiveWhereAnd a => a.Clauses.All(c => MatchesHostileServerWhere(row, c)),
+            LiveWhereOr o => o.Clauses.Any(c => MatchesHostileServerWhere(row, c)),
+            LiveWhereNot n => !MatchesHostileServerWhere(row, n.Operand),
+            LiveWhereComparison { Column: nameof(RelationalFilterEntity.Stage), Operator: LiveComparisonOperator.GreaterThan, Value: var v } =>
+                string.Compare(row.Stage.ToString(), v?.ToString(), StringComparison.Ordinal) > 0,
+            LiveWhereComparison { Column: nameof(RelationalFilterEntity.Title), Operator: LiveComparisonOperator.LessThan, Value: string s } =>
+                string.Compare(row.Title, s, StringComparison.Ordinal) < 0,
+            LiveWhereComparison { Column: nameof(RelationalFilterEntity.Score), Operator: LiveComparisonOperator.LessThan } =>
+                false,
+            LiveWhereComparison { Column: nameof(RelationalFilterEntity.Priority), Operator: LiveComparisonOperator.LessThanOrEqual, Value: int p } =>
+                row.Priority <= p,
+            LiveWhereComparison { Column: nameof(RelationalFilterEntity.Priority), Operator: LiveComparisonOperator.Equal, Value: int p } =>
+                row.Priority == p,
+            _ => true,
+        };
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     [Fact]
     public async Task DirectSubset_ClientFilterWithholdsSlice_SharesUpstreamFetch_AndEvaluatePreservesStableTieBreaking()
     {
