@@ -233,9 +233,9 @@ When filter *structure* varies dynamically at runtime (optional filter chips, co
 
 `LiveSubset` and `LiveWhereNode` implement deep structural equality: if two components build equivalent `LiveSubset` trees (whether via `Where(...)` or `Query(...)`), LiveSet collapses them into a single shared subset request. Column names in `LiveSubset` must match a resolved property on `TRow` or be backed by `.DynamicColumns(...)` (unknown column names broaden conservatively in both positive and negated positions).
 
-### Relational Joins (`LeftJoin` & `InnerJoin`)
+### Relational Joins (`LeftJoin`, `LeftJoinOptional` & `InnerJoin`)
 
-Join tables or filtered `LiveStream` pipelines over non-nullable or nullable foreign keys:
+Join tables or filtered `LiveStream` pipelines over non-nullable or nullable foreign keys (`LeftJoinOptional` passes `Optional<TRight>` so both reference-type and `struct` parent rows work cleanly):
 
 ```csharp
 LiveStream<IssueCardView, Guid> cards = issues
@@ -249,23 +249,34 @@ LiveStream<IssueCardView, Guid> cards = issues
 ```
 
 - When a parent `Project` or `User` row changes, LiveSet uses an internal reverse foreign-key index to emit updates *only* for the child `Issue` rows referencing that parent key.
-- `cards.Sources` automatically tracks `[issues, projects, users]`, so `UseLiveQuery` in Blazor waits for all joined tables before clearing `IsLoading`.
+- **Automatic batched `IN (...)` foreign-key pushdown:** When joining against an `.OnDemand()` or Phase-1 `.Progressive()` `ILiveTable<TRight, TRightKey>`, LiveSet collects the distinct non-null foreign keys currently present in the left stream, sorts them deterministically so identical sets across components collapse onto a single shared subset request, and leases `LiveWhereNode.In(pkColumn, keys)` on the parent table — retaining overlapping parent keys via stale-while-revalidate when the left stream paginates or changes filters, and evicting unused parent rows when released.
+- `cards.Sources` automatically tracks `[issues, projects, users]` (waiting for both child and parent FK subset loads before clearing `IsLoading`).
 
-### Equality Indexes (`LiveIndex<TRow, TValue>`)
+### Equality Indexes (`.AddIndex(...)` & `LiveIndex<TRow, TValue>`)
 
-When dozens of components filter the same table by an equality key (for example, each Kanban column or tree node rendering its own children), declare a shared `LiveIndex` with `LiveIndex.By(...)`:
+Register equality indexes directly on `LiveTableBuilder<TRow, TKey>` with `.AddIndex(i => i.Status)` (or `.AddIndex(IssuesByStatus)`) so standard `Where` expressions and `Query(LiveSubset)` ASTs automatically route equality predicates (`==`, `IS NULL`, and single-item `IN`, alone or inside `&&` conjunctions) through shared $O(1)$ hash buckets on `Eager` tables:
+
+```csharp
+builder.Services.AddLiveSet()
+    .AddTable<Issue, Guid>(i => i.Id, table => table
+        .Fetch(...)
+        .AddIndex(i => i.Status)
+        .AddIndex(i => i.AssigneeId));
+
+// Standard LINQ Where automatically uses the registered Status index in O(1) (including ReactiveVar switches!):
+var activeColumn = issues.Where(i => i.Status == selectedStatus.Value && !i.IsArchived);
+```
+
+You can also declare and query a `LiveIndex` explicitly with `LiveIndex.By(...)`:
 
 ```csharp
 public static readonly LiveIndex<Issue, string> IssuesByStatus = LiveIndex.By((Issue i) => i.Status);
 
-// Static lookup:
-var backlog = issues.Where(IssuesByStatus.Is("backlog"));
-
-// Reactive lookup (switches O(1) hash buckets, with stale-while-revalidate subset pushdown on OnDemand/Progressive):
+// Static or reactive explicit lookup (passing IssuesByStatus to .AddIndex(IssuesByStatus) shares the exact same buckets!):
 var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 ```
 
-> **Expression vs. delegate indexes:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
+> **Expression vs. delegate indexes & `null` semantics:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. Automatic `Where(r => r.AssigneeId == null)` / `LiveWhereNode.IsNull(...)` routing matches `null`-valued rows in $O(1)$, whereas explicit `index.Is(null)` continues to match nothing (spec §7.4). The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
 
 ### Point Lookups, Single-Row Streams, Optimistic Metadata & DynamicData Escape Hatch
 
@@ -335,7 +346,38 @@ var tx = transactions.Execute(
     });
 ```
 
-> **Local & BrowserStorage cross-table transactions:** When every table mutated in `transactions.Execute(b => ...)` uses `.Local()` or `LiveSet.BrowserStorage`, you can omit `persist:` — LiveSet automatically runs a two-phase local commit across all touched tables and rolls all of them back if any store save fails.
+> **Local & BrowserStorage cross-table transactions:** When every table mutated in `transactions.Execute(b => ...)` (or `transactions.BeginDraft()`) uses `.Local()` or `LiveSet.BrowserStorage`, you can omit `persist:` — LiveSet automatically runs a two-phase local commit across all touched tables and rolls all of them back if any store save fails.
+
+### Manual Draft Transactions (`BeginDraft` / `LiveDraftTransaction`)
+
+When building multi-step wizards, modal editors, or interactive previews where several edits should reflect live across every query, index, and join in the current scope **before** anything is sent to the server (mirroring TanStack DB's `createTransaction({ autoCommit: false })`), open a manual draft with `transactions.BeginDraft(persist?)`:
+
+```csharp
+using var draft = transactions.BeginDraft(async ctx =>
+{
+    var result = await api.SaveIssueDraftAsync(
+        ctx.MutationsFor(issues),
+        ctx.MutationsFor(auditEntries),
+        ctx.CancellationToken);
+    await Task.WhenAll(
+        ctx.WaitForTxAsync(issues, result.TxId),
+        ctx.WaitForTxAsync(auditEntries, result.TxId));
+});
+
+// Each Mutate call applies optimistically in LiveTransactionState.Pending without persisting:
+draft.Mutate(tx => tx.Update(issues, issueId, i => i with { Title = editedTitle }));
+draft.Mutate(tx => tx.Insert(auditEntries, new AuditEntry(Guid.NewGuid(), issueId, "Edited title")));
+
+// Inspect staged mutations at any point:
+IReadOnlyList<TableMutation<Issue, Guid>> staged = draft.MutationsFor(issues);
+
+// Persist all steps atomically (or call draft.Rollback(); disposing while Pending also auto-rolls back):
+await draft.CommitAsync();
+```
+
+- If a `draft.Mutate(...)` call throws a synchronous validation error (such as updating a missing key), only that `Mutate` step unwinds — earlier steps remain intact and `draft.State` stays `Pending`.
+- If an earlier in-flight transaction on a key touched by the draft fails and rolls back, LiveSet automatically cascades rollback across the entire `Pending` draft (`draft.State == LiveTransactionState.Failed`).
+- Calling `draft.Rollback()` (or letting `using var draft` dispose before `Commit`) reverts every staged step immediately and faults `draft.Transaction.IsPersisted` with `LiveDraftRolledBackException`.
 
 ### Reusable Domain Actions (`LiveAction<TInput>`)
 

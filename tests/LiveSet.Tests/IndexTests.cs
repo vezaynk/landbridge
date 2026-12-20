@@ -1008,4 +1008,194 @@ public sealed class IndexTests
         using var p1Cache = table.Where(exprIndex.Is(1)).AsObservableCache();
         Assert.Equal([1, 3], p1Cache.Keys.OrderBy(static k => k));
     }
+
+    private sealed record IndexedTask(int Id, string Title, int ProjectId, string? Assignee = null, bool Done = false);
+
+    [Fact]
+    public void AddIndex_StaticAndCompoundWhere_AutomaticallyRoutesThroughSharedLiveIndexHost_AndTearsDownOnDispose()
+    {
+        var sharedProjectIndex = LiveIndex.By((IndexedTask t) => t.ProjectId);
+        var source = new InMemoryLiveSource<IndexedTask, int>(t => t.Id);
+        source.Default.Reset([
+            new IndexedTask(1, "p1-open", ProjectId: 1, Assignee: "u1", Done: false),
+            new IndexedTask(2, "p1-done", ProjectId: 1, Assignee: "u1", Done: true),
+            new IndexedTask(3, "p2-open", ProjectId: 2, Assignee: null, Done: false),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<IndexedTask, int>(t => t.Id, t => t
+                .InMemory(source)
+                .AddIndex(sharedProjectIndex)
+                .AddIndex(x => x.Assignee));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<IndexedTask, int>>();
+        var liveTable = Assert.IsType<LiveTable<IndexedTask, int>>(table);
+        var projectHost = LiveIndexHost<IndexedTask, int, int>.For(table, sharedProjectIndex, table.Connect);
+        var assigneeReg = liveTable.RegisteredIndexes.Single(r => r.Property.Name == nameof(IndexedTask.Assignee));
+
+        // Lazily unbuilt before any matching query subscribes:
+        Assert.False(projectHost.IsBuilt);
+        Assert.False(assigneeReg.IsBuiltOn(table));
+
+        // Standard compound LINQ-style Where automatically routes through sharedProjectIndex's O(1) bucket!
+        var compoundSub = table.Where(t => t.ProjectId == 1 && !t.Done).AsObservableCache();
+        Assert.True(projectHost.IsBuilt);
+        Assert.False(assigneeReg.IsBuiltOn(table));
+        Assert.Equal([1], compoundSub.Keys);
+
+        // Live updates moving rows into and out of the indexed bucket update downstream immediately:
+        source.Default.Upsert(new IndexedTask(3, "p2-moved-to-p1", ProjectId: 1, Assignee: null, Done: false));
+        Assert.Equal([1, 3], compoundSub.Keys.Order());
+
+        // Null equality (`t.Assignee == null`) automatically routes through Assignee's Slot.Null bucket!
+        var unassignedSub = table.Where(t => t.Assignee == null).AsObservableCache();
+        Assert.True(assigneeReg.IsBuiltOn(table));
+        Assert.Equal([3], unassignedSub.Keys);
+
+        // Explicit `LiveIndex.Is(null)` on the exact same registered index still matches nothing (preserving spec §7.4)!
+        var assigneeLiveIndex = (LiveIndex<IndexedTask, string?>)assigneeReg.IndexInstance;
+        using var explicitNullLookup = table.Where(assigneeLiveIndex.Is((string?)null)).AsObservableCache();
+        Assert.Empty(explicitNullLookup.Items);
+
+        // Disposing the queries drops each index host lazily when its last user unsubscribes:
+        compoundSub.Dispose();
+        Assert.False(projectHost.IsBuilt);
+
+        unassignedSub.Dispose();
+        Assert.True(assigneeReg.IsBuiltOn(table)); // explicitNullLookup still holds it!
+        explicitNullLookup.Dispose();
+        Assert.False(assigneeReg.IsBuiltOn(table));
+    }
+
+    [Fact]
+    public void AddIndex_ReactiveVarAndDynamicExpressionWhere_SwitchIndexBucketsAtomically_WithZeroEmptyFlicker()
+    {
+        var projectIndex = LiveIndex.By((IndexedTask t) => t.ProjectId);
+        var assigneeIndex = LiveIndex.By((IndexedTask t) => t.Assignee);
+        var source = new InMemoryLiveSource<IndexedTask, int>(t => t.Id);
+        source.Default.Reset([
+            new IndexedTask(1, "p1-a", ProjectId: 1, Assignee: "alice", Done: false),
+            new IndexedTask(2, "p1-b", ProjectId: 1, Assignee: null, Done: false),
+            new IndexedTask(3, "p1-done", ProjectId: 1, Assignee: "alice", Done: true),
+            new IndexedTask(4, "p2-a", ProjectId: 2, Assignee: null, Done: false),
+            new IndexedTask(5, "p2-b", ProjectId: 2, Assignee: "bob", Done: false),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<IndexedTask, int>(t => t.Id, t => t
+                .InMemory(source)
+                .AddIndex(projectIndex)
+                .AddIndex(assigneeIndex));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<IndexedTask, int>>();
+        var projectHost = LiveIndexHost<IndexedTask, int, int>.For(table, projectIndex, table.Connect);
+        var assigneeHost = LiveIndexHost<IndexedTask, int, string?>.For(table, assigneeIndex, table.Connect);
+
+        // 1. ReactiveVar Where with OrderBy + Limit routes through projectHost and switches buckets in one atomic ChangeSet:
+        using var selectedProject = new ReactiveVar<int>(1);
+        var snapshots = new List<int[]>();
+        using var reactiveCache = table
+            .Where(t => t.ProjectId == selectedProject.Value && !t.Done)
+            .OrderByDescending(t => t.Id)
+            .Limit(1)
+            .AsObservableCache();
+        using var track = reactiveCache.Connect().Subscribe(_ => snapshots.Add([.. reactiveCache.Keys.Order()]));
+
+        Assert.True(projectHost.IsBuilt);
+        Assert.Equal([2], reactiveCache.Keys);
+        snapshots.Clear();
+
+        selectedProject.Value = 2;
+        Assert.Equal([5], reactiveCache.Keys);
+        var singleSwitchFrame = Assert.Single(snapshots);
+        Assert.Equal([5], singleSwitchFrame); // Atomic Remove(2) + Add(5) in one frame, zero intermediate empty frame!
+
+        reactiveCache.Dispose();
+        Assert.False(projectHost.IsBuilt);
+
+        // 2. Dynamic IObservable<Expression<Func<TRow, bool>>?> switches dynamically between ProjectId index, Assignee null bucket, and full scan:
+        using var dynamicExpr = new ReactiveVar<System.Linq.Expressions.Expression<Func<IndexedTask, bool>>?>(
+            t => t.ProjectId == 1 && !t.Done);
+        var dynFrames = new List<int[]>();
+        using var dynCache = table.Where(dynamicExpr).AsObservableCache();
+        using var trackDyn = dynCache.Connect().Subscribe(_ => dynFrames.Add([.. dynCache.Keys.Order()]));
+
+        Assert.True(projectHost.IsBuilt);
+        Assert.False(assigneeHost.IsBuilt);
+        Assert.Equal([1, 2], dynCache.Keys.Order());
+        dynFrames.Clear();
+
+        // Switch expression to nullable Assignee == null -> releases ProjectId index and acquires Assignee index!
+        dynamicExpr.Value = t => t.Assignee == null;
+        Assert.False(projectHost.IsBuilt);
+        Assert.True(assigneeHost.IsBuilt);
+        Assert.Equal([2, 4], dynCache.Keys.Order());
+        Assert.Single(dynFrames); // Single atomic diff!
+
+        // Switch expression to unindexed predicate -> releases Assignee index and scans full table seamlessly!
+        dynFrames.Clear();
+        dynamicExpr.Value = t => t.Done;
+        Assert.False(projectHost.IsBuilt);
+        Assert.False(assigneeHost.IsBuilt);
+        Assert.Equal([3], dynCache.Keys);
+        Assert.Single(dynFrames);
+    }
+
+    [Fact]
+    public void AddIndex_DirectAndReactiveLiveSubset_WithCustomColumnMapping_RoutesThroughRegisteredIndex()
+    {
+        var projectIndex = LiveIndex.By((IndexedTask t) => t.ProjectId);
+        var source = new InMemoryLiveSource<IndexedTask, int>(t => t.Id);
+        source.Default.Reset([
+            new IndexedTask(1, "p1", ProjectId: 1),
+            new IndexedTask(2, "p2", ProjectId: 2),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            // Register AddIndex BEFORE Column(...) to verify column resolution uses final table mappings!
+            .AddTable<IndexedTask, int>(t => t.Id, t => t
+                .InMemory(source)
+                .AddIndex(projectIndex)
+                .Column(x => x.ProjectId, "project_id"));
+
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<IndexedTask, int>>();
+        var projectHost = LiveIndexHost<IndexedTask, int, int>.For(table, projectIndex, table.Connect);
+
+        // Lossless int64 scalar (1L) in LiveSubset binds cleanly to int32 ProjectId index:
+        using var staticSubsetCache = table
+            .Query(new LiveSubset(where: LiveWhereNode.Compare("project_id", LiveComparisonOperator.Equal, 1L)))
+            .AsObservableCache();
+        Assert.True(projectHost.IsBuilt);
+        Assert.Equal([1], staticSubsetCache.Keys);
+        staticSubsetCache.Dispose();
+        Assert.False(projectHost.IsBuilt);
+
+        // Fractional double (1.5) does NOT round to int 2; falls back safely and matches 0 rows:
+        using var fractionalSubsetCache = table
+            .Query(new LiveSubset(where: LiveWhereNode.Compare("project_id", LiveComparisonOperator.Equal, 1.5d)))
+            .AsObservableCache();
+        Assert.False(projectHost.IsBuilt);
+        Assert.Empty(fractionalSubsetCache.Items);
+        fractionalSubsetCache.Dispose();
+
+        // Reactive IObservable<LiveSubset> switches through registered index:
+        using var subsetVar = new ReactiveVar<LiveSubset>(
+            new LiveSubset(where: LiveWhereNode.In("project_id", [2])));
+        using var reactiveSubsetCache = table.Query(subsetVar).AsObservableCache();
+        Assert.True(projectHost.IsBuilt);
+        Assert.Equal([2], reactiveSubsetCache.Keys);
+
+        subsetVar.Value = new LiveSubset(where: LiveWhereNode.Compare("project_id", LiveComparisonOperator.Equal, 1));
+        Assert.True(projectHost.IsBuilt);
+        Assert.Equal([1], reactiveSubsetCache.Keys);
+    }
 }

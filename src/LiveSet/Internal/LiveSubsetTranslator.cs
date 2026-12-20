@@ -645,7 +645,15 @@ internal static class LiveSubsetTranslator
                 {
                     try
                     {
-                        val = ConvertValue(val, propType);
+                        var converted = ConvertValue(val, propType);
+                        if (converted is not null
+                            && (propType.IsEnum
+                                || val is Enum
+                                || cmp.Operator is not (LiveComparisonOperator.Equal or LiveComparisonOperator.NotEqual)
+                                || Equals(ConvertValue(converted, val.GetType()), val)))
+                        {
+                            val = converted;
+                        }
                     }
 #pragma warning disable CA1031
                     catch (Exception)
@@ -708,7 +716,14 @@ internal static class LiveSubsetTranslator
                     {
                         try
                         {
-                            elem = ConvertValue(elem, propType);
+                            var converted = ConvertValue(elem, propType);
+                            if (converted is not null
+                                && (propType.IsEnum
+                                    || elem is Enum
+                                    || Equals(ConvertValue(converted, elem.GetType()), elem)))
+                            {
+                                elem = converted;
+                            }
                         }
 #pragma warning disable CA1031
                         catch (Exception)
@@ -1921,25 +1936,10 @@ internal static class LiveSubsetEvaluator
     {
         try
         {
-            if (actual is float af)
+            if (actual is double || expected is double)
             {
-                var bf = expected is float ef ? ef : Convert.ToSingle(expected, CultureInfo.InvariantCulture);
-                result = op switch
-                {
-                    LiveComparisonOperator.Equal => af == bf,
-                    LiveComparisonOperator.NotEqual => af != bf,
-                    LiveComparisonOperator.LessThan => af < bf,
-                    LiveComparisonOperator.LessThanOrEqual => af <= bf,
-                    LiveComparisonOperator.GreaterThan => af > bf,
-                    LiveComparisonOperator.GreaterThanOrEqual => af >= bf,
-                    _ => true,
-                };
-                return true;
-            }
-
-            if (actual is double ad)
-            {
-                var bd = expected is double ed ? ed : Convert.ToDouble(expected, CultureInfo.InvariantCulture);
+                var ad = actual is double d1 ? d1 : Convert.ToDouble(actual, CultureInfo.InvariantCulture);
+                var bd = expected is double d2 ? d2 : Convert.ToDouble(expected, CultureInfo.InvariantCulture);
                 result = op switch
                 {
                     LiveComparisonOperator.Equal => ad == bd,
@@ -1948,6 +1948,23 @@ internal static class LiveSubsetEvaluator
                     LiveComparisonOperator.LessThanOrEqual => ad <= bd,
                     LiveComparisonOperator.GreaterThan => ad > bd,
                     LiveComparisonOperator.GreaterThanOrEqual => ad >= bd,
+                    _ => true,
+                };
+                return true;
+            }
+
+            if (actual is float || expected is float)
+            {
+                var af = actual is float f1 ? f1 : Convert.ToSingle(actual, CultureInfo.InvariantCulture);
+                var bf = expected is float f2 ? f2 : Convert.ToSingle(expected, CultureInfo.InvariantCulture);
+                result = op switch
+                {
+                    LiveComparisonOperator.Equal => af == bf,
+                    LiveComparisonOperator.NotEqual => af != bf,
+                    LiveComparisonOperator.LessThan => af < bf,
+                    LiveComparisonOperator.LessThanOrEqual => af <= bf,
+                    LiveComparisonOperator.GreaterThan => af > bf,
+                    LiveComparisonOperator.GreaterThanOrEqual => af >= bd_f(bf),
                     _ => true,
                 };
                 return true;
@@ -1961,6 +1978,8 @@ internal static class LiveSubsetEvaluator
 
         result = false;
         return false;
+
+        static float bd_f(float v) => v;
     }
 
     private static bool ScalarCompareEquals(object actual, object expected)
@@ -1978,7 +1997,17 @@ internal static class LiveSubsetEvaluator
         try
         {
             var converted = LiveSubsetTranslator.ConvertValue(expected, actual.GetType());
-            return actual.Equals(converted);
+            if (!actual.Equals(converted))
+            {
+                return false;
+            }
+
+            if (actual is Enum || expected is Enum)
+            {
+                return true;
+            }
+
+            return Equals(LiveSubsetTranslator.ConvertValue(converted, expected.GetType()), expected);
         }
 #pragma warning disable CA1031
         catch (Exception)

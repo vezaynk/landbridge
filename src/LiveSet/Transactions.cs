@@ -5,7 +5,7 @@ namespace LiveSet;
 /// <summary>States of a <see cref="LiveTransaction"/> (spec §6.2).</summary>
 public enum LiveTransactionState
 {
-    /// <summary>Created, not yet persisting (v1.1 manual transactions only; v1 starts persisting immediately).</summary>
+    /// <summary>Created and visible optimistically, not yet persisting (for example, an uncommitted <see cref="LiveDraftTransaction"/>).</summary>
     Pending,
 
     /// <summary>The handler is running or awaiting its fence.</summary>
@@ -14,11 +14,11 @@ public enum LiveTransactionState
     /// <summary>Persisted and handed off to synced data.</summary>
     Completed,
 
-    /// <summary>The handler threw, the fence timed out, or the context changed. Rolled back.</summary>
+    /// <summary>The handler threw, the fence timed out, the draft rolled back, or the context changed. Rolled back.</summary>
     Failed,
 }
 
-/// <summary>An optimistic mutation. v1 transactions auto-commit (spec §6.2).</summary>
+/// <summary>An optimistic transaction handle tracking persistence state and completion (spec §6.2).</summary>
 public sealed class LiveTransaction
 {
     private readonly TaskCompletionSource _persisted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -315,6 +315,31 @@ public sealed class LiveContextChangedException : Exception
 
     /// <summary>Creates the exception with a message and inner exception.</summary>
     public LiveContextChangedException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// Faults <see cref="LiveTransaction.IsPersisted"/> when a <see cref="LiveDraftTransaction"/> is rolled back via
+/// <see cref="LiveDraftTransaction.Rollback"/> or disposed while still <see cref="LiveTransactionState.Pending"/>.
+/// </summary>
+public sealed class LiveDraftRolledBackException : OperationCanceledException
+{
+    /// <summary>Creates the exception.</summary>
+    public LiveDraftRolledBackException()
+        : base("The draft transaction was rolled back before being committed.")
+    {
+    }
+
+    /// <summary>Creates the exception with a message.</summary>
+    public LiveDraftRolledBackException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Creates the exception with a message and inner exception.</summary>
+    public LiveDraftRolledBackException(string message, Exception innerException)
         : base(message, innerException)
     {
     }

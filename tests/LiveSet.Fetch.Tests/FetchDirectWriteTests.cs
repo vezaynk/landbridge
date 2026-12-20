@@ -2414,6 +2414,111 @@ public sealed class FetchDirectWriteTests
         });
     }
 
+    [Fact]
+    public async Task BeginDraft_AcrossMultipleFetchTables_CommitWithWriteBatch_RetiresAllStepOverlaysInSameTurn_WithZeroExtraRefetches()
+    {
+        var projectFetches = 0;
+        var todoFetches = 0;
+        var projectsStore = new Dictionary<int, Project>
+        {
+            [1] = new(1, "Alpha", Revision: 1),
+        };
+        var todosStore = new Dictionary<int, Todo>
+        {
+            [10] = new(10, "Initial", ProjectId: 1, Done: false, ServerVersion: 1),
+        };
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Project, int>(p => p.Id, p => p.Fetch(
+                async (_, _) =>
+                {
+                    Interlocked.Increment(ref projectFetches);
+                    await Task.Yield();
+                    lock (projectsStore)
+                    {
+                        return projectsStore.Values.OrderBy(x => x.Id).ToArray();
+                    }
+                },
+                refetchAfterMutations: false))
+            .AddTable<Todo, int>(t => t.Id, t => t.Fetch(
+                async (_, _) =>
+                {
+                    Interlocked.Increment(ref todoFetches);
+                    await Task.Yield();
+                    lock (todosStore)
+                    {
+                        return todosStore.Values.OrderBy(x => x.Id).ToArray();
+                    }
+                },
+                refetchAfterMutations: false));
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var txRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+
+        using var projectsCache = projects.Connect().AsObservableCache();
+        using var todosCache = todos.Connect().AsObservableCache();
+        await WaitUntil(() => projects.IsSynced && todos.IsSynced);
+
+        Assert.Equal(1, projectFetches);
+        Assert.Equal(1, todoFetches);
+
+        using var draft = txRunner.BeginDraft(async ctx =>
+        {
+            await Task.Yield();
+            var savedProject = new Project(1, "Alpha v2", Revision: 2);
+            var savedEditedTodo = new Todo(10, "Initial (done)", ProjectId: 1, Done: true, ServerVersion: 2);
+            var savedCreatedTodo = new Todo(500, "Server-assigned from draft", ProjectId: 1, Done: false, ServerVersion: 1);
+
+            lock (projectsStore)
+            {
+                projectsStore[1] = savedProject;
+            }
+
+            lock (todosStore)
+            {
+                todosStore[10] = savedEditedTodo;
+                todosStore[500] = savedCreatedTodo;
+            }
+
+            ctx.WriteUpsert(projects, savedProject);
+            ctx.WriteBatch(todos, b =>
+            {
+                b.Upsert(savedEditedTodo);
+                b.Upsert(savedCreatedTodo);
+            });
+        });
+
+        // Stage across two separate Mutate steps, including a client-side temporary ID (-1) reassigned to 500 by the server!
+        draft.Mutate(tx =>
+        {
+            tx.Update(projects, 1, p => p with { Name = "Alpha v2" });
+            tx.Insert(todos, new Todo(-1, "Client temp draft", ProjectId: 1, Done: false));
+        });
+        draft.Mutate(tx =>
+        {
+            tx.Update(todos, 10, t => t with { Done = true });
+            tx.Update(todos, -1, t => t with { Title = "Client temp draft edited" });
+        });
+
+        Assert.Equal(2, todosCache.Count);
+        Assert.True(todosCache.Lookup(-1).HasValue);
+
+        await draft.CommitAsync();
+
+        Assert.Equal(LiveTransactionState.Completed, draft.State);
+        Assert.Equal(0, projects.PendingCount);
+        Assert.Equal(0, todos.PendingCount);
+        Assert.False(todosCache.Lookup(-1).HasValue); // Temp ID -1 retired cleanly in same turn!
+        Assert.Equal("Server-assigned from draft", todosCache.Lookup(500).Value.Title);
+        Assert.Equal(2, projectsCache.Lookup(1).Value.Revision);
+        Assert.Equal(1, projectFetches);
+        Assert.Equal(1, todoFetches);
+    }
+
     private sealed class NoopBatchObserver : IObserver<SyncBatch<Todo, int>>
     {
         public void OnCompleted()

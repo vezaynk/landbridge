@@ -33,6 +33,7 @@ services.AddLiveSet()
     .AddBlazor()
     .AddTable<Item, int>(row => row.Id, table => table
         .InMemory(items)
+        .AddIndex(row => row.ProjectId)
         .Persist(AotJson.Default.Item)
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
     .AddTable<Project, int>(row => row.Id, table => table
@@ -69,6 +70,11 @@ services.AddLiveSet()
             else if (req.Subset?.Where is LiveWhereComparison { Column: "group_id", Value: int gid })
             {
                 res = res.Where(r => r.GroupId == gid);
+            }
+            else if (req.Subset?.Where is LiveWhereIn { Column: "id", Values: var inValues })
+            {
+                var idSet = inValues.OfType<int>().ToHashSet();
+                res = res.Where(r => idSet.Contains(r.Id));
             }
 
             return Task.FromResult(res);
@@ -112,8 +118,9 @@ if (ordered is not [(1, "alpha", "One"), (2, "beta", "One")])
 var byProject = new LiveIndex<Item, int>(row => row.ProjectId);
 using var projectPick = new ReactiveVar<int>(1);
 using var indexed = todos.Where(byProject.Is(projectPick)).AsObservableCache();
+using var autoIndexed = todos.Where(row => row.ProjectId == projectPick.Value).AsObservableCache();
 projectPick.Value = 2;
-if (indexed.Count != 1 || indexed.Items.Single().Id != 3)
+if (indexed.Count != 1 || indexed.Items.Single().Id != 3 || autoIndexed.Count != 1 || autoIndexed.Items.Single().Id != 3)
 {
     throw new InvalidOperationException("Index lookup failed under AOT.");
 }
@@ -189,6 +196,32 @@ var tieBreakSubset = subsetPulled.OrderBy(r => r.GroupId).Limit(1).TranslateCurr
 if (tieBreakSubset.OrderBy.Count != 2 || tieBreakSubset.OrderBy[1].Column != "id" || tieBreakSubset.Limit != 1)
 {
     throw new InvalidOperationException("Primary-key tie-break discovery failed under Native AOT.");
+}
+
+// OnDemand join FK IN (...) pushdown + manual BeginDraft under Native AOT.
+var aotJoined = todos
+    .Where(r => r.ProjectId == 1)
+    .LeftJoin(subsetPulled, r => r.Id, (item, parent) => (item.Id, ParentText: parent?.Text));
+using (var aotJoinCache = aotJoined.AsObservableCache())
+{
+    for (var i = 0; i < 50 && !aotJoined.Sources.All(static s => s.IsSynced); i++)
+    {
+        await Task.Delay(10);
+    }
+
+    if (aotJoinCache.Lookup(1).Value.ParentText != "one" || aotJoinCache.Lookup(2).Value.ParentText != "two")
+    {
+        throw new InvalidOperationException("OnDemand join FK IN pushdown failed under Native AOT.");
+    }
+}
+
+var aotTxRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+using (var manualDraft = aotTxRunner.BeginDraft())
+{
+    var localDrafts = scope.ServiceProvider.GetRequiredService<ILiveTable<Draft, int>>();
+    manualDraft.Mutate(tx => tx.Insert(localDrafts, new Draft(500, "manual-step-1")));
+    manualDraft.Mutate(tx => tx.Delete(localDrafts, 500));
+    await manualDraft.CommitAsync();
 }
 
 // Local and browser-storage tables (scoped sources, JSON through source-generated contracts).
