@@ -275,9 +275,12 @@ public abstract record LiveWhereNode
     }
 
     /// <summary>
-    /// Creates a connector-extensible filter clause carrying a value-equatable <paramref name="payload"/> (such as a
-    /// GraphQL relational filter, JSONB path predicate, or full-text search descriptor). Without a local row predicate,
-    /// in-memory optimistic overlay checks conservatively treat the custom clause as matching.
+    /// Creates a server-evaluated connector filter clause carrying a value-equatable <paramref name="payload"/> (such as a
+    /// GraphQL relational filter, JSONB path predicate, or full-text search descriptor) for a server-backed
+    /// <see cref="LiveSyncMode.OnDemand"/> <see cref="ILiveSubsetLoader{TRow, TKey}"/>. Synced rows match only when returned by
+    /// the subset loader for this subset; evaluating the clause in memory (<see cref="LiveSyncMode.Eager"/>,
+    /// <see cref="LiveSyncMode.Progressive"/>, or in-memory test/fetch sources) throws <see cref="NotSupportedException"/> unless
+    /// a <c>localPredicate</c> is supplied via <see cref="Custom{TRow, TPayload}(TPayload, Func{TRow, bool})"/>.
     /// </summary>
     public static LiveWhereCustom<TPayload> Custom<TPayload>(TPayload payload)
         where TPayload : notnull
@@ -300,6 +303,29 @@ public abstract record LiveWhereNode
         ArgumentNullException.ThrowIfNull(payload);
         ArgumentNullException.ThrowIfNull(localPredicate);
         return new LiveWhereCustom<TPayload>(payload, row => row is TRow typed ? localPredicate(typed) : true);
+    }
+
+    internal static bool ContainsServerOnlyCustom(LiveWhereNode? node) => node switch
+    {
+        null => false,
+        ILiveWhereRowEvaluator { HasLocalEvaluator: false } => true,
+        LiveWhereNot n => ContainsServerOnlyCustom(n.Operand),
+        LiveWhereAnd a => AnyServerOnlyCustom(a.Clauses),
+        LiveWhereOr o => AnyServerOnlyCustom(o.Clauses),
+        _ => false,
+    };
+
+    private static bool AnyServerOnlyCustom(IReadOnlyList<LiveWhereNode> clauses)
+    {
+        for (var i = 0; i < clauses.Count; i++)
+        {
+            if (ContainsServerOnlyCustom(clauses[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static bool ScalarEquals(object? a, object? b)
@@ -503,17 +529,19 @@ public sealed record LiveWhereConstant(bool Value) : LiveWhereNode;
 
 internal interface ILiveWhereRowEvaluator
 {
+    bool HasLocalEvaluator { get; }
+
     bool? EvaluateRow(object row);
 }
 
 /// <summary>
 /// A connector-extensible filter clause carrying a value-equatable <typeparamref name="TPayload"/> alongside an optional
-/// in-memory row evaluator for pending optimistic rows. Structural equality compares <see cref="Payload"/> only so
-/// identical connector queries collapse into one <see cref="LiveSubset"/> subscription.
+/// in-memory row evaluator. Structural equality compares <see cref="Payload"/> only so identical connector queries
+/// collapse into one <see cref="LiveSubset"/> subscription.
 /// </summary>
 /// <typeparam name="TPayload">The value-equatable connector predicate payload type.</typeparam>
 /// <param name="Payload">The connector-specific predicate descriptor.</param>
-/// <param name="LocalEvaluator">Optional in-memory evaluator invoked for optimistic rows (<see langword="null"/> broadens conservatively to <see langword="true"/>).</param>
+/// <param name="LocalEvaluator">Optional in-memory evaluator; when <see langword="null"/>, the clause can only be evaluated by a server-backed <see cref="LiveSyncMode.OnDemand"/> subset loader.</param>
 public sealed record LiveWhereCustom<TPayload>(
     TPayload Payload,
     Func<object, bool?>? LocalEvaluator = null) : LiveWhereNode, ILiveWhereRowEvaluator
@@ -527,8 +555,14 @@ public sealed record LiveWhereCustom<TPayload>(
     public override int GetHashCode() =>
         HashCode.Combine(typeof(TPayload), EqualityComparer<TPayload>.Default.GetHashCode(Payload));
 
+    bool ILiveWhereRowEvaluator.HasLocalEvaluator => LocalEvaluator is not null;
+
     bool? ILiveWhereRowEvaluator.EvaluateRow(object row) =>
-        LocalEvaluator is null ? true : LocalEvaluator(row);
+        LocalEvaluator is not null
+            ? LocalEvaluator(row)
+            : throw new NotSupportedException(
+                $"LiveWhereCustom<{typeof(TPayload).Name}> has no local row predicate and cannot be evaluated in memory. " +
+                "Pass a localPredicate to LiveWhereNode.Custom<TRow, TPayload>(...) or execute against a server-backed OnDemand subset loader.");
 }
 
 /// <summary>

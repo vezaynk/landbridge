@@ -38,7 +38,10 @@ internal sealed class LiveColumnResolver<TRow>
             var col = ComputeColumnName(prop, explicitMappings, typeInfo);
             _propertyToColumn[prop.Name] = col;
             _columnToProperty.TryAdd(col, prop);
-            _columnToProperty.TryAdd(prop.Name, prop);
+            if (explicitMappings is null || !explicitMappings.ContainsKey(prop.Name))
+            {
+                _columnToProperty.TryAdd(prop.Name, prop);
+            }
         }
 
         if (explicitMappings is not null)
@@ -58,24 +61,6 @@ internal sealed class LiveColumnResolver<TRow>
         }
 
         return _cache.GetOrAdd(property, m => ComputeColumnName((PropertyInfo)m, null, _typeInfo))!;
-    }
-
-    public bool TryGetPropertyGetter(string columnName, out Func<TRow, object?> getter)
-    {
-        if (_columnToProperty.TryGetValue(columnName, out var prop))
-        {
-            getter = row => prop.GetValue(row);
-            return true;
-        }
-
-        if (_dynamicColumns is { } dyn)
-        {
-            getter = row => dyn(row, columnName).Value;
-            return true;
-        }
-
-        getter = default!;
-        return false;
     }
 
     public bool TryGetColumnValue(TRow row, string columnName, out object? value)
@@ -129,23 +114,33 @@ internal sealed class LiveColumnResolver<TRow>
         }
 
         // When `.DynamicColumns(...)` is configured, also recognize dictionary indexer / `GetValueOrDefault` access
-        // (such as `row.Fields["status"]` or `row["status"]`) with a constant/closure string column key.
+        // (such as `(string?)row.Fields["status"]`, `(int)row.Fields["priority"]`, or `row.Fields.GetValueOrDefault("status")`)
+        // with a constant/closure string column key.
         if (_dynamicColumns is not null
-            && current is MethodCallExpression { Method.Name: "get_Item" or "GetValueOrDefault" } dictCall
-            && dictCall.Arguments.Count >= 1
-            && dictCall.Arguments[0].Type == typeof(string))
+            && UnwrapDynamicDictionaryAccess(current) is MethodCallExpression { Method.Name: "get_Item" or "GetValueOrDefault" } dictCall)
         {
-            var dictTarget = dictCall.Object ?? (dictCall.Method.IsStatic && dictCall.Arguments.Count >= 2 ? dictCall.Arguments[0] : null);
-            var keyArg = dictCall.Object is not null ? dictCall.Arguments[0] : (dictCall.Arguments.Count >= 2 ? dictCall.Arguments[1] : null);
-            if (dictTarget is not null
+            var (dictTarget, keyArg) = dictCall switch
+            {
+                { Object: { } instance, Arguments: [var singleKey] } => (instance, singleKey),
+                { Object: null, Method.IsStatic: true, Arguments: [var extTarget, var extKey] } => (extTarget, extKey),
+                _ => ((Expression?)null, (Expression?)null),
+            };
+
+            var validGetValueOrDefault = dictCall.Method.Name != "GetValueOrDefault"
+                || !dictCall.Type.IsValueType
+                || Nullable.GetUnderlyingType(dictCall.Type) is not null;
+
+            if (validGetValueOrDefault
+                && dictTarget is not null
                 && keyArg?.Type == typeof(string)
                 && IsRowOrRowMember(dictTarget, rowParameter)
                 && !LiveSubsetTranslator.ContainsParameter(keyArg, rowParameter)
                 && LiveSubsetTranslator.TryEvaluateConstantOrClosure(keyArg, out var rawKey)
                 && rawKey is string { Length: > 0 } resolvedKey)
             {
+                var effectiveType = UnwrapNullableValueAccess(expression).Type;
                 columnName = resolvedKey;
-                columnType = expression.Type;
+                columnType = effectiveType;
                 canBeNull = !columnType.IsValueType || Nullable.GetUnderlyingType(columnType) is not null;
                 return true;
             }
@@ -166,6 +161,43 @@ internal sealed class LiveColumnResolver<TRow>
         }
 
         return stripped is MemberExpression { Expression: { } inner } && StripConvert(inner) == rowParameter;
+    }
+
+    private static Expression UnwrapNullableValueAccess(Expression expr)
+    {
+        var stripped = StripConvert(expr);
+        if (stripped is MemberExpression { Member: PropertyInfo { Name: "Value" } valueProp, Expression: { } nullableTarget }
+            && Nullable.GetUnderlyingType(nullableTarget.Type) is not null
+            && valueProp.DeclaringType == nullableTarget.Type)
+        {
+            return nullableTarget;
+        }
+
+        return expr;
+    }
+
+    private static Expression UnwrapDynamicDictionaryAccess(Expression expr)
+    {
+        while (true)
+        {
+            expr = StripConvert(expr);
+            if (expr is MemberExpression { Member: PropertyInfo { Name: "Value" } valueProp, Expression: { } nullableTarget }
+                && Nullable.GetUnderlyingType(nullableTarget.Type) is not null
+                && valueProp.DeclaringType == nullableTarget.Type)
+            {
+                expr = nullableTarget;
+                continue;
+            }
+
+            if (expr is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs } unary
+                && unary.Operand.Type == typeof(object))
+            {
+                expr = unary.Operand;
+                continue;
+            }
+
+            return expr;
+        }
     }
 
     /// <summary>Extracts <c>t.NullableProp.HasValue</c> as a column nullability check.</summary>

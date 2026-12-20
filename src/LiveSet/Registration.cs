@@ -368,17 +368,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
     }
 
     /// <summary>
-    /// Configures query-driven on-demand sync (<see cref="LiveSyncMode.OnDemand"/>) with optional strict expression
-    /// translation (<see cref="LiveSubsetOptions.Strict"/>).
-    /// </summary>
-    public LiveTableBuilder<TRow, TKey> OnDemand(bool strict)
-    {
-        Options.SyncMode = LiveSyncMode.OnDemand;
-        Options.SubsetOptions.Strict = strict;
-        return this;
-    }
-
-    /// <summary>
     /// Configures progressive sync (<see cref="LiveSyncMode.Progressive"/>): active queries load their subsets immediately
     /// for a fast first paint while the full source syncs in the background, then transitions seamlessly to eager mode.
     /// </summary>
@@ -386,17 +375,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         Options.SyncMode = LiveSyncMode.Progressive;
         configure?.Invoke(Options.SubsetOptions);
-        return this;
-    }
-
-    /// <summary>
-    /// Configures progressive sync (<see cref="LiveSyncMode.Progressive"/>) with optional strict expression translation
-    /// (<see cref="LiveSubsetOptions.Strict"/>).
-    /// </summary>
-    public LiveTableBuilder<TRow, TKey> Progressive(bool strict)
-    {
-        Options.SyncMode = LiveSyncMode.Progressive;
-        Options.SubsetOptions.Strict = strict;
         return this;
     }
 }

@@ -6,9 +6,9 @@ ElectricSQL connector for LiveSet. See `docs/liveset-spec.md` §9.
 builder.Services.AddElectricSql(/* ... */);
 builder.Services.AddElectricBrowserVisibility(); // pauses streams in hidden WebAssembly tabs (no-op on Server)
 builder.Services.AddLiveSet()
-    .AddElectricTable<Project, Guid>(p => p.Id, t => t
+    .AddTable<Project, Guid>(p => p.Id, t => t
         .Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project)))           // fixed, shared
-    .AddElectricTable<Todo, Guid>(t => t.Id, t => t
+    .AddTable<Todo, Guid>(t => t.Id, t => t
         .Shape(context => ShapeDefinition.ForTable(
             "todos", "owner_id = $1", [context.User.FindFirstValue("sub")!], AppJson.Default.Todo)) // per context
         .OnUpdate(async ctx =>

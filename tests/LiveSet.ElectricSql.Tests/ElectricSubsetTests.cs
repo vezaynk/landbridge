@@ -121,7 +121,7 @@ public sealed class ElectricSubsetTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var services = new ServiceCollection();
         services.AddSingleton<IElectricClient>(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t
             .Shape(Runners)
             .OnDemand()
             .OnUpdate(ctx => ctx.WaitForTxAsync(777UL)));
@@ -226,7 +226,7 @@ public sealed class ElectricSubsetTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var services = new ServiceCollection();
         services.AddSingleton<IElectricClient>(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
 
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
@@ -293,7 +293,7 @@ public sealed class ElectricSubsetTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var services = new ServiceCollection();
         services.AddSingleton<IElectricClient>(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).Progressive());
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).Progressive());
 
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
@@ -369,7 +369,7 @@ public sealed class ElectricSubsetTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var services = new ServiceCollection();
         services.AddSingleton<IElectricClient>(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
 
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
@@ -446,7 +446,7 @@ public sealed class ElectricSubsetTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var services = new ServiceCollection();
         services.AddSingleton<IElectricClient>(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
 
         await using var sp = services.BuildServiceProvider();
         await using var scope1 = sp.CreateAsyncScope();
@@ -534,7 +534,7 @@ public sealed class ElectricSubsetTests
         await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
         var services = new ServiceCollection();
         services.AddSingleton<IElectricClient>(client);
-        services.AddLiveSet().AddElectricTable<FakeRunnerRow, Guid>(r => r.Id, t => t
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t
             .Shape(Runners)
             .OnDemand()
             .OnDelete(ctx => ctx.WaitForTxAsync(950UL)));

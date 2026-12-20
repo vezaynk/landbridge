@@ -27,6 +27,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     private readonly LiveSubset? _directSubset;
     private readonly IObservable<LiveSubset>? _reactiveSubset;
     private readonly IComparer<TRow>? _explicitOrder;
+    private readonly ReactiveOrderReplay? _reactiveOrder;
+    private IReadOnlyList<LiveOrderClause>? _lastPublishedOrderClauses;
 
     internal LiveTableQuery(
         ILiveTable<TRow, TKey> table,
@@ -51,6 +53,22 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         _directSubset = directSubset;
         _reactiveSubset = reactiveSubset;
         _explicitOrder = explicitOrder;
+
+        if (_reactiveSubset is not null && _explicitOrder is null && _orders.Count == 0)
+        {
+            _reactiveOrder = new ReactiveOrderReplay();
+            DynamicOrderGetter = () => _reactiveOrder.Current;
+            OrderChanges = _reactiveOrder;
+        }
+
+        if (_directSubset?.Where is { } initialDirectWhere
+            && LiveWhereNode.ContainsServerOnlyCustom(initialDirectWhere)
+            && _table is not ILiveSubsetTable<TRow, TKey> { SyncMode: LiveSyncMode.OnDemand })
+        {
+            throw new NotSupportedException(
+                "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand table; " +
+                "supply a localPredicate for Eager or Progressive tables.");
+        }
 
         if (_table is ILiveSubsetTable<TRow, TKey> subsetTable)
         {
@@ -210,6 +228,110 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         return null;
     }
 
+    private void PublishActiveReactiveOrder(LiveSubset? subset, LiveColumnResolver<TRow> resolver)
+    {
+        if (_reactiveOrder is null)
+        {
+            return;
+        }
+
+        var clauses = subset?.OrderBy;
+        if (clauses is not { Count: > 0 })
+        {
+            if (_lastPublishedOrderClauses is not null)
+            {
+                _lastPublishedOrderClauses = null;
+                _reactiveOrder.Publish(null);
+            }
+
+            return;
+        }
+
+        if (_lastPublishedOrderClauses is not null && OrderClausesEqual(_lastPublishedOrderClauses, clauses))
+        {
+            return;
+        }
+
+        _lastPublishedOrderClauses = clauses;
+        _reactiveOrder.Publish(new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, clauses, resolver, out _)));
+    }
+
+    private sealed class ReactiveOrderReplay : IObservable<IComparer<TRow>?>
+    {
+        private readonly Lock _gate = new();
+        private readonly List<IObserver<IComparer<TRow>?>> _observers = [];
+        private IComparer<TRow>? _current;
+
+        public IComparer<TRow>? Current
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _current;
+                }
+            }
+        }
+
+        public void Publish(IComparer<TRow>? next)
+        {
+            IObserver<IComparer<TRow>?>[] snapshot;
+            lock (_gate)
+            {
+                _current = next;
+                if (_observers.Count == 0)
+                {
+                    return;
+                }
+
+                snapshot = [.. _observers];
+            }
+
+            for (var i = 0; i < snapshot.Length; i++)
+            {
+                snapshot[i].OnNext(next);
+            }
+        }
+
+        public IDisposable Subscribe(IObserver<IComparer<TRow>?> observer)
+        {
+            ArgumentNullException.ThrowIfNull(observer);
+            IComparer<TRow>? initial;
+            lock (_gate)
+            {
+                _observers.Add(observer);
+                initial = _current;
+            }
+
+            observer.OnNext(initial);
+            return Disposable.Create(() =>
+            {
+                lock (_gate)
+                {
+                    _observers.Remove(observer);
+                }
+            });
+        }
+    }
+
+    private static bool OrderClausesEqual(IReadOnlyList<LiveOrderClause> a, IReadOnlyList<LiveOrderClause> b)
+    {
+        if (a.Count != b.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i] != b[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static LiveOrder<TRow>? BuildComparer(IReadOnlyList<OrderSpec>? orders)
     {
         if (orders is not { Count: > 0 })
@@ -254,9 +376,25 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     {
         directSubset ??= _directSubset;
         LiveWhereNode? whereNode = directSubset?.Where;
-        Func<TRow, bool>? wherePred = directSubset?.Where is { } dsWhere
-            ? row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver)
-            : null;
+        Func<TRow, bool>? wherePred = null;
+        if (directSubset?.Where is { } dsWhere)
+        {
+            if (LiveWhereNode.ContainsServerOnlyCustom(dsWhere))
+            {
+                if (_table is not ILiveSubsetTable<TRow, TKey> { SyncMode: LiveSyncMode.OnDemand })
+                {
+                    throw new NotSupportedException(
+                        "LiveWhereNode.Custom without a localPredicate requires a server-backed OnDemand table; " +
+                        "supply a localPredicate for Eager or Progressive tables.");
+                }
+
+                wherePred = row => LiveSubsetEvaluator.EvaluateNodeBroadeningServerCustom(row, dsWhere, resolver);
+            }
+            else
+            {
+                wherePred = row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver);
+            }
+        }
         var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
         var whereWasBroadened = hasClientVisibility || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
 
@@ -318,14 +456,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         }
 
         // Conservative slicing rule: only push Limit/Offset to the server when EVERY Where and OrderBy/ThenBy clause
-        // was translated faithfully without broadening AND either the table's primary key maps to a database-orderable
-        // column for deterministic tie-breaking or the caller supplied an explicit pre-built LiveSubset slice.
+        // was translated faithfully without broadening AND the table's primary key maps to a database-orderable column
+        // for deterministic tie-breaking matching SliceWindow. Otherwise server-side Top-N could truncate rows before
+        // client-side filtering or break equal sort-key ties differently from Comparer<TKey>.Default.
         var keyColumn = _table is ILiveSubsetTable<TRow, TKey> kt ? kt.KeyColumn : null;
         var effectiveLimit = _limit ?? directSubset?.Limit;
         var effectiveOffset = _offset ?? directSubset?.Offset;
         var hasSlice = effectiveLimit is not null || effectiveOffset is > 0;
-        var explicitDirectSlice = directSubset is not null && _limit is null && _offset is null && _orders.Count == 0;
-        var canPushSlice = allOrdersPushable && !whereWasBroadened && (explicitDirectSlice || !hasSlice || keyColumn is not null);
+        var canPushSlice = allOrdersPushable && !whereWasBroadened && (!hasSlice || keyColumn is not null);
         if (canPushSlice && hasSlice && keyColumn is not null)
         {
             var alreadyIncludesKey = false;
@@ -541,11 +679,27 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 ds =>
                 {
                     ChangeSet<TRow, TKey>? diff;
+                    Exception? evalError = null;
                     lock (gate)
                     {
                         latestSubset = ds;
                         hasSubset = true;
-                        diff = RecomputeUnderLock();
+                        try
+                        {
+                            PublishActiveReactiveOrder(ds, resolver);
+                            diff = RecomputeUnderLock();
+                        }
+                        catch (Exception ex)
+                        {
+                            evalError = ex;
+                            diff = null;
+                        }
+                    }
+
+                    if (evalError is not null)
+                    {
+                        observer.OnError(evalError);
+                        return;
                     }
 
                     if (diff is { Count: > 0 })
@@ -690,12 +844,24 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var currentLimit = _limit ?? lastDirectSubset?.Limit;
             var currentOffset = _offset ?? lastDirectSubset?.Offset;
             var currentHasWindow = currentLimit is not null || currentOffset is > 0;
+            var requiresServerMembership = !table.IsEagerSyncedUnderGate
+                && activeSubset is not null
+                && LiveWhereNode.ContainsServerOnlyCustom(activeSubset.Where);
+            var serverRetained = requiresServerMembership
+                ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
+                : null;
+
             Dictionary<TKey, TRow> target;
             if (!currentHasWindow)
             {
                 target = new Dictionary<TKey, TRow>(keyComparer);
                 foreach (var (k, row) in upstreamRows)
                 {
+                    if (requiresServerMembership && !table.HasPendingTransactionUnderGate(k) && (serverRetained is null || !serverRetained.Contains(k)))
+                    {
+                        continue;
+                    }
+
                     if (activeFilter is null || activeFilter(row))
                     {
                         target[k] = row;
@@ -704,14 +870,21 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
             else
             {
-                var retained = (!table.IsEagerSyncedUnderGate && activeSubset?.Offset is > 0)
+                var retained = (!table.IsEagerSyncedUnderGate && (activeSubset?.Offset is > 0 || requiresServerMembership))
                     ? table.GetSubsetRetainedKeysUnderGate(activeSubset!)
                     : null;
-                var serverAppliedOffset = retained is not null;
+                var serverAppliedOffset = !table.IsEagerSyncedUnderGate
+                    && activeSubset?.Offset is > 0
+                    && retained is not null;
                 var matching = new List<(TKey Key, TRow Row)>();
                 foreach (var (k, row) in upstreamRows)
                 {
-                    if (retained is not null && !retained.Contains(k))
+                    if (requiresServerMembership && !table.HasPendingTransactionUnderGate(k) && (retained is null || !retained.Contains(k)))
+                    {
+                        continue;
+                    }
+
+                    if (!requiresServerMembership && retained is not null && !retained.Contains(k))
                     {
                         continue;
                     }
@@ -723,9 +896,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 }
 
                 var effectiveOffset = serverAppliedOffset ? 0 : (currentOffset ?? 0);
-                var effectiveOrder = Order ?? (lastDirectSubset is { OrderBy.Count: > 0 } ds
-                    ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
-                    : null);
+                var effectiveOrder = _explicitOrder
+                    ?? (_orders.Count > 0 ? BuildComparer(_orders) : null)
+                    ?? (activeSubset is { OrderBy.Count: > 0 } activeOrderSubset
+                        ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, activeOrderSubset.OrderBy, resolver, out _))
+                        : (lastDirectSubset is { OrderBy.Count: > 0 } ds
+                            ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
+                            : null));
                 target = SliceWindow(matching, effectiveOrder, effectiveOffset, currentLimit, keyComparer);
             }
 
@@ -897,11 +1074,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     activeSubset = nextSubset;
                     activeFilter = nextFilter;
                     hasActiveFilter = true;
+                    PublishActiveReactiveOrder(lastDirectSubset, resolver);
 
                     IDisposable? acquired = null;
                     acquired = table.AcquireSubsetUnderGate(
                         nextSubset,
-                        nextFilter,
                         onLoaded: () =>
                         {
                             using (scope.Enter())
@@ -932,6 +1109,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 {
                     activeFilter = nextFilter;
                     hasActiveFilter = true;
+                    PublishActiveReactiveOrder(lastDirectSubset, resolver);
                     ReconcileUnderGate();
                 }
                 else
@@ -940,9 +1118,9 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     IDisposable? candidate = null;
                     var capturedSubset = nextSubset;
                     var capturedFilter = nextFilter;
+                    var capturedDirectOrderSubset = lastDirectSubset;
                     candidate = table.AcquireSubsetUnderGate(
                         capturedSubset,
-                        capturedFilter,
                         onLoaded: () =>
                         {
                             using (scope.Enter())
@@ -963,6 +1141,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                     pendingSubset = null;
                                     pendingFilter = null;
 
+                                    PublishActiveReactiveOrder(capturedDirectOrderSubset, resolver);
                                     ReconcileUnderGate();
                                     old?.Dispose();
                                 }
@@ -988,6 +1167,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         activeSubset = capturedSubset;
                         activeFilter = capturedFilter;
                         hasActiveFilter = true;
+                        PublishActiveReactiveOrder(capturedDirectOrderSubset, resolver);
                         ReconcileUnderGate();
                         old?.Dispose();
                     }

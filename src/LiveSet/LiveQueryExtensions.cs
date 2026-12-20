@@ -133,7 +133,6 @@ public static class LiveQueryExtensions
                 {
                     lease = subsetTable.AcquireSubsetUnderGate(
                         LiveSubset.All,
-                        wherePredicate: null,
                         onLoaded: status.MarkLoaded,
                         onError: status.SetLocalError,
                         out var loaded);
@@ -388,7 +387,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Where(predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Where(predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and a reactive parameter.</summary>
@@ -398,7 +397,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variable, predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Filter(variable, predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and two reactive parameters.</summary>
@@ -410,7 +409,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Filter(variables, predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/> and three reactive parameters.</summary>
@@ -422,7 +421,7 @@ public static class LiveQueryExtensions
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return new LiveStream<T, TKey>(stream.Changes.Filter(variables, predicate), stream.Sources, stream.Order);
+        return stream.WithFilteredChanges(stream.Changes.Filter(variables, predicate));
     }
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> in memory by <paramref name="predicate"/>.</summary>

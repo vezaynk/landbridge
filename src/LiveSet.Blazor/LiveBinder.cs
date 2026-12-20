@@ -122,7 +122,16 @@ public sealed class LiveBinder : IDisposable
             () =>
             {
                 var stream = query() ?? throw new InvalidOperationException("The query factory returned null.");
-                return new LiveQueryBinding<TView, TKey>(() => stream.Changes, stream.Sources, order ?? stream.Order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
+                return new LiveQueryBinding<TView, TKey>(
+                    () => stream.Changes,
+                    stream.Sources,
+                    order ?? stream.Order,
+                    comparer,
+                    bindingDeps,
+                    _invokeAsync,
+                    _stateHasChanged,
+                    limit,
+                    order is null ? stream.OrderChanges : null);
             });
     }
 

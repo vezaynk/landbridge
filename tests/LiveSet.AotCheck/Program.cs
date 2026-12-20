@@ -74,7 +74,7 @@ services.AddLiveSet()
             return Task.FromResult(res);
         })
         .Public())
-    .AddElectricTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
+    .AddTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
         var draftTable = tx.Table<Draft, int>();

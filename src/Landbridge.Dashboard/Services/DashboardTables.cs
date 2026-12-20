@@ -278,26 +278,26 @@ public static class DashboardTables
 
         return services.AddLiveSet()
             .AddBlazor()
-            .AddElectricTable<RunnerShapeRow, Guid>(static r => r.Id, static t => t
+            .AddTable<RunnerShapeRow, Guid>(static r => r.Id, static t => t
                 .Shape(RunnersShape)
                 .OnUpdate(PersistRunnerUpdateAsync))
-            .AddElectricTable<ScopeShapeRow, Guid>(static s => s.Id, static t => t
+            .AddTable<ScopeShapeRow, Guid>(static s => s.Id, static t => t
                 .Shape(ScopesShape)
                 .OnUpdate(PersistScopeUpdateAsync))
-            .AddElectricTable<SessionShapeRow, Guid>(static s => s.Id, static t => t
+            .AddTable<SessionShapeRow, Guid>(static s => s.Id, static t => t
                 .Shape(SessionsShape)
                 .OnUpdate(PersistSessionUpdateAsync))
-            .AddElectricTable<SessionMessageShapeRow, Guid>(static m => m.Id, static t => t
+            .AddTable<SessionMessageShapeRow, Guid>(static m => m.Id, static t => t
                 .Shape(SessionMessagesShape))
-            .AddElectricTable<AttentionItemShapeRow, Guid>(static a => a.Id, static t => t
+            .AddTable<AttentionItemShapeRow, Guid>(static a => a.Id, static t => t
                 .Shape(OpenAttentionShape))
-            .AddElectricTable<PreviewShapeRow, Guid>(static p => p.Id, static t => t
+            .AddTable<PreviewShapeRow, Guid>(static p => p.Id, static t => t
                 .Shape(OpenPreviewsShape))
-            .AddElectricTable<TunnelShapeRow, Guid>(static t => t.Id, static t => t
+            .AddTable<TunnelShapeRow, Guid>(static t => t.Id, static t => t
                 .Shape(OpenTunnelsShape))
-            .AddElectricTable<TelemetrySpanShapeRow, string>(static s => s.SpanId, static t => t
+            .AddTable<TelemetrySpanShapeRow, string>(static s => s.SpanId, static t => t
                 .Shape(TelemetrySpansShape))
-            .AddElectricTable<SystemSettingShapeRow, string>(static s => s.Key, static t => t
+            .AddTable<SystemSettingShapeRow, string>(static s => s.Key, static t => t
                 .Shape(SystemSettingsShape)
                 .OnInsert(PersistSettingAsync)
                 .OnUpdate(PersistSettingAsync));

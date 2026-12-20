@@ -1398,42 +1398,13 @@ internal static class LiveSubsetEvaluator
 
         if (subset.OrderBy.Count > 0)
         {
-            IOrderedEnumerable<TRow>? ordered = null;
-            for (var i = 0; i < subset.OrderBy.Count; i++)
+            var list = query.ToList();
+            list.Sort((a, b) =>
             {
-                var clause = subset.OrderBy[i];
-                if (!resolver.TryGetPropertyGetter(clause.Column, out var getter))
-                {
-                    continue;
-                }
-
-                if (ordered is null)
-                {
-                    ordered = clause.Direction == LiveSortDirection.Descending
-                        ? query.OrderByDescending(getter, BoxedComparableComparer.Instance)
-                        : query.OrderBy(getter, BoxedComparableComparer.Instance);
-                }
-                else
-                {
-                    ordered = clause.Direction == LiveSortDirection.Descending
-                        ? ordered.ThenByDescending(getter, BoxedComparableComparer.Instance)
-                        : ordered.ThenBy(getter, BoxedComparableComparer.Instance);
-                }
-            }
-
-            if (ordered is not null)
-            {
-                if (tieBreaker is not null)
-                {
-                    ordered = ordered.ThenBy(static r => r, tieBreaker);
-                }
-
-                query = ordered;
-            }
-            else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
-            {
-                query = query.OrderBy(static r => r, tieBreaker);
-            }
+                var cmp = CompareOrder(a, b, subset.OrderBy, resolver, out _);
+                return cmp != 0 || tieBreaker is null ? cmp : tieBreaker.Compare(a, b);
+            });
+            query = list;
         }
         else if (tieBreaker is not null && (subset.Limit.HasValue || subset.Offset is > 0))
         {
@@ -1458,7 +1429,14 @@ internal static class LiveSubsetEvaluator
         LiveWhereNode node,
         LiveColumnResolver<TRow> resolver)
         where TRow : notnull =>
-        EvaluateNode3VL(row, node, resolver) == true;
+        EvaluateNode3VL(row, node, resolver, broadenServerOnlyCustom: false) == true;
+
+    public static bool EvaluateNodeBroadeningServerCustom<TRow>(
+        TRow row,
+        LiveWhereNode node,
+        LiveColumnResolver<TRow> resolver)
+        where TRow : notnull =>
+        EvaluateNode3VL(row, node, resolver, broadenServerOnlyCustom: true) == true;
 
     public static int CompareOrder<TRow>(
         TRow a,
@@ -1472,13 +1450,15 @@ internal static class LiveSubsetEvaluator
         for (var i = 0; i < orderBy.Count; i++)
         {
             var clause = orderBy[i];
-            if (!resolver.TryGetPropertyGetter(clause.Column, out var getter))
+            var foundA = resolver.TryGetColumnValue(a, clause.Column, out var valA);
+            var foundB = resolver.TryGetColumnValue(b, clause.Column, out var valB);
+            if (!foundA || !foundB)
             {
                 anyUnresolvedColumn = true;
                 continue;
             }
 
-            var cmp = BoxedComparableComparer.Instance.Compare(getter(a), getter(b));
+            var cmp = BoxedComparableComparer.Instance.Compare(valA, valB);
             if (cmp != 0)
             {
                 return clause.Direction == LiveSortDirection.Descending ? -cmp : cmp;
@@ -1491,7 +1471,8 @@ internal static class LiveSubsetEvaluator
     private static bool? EvaluateNode3VL<TRow>(
         TRow row,
         LiveWhereNode node,
-        LiveColumnResolver<TRow> resolver)
+        LiveColumnResolver<TRow> resolver,
+        bool broadenServerOnlyCustom)
         where TRow : notnull
     {
         switch (node)
@@ -1501,7 +1482,12 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereNot not:
             {
-                var inner = EvaluateNode3VL(row, not.Operand, resolver);
+                if (broadenServerOnlyCustom && LiveWhereNode.ContainsServerOnlyCustom(not.Operand))
+                {
+                    return true;
+                }
+
+                var inner = EvaluateNode3VL(row, not.Operand, resolver, broadenServerOnlyCustom);
                 return inner.HasValue ? !inner.Value : null;
             }
 
@@ -1510,7 +1496,7 @@ internal static class LiveSubsetEvaluator
                 var sawUnknown = false;
                 for (var i = 0; i < and.Clauses.Count; i++)
                 {
-                    var res = EvaluateNode3VL(row, and.Clauses[i], resolver);
+                    var res = EvaluateNode3VL(row, and.Clauses[i], resolver, broadenServerOnlyCustom);
                     if (res == false)
                     {
                         return false;
@@ -1530,7 +1516,7 @@ internal static class LiveSubsetEvaluator
                 var sawUnknown = false;
                 for (var i = 0; i < or.Clauses.Count; i++)
                 {
-                    var res = EvaluateNode3VL(row, or.Clauses[i], resolver);
+                    var res = EvaluateNode3VL(row, or.Clauses[i], resolver, broadenServerOnlyCustom);
                     if (res == true)
                     {
                         return true;
@@ -1635,7 +1621,9 @@ internal static class LiveSubsetEvaluator
             }
 
             case ILiveWhereRowEvaluator custom:
-                return custom.EvaluateRow(row);
+                return broadenServerOnlyCustom && !custom.HasLocalEvaluator
+                    ? true
+                    : custom.EvaluateRow(row);
 
             default:
                 return true;

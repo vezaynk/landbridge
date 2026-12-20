@@ -372,7 +372,7 @@ query operators so `UseLiveQuery` automatically infers which tables or subset lo
     - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, and automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), and **always** evaluates the full C# predicate in memory as well.
     - Past the table head (on `LiveStream<T, TKey>` and `IObservable<IChangeSet<T, TKey>>`), both `Where(Func<T, bool>)` and `Filter(Func<T, bool>)` remain pure in-memory operators.
   - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
-  - **Conservative translation rule:** expression translation never narrows. Untranslatable conjuncts inside `&&` are dropped from the pushed-down `LiveSubset.Where` (broadening the server request while the full C# predicate filters in memory); untranslatable disjuncts inside `||` (including De Morgan negations `!(A && Untranslated)`) broaden that branch to unconditional (`null`), with optional diagnostics via `LiveSubsetOptions.OnUntranslated` or hard failure via `.OnDemand(strict: true)`. Server `Limit`/`Offset` is pushed down only when every `Where` and `OrderBy` clause translated faithfully without broadening.
+  - **Conservative translation rule:** expression translation never narrows. Untranslatable conjuncts inside `&&` are dropped from the pushed-down `LiveSubset.Where` (broadening the server request while the full C# predicate filters in memory); untranslatable disjuncts inside `||` (including De Morgan negations `!(A && Untranslated)`) broaden that branch to unconditional (`null`), with optional diagnostics via `LiveSubsetOptions.OnUntranslated` or hard failure via `.OnDemand(o => o.Strict = true)`. Server `Limit`/`Offset` is pushed down only when every `Where` and `OrderBy` clause translated faithfully without broadening.
   - **Sync modes (`LiveSyncMode`):**
     - `Eager` (default): syncs the full shape/source upfront and evaluates queries in memory.
     - `.OnDemand(...)`: starts empty, collapses identical active `LiveSubset` requests across queries and scopes, reference-counts retained rows and evicts unreferenced rows on query disposal (preserving pending optimistic overlays and `VisibleWhen`), and performs **stale-while-revalidate** reactive parameter transitions (keeping the previous subset's rows displayed with zero empty flicker until the new subset's snapshot lands).
@@ -649,9 +649,9 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
 
 ```csharp
 builder.Services.AddLiveSet()
-    .AddElectricTable<Project, Guid>(project => project.Id, t => t
+    .AddTable<Project, Guid>(project => project.Id, t => t
         .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
-    .AddElectricTable<Todo, Guid>(todo => todo.Id, t => t
+    .AddTable<Todo, Guid>(todo => todo.Id, t => t
         .Shape(context => ShapeDefinition.ForTable(
             "todos", where: "owner_id = $1", whereParams: [context.User.GetUserId().ToString()], AppJson.Default.Todo))
         .OnUpdate(async ctx =>

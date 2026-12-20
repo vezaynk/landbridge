@@ -78,7 +78,7 @@ public sealed class LiveSeedState : IDisposable
             return false;
         }
 
-        var tableName = (table as ILiveNamedTable)?.TableName;
+        var tableName = table.Name;
         key ??= tableName is null
             ? DefaultKey<TRow, TKey>()
             : $"LiveSet:{tableName}:{typeof(TRow).FullName}/{typeof(TKey).FullName}";

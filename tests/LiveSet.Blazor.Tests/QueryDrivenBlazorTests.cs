@@ -1,3 +1,4 @@
+using System.Reactive.Subjects;
 using Bunit;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Components;
@@ -131,6 +132,33 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
             .Add(x => x.Format, r => r.Title));
 
         Assert.Equal(["p2-first", "p2-second", "p1-first"], cut.FindAll("span").Select(e => e.TextContent));
+    }
+
+    [Fact]
+    public void UseLiveQuery_ReactiveDirectSubset_PreservesAndUpdatesOrderBy_AndStringUseLiveRowPushesKeySubset()
+    {
+        _source.Default.Reset([
+            new Item(1, "low", ProjectId: 1),
+            new Item(2, "high", ProjectId: 3),
+            new Item(3, "mid", ProjectId: 2),
+        ]);
+
+        using var subsetSubject = new BehaviorSubject<LiveSubset>(new LiveSubset(
+            orderBy: [new LiveOrderClause(nameof(Item.ProjectId), LiveSortDirection.Ascending)]));
+
+        var table = _ctx.Services.GetRequiredService<ILiveTable<Item, int>>();
+        var cut = _ctx.Render<QueryProbe<Item>>(p => p
+            .Add(x => x.Query, probe => probe.Stream(() => table.Query(subsetSubject)))
+            .Add(x => x.Format, r => r.Title));
+
+        Assert.Equal(["low", "mid", "high"], cut.FindAll("span").Select(e => e.TextContent));
+
+        // Flipping sort direction on the exact same matching rows re-sorts LiveQuery.Items in place!
+        subsetSubject.OnNext(new LiveSubset(
+            orderBy: [new LiveOrderClause(nameof(Item.ProjectId), LiveSortDirection.Descending)]));
+
+        cut.WaitForAssertion(() =>
+            Assert.Equal(["high", "mid", "low"], cut.FindAll("span").Select(e => e.TextContent)));
     }
 
     public sealed class ReactiveSubsetProbe : LiveComponentBase

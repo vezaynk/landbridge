@@ -1,3 +1,5 @@
+using System.Reactive.Disposables;
+using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using DynamicData;
 using LiveSet.Testing;
@@ -58,6 +60,11 @@ public sealed class DynamicSubsetAndKeyedTableTests
         var draftB = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("draftB");
         var tx = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
+        Assert.Equal("catalog", catalog.Name);
+        Assert.Equal("operational", operational.Name);
+        Assert.Equal("draftA", draftA.Name);
+        Assert.Equal("draftB", draftB.Name);
+
         using var catCache = catalog.Connect().AsObservableCache();
         using var opCache = operational.Connect().AsObservableCache();
         using var draftACache = draftA.Connect().AsObservableCache();
@@ -68,13 +75,18 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Equal(["draft:a1"], draftACache.Keys);
         Assert.Equal(["draft:b1"], draftBCache.Keys);
 
-        // Multi-table transaction across two keyed .Local() tables sharing the same (TRow, TKey).
-        var localInsert = draftA.Insert(new DynamicEntity("draft:a2", "Draft", EntityLifecycle.Draft, new Dictionary<string, object?>()));
-        await localInsert.IsPersisted;
+        // Multi-table transaction resolving keyed tables directly via b.Table<TRow, TKey>(name).
+        var crossKeyedTx = tx.Execute(b =>
+        {
+            var resolvedA = b.Table<DynamicEntity, string>("draftA");
+            var resolvedB = b.Table<DynamicEntity, string>("draftB");
+            b.Insert(resolvedA, new DynamicEntity("draft:a2", "Draft", EntityLifecycle.Draft, new Dictionary<string, object?>()));
+            b.Insert(resolvedB, new DynamicEntity("draft:b2", "Draft", EntityLifecycle.Draft, new Dictionary<string, object?>()));
+        });
+        await crossKeyedTx.IsPersisted;
 
         Assert.Equal(["draft:a1", "draft:a2"], draftACache.Keys.OrderBy(static k => k));
-        Assert.Equal(["draft:b1"], draftBCache.Keys);
-        Assert.NotNull(tx);
+        Assert.Equal(["draft:b1", "draft:b2"], draftBCache.Keys.OrderBy(static k => k));
     }
 
     [Fact]
@@ -130,15 +142,23 @@ public sealed class DynamicSubsetAndKeyedTableTests
         using var scope = root.CreateScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<DynamicEntity, string>>();
 
-        // 1. TrustSourceOrdering enables string + enum OrderBy + string TKey Limit/Offset pushdown in strict mode.
+        // 1. TrustSourceOrdering enables string + enum OrderBy + string TKey Limit/Offset pushdown in strict mode,
+        //    covering cast indexer ((string?), (int)) and static GetValueOrDefault extension forms.
         var linqQuery = table
-            .Where(e => e.Lifecycle == EntityLifecycle.Active && (string?)e.Fields["tag"] == "erp")
+            .Where(e => e.Lifecycle == EntityLifecycle.Active
+                && (string?)e.Fields["tag"] == "erp"
+                && (int)e.Fields["priority"]! >= 1
+                && (string?)e.Fields.GetValueOrDefault("tag") == "erp")
             .OrderBy(e => (string?)e.Fields["rank"])
             .Limit(2);
 
         var translated = linqQuery.TranslateCurrentSubset();
         Assert.Equal(2, translated.Limit);
         Assert.Equal(["rank", "Id"], translated.OrderBy.Select(static o => o.Column));
+
+        var idOrderSlice = table.OrderBy(e => e.Id).Limit(2).TranslateCurrentSubset();
+        Assert.Equal(2, idOrderSlice.Limit);
+        Assert.Equal(["Id"], idOrderSlice.OrderBy.Select(static o => o.Column));
 
         // 2. Direct LiveSubset AST query + LiveWhereCustom structural deduplication + optimistic overlay matching.
         var customA = LiveWhereNode.Custom<DynamicEntity, string>(
@@ -204,5 +224,147 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Contains(
             source.Default.ActiveSubsets,
             s => s.Where is LiveWhereComparison { Column: "Id", Operator: LiveComparisonOperator.Equal, Value: "item:3" });
+    }
+
+    [Fact]
+    public async Task DirectSubset_WithholdsStringKeySlice_WhenTrustSourceOrderingIsFalse()
+    {
+        var source = new InMemoryLiveSource<DynamicEntity, string>(e => e.Id);
+        source.Default.Reset([
+            new DynamicEntity("item:b", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|a" }),
+            new DynamicEntity("item:a", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|a" }),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<DynamicEntity, string>(e => e.Id, t => t
+                .InMemory(source)
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand());
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<DynamicEntity, string>>();
+
+        // Without TrustSourceOrdering, string-keyed tables withhold server Limit/Offset for both LINQ and direct LiveSubset queries.
+        var linqTranslated = table.OrderBy(e => (string?)e.Fields["rank"]).Limit(1).TranslateCurrentSubset();
+        Assert.Null(linqTranslated.Limit);
+
+        var directQuery = table.Query(new LiveSubset(
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 1));
+        var directTranslated = directQuery.TranslateCurrentSubset();
+        Assert.Null(directTranslated.Limit);
+
+        using var cache = directQuery.AsObservableCache();
+        Assert.Equal(["item:a"], cache.Keys);
+    }
+
+    [Fact]
+    public async Task CustomWhere_WithoutLocalPredicate_UsesServerSubsetMembershipInOnDemand_AndRejectsClientEvaluation()
+    {
+        var serverRows = new List<DynamicEntity>
+        {
+            new("item:1", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|c", ["tag"] = "erp" }),
+            new("item:2", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|a", ["tag"] = "erp" }),
+            new("item:3", "Ticket", EntityLifecycle.Closed, new Dictionary<string, object?> { ["rank"] = "0|b", ["tag"] = "other" }),
+            new("item:4", "Ticket", EntityLifecycle.Active, new Dictionary<string, object?> { ["rank"] = "0|b", ["tag"] = "erp" }),
+        };
+
+        var customFactory = new TagPayloadSubsetSourceFactory(serverRows);
+        var inMemorySource = new InMemoryLiveSource<DynamicEntity, string>(e => e.Id);
+        inMemorySource.Default.Reset(serverRows);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<DynamicEntity, string>("serverOnDemand", e => e.Id, t => t
+                .DynamicColumns(static e => e.Fields)
+                .OnDemand(o => o.TrustSourceOrdering = true)
+                .Source(_ => customFactory))
+            .AddTable<DynamicEntity, string>("progressiveClient", e => e.Id, t => t
+                .InMemory(inMemorySource)
+                .DynamicColumns(static e => e.Fields)
+                .Progressive());
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+
+        var serverTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("serverOnDemand");
+        var progressiveTable = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<DynamicEntity, string>>("progressiveClient");
+
+        // 1. Server-backed OnDemand subset with predicate-less Custom("tag=erp") & Limit(2) returns ONLY matching rows
+        //    ("item:2", "item:4") — never "item:3" ("other") even when another subset loads "tag=other" into the same table!
+        using var otherCache = serverTable.Query(new LiveSubset(
+            where: LiveWhereNode.Custom("tag=other"))).AsObservableCache();
+        using var erpTop2Cache = serverTable.Query(new LiveSubset(
+            where: LiveWhereNode.Custom("tag=erp"),
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 2)).AsObservableCache();
+
+        Assert.Equal(["item:3"], otherCache.Keys);
+        Assert.Equal(["item:2", "item:4"], erpTop2Cache.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
+
+        // 2. Progressive / client-evaluated tables reject predicate-less Custom(...) instead of matching non-matching rows.
+        Assert.Throws<NotSupportedException>(() =>
+            progressiveTable.Query(new LiveSubset(where: LiveWhereNode.Custom("tag=erp"))));
+    }
+
+    private sealed class TagPayloadSubsetSourceFactory(IReadOnlyList<DynamicEntity> rows)
+        : ILiveSourceFactory<DynamicEntity, string>,
+          ILiveSync<DynamicEntity, string>,
+          ILiveSubsetLoader<DynamicEntity, string>
+    {
+        public bool IsRequestDependent => false;
+
+        public IObservable<SyncBatch<DynamicEntity, string>> Batches =>
+            Observable.Return(new SyncBatch<DynamicEntity, string>([], [], IsReset: true, IsSynced: true))
+                .Concat(Observable.Never<SyncBatch<DynamicEntity, string>>());
+
+        public LiveSourceRef Resolve(LiveSourceRequest request) => new("server:tags");
+
+        public LiveSource<DynamicEntity, string> Create(LiveSourceRef source, LiveSeed<DynamicEntity>? seed) =>
+            new(this, subsetLoader: this);
+
+        public IDisposable SubscribeSubset(
+            LiveSubset subset,
+            Action<IReadOnlyList<DynamicEntity>> onSnapshot,
+            Action<Exception> onError)
+        {
+            var requiredTag = ExtractCustomTag(subset.Where);
+            IEnumerable<DynamicEntity> query = rows;
+            if (requiredTag is not null)
+            {
+                query = query.Where(r => r.Fields.TryGetValue("tag", out var v) && Equals(v, requiredTag));
+            }
+
+            if (subset.OrderBy.Count > 0)
+            {
+                query = query
+                    .OrderBy(r => (string?)r.Fields.GetValueOrDefault(subset.OrderBy[0].Column), StringComparer.Ordinal)
+                    .ThenBy(static r => r.Id, StringComparer.Ordinal);
+            }
+
+            if (subset.Offset is > 0)
+            {
+                query = query.Skip(subset.Offset.Value);
+            }
+
+            if (subset.Limit is { } lim)
+            {
+                query = query.Take(lim);
+            }
+
+            onSnapshot([.. query]);
+            return Disposable.Empty;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private static string? ExtractCustomTag(LiveWhereNode? node) => node switch
+        {
+            LiveWhereCustom<string> { Payload: var p } when p.StartsWith("tag=", StringComparison.Ordinal) => p["tag=".Length..],
+            LiveWhereAnd a => a.Clauses.Select(ExtractCustomTag).FirstOrDefault(static t => t is not null),
+            _ => null,
+        };
     }
 }

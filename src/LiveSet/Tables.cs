@@ -45,6 +45,12 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     IObservable<IReadOnlySet<TKey>> PendingKeys { get; }
 
     /// <summary>
+    /// The optional keyed service name when registered via <see cref="LiveSetBuilder.AddTable{TRow, TKey}(string, Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}})"/>,
+    /// or <see langword="null"/> for an unnamed table.
+    /// </summary>
+    string? Name { get; }
+
+    /// <summary>
     /// The source key the current context resolved (the partition), or <see langword="null"/> before a context has
     /// resolved one. Two scopes with the same key are the same partition (spec §4.1).
     /// </summary>
@@ -72,9 +78,4 @@ public interface ILiveTableSeeding<TRow>
     /// attach still uses it if the keys match, and a later call replaces it.
     /// </summary>
     bool TrySeed(LiveSeed<TRow> seed);
-}
-
-internal interface ILiveNamedTable
-{
-    string? TableName { get; }
 }
