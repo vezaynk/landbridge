@@ -407,6 +407,7 @@ internal static class LiveSubsetTranslator
         LiveSortDirection direction,
         bool hasCustomComparer,
         LiveColumnResolver<TRow> resolver,
+        bool trustSourceOrdering,
         out LiveOrderClause? clause,
         out LiveUntranslatedFragment? untranslated)
         where TRow : notnull
@@ -420,7 +421,7 @@ internal static class LiveSubsetTranslator
 
         if (resolver.TryResolveColumnAccess(keySelector.Body, keySelector.Parameters[0], out var column, out var columnType, out _))
         {
-            if (!IsPushableOrderType(columnType))
+            if (!IsPushableOrderType(columnType, trustSourceOrdering))
             {
                 var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
                 clause = null;
@@ -440,12 +441,17 @@ internal static class LiveSubsetTranslator
         return false;
     }
 
-    internal static bool IsPushableOrderType(Type columnType)
+    internal static bool IsPushableOrderType(Type columnType, bool trustSourceOrdering = false)
     {
         var underlying = Nullable.GetUnderlyingType(columnType) ?? columnType;
         if (underlying.IsEnum)
         {
-            return false;
+            return trustSourceOrdering;
+        }
+
+        if (underlying == typeof(string))
+        {
+            return trustSourceOrdering;
         }
 
         // Note: IEEE 754 float/double are excluded because Comparer<float/double>.Default sorts NaN before -Infinity,
@@ -1541,16 +1547,15 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereIsNull isNull:
                 // Conservatively return true if column cannot be resolved so we never narrow.
-                return !resolver.TryGetPropertyGetter(isNull.Column, out var nullGetter) || nullGetter(row) is null;
+                return !resolver.TryGetColumnValue(row, isNull.Column, out var nullVal) || nullVal is null;
 
             case LiveWhereComparison cmp:
             {
-                if (!resolver.TryGetPropertyGetter(cmp.Column, out var getter))
+                if (!resolver.TryGetColumnValue(row, cmp.Column, out var actual))
                 {
                     return true;
                 }
 
-                var actual = getter(row);
                 if (actual is null)
                 {
                     return cmp.Operator == LiveComparisonOperator.NotEqual && cmp.ColumnCanBeNull
@@ -1586,12 +1591,11 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereIn inNode:
             {
-                if (!resolver.TryGetPropertyGetter(inNode.Column, out var getter))
+                if (!resolver.TryGetColumnValue(row, inNode.Column, out var actual))
                 {
                     return true;
                 }
 
-                var actual = getter(row);
                 if (actual is null)
                 {
                     return null;
@@ -1610,12 +1614,12 @@ internal static class LiveSubsetEvaluator
 
             case LiveWhereString strNode:
             {
-                if (!resolver.TryGetPropertyGetter(strNode.Column, out var getter))
+                if (!resolver.TryGetColumnValue(row, strNode.Column, out var rawStr))
                 {
                     return true;
                 }
 
-                if (getter(row) is not string s)
+                if (rawStr is not string s)
                 {
                     return null;
                 }
@@ -1629,6 +1633,9 @@ internal static class LiveSubsetEvaluator
                     _ => true,
                 };
             }
+
+            case ILiveWhereRowEvaluator custom:
+                return custom.EvaluateRow(row);
 
             default:
                 return true;

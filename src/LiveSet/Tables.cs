@@ -73,3 +73,8 @@ public interface ILiveTableSeeding<TRow>
     /// </summary>
     bool TrySeed(LiveSeed<TRow> seed);
 }
+
+internal interface ILiveNamedTable
+{
+    string? TableName { get; }
+}

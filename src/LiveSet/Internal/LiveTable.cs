@@ -25,6 +25,8 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     string? KeyColumn { get; }
 
+    string? EqualityKeyColumn { get; }
+
     bool HasClientVisibilityFilter { get; }
 
     bool IsEagerSyncedUnderGate { get; }
@@ -78,10 +80,11 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
-internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubsetTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, ILiveScopedTable, IDisposable
+internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubsetTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, ILiveScopedTable, ILiveNamedTable, IDisposable
     where TRow : notnull
     where TKey : notnull
 {
+    string? ILiveNamedTable.TableName => _options.TableName;
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
     private static readonly LiveContext AnonymousContext = new(Anonymous);
     private static readonly Func<object, object> ShallowCloneObject = (Func<object, object>)Delegate.CreateDelegate(
@@ -118,6 +121,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private LiveColumnResolver<TRow>? _columnResolver;
     private string? _keyColumn;
     private bool _keyColumnResolved;
+    private string? _equalityKeyColumn;
+    private bool _equalityKeyColumnResolved;
     private int _lastNotifiedOverlayCount;
     private bool _notifyingOverlayCount;
 
@@ -239,6 +244,20 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
 
             return _keyColumn;
+        }
+    }
+
+    string? ILiveSubsetTable<TRow, TKey>.EqualityKeyColumn
+    {
+        get
+        {
+            if (!_equalityKeyColumnResolved)
+            {
+                _equalityKeyColumn = _options.GetEqualityKeyColumn(_registration.Factory.RowTypeInfo);
+                _equalityKeyColumnResolved = true;
+            }
+
+            return _equalityKeyColumn;
         }
     }
 

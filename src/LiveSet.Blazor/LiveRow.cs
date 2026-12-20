@@ -95,8 +95,8 @@ internal sealed class LiveRowBinding<TRow, TKey> : LiveRow<TRow>, ILiveBindingHo
 
         protected override void Subscribe()
         {
-            var subsetQuery = table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager }
-                ? table.Query()
+            var subsetQuery = table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager } subsetTable
+                ? LiveQueryExtensions.BuildSingleKeyQuery(subsetTable, rowKey)
                 : null;
             var status = subsetQuery is not null ? subsetQuery.Sources[0] : table;
 

@@ -32,6 +32,13 @@ public sealed class LiveSubsetOptions
     /// cannot be pushed down and is broadened conservatively for in-memory evaluation.
     /// </summary>
     public Action<LiveUntranslatedFragment>? OnUntranslated { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, <c>OrderBy</c>/<c>ThenBy</c> clauses and primary-key slice tie-breakers on
+    /// <see cref="string"/> and <c>enum</c> columns are pushed down to the sync source rather than withheld for
+    /// client-only collation sorting. Default <see langword="false"/>.
+    /// </summary>
+    public bool TrustSourceOrdering { get; set; }
 }
 
 /// <summary>Describes an expression fragment that could not be translated into a pushed-down <see cref="LiveSubset"/>.</summary>
@@ -267,6 +274,34 @@ public abstract record LiveWhereNode
         };
     }
 
+    /// <summary>
+    /// Creates a connector-extensible filter clause carrying a value-equatable <paramref name="payload"/> (such as a
+    /// GraphQL relational filter, JSONB path predicate, or full-text search descriptor). Without a local row predicate,
+    /// in-memory optimistic overlay checks conservatively treat the custom clause as matching.
+    /// </summary>
+    public static LiveWhereCustom<TPayload> Custom<TPayload>(TPayload payload)
+        where TPayload : notnull
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        return new LiveWhereCustom<TPayload>(payload);
+    }
+
+    /// <summary>
+    /// Creates a connector-extensible filter clause carrying a value-equatable <paramref name="payload"/> alongside a
+    /// <paramref name="localPredicate"/> used to evaluate pending optimistic rows in memory. Structural equality compares
+    /// <paramref name="payload"/> only so identical connector predicates collapse into one <see cref="LiveSubset"/>.
+    /// </summary>
+    public static LiveWhereCustom<TPayload> Custom<TRow, TPayload>(
+        TPayload payload,
+        Func<TRow, bool> localPredicate)
+        where TRow : notnull
+        where TPayload : notnull
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        ArgumentNullException.ThrowIfNull(localPredicate);
+        return new LiveWhereCustom<TPayload>(payload, row => row is TRow typed ? localPredicate(typed) : true);
+    }
+
     internal static bool ScalarEquals(object? a, object? b)
     {
         if (ReferenceEquals(a, b))
@@ -465,6 +500,36 @@ public sealed record LiveWhereNot(LiveWhereNode Operand) : LiveWhereNode;
 /// <summary>A constant boolean node (used when a predicate folds statically to <see langword="false"/> or <see langword="true"/>).</summary>
 /// <param name="Value">The boolean constant.</param>
 public sealed record LiveWhereConstant(bool Value) : LiveWhereNode;
+
+internal interface ILiveWhereRowEvaluator
+{
+    bool? EvaluateRow(object row);
+}
+
+/// <summary>
+/// A connector-extensible filter clause carrying a value-equatable <typeparamref name="TPayload"/> alongside an optional
+/// in-memory row evaluator for pending optimistic rows. Structural equality compares <see cref="Payload"/> only so
+/// identical connector queries collapse into one <see cref="LiveSubset"/> subscription.
+/// </summary>
+/// <typeparam name="TPayload">The value-equatable connector predicate payload type.</typeparam>
+/// <param name="Payload">The connector-specific predicate descriptor.</param>
+/// <param name="LocalEvaluator">Optional in-memory evaluator invoked for optimistic rows (<see langword="null"/> broadens conservatively to <see langword="true"/>).</param>
+public sealed record LiveWhereCustom<TPayload>(
+    TPayload Payload,
+    Func<object, bool?>? LocalEvaluator = null) : LiveWhereNode, ILiveWhereRowEvaluator
+    where TPayload : notnull
+{
+    /// <inheritdoc />
+    public bool Equals(LiveWhereCustom<TPayload>? other) =>
+        other is not null && EqualityComparer<TPayload>.Default.Equals(Payload, other.Payload);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        HashCode.Combine(typeof(TPayload), EqualityComparer<TPayload>.Default.GetHashCode(Payload));
+
+    bool? ILiveWhereRowEvaluator.EvaluateRow(object row) =>
+        LocalEvaluator is null ? true : LocalEvaluator(row);
+}
 
 /// <summary>
 /// A normalized query subset request (filter, ordering, limit, and offset) pushed down to an <see cref="ILiveSubsetLoader{TRow, TKey}"/>

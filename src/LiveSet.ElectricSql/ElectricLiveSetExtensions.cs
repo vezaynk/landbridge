@@ -65,7 +65,7 @@ public static class ElectricLiveSetExtensions
 
     /// <summary>
     /// Registers a table that <paramref name="configure"/> binds to an Electric shape with one of the
-    /// <c>Shape(...)</c> overloads. Same as <see cref="LiveSetBuilder.AddTable{TRow, TKey}"/>.
+    /// <c>Shape(...)</c> overloads. Same as <see cref="LiveSetBuilder.AddTable{TRow, TKey}(Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}})"/>.
     /// </summary>
     public static LiveSetBuilder AddElectricTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         this LiveSetBuilder builder,
@@ -76,6 +76,22 @@ public static class ElectricLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         return builder.AddTable(keySelector, configure);
+    }
+
+    /// <summary>
+    /// Registers a named (keyed) table under <paramref name="name"/> that <paramref name="configure"/> binds to an
+    /// Electric shape with one of the <c>Shape(...)</c> overloads.
+    /// </summary>
+    public static LiveSetBuilder AddElectricTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
+        this LiveSetBuilder builder,
+        string name,
+        Func<TRow, TKey> keySelector,
+        Action<LiveTableBuilder<TRow, TKey>> configure)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        return builder.AddTable(name, keySelector, configure);
     }
 
     /// <summary>

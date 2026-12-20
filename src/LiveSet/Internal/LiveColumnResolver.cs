@@ -19,14 +19,17 @@ internal sealed class LiveColumnResolver<TRow>
     private readonly Dictionary<string, string> _propertyToColumn;
     private readonly Dictionary<string, PropertyInfo> _columnToProperty;
     private readonly JsonTypeInfo<TRow>? _typeInfo;
+    private readonly Func<TRow, string, (bool Found, object? Value)>? _dynamicColumns;
     private readonly ConcurrentDictionary<MemberInfo, string?> _cache = new();
 
     public LiveColumnResolver(
         PropertyInfo[] properties,
         IReadOnlyDictionary<string, string>? explicitMappings,
-        JsonTypeInfo<TRow>? typeInfo)
+        JsonTypeInfo<TRow>? typeInfo,
+        Func<TRow, string, (bool Found, object? Value)>? dynamicColumns = null)
     {
         _typeInfo = typeInfo;
+        _dynamicColumns = dynamicColumns;
         _propertyToColumn = new Dictionary<string, string>(StringComparer.Ordinal);
         _columnToProperty = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
 
@@ -35,6 +38,7 @@ internal sealed class LiveColumnResolver<TRow>
             var col = ComputeColumnName(prop, explicitMappings, typeInfo);
             _propertyToColumn[prop.Name] = col;
             _columnToProperty.TryAdd(col, prop);
+            _columnToProperty.TryAdd(prop.Name, prop);
         }
 
         if (explicitMappings is not null)
@@ -64,7 +68,32 @@ internal sealed class LiveColumnResolver<TRow>
             return true;
         }
 
+        if (_dynamicColumns is { } dyn)
+        {
+            getter = row => dyn(row, columnName).Value;
+            return true;
+        }
+
         getter = default!;
+        return false;
+    }
+
+    public bool TryGetColumnValue(TRow row, string columnName, out object? value)
+    {
+        if (_columnToProperty.TryGetValue(columnName, out var prop))
+        {
+            value = prop.GetValue(row);
+            return true;
+        }
+
+        if (_dynamicColumns is { } dyn)
+        {
+            var (found, val) = dyn(row, columnName);
+            value = val;
+            return found;
+        }
+
+        value = null;
         return false;
     }
 
@@ -99,10 +128,44 @@ internal sealed class LiveColumnResolver<TRow>
             return true;
         }
 
+        // When `.DynamicColumns(...)` is configured, also recognize dictionary indexer / `GetValueOrDefault` access
+        // (such as `row.Fields["status"]` or `row["status"]`) with a constant/closure string column key.
+        if (_dynamicColumns is not null
+            && current is MethodCallExpression { Method.Name: "get_Item" or "GetValueOrDefault" } dictCall
+            && dictCall.Arguments.Count >= 1
+            && dictCall.Arguments[0].Type == typeof(string))
+        {
+            var dictTarget = dictCall.Object ?? (dictCall.Method.IsStatic && dictCall.Arguments.Count >= 2 ? dictCall.Arguments[0] : null);
+            var keyArg = dictCall.Object is not null ? dictCall.Arguments[0] : (dictCall.Arguments.Count >= 2 ? dictCall.Arguments[1] : null);
+            if (dictTarget is not null
+                && keyArg?.Type == typeof(string)
+                && IsRowOrRowMember(dictTarget, rowParameter)
+                && !LiveSubsetTranslator.ContainsParameter(keyArg, rowParameter)
+                && LiveSubsetTranslator.TryEvaluateConstantOrClosure(keyArg, out var rawKey)
+                && rawKey is string { Length: > 0 } resolvedKey)
+            {
+                columnName = resolvedKey;
+                columnType = expression.Type;
+                canBeNull = !columnType.IsValueType || Nullable.GetUnderlyingType(columnType) is not null;
+                return true;
+            }
+        }
+
         columnName = string.Empty;
         columnType = typeof(object);
         canBeNull = true;
         return false;
+    }
+
+    private static bool IsRowOrRowMember(Expression expr, ParameterExpression rowParameter)
+    {
+        var stripped = StripConvert(expr);
+        if (stripped == rowParameter)
+        {
+            return true;
+        }
+
+        return stripped is MemberExpression { Expression: { } inner } && StripConvert(inner) == rowParameter;
     }
 
     /// <summary>Extracts <c>t.NullableProp.HasValue</c> as a column nullability check.</summary>

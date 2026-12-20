@@ -17,10 +17,14 @@ Sync modes and queries:
 - **Sync modes:** `Eager` (default), `.OnDemand()` (loads only active query subsets with ref-counted row eviction and
   stale-while-revalidate reactive switches), and `.Progressive()` (loads requested query subsets immediately for fast
   first paint while syncing the full source in the background).
-- **`Where` vs `Filter`:** `table.Where(t => ...)` inspects an `Expression<Func<TRow, bool>>` (capturing `ReactiveVar<T>.Value`
+- **`Where` vs `Filter` vs `Query(LiveSubset)`:** `table.Where(t => ...)` inspects an `Expression<Func<TRow, bool>>` (capturing `ReactiveVar<T>.Value`
   or explicit reactive parameters) and composes `.OrderBy(...)` / `.Limit(...)` / `.Offset(...)` into a normalized
-  `LiveSubset` for connector pushdown while always enforcing the full C# predicate in memory; `table.Filter(t => ...)`
-  runs arbitrary C# delegates strictly in memory without `Where` pushdown.
+  `LiveSubset` for connector pushdown while always enforcing the full C# predicate in memory; `table.Query(LiveSubset)`
+  (and `table.Query(IObservable<LiveSubset>)`) drives subsets directly from runtime filter/grid ASTs (supporting
+  `.DynamicColumns(...)`, `LiveSubsetOptions.TrustSourceOrdering`, and `LiveWhereNode.Custom(...)` connector predicates);
+  `table.Filter(t => ...)` runs arbitrary C# delegates strictly in memory without `Where` pushdown.
+- **Named tables:** `AddTable<TRow, TKey>(name, keySelector, configure)` registers keyed DI tables (`[FromKeyedServices(name)] ILiveTable<TRow, TKey>`)
+  when multiple tables share the same row contract.
 
 `LiveSet.Testing.InMemoryLiveSource` is a test double for exercising sync, subsets, fences and context switches; apps should
 use `.Local()`.

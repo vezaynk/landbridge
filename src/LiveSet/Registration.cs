@@ -33,10 +33,36 @@ public sealed class LiveSetBuilder
 
     /// <summary>
     /// Registers a table: scoped <see cref="ILiveTable{TRow, TKey}"/> (also <see cref="ILiveTableSeeding{TRow}"/>), plus the
-    /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One registration per
-    /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>). <c>configure</c> must set a source.
+    /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton. One unnamed registration per
+    /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>); use the named overload to register multiple tables
+    /// sharing the same row and key types. <c>configure</c> must set a source.
     /// </summary>
     public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
+        Func<TRow, TKey> keySelector,
+        Action<LiveTableBuilder<TRow, TKey>> configure)
+        where TRow : notnull
+        where TKey : notnull =>
+        AddTableCore(name: null, keySelector, configure);
+
+    /// <summary>
+    /// Registers a named (keyed) table under <paramref name="name"/>: keyed scoped <see cref="ILiveTable{TRow, TKey}"/>
+    /// (resolvable via <c>[FromKeyedServices]</c> or <c>GetRequiredKeyedService</c>) and keyed
+    /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton, allowing multiple tables to share the same
+    /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>) row contract.
+    /// </summary>
+    public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
+        string name,
+        Func<TRow, TKey> keySelector,
+        Action<LiveTableBuilder<TRow, TKey>> configure)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return AddTableCore(name, keySelector, configure);
+    }
+
+    private LiveSetBuilder AddTableCore<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
+        string? name,
         Func<TRow, TKey> keySelector,
         Action<LiveTableBuilder<TRow, TKey>> configure)
         where TRow : notnull
@@ -45,6 +71,7 @@ public sealed class LiveSetBuilder
         ArgumentNullException.ThrowIfNull(keySelector);
         ArgumentNullException.ThrowIfNull(configure);
         var builder = new LiveTableBuilder<TRow, TKey>(keySelector);
+        builder.Options.TableName = name;
         var allPublicProps = typeof(TRow).GetProperties(BindingFlags.Public | BindingFlags.Instance);
         builder.Options.ReadableProperties =
         [
@@ -59,7 +86,8 @@ public sealed class LiveSetBuilder
         builder.RunAfterConfigure();
         if (builder.Options.SourceFactory is null)
         {
-            throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} has no source. Call Source(...), or a connector's Shape(...).");
+            var label = name is null ? typeof(TRow).Name : $"{typeof(TRow).Name} ('{name}')";
+            throw new InvalidOperationException($"The LiveSet table for {label} has no source. Call Source(...), or a connector's Shape(...).");
         }
 
         if (builder.Options.IsBuiltInLocalPersistence && builder.Options.SyncMode != LiveSyncMode.Eager)
@@ -283,13 +311,48 @@ public sealed class LiveTableBuilder<TRow, TKey>
 
     /// <summary>
     /// Sets an explicit connector column name for the table's primary key when pushing <c>Limit</c>/<c>Offset</c> slices
-    /// to a subset loader. Ignored when <typeparamref name="TKey"/>'s ordering depends on database collation (such as <see cref="string"/>).
+    /// to a subset loader. Ignored when <typeparamref name="TKey"/>'s ordering depends on database collation (such as <see cref="string"/>)
+    /// unless <see cref="LiveSubsetOptions.TrustSourceOrdering"/> is enabled.
     /// </summary>
     public LiveTableBuilder<TRow, TKey> KeyColumn(string columnName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(columnName);
         Options.ExplicitKeyColumn = columnName;
         Options.ExplicitKeyProperty = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a dynamic column accessor used by <see cref="LiveSubset"/> in-memory filtering and ordering when a
+    /// column name does not match a compiled C# property on <typeparamref name="TRow"/> (for example, runtime-defined
+    /// dictionary fields on a dynamic entity record). Returning <c>Found: false</c> broadens conservatively; returning
+    /// <c>Found: true</c> with <c>Value: null</c> evaluates 3-valued SQL <c>NULL</c> semantics.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> DynamicColumns(Func<TRow, string, (bool Found, object? Value)> accessor)
+    {
+        ArgumentNullException.ThrowIfNull(accessor);
+        Options.DynamicColumnGetter = accessor;
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a dictionary-backed dynamic column accessor used by <see cref="LiveSubset"/> in-memory filtering and
+    /// ordering when a column name does not match a compiled C# property on <typeparamref name="TRow"/>. Absent keys in a
+    /// non-null dictionary evaluate as <see langword="null"/>.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> DynamicColumns<TValue>(Func<TRow, IReadOnlyDictionary<string, TValue>?> dictionarySelector)
+    {
+        ArgumentNullException.ThrowIfNull(dictionarySelector);
+        Options.DynamicColumnGetter = (row, column) =>
+        {
+            var dict = dictionarySelector(row);
+            if (dict is null)
+            {
+                return (true, null);
+            }
+
+            return dict.TryGetValue(column, out var val) ? (true, val) : (true, null);
+        };
         return this;
     }
 
@@ -347,6 +410,9 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     internal LiveTableOptions(Func<TRow, TKey> keySelector) => KeySelector = keySelector;
 
+    /// <summary>Optional keyed service name when registered via <see cref="LiveSetBuilder.AddTable{TRow, TKey}(string, Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}})"/>.</summary>
+    public string? TableName { get; internal set; }
+
     /// <summary>Extracts the key from a row.</summary>
     public Func<TRow, TKey> KeySelector { get; }
 
@@ -386,6 +452,8 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     internal Dictionary<string, string>? ColumnMappings { get; set; }
 
+    internal Func<TRow, string, (bool Found, object? Value)>? DynamicColumnGetter { get; set; }
+
     /// <summary>Row equality.</summary>
     public IEqualityComparer<TRow> Comparer { get; internal set; } = EqualityComparer<TRow>.Default;
 
@@ -409,15 +477,26 @@ public sealed class LiveTableOptions<TRow, TKey>
         var effectiveTypeInfo = RowTypeInfo ?? PersistTypeInfo ?? fallbackTypeInfo;
         if (fallbackTypeInfo is null || effectiveTypeInfo == (RowTypeInfo ?? PersistTypeInfo))
         {
-            return _columnResolver ??= new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo);
+            return _columnResolver ??= new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo, DynamicColumnGetter);
         }
 
-        return new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo);
+        return new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo, DynamicColumnGetter);
     }
 
     internal string? GetKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
     {
-        if (!LiveSubsetTranslator.IsPushableOrderType(typeof(TKey)))
+        if (!LiveSubsetTranslator.IsPushableOrderType(typeof(TKey), SubsetOptions.TrustSourceOrdering))
+        {
+            return null;
+        }
+
+        return GetEqualityKeyColumn(fallbackTypeInfo);
+    }
+
+    internal string? GetEqualityKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
+    {
+        var keyType = Nullable.GetUnderlyingType(typeof(TKey)) ?? typeof(TKey);
+        if (keyType == typeof(float) || keyType == typeof(double))
         {
             return null;
         }
