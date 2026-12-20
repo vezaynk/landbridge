@@ -98,6 +98,7 @@ internal partial class AppJson : JsonSerializerContext;
 public sealed record Issue(
     [property: JsonPropertyName("id")] Guid Id,
     [property: JsonPropertyName("project_id")] Guid ProjectId,
+    [property: JsonPropertyName("assignee_id")] Guid? AssigneeId,
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("priority")] int Priority,
@@ -164,7 +165,7 @@ var urgentOpenIssues = issues
 ```
 
 What happens under the hood:
-1. **Reactive parameter capture:** Any `ReactiveVar<T>.Value` read inside the expression tree is detected automatically (no expression compilation on AOT paths for the subset translator). Updating `statusFilter.Value = "closed"` re-evaluates the predicate and, on `.OnDemand()` / `.Progressive()` tables, requests the new subset while keeping previous rows visible until the new snapshot arrives. You can also pass explicit `IObservable<T>` parameters:
+1. **Reactive parameter capture:** Any `ReactiveVar<T>.Value` read inside the expression tree is detected automatically by walking the expression tree. Updating `statusFilter.Value = "closed"` re-evaluates the predicate and, on `.OnDemand()` / `.Progressive()` tables, requests the new subset while keeping previous rows visible until the new snapshot arrives. You can also pass explicit `IObservable<T>` parameters:
    ```csharp
    issues.Where(statusStream, (i, status) => i.Status == status)
    ```
@@ -179,7 +180,7 @@ What happens under the hood:
 Use `table.Filter(...)` when you intentionally want an arbitrary C# delegate evaluated strictly in memory without altering the server `LiveSubset` cache key:
 
 ```csharp
-Guid currentProjectId = projectId;
+Guid currentProjectId = Guid.Parse("11111111-1111-1111-1111-111111111111");
 string searchText = "auth";
 
 var fuzzyMatches = issues
@@ -253,7 +254,7 @@ var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 - **Point read:** `Optional<Issue> row = issues.Lookup(issueId);`
 - **Full snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();`
 - **Reactive single-row watch:** `IObservable<Optional<Issue>> stream = issues.Watch(issueId);` (on `.OnDemand()` / `.Progressive()` tables, automatically pushes down a `key == issueId` subset query!).
-- **Optimistic row metadata:** `issues.QueryWithMetadata()` (or `issues.ConnectWithMetadata()`) streams `LiveItem<Issue>(Value, IsOptimistic)` so UI rows can render a subtle saving indicator while `IsOptimistic` is `true`.
+- **Optimistic row metadata:** `issues.QueryWithMetadata()` (or `issues.ConnectWithMetadata()` on `Eager` / synced `Progressive` tables; on `.OnDemand()` tables use `QueryWithMetadata()`, which leases `LiveSubset.All`, since raw `ConnectWithMetadata()` observes only in-memory rows) streams `LiveItem<Issue>(Value, IsOptimistic)` so UI rows can render a subtle saving indicator while `IsOptimistic` is `true`.
 - **Full DynamicData operators:** Any `LiveStream<T, TKey>` exposes `.Changes` (and implements `IObservable<IChangeSet<T, TKey>>` directly). After applying custom DynamicData operators (`GroupOn`, `TransformMany`, `DistinctValues`, aggregations), wrap back into a source-tracked stream with `.ToLiveStream(issues, projects)` so Blazor's `UseLiveQuery` continues tracking loading and error states.
 
 ---
@@ -337,7 +338,8 @@ builder.Services.AddLiveSet()
             var issues = ctx.Services.GetRequiredService<ILiveTable<Issue, Guid>>();
             var api = ctx.Services.GetRequiredService<ApiClient>();
             var saved = await api.AssignIssueAsync(cmd.IssueId, cmd.AssigneeId, ctx.CancellationToken);
-            ctx.WriteUpsert(issues, saved);
+            // Await ElectricSQL shape txid fence (on LiveSet.Fetch tables, call ctx.WriteUpsert(issues, saved) instead):
+            await ctx.WaitForTxAsync(issues, saved.TxId);
         });
 ```
 
@@ -545,6 +547,13 @@ internal sealed class SseLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>
                     await foreach (var batch in reader(stream, cts.Token))
                     {
                         observer.OnNext(batch);
+                    }
+
+                    // Spec §5: an unexpected stream close terminates the sync source with OnError so the table
+                    // surfaces Error (or build a reconnect loop inside Batches before faulting):
+                    if (!cts.IsCancellationRequested)
+                    {
+                        observer.OnError(new EndOfStreamException($"SSE stream '{endpoint}' closed."));
                     }
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested)

@@ -290,7 +290,11 @@ using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(
         // Debounce merges rapid edits into one persist call:
         var latest = ctx.MutationsFor(todos)[^1];
         var saved = await api.RenameTodoAsync(latest.Key, latest.Modified!.Title, ctx.CancellationToken);
-        todos.WriteUpsert(saved); // Fetch direct write (or await ctx.WaitForTxAsync(todos, FetchRefresh.Now); use saved.TxId on ElectricSQL .Shape tables)
+
+        // LiveSet.Fetch direct write (or await ctx.WaitForTxAsync(todos, FetchRefresh.Now)):
+        ctx.Transactions[^1].WriteUpsert(todos, saved);
+        // On LiveSet.ElectricSql (.Shape) tables, await the Postgres txid instead:
+        // await ctx.WaitForTxAsync(todos, saved.TxId);
     },
     strategy: LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(300)));
 
