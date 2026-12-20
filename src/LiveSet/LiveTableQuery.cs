@@ -398,8 +398,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         }
         var hasClientVisibility = _table is ILiveSubsetTable<TRow, TKey> { HasClientVisibilityFilter: true };
         var customBroadened = directSubset?.Where is { } cWhere
-            && LiveWhereNode.ContainsCustom(cWhere)
-            && !trustsCustomWhere;
+            && (LiveWhereNode.ContainsLocalCustom(cWhere) || (!trustsCustomWhere && LiveWhereNode.ContainsCustom(cWhere)));
         var whereWasBroadened = hasClientVisibility || customBroadened || _inMemoryFilter is not null || _reactiveInMemoryFilter is not null;
 
         if (_where is not null)

@@ -42,12 +42,11 @@ public sealed class LiveSubsetOptions
 
     /// <summary>
     /// When <see langword="true"/>, a custom server-backed <see cref="LiveSyncMode.OnDemand"/> subset loader guarantees
-    /// that it evaluates <see cref="LiveWhereCustom{TPayload}"/> clauses on the server before applying <c>Limit</c>/<c>Offset</c>,
-    /// enabling predicate-less <see cref="LiveWhereNode.Custom{TPayload}(TPayload)"/> queries and server slice pushdown
-    /// alongside custom clauses. When <see langword="false"/> (default), <see cref="LiveWhereCustom{TPayload}"/> requires a
-    /// <c>localPredicate</c> and is treated as broadened so <c>Limit</c>/<c>Offset</c> stay client-side. Built-in
-    /// client-evaluated sources (<c>InMemory</c>, <c>Electric</c>, <c>Fetch</c>) always require a <c>localPredicate</c> and
-    /// withhold slices for custom clauses.
+    /// that it evaluates predicate-less <see cref="LiveWhereNode.Custom{TPayload}(TPayload)"/> clauses on the server before
+    /// applying <c>Limit</c>/<c>Offset</c>, enabling server-evaluated custom filters and server slice pushdown. Clauses that
+    /// carry a client <c>localPredicate</c> always withhold <c>Limit</c>/<c>Offset</c> for client-side slicing because
+    /// <c>localPredicate</c> may narrow the server payload's rows. Built-in client-evaluated sources (<c>InMemory</c>,
+    /// <c>Electric</c>, <c>Fetch</c>) always require a <c>localPredicate</c> and withhold slices for custom clauses.
     /// </summary>
     public bool TrustCustomWhere { get; set; }
 }
@@ -326,6 +325,16 @@ public abstract record LiveWhereNode
         _ => false,
     };
 
+    internal static bool ContainsLocalCustom(LiveWhereNode? node) => node switch
+    {
+        null => false,
+        ILiveWhereRowEvaluator { HasLocalEvaluator: true } => true,
+        LiveWhereNot n => ContainsLocalCustom(n.Operand),
+        LiveWhereAnd a => AnyLocalCustom(a.Clauses),
+        LiveWhereOr o => AnyLocalCustom(o.Clauses),
+        _ => false,
+    };
+
     internal static bool ContainsServerOnlyCustom(LiveWhereNode? node) => node switch
     {
         null => false,
@@ -341,6 +350,19 @@ public abstract record LiveWhereNode
         for (var i = 0; i < clauses.Count; i++)
         {
             if (ContainsCustom(clauses[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AnyLocalCustom(IReadOnlyList<LiveWhereNode> clauses)
+    {
+        for (var i = 0; i < clauses.Count; i++)
+        {
+            if (ContainsLocalCustom(clauses[i]))
             {
                 return true;
             }

@@ -336,6 +336,22 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Equal(["item:3"], otherCache.Keys);
         Assert.Equal(["item:2", "item:4"], erpTop2Cache.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
 
+        // 1b. Even when TrustCustomWhere = true, supplying a narrowing localPredicate withholds server Limit/Offset so
+        //     server-side Top-N on the payload ("tag=erp", whose top row is "item:2") cannot starve "item:4"!
+        var trustedWithLocalQuery = serverTable.Query(new LiveSubset(
+            where: LiveWhereNode.Custom<DynamicEntity, string>("tag=erp", static e => e.Id == "item:4"),
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 1));
+        Assert.Null(trustedWithLocalQuery.TranslateCurrentSubset().Limit);
+        using var trustedWithLocalCache = trustedWithLocalQuery.AsObservableCache();
+        Assert.Equal(["item:4"], trustedWithLocalCache.Keys);
+
+        using var trustedWithSecondLocalCache = serverTable.Query(new LiveSubset(
+            where: LiveWhereNode.Custom<DynamicEntity, string>("tag=erp", static e => e.Id == "item:1"),
+            orderBy: [new LiveOrderClause("rank", LiveSortDirection.Ascending)],
+            limit: 1)).AsObservableCache();
+        Assert.Equal(["item:1"], trustedWithSecondLocalCache.Keys);
+
         // 2. Pending optimistic insert without a localPredicate does NOT falsely leak into predicate-less Custom("tag=erp"),
         //    while pending optimistic update on an already server-retained row ("item:2") applies immediately!
         var nonMatchingInsertTx = serverTable.Insert(new DynamicEntity(
