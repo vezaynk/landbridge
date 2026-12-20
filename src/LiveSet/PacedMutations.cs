@@ -215,6 +215,27 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     // Groups handed to the runner whose persist hasn't started. They stay joinable (and recallable) until it starts.
     private readonly LinkedList<Group> _ready = new();
 
+    private enum WindowPhase
+    {
+        Closed,
+        Open,
+    }
+
+    private enum RunnerPhase
+    {
+        Stopped,
+        WaitingGap,
+        Persisting,
+    }
+
+    private enum GroupPhase
+    {
+        Staging,
+        Handed,
+        Closed,
+        FailedByPersist,
+    }
+
     private Action<TInput, ILiveTransactionBuilder> _onMutate;
     private Func<LivePacedContext, Task> _persist;
     private Group? _pending;
@@ -222,9 +243,8 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private Group? _armedGroup;
     private ITimer? _timer;
     private long _timerGeneration;
-    private bool _windowOpen;
-    private bool _running;
-    private bool _persisting;
+    private WindowPhase _windowPhase;
+    private RunnerPhase _runnerPhase;
     private long? _lastStart;
     private bool _disposed;
 
@@ -339,7 +359,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     // once, Gap() is zero) rather than arming a timer or taking a queued run back.
                     if (_disposed)
                     {
-                        if (commit is not null && !group.Handed && Enqueue(group, trailing: false))
+                        if (commit is not null && group.Phase == GroupPhase.Staging && Enqueue(group, trailing: false))
                         {
                             StartRunnerAfterThisSection();
                         }
@@ -426,7 +446,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             using (_scope.Enter())
             {
                 PruneDeadGroupsUnderGate();
-                return _timer is null;
+                return _windowPhase == WindowPhase.Closed;
             }
         }
     }
@@ -446,11 +466,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             }
 
             _disposed = true;
-            _timer?.Dispose();
-            _timer = null;
+            CloseWindowTimerUnderGate();
             PruneDeadGroupsUnderGate();
             var pending = _pending;
             _pending = null;
+            _waiting = null;
             start = pending is not null && pending.HasLiveMembers && Enqueue(pending, trailing: true);
         }
 
@@ -520,12 +540,17 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         if (_pending is null && _ready.Count == 0 && _armedGroup is { HasLiveMembers: false, FailedByPersist: false })
         {
             _armedGroup = null;
-            _timer?.Dispose();
-            _timer = null;
-            _timerGeneration++;
-            _windowOpen = false;
+            CloseWindowTimerUnderGate();
             _lastStart = null;
         }
+    }
+
+    private void CloseWindowTimerUnderGate()
+    {
+        _timer?.Dispose();
+        _timer = null;
+        _timerGeneration++;
+        _windowPhase = WindowPhase.Closed;
     }
 
     // Inside the scope's gate. Returns the group the call joins (null: dropped) and what admitting it does once it has
@@ -547,7 +572,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
             case LivePacingStrategy.PacingKind.Debounce:
             {
-                var leadingCall = _strategy.Leading && _timer is null && (!_strategy.Trailing || _waiting is null);
+                var leadingCall = _strategy.Leading && _windowPhase == WindowPhase.Closed && (!_strategy.Trailing || _waiting is null);
                 if (!leadingCall && !_strategy.Trailing)
                 {
                     // Dropped, but a call all the same: the burst goes on.
@@ -582,7 +607,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                     return (waiting, group =>
                     {
                         _ready.Remove(group);
-                        group.Handed = false;
+                        group.RecallToStaging();
                         _waiting = null;
                         _pending = group;
                         _armedGroup = group;
@@ -601,13 +626,13 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             }
 
             default: // Throttle
-                if (_strategy.Trailing && !_windowOpen && _pending is null && _waiting is { } queued)
+                if (_strategy.Trailing && _windowPhase == WindowPhase.Closed && _pending is null && _waiting is { } queued)
                 {
                     // The window closed, but the run it queued hasn't started yet: trailing calls keep joining it.
                     return (queued, null);
                 }
 
-                if (!_windowOpen)
+                if (_windowPhase == WindowPhase.Closed)
                 {
                     if (_strategy.Leading)
                     {
@@ -647,11 +672,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         }
     }
 
-    private void OpenWindow()
-    {
-        _windowOpen = true;
-        RestartTimer(OnThrottleElapsed, _strategy.Wait);
-    }
+    private void OpenWindow() => RestartTimer(OnThrottleElapsed, _strategy.Wait);
 
     // Inside the scope's gate. The callback is deferred through the gate (never inline in CreateTimer, which a zero wait or
     // a fake clock could do while this call is still inside it), and is ignored if the timer was replaced meanwhile.
@@ -660,6 +681,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     private void RestartTimer(Action<long> elapsed, TimeSpan due)
     {
         _timer?.Dispose();
+        _windowPhase = WindowPhase.Open;
         var generation = ++_timerGeneration;
         _timer = _time.CreateTimer(
             state =>
@@ -682,8 +704,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 return;
             }
 
-            _timer?.Dispose();
-            _timer = null;
+            CloseWindowTimerUnderGate();
             PruneDeadGroupsUnderGate();
             var pending = _strategy.Trailing ? _pending : null;
             _pending = null;
@@ -724,14 +745,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 if (!_disposed && remaining > TimeSpan.Zero)
                 {
                     // A queued run started persisting later than the original window start: keep the window open for its remaining cooldown.
-                    _windowOpen = true;
                     RestartTimer(OnThrottleElapsed, remaining);
                 }
                 else
                 {
-                    _timer?.Dispose();
-                    _timer = null;
-                    _windowOpen = false;
+                    CloseWindowTimerUnderGate();
                 }
             }
         }
@@ -745,19 +763,19 @@ public sealed class LivePacedMutations<TInput> : IDisposable
     // Inside the scope's gate. Hands a group to the serial runner; returns whether the caller must start the runner.
     private bool Enqueue(Group group, bool trailing)
     {
-        group.Handed = true;
+        group.MarkHanded();
         _ready.AddLast(group);
-        if (trailing || (_strategy.Kind != LivePacingStrategy.PacingKind.Queue && _strategy.Trailing && (_persisting || Gap() > TimeSpan.Zero)))
+        if (trailing || (_strategy.Kind != LivePacingStrategy.PacingKind.Queue && _strategy.Trailing && (_runnerPhase == RunnerPhase.Persisting || Gap() > TimeSpan.Zero)))
         {
             _waiting = group;
         }
 
-        if (_running)
+        if (_runnerPhase != RunnerPhase.Stopped)
         {
             return false;
         }
 
-        _running = true;
+        _runnerPhase = RunnerPhase.WaitingGap;
         return true;
     }
 
@@ -786,13 +804,14 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 PruneDeadGroupsUnderGate();
                 if (_ready.Count == 0)
                 {
-                    _running = false;
+                    _runnerPhase = RunnerPhase.Stopped;
                     return;
                 }
 
                 due = Gap();
                 if (due > TimeSpan.Zero)
                 {
+                    _runnerPhase = RunnerPhase.WaitingGap;
                     group = null!;
                     persist = null!;
                 }
@@ -814,12 +833,11 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                         continue;
                     }
 
-                    _persisting = true;
+                    _runnerPhase = RunnerPhase.Persisting;
                     _lastStart = _time.GetTimestamp();
                     _armedGroup = group;
                     if (!_disposed && _strategy.Kind == LivePacingStrategy.PacingKind.Throttle)
                     {
-                        _windowOpen = true;
                         RestartTimer(OnThrottleElapsed, _strategy.Wait);
                     }
 
@@ -851,7 +869,10 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             {
                 using (_scope.Enter())
                 {
-                    _persisting = false;
+                    if (_runnerPhase == RunnerPhase.Persisting)
+                    {
+                        _runnerPhase = RunnerPhase.WaitingGap;
+                    }
                 }
             }
         }
@@ -872,11 +893,9 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         private readonly List<(LiveTransactionContext Context, TaskCompletionSource Done)> _joined = [];
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _reserved;
-        private bool _closed;
-        private bool _failedByPersist;
 
-        /// <summary>Given to the runner (in <c>_ready</c> or already taken from it). Read and written inside the gate.</summary>
-        public bool Handed { get; set; }
+        /// <summary>Current lifecycle phase of the group. Read and written inside the gate.</summary>
+        public GroupPhase Phase { get; private set; } = GroupPhase.Staging;
 
         /// <summary>True when the group's persist callback threw while at least one member transaction was still live.</summary>
         public bool FailedByPersist
@@ -885,10 +904,14 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             {
                 using (_scope.Enter())
                 {
-                    return _failedByPersist;
+                    return Phase == GroupPhase.FailedByPersist;
                 }
             }
         }
+
+        public void MarkHanded() => Phase = GroupPhase.Handed;
+
+        public void RecallToStaging() => Phase = GroupPhase.Staging;
 
         /// <summary>No call has joined or is still staging (every admitted call failed to stage).</summary>
         public bool IsEmpty
@@ -987,7 +1010,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
         {
             using (_scope.Enter())
             {
-                _closed = true;
+                Phase = GroupPhase.Closed;
                 CheckReady();
             }
         }
@@ -1013,6 +1036,14 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             try
             {
                 await (persist(new LivePacedContext(members, cancel.Token)) ?? Task.CompletedTask).ConfigureAwait(false);
+                foreach (var member in members)
+                {
+                    if (member.HasPostPersistRefreshes)
+                    {
+                        await member.AwaitPostPersistRefreshesAsync().ConfigureAwait(false);
+                    }
+                }
+
                 if (members.Length > 1)
                 {
                     var mergedSet = new HashSet<LiveTransaction>(ReferenceEqualityComparer.Instance);
@@ -1045,7 +1076,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
                 {
                     if (_joined.Exists(static m => m.Context.Transaction.State != LiveTransactionState.Failed))
                     {
-                        _failedByPersist = true;
+                        Phase = GroupPhase.FailedByPersist;
                     }
                 }
 
@@ -1070,7 +1101,7 @@ public sealed class LivePacedMutations<TInput> : IDisposable
 
         private void CheckReady()
         {
-            if (_closed && _reserved == 0)
+            if (Phase is GroupPhase.Closed or GroupPhase.FailedByPersist && _reserved == 0)
             {
                 _ready.TrySetResult();
             }

@@ -44,7 +44,7 @@ using LiveSet.Blazor;
 using LiveSet.Fetch;
 
 public sealed record Project(Guid Id, string Name);
-public sealed record Todo(Guid Id, Guid? ProjectId, string Title, bool Done, DateTimeOffset CreatedAt);
+public sealed record Todo(Guid Id, Guid? ProjectId, Guid OwnerId, string Title, bool Done, DateTimeOffset CreatedAt);
 
 builder.Services.AddCascadingAuthenticationState(); // or any AuthenticationStateProvider
 builder.Services.AddLiveSet()
@@ -179,7 +179,7 @@ IObservable<Optional<Todo>> watched = todos.Watch(todoId);
 
 | Operator | Input | Pushdown & Evaluation |
 |---|---|---|
-| `table.Where(expr)` | `Expression<Func<TRow, bool>>` (optionally capturing `ReactiveVar<T>.Value` or explicit reactive streams) | Translates supported comparisons, string ops, `Contains`/`IN`, `&&`/`\|\|`/`!`, and null checks into a normalized `LiveSubset` for `.OnDemand()` / `.Progressive()` sources, and **always** evaluates the full C# predicate in memory. |
+| `table.Where(expr)` | `Expression<Func<TRow, bool>>` or `IObservable<Expression<Func<TRow, bool>>?>` | Translates supported comparisons, string ops, `Contains`/`IN`, `&&`/`\|\|`/`!`, and null checks into a normalized `LiveSubset` for `.OnDemand()` / `.Progressive()` sources (with stale-while-revalidate when reactive expressions change), and **always** evaluates the full C# predicate in memory. |
 | `table.Filter(fn)` | `Func<TRow, bool>` (+ up to 3 `IObservable<T>` parameters) | Runs arbitrary C# strictly in memory without changing the pushed-down subset cache key (withholds server `Limit`/`Offset` so client filtering happens before Top-N). |
 | `table.Query(subset)` | `LiveSubset` or `IObservable<LiveSubset>` | Drives filtering, ordering, and pagination directly from runtime ASTs (data grids, filter builders, SDUI), supporting `.DynamicColumns(...)` for dictionary-backed rows. |
 
@@ -196,28 +196,31 @@ var enriched = todos
 
 ### Equality indexes (`LiveIndex`)
 
-For hot in-memory equality lookups across many simultaneous components on `Eager` (or synced `Progressive`) tables, declare a `LiveIndex<TRow, TValue>` once. The table builds the index lazily on first subscription, updates only affected buckets per row change, and drops it when the last subscriber disposes (on `.OnDemand()` tables, use `table.Where(t => t.ProjectId == selectedProjectId)` instead so the subset is pushed down):
+For hot $O(1)$ equality lookups shared across many simultaneous components, declare a `LiveIndex<TRow, TValue>` once with `LiveIndex.By(...)`. The table builds the index lazily on first subscription, updates only affected buckets per row change, pushes down `project_id = ...` equality `LiveSubset` leases automatically on `.OnDemand()` / Phase-1 `.Progressive()` tables, and drops the index when the last subscriber disposes (delegate-only `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` is also available for computed keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()`):
 
 ```csharp
-public static readonly LiveIndex<Todo, Guid?> TodosByProject = new(t => t.ProjectId);
+public static readonly LiveIndex<Todo, Guid?> TodosByProject = LiveIndex.By((Todo t) => t.ProjectId);
 
-// Constant or reactive key lookup in O(1):
+// Constant or reactive key lookup in O(1) (with subset pushdown on OnDemand/Progressive):
 LiveStream<Todo, Guid> projectTodos = todos.Where(TodosByProject.Is(selectedProjectId));
 ```
 
-### Runtime filter ASTs & dynamic columns
+### Runtime expression streams, filter ASTs & dynamic columns
 
-When queries are constructed dynamically at runtime rather than via compile-time C# lambdas:
+When filter structure is composed dynamically at runtime rather than via a single static lambda, LiveSet supports both reactive `System.Linq.Expressions` trees and untyped `LiveSubset` ASTs:
 
 ```csharp
-// Optional: register dictionary-backed dynamic fields on the table builder
+// 1. Reactive LINQ expression trees (e.g., optional filter chips or Expression.AndAlso builders; null matches all rows):
+using var activePredicate = new ReactiveVar<Expression<Func<Todo, bool>>?>(t => !t.Done);
+LiveTableQuery<Todo, Guid> filteredTodos = todos.Where(activePredicate);
+
+// 2. Untyped LiveSubset ASTs + dictionary-backed dynamic columns (data grids, JSON filter descriptors, SDUI):
 builder.Services.AddLiveSet()
     .AddTable<DynamicRecord, Guid>(r => r.Id, t => t
         .Fetch(...)
         .DynamicColumns(r => r.Fields)
         .OnDemand(o => o.TrustSourceOrdering = true));
 
-// Drive a live query from a LiveSubset or IObservable<LiveSubset>:
 var subset = new LiveSubset(
     where: LiveWhereNode.And(
         LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "open"),
@@ -291,8 +294,8 @@ using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(
         var latest = ctx.MutationsFor(todos)[^1];
         var saved = await api.RenameTodoAsync(latest.Key, latest.Modified!.Title, ctx.CancellationToken);
 
-        // LiveSet.Fetch direct write (or await ctx.WaitForTxAsync(todos, FetchRefresh.Now)):
-        ctx.Transactions[^1].WriteUpsert(todos, saved);
+        // LiveSet.Fetch direct write (or await ctx.RefetchAsync(todos)):
+        ctx.WriteUpsert(todos, saved);
         // On LiveSet.ElectricSql (.Shape) tables, await the Postgres txid instead:
         // await ctx.WaitForTxAsync(todos, saved.TxId);
     },

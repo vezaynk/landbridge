@@ -2259,6 +2259,119 @@ public sealed class FetchDirectWriteTests
         public IObservable<ClaimsPrincipal> User => Observable.Never<ClaimsPrincipal>();
     }
 
+    [Fact]
+    public async Task PacedMutations_DirectWritesAndRefetch_RetireMergedTransactionsWithoutFlicker()
+    {
+        var serverRows = new List<Todo> { new(1, "initial", ServerVersion: 0), new(2, "remove-me", ServerVersion: 0) };
+        var fetchCalls = 0;
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>(t => t.Id, t => t
+                .Fetch(
+                    (_, _) =>
+                    {
+                        Interlocked.Increment(ref fetchCalls);
+                        lock (serverRows)
+                        {
+                            return Task.FromResult<IEnumerable<Todo>>(serverRows.ToArray());
+                        }
+                    },
+                    refetchAfterMutations: false)
+                .Public());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        var observedTitles = new List<(string Title, bool IsOptimistic)>();
+        using var metaSub = table.ConnectWithMetadata().Subscribe(cs =>
+        {
+            foreach (var c in cs)
+            {
+                if (c.Key == 1 && c.Reason != ChangeReason.Remove)
+                {
+                    observedTitles.Add((c.Current.Value.Title, c.Current.IsOptimistic));
+                }
+            }
+        });
+        await WaitUntil(() => table.IsSynced);
+        observedTitles.Clear();
+
+        // 1. Debounced updates: two merged calls on key 1 retired by a single ctx.WriteUpsert with a server-normalized title.
+        using var pacer = transactions.CreatePacedMutations<string>(
+            onMutate: (title, tx) => tx.Update(table, 1, r => r with { Title = title }),
+            persist: ctx =>
+            {
+                var latest = ctx.MutationsFor(table)[^1];
+                var normalized = new Todo(1, latest.Modified!.Title.ToUpperInvariant(), ServerVersion: 1);
+                ctx.WriteUpsert(table, normalized);
+                return Task.CompletedTask;
+            },
+            strategy: LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(25)));
+
+        var tx1 = pacer.Mutate("draft-1");
+        var tx2 = pacer.Mutate("draft-2");
+        await Task.WhenAll(tx1.IsPersisted, tx2.IsPersisted);
+
+        // Must never bounce back to "draft-1" or "draft-2" after "DRAFT-2" lands:
+        Assert.Equal(
+            [("draft-1", true), ("draft-2", true), ("DRAFT-2", false)],
+            observedTitles);
+        Assert.Equal(1, Volatile.Read(ref fetchCalls));
+
+        // 2. Debounced server-reassigned inserts + WriteDelete via ctx.WriteBatch:
+        using var batchPacer = transactions.CreatePacedMutations<int>(
+            onMutate: (tempId, tx) =>
+            {
+                if (tempId < 0)
+                {
+                    tx.Insert(table, new Todo(tempId, $"new-{tempId}"));
+                }
+                else
+                {
+                    tx.Delete(table, tempId);
+                }
+            },
+            persist: ctx =>
+            {
+                ctx.WriteBatch(table, b =>
+                {
+                    b.Upsert(new Todo(101, "assigned-101", ServerVersion: 2));
+                    b.Upsert(new Todo(102, "assigned-102", ServerVersion: 2));
+                    b.Delete(2);
+                });
+                return Task.CompletedTask;
+            },
+            strategy: LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(25)));
+
+        var b1 = batchPacer.Mutate(-1);
+        var b2 = batchPacer.Mutate(-2);
+        var b3 = batchPacer.Mutate(2);
+        await Task.WhenAll(b1.IsPersisted, b2.IsPersisted, b3.IsPersisted);
+
+        Assert.False(table.Lookup(-1).HasValue);
+        Assert.False(table.Lookup(-2).HasValue);
+        Assert.False(table.Lookup(2).HasValue);
+        Assert.Equal("assigned-101", table.Lookup(101).Value.Title);
+        Assert.Equal("assigned-102", table.Lookup(102).Value.Title);
+
+        // 3. RefetchAsync on LivePacedContext:
+        lock (serverRows)
+        {
+            serverRows.Clear();
+            serverRows.Add(new Todo(1, "from-refetch", ServerVersion: 9));
+        }
+
+        using var refetchPacer = transactions.CreatePacedMutations<string>(
+            onMutate: (title, tx) => tx.Update(table, 1, r => r with { Title = title }),
+            persist: async ctx => await ctx.RefetchAsync(table),
+            strategy: LivePacingStrategy.Queue());
+
+        await refetchPacer.Mutate("optimistic-before-refetch").IsPersisted;
+        Assert.Equal("from-refetch", table.Lookup(1).Value.Title);
+    }
+
     private sealed class NoopBatchObserver : IObserver<SyncBatch<Todo, int>>
     {
         public void OnCompleted()

@@ -21,8 +21,9 @@ builder.Services.AddLiveSet()
   inside a handler automatically skips the post-handler `RefetchAsync()` even with default `refetchAfterMutations: true`):
   - Inside `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch`: `ctx.WriteUpsert(savedRow)`, `ctx.WriteDelete(ctx.Key)`,
     `ctx.WriteBatch(b => { b.UpsertRange(saved); b.DeleteRange(deletedKeys); })`.
-  - Inside `ILiveTransactions.Execute(..., persist: async ctx => ...)`: `ctx.WriteUpsert(projects, payload.Project)` and
-    `ctx.WriteBatch(todos, b => ...)`.
+  - Inside `ILiveTransactions.Execute(..., persist: async ctx => ...)` or `CreatePacedMutations(..., persist: async ctx => ...)`:
+    `ctx.WriteUpsert(projects, payload.Project)`, `ctx.WriteDelete(todos, deletedId)`, `ctx.WriteBatch(todos, b => ...)`,
+    or `await ctx.RefetchAsync(todos)`.
   - Directly on an `ILiveTable<TRow, TKey>`: `table.WriteUpsert(row)`, `table.WriteDelete(key)`, `table.WriteBatch(...)`
     (the `WriteBatch` callback runs synchronously to stage the batch).
   - **Zero-flicker handoff & stale-poll protection.** Handler writes coordinate with the active `LiveTransaction`'s

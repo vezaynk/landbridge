@@ -169,7 +169,7 @@ What happens under the hood:
    ```csharp
    issues.Where(statusStream, (i, status) => i.Status == status)
    ```
-2. **Subset translation:** Supported fragments (`==`, `!=`, `<`, `<=`, `>`, `>=`, `null` checks, `&&`, `||`, `!`, `bool` members, `string.StartsWith`/`Contains`/`EndsWith`/`Equals`, and `collection.Contains(i.Col)`) normalize into a structural `LiveSubset` value record.
+2. **Subset translation:** Supported fragments (`==`, `!=`, relational `<`, `<=`, `>`, `>=` on numeric, temporal, `bool`, and `Guid` types, `null` checks, `&&`, `||`, `!`, `bool` members, `string.StartsWith`/`Contains`/`EndsWith`/`Equals`, and `collection.Contains(i.Col)`) normalize into a structural `LiveSubset` value record. Relational `<`, `<=`, `>`, `>=` comparisons on `string`, `char`, `enum`, `float`, and `double` broaden conservatively and evaluate in memory so database collation, enum representation, or IEEE 754 `NaN` differences never drop matching rows (equality `==`/`!=` still pushes down).
 3. **Conservative broadening vs. Strict mode:** If part of a `Where` expression calls a custom C# helper method that cannot be pushed down, LiveSet safely broadens the pushed-down `LiveSubset` (for example, dropping the untranslatable `AND` conjunct from the server request) and enforces the full C# predicate in memory.
    - Set `o.OnUntranslated = frag => logger.LogDebug(...)` in `.OnDemand(o => ...)` to log broadened fragments.
    - Set `o.Strict = true` to throw `LiveSubsetTranslationException` whenever a `Where` or `OrderBy` fragment cannot be pushed down.
@@ -190,30 +190,48 @@ var fuzzyMatches = issues
 
 When `.Filter(...)` is attached to a `LiveTableQuery`, LiveSet automatically withholds `Limit`/`Offset` from the server subset request so client filtering runs *before* Top-N slicing.
 
-### Runtime Filter ASTs (`Query(LiveSubset)`)
+### Runtime Expression Streams & Filter ASTs
 
-For dynamic data grids, user-built filter bars, or server-driven UIs where columns aren't known at compile time, construct `LiveSubset` directly (or pass an `IObservable<LiveSubset>`):
+When filter *structure* varies dynamically at runtime (optional filter chips, composable `Expression.AndAlso` / PredicateBuilder trees, data grids, or server-driven UIs), LiveSet supports both reactive `System.Linq.Expressions` trees and untyped `LiveSubset` ASTs:
 
-```csharp
-var subsetStream = filterBarState.Changes.Select(f => new LiveSubset(
-    where: LiveWhereNode.And(
-        f.Status is not null
-            ? LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, f.Status)
-            : null,
-        f.Priorities is { Count: > 0 }
-            ? LiveWhereNode.In("priority", f.Priorities.Cast<object>())
-            : null,
-        !string.IsNullOrWhiteSpace(f.Search)
-            ? LiveWhereNode.StringMatch("title", LiveStringOperator.Contains, f.Search, StringComparison.OrdinalIgnoreCase)
-            : null),
-    orderBy: [new LiveOrderClause(f.SortColumn, f.Descending ? LiveSortDirection.Descending : LiveSortDirection.Ascending)],
-    limit: f.PageSize,
-    offset: f.PageIndex * f.PageSize));
+1. **Reactive LINQ expression streams (`Where(IObservable<Expression<Func<TRow, bool>>?>)`):**
+   Keep compile-time type safety while swapping entire `Expression<Func<TRow, bool>>?` trees reactively (emitting `null` matches all rows; any `ReactiveVar<T>.Value` accessed inside an emitted tree is also tracked automatically):
 
-LiveTableQuery<Issue, Guid> gridQuery = issues.Query(subsetStream);
-```
+   ```csharp
+   using var dynamicPredicate = new ReactiveVar<Expression<Func<Issue, bool>>?>(i => i.Status == "open");
 
-`LiveSubset` and `LiveWhereNode` implement deep structural equality: if two components build equivalent `LiveSubset` trees, LiveSet collapses them into a single shared subset request. Column names in `LiveSubset` must match a resolved property on `TRow` or be backed by `.DynamicColumns(...)` (unknown column names broaden conservatively).
+   LiveTableQuery<Issue, Guid> filtered = issues
+       .Where(dynamicPredicate)
+       .OrderByDescending(i => i.Priority)
+       .Limit(50);
+
+   // Later — translates & pushes down the new subset with stale-while-revalidate continuity:
+   dynamicPredicate.Value = i => (i.Status == "open" || i.Status == "in_progress") && i.Priority >= 2;
+   ```
+
+2. **Untyped filter ASTs (`Query(LiveSubset)` / `Query(IObservable<LiveSubset>)`):**
+   When column names are only known as strings at runtime (e.g., JSON filter descriptors or `.DynamicColumns(...)` dictionaries) or when you want to emit `Where`, `OrderBy`, `Limit`, and `Offset` together as one structural record:
+
+   ```csharp
+   var subsetStream = filterBarState.Changes.Select(f => new LiveSubset(
+       where: LiveWhereNode.And(
+           f.Status is not null
+               ? LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, f.Status)
+               : null,
+           f.Priorities is { Count: > 0 }
+               ? LiveWhereNode.In("priority", f.Priorities.Cast<object>())
+               : null,
+           !string.IsNullOrWhiteSpace(f.Search)
+               ? LiveWhereNode.StringMatch("title", LiveStringOperator.Contains, f.Search, StringComparison.OrdinalIgnoreCase)
+               : null),
+       orderBy: [new LiveOrderClause(f.SortColumn, f.Descending ? LiveSortDirection.Descending : LiveSortDirection.Ascending)],
+       limit: f.PageSize,
+       offset: f.PageIndex * f.PageSize));
+
+   LiveTableQuery<Issue, Guid> gridQuery = issues.Query(subsetStream);
+   ```
+
+`LiveSubset` and `LiveWhereNode` implement deep structural equality: if two components build equivalent `LiveSubset` trees (whether via `Where(...)` or `Query(...)`), LiveSet collapses them into a single shared subset request. Column names in `LiveSubset` must match a resolved property on `TRow` or be backed by `.DynamicColumns(...)` (unknown column names broaden conservatively in both positive and negated positions).
 
 ### Relational Joins (`LeftJoin` & `InnerJoin`)
 
@@ -235,25 +253,25 @@ LiveStream<IssueCardView, Guid> cards = issues
 
 ### Equality Indexes (`LiveIndex<TRow, TValue>`)
 
-When dozens of components filter the same `Eager` (or synced `Progressive`) table by an equality key in memory (for example, each Kanban column or tree node rendering its own children), declare a shared `LiveIndex`:
+When dozens of components filter the same table by an equality key (for example, each Kanban column or tree node rendering its own children), declare a shared `LiveIndex` with `LiveIndex.By(...)`:
 
 ```csharp
-public static readonly LiveIndex<Issue, string> IssuesByStatus = new(i => i.Status);
+public static readonly LiveIndex<Issue, string> IssuesByStatus = LiveIndex.By((Issue i) => i.Status);
 
 // Static lookup:
 var backlog = issues.Where(IssuesByStatus.Is("backlog"));
 
-// Reactive lookup (switches groups in O(1) when activeTab emits):
+// Reactive lookup (switches O(1) hash buckets, with stale-while-revalidate subset pushdown on OnDemand/Progressive):
 var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 ```
 
-> **`.OnDemand()` note:** `LiveIndex` (like raw `table.Connect()` and `table.Lookup(key)`) reads rows already materialized in memory and does not lease subsets. On `.OnDemand()` tables, use `table.Where(i => i.Status == ...)` for filtered views and `table.Watch(key)` (or `UseLiveRow`) for single-row lookups so the subset request is pushed down to the source.
+> **Expression vs. delegate indexes:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
 
 ### Point Lookups, Single-Row Streams, Optimistic Metadata & DynamicData Escape Hatch
 
-- **Point read:** `Optional<Issue> row = issues.Lookup(issueId);`
-- **Full snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();`
-- **Reactive single-row watch:** `IObservable<Optional<Issue>> stream = issues.Watch(issueId);` (on `.OnDemand()` / `.Progressive()` tables, automatically pushes down a `key == issueId` subset query!).
+- **Point read:** `Optional<Issue> row = issues.Lookup(issueId);` (reads currently materialized effective rows in memory without leasing subsets).
+- **In-memory snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();` (returns currently materialized effective rows in memory without leasing `LiveSubset.All`; on `.OnDemand()` tables, subscribe to `issues.Query()` when you want to fetch all rows).
+- **Reactive single-row watch:** `IObservable<Optional<Issue>> stream = issues.Watch(issueId);` (on `.OnDemand()` / `.Progressive()` tables, automatically pushes down a `key == issueId` subset query for mapped non-floating-point primary keys, falling back to `LiveSubset.All` for computed or `float`/`double` keys).
 - **Optimistic row metadata:** `issues.QueryWithMetadata()` (or `issues.ConnectWithMetadata()` on `Eager` / synced `Progressive` tables; on `.OnDemand()` tables use `QueryWithMetadata()`, which leases `LiveSubset.All`, since raw `ConnectWithMetadata()` observes only in-memory rows) streams `LiveItem<Issue>(Value, IsOptimistic)` so UI rows can render a subtle saving indicator while `IsOptimistic` is `true`.
 - **Full DynamicData operators:** Any `LiveStream<T, TKey>` exposes `.Changes` (and implements `IObservable<IChangeSet<T, TKey>>` directly). After applying custom DynamicData operators (`GroupOn`, `TransformMany`, `DistinctValues`, aggregations), wrap back into a source-tracked stream with `.ToLiveStream(issues, projects)` so Blazor's `UseLiveQuery` continues tracking loading and error states.
 
@@ -361,8 +379,10 @@ Disposing a `LivePacedMutations<TInput>` immediately flushes any pending coalesc
 
 When using `.Fetch(...)`, you don't need to re-download an entire collection after a `POST`/`PATCH`/`DELETE` or when an out-of-band SignalR/SSE notification arrives:
 
-- **Inside `OnInsert` / `OnUpdate` / `OnDelete` / `OnBatch` / `ILiveTransactions`:**
-  Call `ctx.WriteUpsert(authoritativeRow)`, `ctx.WriteDelete(key)`, or `ctx.WriteBatch(b => ...)`. LiveSet skips the post-handler full-table refetch, retires the optimistic transaction seamlessly in the same turn, and stamps the written key with a monotonic sequence fence so an already-in-flight background poll cannot overwrite your fresher mutation with a stale response.
+- **Inside single-table `OnInsert` / `OnUpdate` / `OnDelete` / `OnBatch` handlers:**
+  Call `ctx.WriteUpsert(authoritativeRow)`, `ctx.WriteDelete(key)`, or `ctx.WriteBatch(b => ...)` (or `await ctx.RefetchAsync()`). LiveSet skips the post-handler full-table refetch, retires the optimistic transaction seamlessly in the same turn, and stamps the written key with a monotonic sequence fence so an already-in-flight background poll cannot overwrite your fresher mutation with a stale response.
+- **Inside multi-table `ILiveTransactions` (`Execute` / `AddAction`) and `LivePacedMutations` (`CreatePacedMutations` / `UsePacedMutations`) `persist` callbacks:**
+  Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefetchAsync(table)`.
 - **Outside handlers (e.g., SignalR/WebSocket push listener):**
   Call `table.WriteUpsert(row)`, `table.WriteDelete(key)`, or `table.WriteBatch(b => ...)` directly on `ILiveTable<TRow, TKey>`, or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
 

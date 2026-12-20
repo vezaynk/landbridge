@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
@@ -607,5 +608,125 @@ public sealed class DynamicSubsetAndKeyedTableTests
             resolver,
             Comparer<DynamicEntity>.Create(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id)));
         Assert.Equal(["item:a", "item:m"], keyTieBroken.Select(static r => r.Id));
+    }
+
+    [Fact]
+    public async Task UnmappedColumns_UnderNegationAndDeMorgan_BroadenConservativelyInsteadOfDroppingRows()
+    {
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        source.Default.Reset([
+            new Todo(1, "Open A", Done: false, ProjectId: 10),
+            new Todo(2, "Done B", Done: true, ProjectId: 20),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>("eager", t => t.Id, t => t.InMemory(source))
+            .AddTable<Todo, int>("ondemand", t => t.Id, t => t.InMemory(source).OnDemand());
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var eager = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("eager");
+        var onDemand = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("ondemand");
+
+        foreach (var table in new[] { eager, onDemand })
+        {
+            // 1. IsNotNull("unmapped_col") is LiveWhereNot(LiveWhereIsNull("unmapped_col")): must broaden to keep all rows!
+            using var notNullCache = table.Query(new LiveSubset(where: LiveWhereNode.IsNotNull("unmapped_col"))).AsObservableCache();
+            Assert.Equal([1, 2], notNullCache.Keys.OrderBy(static k => k));
+
+            // 2. Not(Compare("unmapped_col", Equal, "x")) must broaden to keep all rows!
+            using var notEqCache = table.Query(new LiveSubset(
+                where: LiveWhereNode.Not(LiveWhereNode.Compare("unmapped_col", LiveComparisonOperator.Equal, "x")))).AsObservableCache();
+            Assert.Equal([1, 2], notEqCache.Keys.OrderBy(static k => k));
+
+            // 3. De Morgan !(Done == true && unmapped == "x") === (Done != true || unmapped != "x"):
+            //    Id=1 has Done==false (already true), Id=2 has Done==true but unmapped!=x broadens to true -> keeps [1, 2]!
+            using var notAndCache = table.Query(new LiveSubset(
+                where: LiveWhereNode.Not(LiveWhereNode.And(
+                    LiveWhereNode.Compare(nameof(Todo.Done), LiveComparisonOperator.Equal, true, columnCanBeNull: false),
+                    LiveWhereNode.Compare("unmapped_col", LiveComparisonOperator.Equal, "x"))!))).AsObservableCache();
+            Assert.Equal([1, 2], notAndCache.Keys.OrderBy(static k => k));
+
+            // 4. De Morgan !(Done == true || unmapped == "x") === (Done != true && unmapped != "x"):
+            //    Id=2 has Done==true (definitely false regardless of unmapped!), Id=1 has Done==false && broadened true -> keeps [1]!
+            using var notOrCache = table.Query(new LiveSubset(
+                where: LiveWhereNode.Not(LiveWhereNode.Or(
+                    LiveWhereNode.Compare(nameof(Todo.Done), LiveComparisonOperator.Equal, true, columnCanBeNull: false),
+                    LiveWhereNode.Compare("unmapped_col", LiveComparisonOperator.Equal, "x"))!))).AsObservableCache();
+            Assert.Equal([1], notOrCache.Keys.OrderBy(static k => k));
+        }
+    }
+
+    [Fact]
+    public async Task ReactiveWhereExpressionStream_PushesDownRuntimeBuiltExpressions_WithStaleWhileRevalidate_AndComposesWithSubsets()
+    {
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        source.Default.Reset([
+            new Todo(1, "Alpha", Done: false, ProjectId: 10),
+            new Todo(2, "Beta", Done: true, ProjectId: 10),
+            new Todo(3, "Gamma", Done: false, ProjectId: 20),
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet()
+            .AddTable<Todo, int>("eager", t => t.Id, t => t.InMemory(source))
+            .AddTable<Todo, int>("ondemand", t => t.Id, t => t.InMemory(source).OnDemand());
+
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var eager = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("eager");
+        var onDemand = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("ondemand");
+
+        static Expression<Func<Todo, bool>> BuildRuntimeProjectPredicate(int projectId)
+        {
+            var param = Expression.Parameter(typeof(Todo), "t");
+            var prop = Expression.Property(param, nameof(Todo.ProjectId));
+            var body = Expression.Equal(prop, Expression.Constant(projectId));
+            return Expression.Lambda<Func<Todo, bool>>(body, param);
+        }
+
+        using var exprVar = new ReactiveVar<Expression<Func<Todo, bool>>?>(BuildRuntimeProjectPredicate(10));
+
+        var onDemandQuery = onDemand.Where(exprVar);
+        Assert.Equal(
+            new LiveSubset(where: LiveWhereNode.Compare(nameof(Todo.ProjectId), LiveComparisonOperator.Equal, 10, columnCanBeNull: false)),
+            onDemandQuery.TranslateCurrentSubset());
+
+        source.Default.DeferSubsetLoads = true;
+        using var onDemandCache = onDemandQuery.AsObservableCache();
+        using var eagerCache = eager.Where(exprVar).AsObservableCache();
+
+        Assert.Equal([1, 2], eagerCache.Keys.OrderBy(static k => k));
+        Assert.Empty(onDemandCache.Keys);
+
+        source.Default.CompleteDeferredSubsets();
+        Assert.Equal([1, 2], onDemandCache.Keys.OrderBy(static k => k));
+
+        // Swap entire runtime-built Expression tree to ProjectId == 20 while deferred:
+        // Eager updates immediately; OnDemand keeps [1, 2] displayed until the ProjectId == 20 subset loads!
+        exprVar.Value = BuildRuntimeProjectPredicate(20);
+        Assert.Equal([3], eagerCache.Keys.OrderBy(static k => k));
+        Assert.Equal([1, 2], onDemandCache.Keys.OrderBy(static k => k));
+        Assert.Equal(2, source.Default.ActiveSubsets.Count);
+
+        source.Default.CompleteDeferredSubsets();
+        Assert.Equal([3], onDemandCache.Keys.OrderBy(static k => k));
+        Assert.True(SpinWait.SpinUntil(() => source.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+
+        // Emit an expression that itself captures an inner ReactiveVar<bool>.Value, AND clear back to null (match all):
+        source.Default.DeferSubsetLoads = false;
+        using var innerDone = new ReactiveVar<bool>(false);
+        exprVar.Value = t => t.Done == innerDone.Value;
+        Assert.Equal([1, 3], onDemandCache.Keys.OrderBy(static k => k));
+        Assert.Equal([1, 3], eagerCache.Keys.OrderBy(static k => k));
+
+        innerDone.Value = true;
+        Assert.Equal([2], onDemandCache.Keys.OrderBy(static k => k));
+        Assert.Equal([2], eagerCache.Keys.OrderBy(static k => k));
+
+        exprVar.Value = null;
+        Assert.Equal([1, 2, 3], onDemandCache.Keys.OrderBy(static k => k));
+        Assert.Equal([1, 2, 3], eagerCache.Keys.OrderBy(static k => k));
     }
 }

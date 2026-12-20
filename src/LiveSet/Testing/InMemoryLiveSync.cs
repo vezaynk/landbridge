@@ -219,10 +219,10 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                 {
                     foreach (var slot in _subsets.Values)
                     {
-                        if (slot.HasLoaded && slot.Listeners.Count > 0)
+                        if (slot.State is SubsetSlotState.Loaded && slot.Listeners.Count > 0)
                         {
                             var snap = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver, _keyTieBreaker);
-                            slot.CachedRows = snap;
+                            slot.State = new SubsetSlotState.Loaded(snap);
                             if (batch.IsReset || slot.Subset.Limit.HasValue || slot.Subset.Offset is > 0)
                             {
                                 (subsetRefreshes ??= []).Add(([.. slot.Listeners.Select(static l => l.OnSnapshot)], snap));
@@ -520,20 +520,26 @@ public sealed class InMemoryLiveSync<TRow, TKey>
                 {
                     if (!_subsets.TryGetValue(subset, out var slot))
                     {
-                        slot = new SubsetSlot(subset);
+                        var initialState = _deferSubsetLoads
+                            ? (SubsetSlotState)new SubsetSlotState.Deferred()
+                            : new SubsetSlotState.Loaded(LiveSubsetEvaluator.Evaluate(_rows.Values, subset, _columnResolver, _keyTieBreaker));
+                        slot = new SubsetSlot(subset, initialState);
                         _subsets[subset] = slot;
                         _subsetLoadCount++;
-                        if (!_deferSubsetLoads)
-                        {
-                            slot.CachedRows = LiveSubsetEvaluator.Evaluate(_rows.Values, subset, _columnResolver, _keyTieBreaker);
-                            slot.HasLoaded = true;
-                        }
                     }
 
-                    slot.Listeners.Add(listener);
-                    if (slot.HasLoaded && slot.CachedRows is not null)
+                    switch (slot.State)
                     {
-                        immediateSnapshot = slot.CachedRows;
+                        case SubsetSlotState.Faulted faulted:
+                            immediateError = faulted.Error;
+                            break;
+                        case SubsetSlotState.Loaded loaded:
+                            slot.Listeners.Add(listener);
+                            immediateSnapshot = loaded.Rows;
+                            break;
+                        case SubsetSlotState.Deferred:
+                            slot.Listeners.Add(listener);
+                            break;
                     }
                 }
             }
@@ -576,11 +582,10 @@ public sealed class InMemoryLiveSync<TRow, TKey>
             {
                 foreach (var slot in _subsets.Values)
                 {
-                    if (!slot.HasLoaded && slot.Listeners.Count > 0)
+                    if (slot.State is SubsetSlotState.Deferred && slot.Listeners.Count > 0)
                     {
                         var rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver, _keyTieBreaker);
-                        slot.CachedRows = rows;
-                        slot.HasLoaded = true;
+                        slot.State = new SubsetSlotState.Loaded(rows);
                         (deliveries ??= []).Add(([.. slot.Listeners.Select(static l => l.OnSnapshot)], rows));
                     }
                 }
@@ -609,11 +614,10 @@ public sealed class InMemoryLiveSync<TRow, TKey>
             IReadOnlyList<TRow>? rows = null;
             lock (_gate)
             {
-                if (_subsets.TryGetValue(subset, out var slot) && !slot.HasLoaded && slot.Listeners.Count > 0)
+                if (_subsets.TryGetValue(subset, out var slot) && slot.State is SubsetSlotState.Deferred && slot.Listeners.Count > 0)
                 {
                     rows = LiveSubsetEvaluator.Evaluate(_rows.Values, slot.Subset, _columnResolver, _keyTieBreaker);
-                    slot.CachedRows = rows;
-                    slot.HasLoaded = true;
+                    slot.State = new SubsetSlotState.Loaded(rows);
                     callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
                 }
             }
@@ -642,8 +646,9 @@ public sealed class InMemoryLiveSync<TRow, TKey>
             Action<Exception>[]? callbacks = null;
             lock (_gate)
             {
-                if (_subsets.TryGetValue(subset, out var slot) && !slot.HasLoaded && slot.Listeners.Count > 0)
+                if (_subsets.TryGetValue(subset, out var slot) && slot.State is SubsetSlotState.Deferred && slot.Listeners.Count > 0)
                 {
+                    slot.State = new SubsetSlotState.Faulted(error);
                     callbacks = [.. slot.Listeners.Select(static l => l.OnError)];
                 }
             }
@@ -664,14 +669,21 @@ public sealed class InMemoryLiveSync<TRow, TKey>
 
     private sealed record SubsetListener(Action<IReadOnlyList<TRow>> OnSnapshot, Action<Exception> OnError);
 
-    private sealed class SubsetSlot(LiveSubset subset)
+    private abstract record SubsetSlotState
+    {
+        public sealed record Deferred : SubsetSlotState;
+
+        public sealed record Loaded(IReadOnlyList<TRow> Rows) : SubsetSlotState;
+
+        public sealed record Faulted(Exception Error) : SubsetSlotState;
+    }
+
+    private sealed class SubsetSlot(LiveSubset subset, SubsetSlotState initialState)
     {
         public LiveSubset Subset { get; } = subset;
 
         public List<SubsetListener> Listeners { get; } = [];
 
-        public IReadOnlyList<TRow>? CachedRows { get; set; }
-
-        public bool HasLoaded { get; set; }
+        public SubsetSlotState State { get; set; } = initialState;
     }
 }

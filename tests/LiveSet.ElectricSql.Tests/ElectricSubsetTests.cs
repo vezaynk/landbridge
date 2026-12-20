@@ -662,6 +662,108 @@ public sealed class ElectricSubsetTests
         Assert.Equal([idHigh], top1.Items.Select(r => r.Id));
     }
 
+    [Fact]
+    public async Task OnStreamError_ClearsMaterializedRows_AndCancelsInFlightSubsetLoads()
+    {
+        var rowId = Guid.NewGuid();
+        var failLivePoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failInitialSync = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            var table = ctx.Request.Query["table"].ToString();
+            if (ctx.Request.Query.ContainsKey("subset__where"))
+            {
+                ctx.Response.Headers["electric-handle"] = $"h-{table}";
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                ctx.Response.ContentType = "application/json";
+                var rowJson = FakeElectric.Insert($"r/{rowId}", rowId, "zombie-check", "busy", 1);
+                await ctx.Response.WriteAsync(
+                    $$$"""{"metadata":{"snapshot_mark":1,"database_lsn":"1","xmin":"1","xmax":"10","xip_list":[]},"data":[{{{rowJson}}}]}""");
+                return;
+            }
+
+            var offset = ctx.Request.Query["offset"].ToString();
+            if (table == "runners_inflight")
+            {
+                await failInitialSync.Task.WaitAsync(ctx.RequestAborted);
+                ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await ctx.Response.WriteAsync("unauthorized");
+                return;
+            }
+
+            if (offset == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-err", offset: "0_0", cursor: "0_0");
+                return;
+            }
+
+            try
+            {
+                await failLivePoll.Task.WaitAsync(ctx.RequestAborted);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await ctx.Response.WriteAsync("unauthorized");
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var subset = new LiveSubset(where: LiveWhereNode.Compare("status", LiveComparisonOperator.Equal, "busy", columnCanBeNull: false));
+
+        // 1. Loaded subset materializes rows, then unrecoverable stream error clears all materialized state.
+        var coordinator1 = ElectricSubsetCoordinator<FakeRunnerRow, Guid>.GetOrCreate(
+            client,
+            new ShapeStreamOptions { Table = "runners_loaded" },
+            TestElectricJsonContext.Default.FakeRunnerRow,
+            static r => r.Id,
+            TimeProvider.System);
+
+        var loadedSnapshot = new TaskCompletionSource<IReadOnlyList<FakeRunnerRow>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var streamFaulted1 = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var batchSub1 = coordinator1.SubscribeBatches(System.Reactive.Observer.Create<SyncBatch<FakeRunnerRow, Guid>>(
+            _ => { },
+            ex => streamFaulted1.TrySetResult(ex)));
+        using var lease1 = coordinator1.SubscribeSubset(
+            subset,
+            rows => loadedSnapshot.TrySetResult(rows),
+            _ => { });
+
+        var initialRows = await loadedSnapshot.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(initialRows);
+        Assert.Equal(1, coordinator1.MaterializedRowCount);
+
+        failLivePoll.TrySetResult();
+        await streamFaulted1.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, coordinator1.MaterializedRowCount);
+
+        // 2. In-flight Loading subset slot is cancelled and faulted when stream errors during catch-up, leaving 0 materialized rows.
+        var coordinator2 = ElectricSubsetCoordinator<FakeRunnerRow, Guid>.GetOrCreate(
+            client,
+            new ShapeStreamOptions { Table = "runners_inflight" },
+            TestElectricJsonContext.Default.FakeRunnerRow,
+            static r => r.Id,
+            TimeProvider.System);
+
+        var streamFaulted2 = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subsetFaulted2 = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var batchSub2 = coordinator2.SubscribeBatches(System.Reactive.Observer.Create<SyncBatch<FakeRunnerRow, Guid>>(
+            _ => { },
+            ex => streamFaulted2.TrySetResult(ex)));
+        using var lease2 = coordinator2.SubscribeSubset(
+            subset,
+            _ => { },
+            ex => subsetFaulted2.TrySetResult(ex));
+
+        failInitialSync.TrySetResult();
+        await streamFaulted2.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await subsetFaulted2.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, coordinator2.MaterializedRowCount);
+    }
+
     /// <summary>
     /// Offset-indexed fake Electric change log so a long-poll aborted by <see cref="ShapeStream.RequestSnapshotAsync"/>'s
     /// snapshot pause (<c>_requestCts.Cancel()</c>) re-serves any entries committed at or after the client's offset upon

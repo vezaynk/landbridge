@@ -40,14 +40,25 @@ internal sealed class StorageWatch : IDisposable
         LogLevel.Warning, new EventId(5, "ChangeFailed"),
         "Couldn't apply a change another tab made to {Target}.");
 
+    private abstract record WatchState
+    {
+        public sealed record Importing : WatchState;
+
+        public sealed record Subscribing(DotNetObjectReference<StorageWatch> Self) : WatchState;
+
+        public sealed record Active(DotNetObjectReference<StorageWatch> Self, IJSObjectReference Handle) : WatchState;
+
+        public sealed record Inactive : WatchState;
+
+        public sealed record Disposed : WatchState;
+    }
+
     private readonly Lock _gate = new();
     private readonly TaskCompletionSource _listening = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly string _target;
     private readonly Func<string?, Task> _onChanged;
     private readonly ILogger _logger;
-    private DotNetObjectReference<StorageWatch>? _self;
-    private IJSObjectReference? _handle;
-    private bool _disposed;
+    private WatchState _state = new WatchState.Importing();
 
     private StorageWatch(string target, Func<string?, Task> onChanged, ILogger logger)
     {
@@ -75,7 +86,7 @@ internal sealed class StorageWatch : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed)
+            if (_state is WatchState.Disposed)
             {
                 return;
             }
@@ -95,20 +106,27 @@ internal sealed class StorageWatch : IDisposable
 
     public void Dispose()
     {
-        IJSObjectReference? handle;
-        DotNetObjectReference<StorageWatch>? self;
+        IJSObjectReference? handle = null;
+        DotNetObjectReference<StorageWatch>? self = null;
         lock (_gate)
         {
-            if (_disposed)
+            switch (_state)
             {
-                return;
+                case WatchState.Disposed:
+                    return;
+                case WatchState.Active active:
+                    handle = active.Handle;
+                    self = active.Self;
+                    break;
+                case WatchState.Subscribing:
+                    // StartAsync is mid-InvokeAsync and retains ownership of Self until InvokeAsync settles so JS
+                    // interop never sees a disposed DotNetObjectReference mid-call; seeing Disposed afterwards,
+                    // StartAsync releases (handle, self) or self itself.
+                    break;
             }
 
-            _disposed = true;
+            _state = new WatchState.Disposed();
             _listening.TrySetResult();
-            handle = _handle;
-            self = _self;
-            _handle = null;
         }
 
         if (handle is not null)
@@ -125,26 +143,30 @@ internal sealed class StorageWatch : IDisposable
             DotNetObjectReference<StorageWatch> self;
             lock (_gate)
             {
-                if (_disposed)
+                if (_state is WatchState.Disposed)
                 {
                     return;
                 }
 
-                self = _self = DotNetObjectReference.Create(this);
+                self = DotNetObjectReference.Create(this);
+                _state = new WatchState.Subscribing(self);
             }
 
             var handle = await module.InvokeAsync<IJSObjectReference>(function, name, self).ConfigureAwait(false);
-            bool disposed;
+            var releaseNow = false;
             lock (_gate)
             {
-                disposed = _disposed;
-                if (!disposed)
+                if (_state is WatchState.Disposed)
                 {
-                    _handle = handle;
+                    releaseNow = true;
+                }
+                else
+                {
+                    _state = new WatchState.Active(self, handle);
                 }
             }
 
-            if (disposed)
+            if (releaseNow)
             {
                 await ReleaseAsync(handle, self).ConfigureAwait(false);
             }
@@ -153,18 +175,22 @@ internal sealed class StorageWatch : IDisposable
         catch (Exception ex)
 #pragma warning restore CA1031
         {
-            // No listener was installed, so nothing in the page holds the reference: release it.
-            DotNetObjectReference<StorageWatch>? self;
+            // No listener was installed, so nothing in the page holds the reference: release it if still Subscribing.
+            DotNetObjectReference<StorageWatch>? selfToDispose = null;
             lock (_gate)
             {
-                self = _handle is null ? _self : null;
-                if (self is not null)
+                if (_state is WatchState.Subscribing sub)
                 {
-                    _self = null;
+                    selfToDispose = sub.Self;
+                    _state = new WatchState.Inactive();
+                }
+                else if (_state is WatchState.Importing)
+                {
+                    _state = new WatchState.Inactive();
                 }
             }
 
-            self?.Dispose();
+            selfToDispose?.Dispose();
             LogWatchFailed(_logger, _target, ex);
         }
         finally

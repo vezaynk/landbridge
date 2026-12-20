@@ -547,6 +547,24 @@ public static class LiveQueryExtensions
     }
 
     /// <summary>
+    /// Starts a reactive query over <paramref name="table"/> driven by a stream of runtime-constructed
+    /// <see cref="Expression{TDelegate}"/> predicates (a <see langword="null"/> emission matches all rows), pushing
+    /// translatable fragments down as a <see cref="LiveSubset"/> on <see cref="LiveSyncMode.OnDemand"/> and
+    /// <see cref="LiveSyncMode.Progressive"/> tables with stale-while-revalidate continuity while always enforcing the
+    /// full predicate in memory.
+    /// </summary>
+    public static LiveTableQuery<TRow, TKey> Where<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        IObservable<Expression<Func<TRow, bool>>?> predicates)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(predicates);
+        return new LiveTableQuery<TRow, TKey>(table, reactiveWhere: predicates);
+    }
+
+    /// <summary>
     /// Starts a reactive query over <paramref name="table"/> filtered by <paramref name="predicate"/> and <paramref name="variable"/>,
     /// pushing translatable fragments down to <see cref="LiveSubset"/> and keeping previous rows displayed while a new subset loads.
     /// </summary>

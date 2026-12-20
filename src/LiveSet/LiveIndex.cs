@@ -1,6 +1,8 @@
+using System.Linq.Expressions;
 using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
+using System.Reactive.Subjects;
 using System.Runtime.CompilerServices;
 using DynamicData;
 
@@ -27,15 +29,38 @@ internal interface ILiveScopedTable
 public sealed class LiveIndex<TRow, TValue>
     where TRow : notnull
 {
-    /// <summary>Declares an index on the value <paramref name="selector"/> returns. The selector must be pure.</summary>
+    /// <summary>
+    /// Declares an in-memory index on the value <paramref name="selector"/> returns. The selector must be pure.
+    /// For <see cref="LiveSyncMode.OnDemand"/> subset pushdown, create the index with
+    /// <see cref="LiveIndex.By{TRow, TValue}(Expression{Func{TRow, TValue}})"/> instead.
+    /// </summary>
     public LiveIndex(Func<TRow, TValue> selector)
+        : this(selector, expression: null)
+    {
+    }
+
+    private LiveIndex(Func<TRow, TValue> selector, Expression<Func<TRow, TValue>>? expression)
     {
         ArgumentNullException.ThrowIfNull(selector);
         Selector = selector;
+        Expression = expression;
+    }
+
+    internal static LiveIndex<TRow, TValue> FromExpression(Expression<Func<TRow, TValue>> expression)
+    {
+        ArgumentNullException.ThrowIfNull(expression);
+        return new LiveIndex<TRow, TValue>(expression.Compile(), expression);
     }
 
     /// <summary>The indexed value of a row.</summary>
     public Func<TRow, TValue> Selector { get; }
+
+    /// <summary>
+    /// The member-access expression when created via <see cref="LiveIndex.By{TRow, TValue}(Expression{Func{TRow, TValue}})"/>,
+    /// enabling equality subset pushdown on <see cref="LiveSyncMode.OnDemand"/> and <see cref="LiveSyncMode.Progressive"/> tables,
+    /// or <see langword="null"/> for a delegate-only index.
+    /// </summary>
+    public Expression<Func<TRow, TValue>>? Expression { get; }
 
     /// <summary>
     /// The condition "the indexed value equals <paramref name="value"/>", for <c>Where</c>. A <see langword="null"/>
@@ -52,6 +77,22 @@ public sealed class LiveIndex<TRow, TValue>
     {
         ArgumentNullException.ThrowIfNull(value);
         return new LiveIndexMatch<TRow, TValue>(this, value);
+    }
+}
+
+/// <summary>Factory entry points for expression-backed <see cref="LiveIndex{TRow, TValue}"/> instances.</summary>
+public static class LiveIndex
+{
+    /// <summary>
+    /// Declares an expression-backed equality index on <paramref name="selector"/>, enabling both $O(1)$ in-memory bucket
+    /// lookups and automatic equality <see cref="LiveSubset"/> pushdown on <see cref="LiveSyncMode.OnDemand"/> and
+    /// <see cref="LiveSyncMode.Progressive"/> tables.
+    /// </summary>
+    public static LiveIndex<TRow, TValue> By<TRow, TValue>(Expression<Func<TRow, TValue>> selector)
+        where TRow : notnull
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        return LiveIndex<TRow, TValue>.FromExpression(selector);
     }
 }
 
@@ -80,7 +121,13 @@ public sealed class LiveIndexMatch<TRow, TValue>
 /// <summary>Index-backed queries over tables (spec §7.4).</summary>
 public static class LiveIndexExtensions
 {
-    /// <summary>The rows of <paramref name="table"/> matching <paramref name="match"/>, read from the index.</summary>
+    /// <summary>
+    /// The rows of <paramref name="table"/> matching <paramref name="match"/>, read from the index. On
+    /// <see cref="LiveSyncMode.OnDemand"/> tables, requires an expression-backed index created with
+    /// <see cref="LiveIndex.By{TRow, TValue}(Expression{Func{TRow, TValue}})"/> so equality subsets can be pushed down;
+    /// throws <see cref="InvalidOperationException"/> if a delegate-only <see cref="LiveIndex{TRow, TValue}"/> is used on
+    /// an <see cref="LiveSyncMode.OnDemand"/> table.
+    /// </summary>
     public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
         this ILiveTable<TRow, TKey> table, LiveIndexMatch<TRow, TValue> match)
         where TRow : notnull
@@ -88,7 +135,314 @@ public static class LiveIndexExtensions
     {
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(match);
+        if (table is ILiveSubsetTable<TRow, TKey> subsetTable && subsetTable.SyncMode != LiveSyncMode.Eager)
+        {
+            if (match.Index.Expression is not { } selectorExpr)
+            {
+                if (subsetTable.SyncMode == LiveSyncMode.OnDemand)
+                {
+                    throw new InvalidOperationException(
+                        $"A delegate-based LiveIndex<{typeof(TRow).Name}, {typeof(TValue).Name}> operates only on in-memory rows and cannot load subsets on an OnDemand table. Declare the index with LiveIndex.By(row => row.Property) or query with table.Where(row => ...) so equality subsets can be pushed down.");
+                }
+
+                return new LiveStream<TRow, TKey>(
+                    LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value),
+                    [table]);
+            }
+
+            LiveSubsetTranslator.ValidateIndexSelector(selectorExpr, subsetTable.ColumnResolver, subsetTable.SubsetOptions);
+            return BuildSubsetIndexedStream(table, subsetTable, match, selectorExpr);
+        }
+
         return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value), [table]);
+    }
+
+    private readonly record struct IndexSubsetLease<TValue>(IDisposable? Handle, LiveSubset? Subset, TValue? LookupValue);
+
+    private abstract record IndexLeasePhase<TValue>
+    {
+        public sealed record Unbound : IndexLeasePhase<TValue>;
+
+        public sealed record InitialLoading(IndexSubsetLease<TValue> Pending) : IndexLeasePhase<TValue>;
+
+        public sealed record Active(IndexSubsetLease<TValue> Current, IndexSubsetLease<TValue>? Revalidating = null) : IndexLeasePhase<TValue>;
+
+        public sealed record Stopped : IndexLeasePhase<TValue>;
+    }
+
+    private static LiveStream<TRow, TKey> BuildSubsetIndexedStream<TRow, TKey, TValue>(
+        ILiveTable<TRow, TKey> table,
+        ILiveSubsetTable<TRow, TKey> subsetTable,
+        LiveIndexMatch<TRow, TValue> match,
+        Expression<Func<TRow, TValue>> selectorExpr)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        var queryStatus = new LiveTableQuery<TRow, TKey>.SubsetQueryStatus(subsetTable);
+        var host = LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect);
+
+        var changes = Observable.Create<IChangeSet<TRow, TKey>>(observer =>
+        {
+            queryStatus.OnSubscriptionAdded();
+            var hold = subsetTable.HoldTable();
+            var scope = subsetTable.Scope;
+            IndexLeasePhase<TValue> phase = new IndexLeasePhase<TValue>.Unbound();
+            var effectiveValues = new ReplaySubject<TValue?>(1);
+            var indexSub = host.Lookup(effectiveValues).Subscribe(observer);
+            var reportedSelectorWarning = subsetTable.SubsetOptions.Strict || subsetTable.SubsetOptions.OnUntranslated is not null;
+
+            void OnValueEmitted(TValue? nextValue)
+            {
+                IDisposable? toDispose = null;
+                var publishValue = false;
+                TValue? valueToPublish = default;
+                var markLoaded = false;
+
+                try
+                {
+                    if (nextValue is null)
+                    {
+                        using (scope.Enter())
+                        {
+                            switch (phase)
+                            {
+                                case IndexLeasePhase<TValue>.Stopped:
+                                    return;
+                                case IndexLeasePhase<TValue>.Unbound:
+                                    phase = new IndexLeasePhase<TValue>.Active(new IndexSubsetLease<TValue>(null, null, default));
+                                    break;
+                                case IndexLeasePhase<TValue>.InitialLoading init:
+                                    toDispose = init.Pending.Handle;
+                                    phase = new IndexLeasePhase<TValue>.Active(new IndexSubsetLease<TValue>(null, null, default));
+                                    break;
+                                case IndexLeasePhase<TValue>.Active active:
+                                    toDispose = CombineDisposables(active.Current.Handle, active.Revalidating?.Handle);
+                                    phase = new IndexLeasePhase<TValue>.Active(new IndexSubsetLease<TValue>(null, null, default));
+                                    break;
+                            }
+
+                            publishValue = true;
+                            valueToPublish = default;
+                            markLoaded = true;
+                        }
+                    }
+                    else
+                    {
+                        var targetSubset = LiveSubsetTranslator.BuildIndexSubset(
+                            selectorExpr,
+                            nextValue,
+                            subsetTable.ColumnResolver,
+                            subsetTable.SubsetOptions,
+                            reportUntranslated: !reportedSelectorWarning);
+                        reportedSelectorWarning = true;
+
+                        using (scope.Enter())
+                        {
+                            if (phase is IndexLeasePhase<TValue>.Stopped)
+                            {
+                                return;
+                            }
+
+                            if (phase is IndexLeasePhase<TValue>.Active activeExisting
+                                && Equals(activeExisting.Current.Subset, targetSubset))
+                            {
+                                toDispose = activeExisting.Revalidating?.Handle;
+                                phase = new IndexLeasePhase<TValue>.Active(activeExisting.Current with { LookupValue = nextValue });
+                                publishValue = !EqualityComparer<TValue?>.Default.Equals(activeExisting.Current.LookupValue, nextValue);
+                                valueToPublish = nextValue;
+                            }
+                            else
+                            {
+                                AcquireAndTransitionUnderScope(targetSubset, nextValue, ref toDispose, ref publishValue, ref valueToPublish, ref markLoaded);
+                            }
+                        }
+                    }
+                }
+#pragma warning disable CA1031
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    toDispose?.Dispose();
+                    queryStatus.SetLocalError(ex);
+                    observer.OnError(ex);
+                    return;
+                }
+
+                toDispose?.Dispose();
+                if (publishValue)
+                {
+                    effectiveValues.OnNext(valueToPublish);
+                }
+
+                if (markLoaded)
+                {
+                    queryStatus.MarkLoaded();
+                }
+            }
+
+            void AcquireAndTransitionUnderScope(
+                LiveSubset targetSubset,
+                TValue? nextValue,
+                ref IDisposable? toDispose,
+                ref bool publishValue,
+                ref TValue? valueToPublish,
+                ref bool markLoaded)
+            {
+                // Already inside scope.Enter(): any cross-thread async onLoaded waits until this section exits
+                // (after slotBox.Handle is assigned), while synchronous alreadyLoaded is handled directly below.
+                var slotBox = new LeaseCallbackBox();
+                var leaseHandle = subsetTable.AcquireSubsetUnderGate(
+                    targetSubset,
+                    onLoaded: () => OnSubsetLoaded(slotBox),
+                    onError: queryStatus.SetLocalError,
+                    out var alreadyLoaded);
+
+                var candidate = new IndexSubsetLease<TValue>(leaseHandle, targetSubset, nextValue);
+                slotBox.Handle = leaseHandle;
+
+                if (alreadyLoaded)
+                {
+                    switch (phase)
+                    {
+                        case IndexLeasePhase<TValue>.InitialLoading init:
+                            toDispose = init.Pending.Handle;
+                            break;
+                        case IndexLeasePhase<TValue>.Active active:
+                            toDispose = CombineDisposables(active.Current.Handle, active.Revalidating?.Handle);
+                            break;
+                    }
+
+                    phase = new IndexLeasePhase<TValue>.Active(candidate);
+                    publishValue = true;
+                    valueToPublish = nextValue;
+                    markLoaded = true;
+                    return;
+                }
+
+                switch (phase)
+                {
+                    case IndexLeasePhase<TValue>.Unbound:
+                        phase = new IndexLeasePhase<TValue>.InitialLoading(candidate);
+                        publishValue = true;
+                        valueToPublish = nextValue;
+                        break;
+                    case IndexLeasePhase<TValue>.InitialLoading init:
+                        toDispose = init.Pending.Handle;
+                        phase = new IndexLeasePhase<TValue>.InitialLoading(candidate);
+                        publishValue = true;
+                        valueToPublish = nextValue;
+                        break;
+                    case IndexLeasePhase<TValue>.Active active:
+                        // Stale-while-revalidate: keep displaying active.Current until candidate finishes loading.
+                        toDispose = active.Revalidating?.Handle;
+                        phase = active with { Revalidating = candidate };
+                        break;
+                }
+            }
+
+            void OnSubsetLoaded(LeaseCallbackBox box)
+            {
+                IDisposable? toDispose = null;
+                var publishValue = false;
+                TValue? valueToPublish = default;
+                var markLoaded = false;
+
+                using (scope.Enter())
+                {
+                    var handle = box.Handle;
+                    if (handle is null)
+                    {
+                        return;
+                    }
+
+                    switch (phase)
+                    {
+                        case IndexLeasePhase<TValue>.InitialLoading init when ReferenceEquals(init.Pending.Handle, handle):
+                            phase = new IndexLeasePhase<TValue>.Active(init.Pending);
+                            markLoaded = true;
+                            break;
+                        case IndexLeasePhase<TValue>.Active { Revalidating: { } rev } active when ReferenceEquals(rev.Handle, handle):
+                            toDispose = active.Current.Handle;
+                            phase = new IndexLeasePhase<TValue>.Active(rev);
+                            publishValue = true;
+                            valueToPublish = rev.LookupValue;
+                            markLoaded = true;
+                            break;
+                    }
+                }
+
+                toDispose?.Dispose();
+                if (publishValue)
+                {
+                    effectiveValues.OnNext(valueToPublish);
+                }
+
+                if (markLoaded)
+                {
+                    queryStatus.MarkLoaded();
+                }
+            }
+
+            var valueSub = match.Value.Subscribe(
+                OnValueEmitted,
+                ex =>
+                {
+                    queryStatus.SetLocalError(ex);
+                    observer.OnError(ex);
+                });
+
+            return Disposable.Create(() =>
+            {
+                IDisposable? leasesToRelease = null;
+                using (scope.Enter())
+                {
+                    switch (phase)
+                    {
+                        case IndexLeasePhase<TValue>.InitialLoading init:
+                            leasesToRelease = init.Pending.Handle;
+                            break;
+                        case IndexLeasePhase<TValue>.Active active:
+                            leasesToRelease = CombineDisposables(active.Current.Handle, active.Revalidating?.Handle);
+                            break;
+                    }
+
+                    phase = new IndexLeasePhase<TValue>.Stopped();
+                }
+
+                valueSub.Dispose();
+                indexSub.Dispose();
+                effectiveValues.Dispose();
+                leasesToRelease?.Dispose();
+                hold.Dispose();
+                queryStatus.OnSubscriptionRemoved();
+            });
+        });
+
+        return new LiveStream<TRow, TKey>(changes, [queryStatus]);
+    }
+
+    private sealed class LeaseCallbackBox
+    {
+        public IDisposable? Handle { get; set; }
+    }
+
+    private static IDisposable? CombineDisposables(IDisposable? first, IDisposable? second)
+    {
+        if (first is null)
+        {
+            return second;
+        }
+
+        if (second is null)
+        {
+            return first;
+        }
+
+        return Disposable.Create(() =>
+        {
+            first.Dispose();
+            second.Dispose();
+        });
     }
 }
 

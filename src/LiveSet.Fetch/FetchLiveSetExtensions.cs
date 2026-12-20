@@ -190,6 +190,34 @@ public static class FetchLiveSetExtensions
     }
 
     /// <summary>
+    /// Pulls <paramref name="table"/> again from inside a paced-mutation persist callback and completes when that pull
+    /// has been applied across every merged transaction touching <paramref name="table"/>.
+    /// </summary>
+    public static Task RefetchAsync<TRow, TKey>(
+        this LivePacedContext context,
+        ILiveTable<TRow, TKey> table,
+        CancellationToken cancellationToken = default)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        var hasMutations = false;
+        for (var i = 0; i < context.Transactions.Count; i++)
+        {
+            if (context.Transactions[i].MutationsFor(table).Count > 0)
+            {
+                hasMutations = true;
+                break;
+            }
+        }
+
+        return hasMutations
+            ? context.WaitForTxAsync(table, FetchRefresh.Now, cancellationToken)
+            : context.Transactions[0].RefetchAsync(table, cancellationToken);
+    }
+
+    /// <summary>
     /// Directly upserts <paramref name="row"/> into this <c>.Fetch</c> table's synced store (for example from a REST
     /// <c>200 OK</c> / <c>201 Created</c> or GraphQL mutation payload), retires the active transaction's optimistic
     /// overlay in the same scope turn, and skips the automatic post-handler refetch even when
@@ -374,10 +402,92 @@ public static class FetchLiveSetExtensions
             throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
         }
 
-        var refresh = ExecuteOnLiveTable(live, context.Transaction, context.OriginContext, Optional<TKey>.None, write);
+        var refresh = ExecuteOnLiveTable(live, [context.Transaction], context.OriginContext, Optional<TKey>.None, write);
         if (refresh is not null)
         {
             context.AddPostPersistRefresh(ct => refresh(TimeSpan.FromSeconds(30), ct));
+        }
+    }
+
+    /// <summary>
+    /// Directly upserts <paramref name="row"/> into <paramref name="table"/>'s <c>.Fetch</c> synced store from inside a
+    /// paced-mutation persist callback and retires <paramref name="table"/>'s optimistic overlay for that key across all
+    /// merged calls in the same scope turn.
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteUpsert<TRow, TKey>(
+        this LivePacedContext context,
+        ILiveTable<TRow, TKey> table,
+        TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(row);
+        context.WriteBatch(table, b => b.Upsert(row));
+    }
+
+    /// <summary>
+    /// Directly deletes <paramref name="key"/> from <paramref name="table"/>'s <c>.Fetch</c> synced store from inside a
+    /// paced-mutation persist callback and retires <paramref name="table"/>'s optimistic overlay for that key across all
+    /// merged calls in the same scope turn.
+    /// </summary>
+    /// <remarks>
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteDelete<TRow, TKey>(
+        this LivePacedContext context,
+        ILiveTable<TRow, TKey> table,
+        TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(key);
+        context.WriteBatch(table, b => b.Delete(key));
+    }
+
+    /// <summary>
+    /// Applies a batch of direct upserts and deletes to <paramref name="table"/>'s <c>.Fetch</c> synced store atomically
+    /// from inside a paced-mutation persist callback and retires <paramref name="table"/>'s optimistic overlay for the
+    /// written keys across all merged calls in the same scope turn.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="write"/> runs synchronously to stage the batch and must not block on asynchronous scope turns.
+    /// Direct writes apply to the current partition's shared <c>.Fetch</c> snapshot. On a <see cref="Public{TRow, TKey}"/>
+    /// table, that snapshot is shared across all scopes; feed only authoritative server responses into direct writes.
+    /// </remarks>
+    public static void WriteBatch<TRow, TKey>(
+        this LivePacedContext context,
+        ILiveTable<TRow, TKey> table,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(write);
+        if (table is not LiveTable<TRow, TKey> live)
+        {
+            throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
+        }
+
+        var txs = new LiveTransaction[context.Transactions.Count];
+        for (var i = 0; i < context.Transactions.Count; i++)
+        {
+            txs[i] = context.Transactions[i].Transaction;
+        }
+
+        var refresh = ExecuteOnLiveTable(live, txs, context.Transactions[0].OriginContext, Optional<TKey>.None, write);
+        if (refresh is not null)
+        {
+            context.Transactions[0].AddPostPersistRefresh(ct => refresh(TimeSpan.FromSeconds(30), ct));
         }
     }
 
@@ -437,7 +547,7 @@ public static class FetchLiveSetExtensions
             throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
         }
 
-        ExecuteOnLiveTable(live, transaction: null, originContext: null, Optional<TKey>.None, write);
+        ExecuteOnLiveTable(live, transactions: null, originContext: null, Optional<TKey>.None, write);
     }
 
     private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnLiveTable<TRow, TKey>(
@@ -447,11 +557,21 @@ public static class FetchLiveSetExtensions
         Optional<TKey> contextKey,
         Action<ILiveFetchWriteBatch<TRow, TKey>> write)
         where TRow : notnull
+        where TKey : notnull =>
+        ExecuteOnLiveTable(live, transaction is null ? null : [transaction], originContext, contextKey, write);
+
+    private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnLiveTable<TRow, TKey>(
+        LiveTable<TRow, TKey> live,
+        IReadOnlyList<LiveTransaction>? transactions,
+        LiveContext? originContext,
+        Optional<TKey> contextKey,
+        Action<ILiveFetchWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
         where TKey : notnull
     {
         long writeSeq = 0;
         var refresh = live.ExecuteDirectSourceWrite<IFetchWriteTarget<TRow, TKey>, FetchWriteBatchCollector<TRow, TKey>, Func<TimeSpan, CancellationToken, Task>>(
-            transaction,
+            transactions,
             originContext,
             contextKey,
             resolveTarget: static fence => ResolveFetchWriteTarget<TRow, TKey>(fence),
@@ -470,7 +590,7 @@ public static class FetchLiveSetExtensions
                 return () => target.IsDirectWriteDeliveredOrSeen(seq);
             },
             deliver: (target, collector) =>
-                target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap, createRefreshWaiter: transaction is not null));
+                target.ApplyDirectWrite(writeSeq, collector.BuildOrderedChanges(), collector.ChangeMap, createRefreshWaiter: transactions is { Count: > 0 }));
 
         return refresh is null
             ? null

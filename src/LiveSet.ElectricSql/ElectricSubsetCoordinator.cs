@@ -41,14 +41,35 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private readonly List<(string Key, ChangeOperation Op, bool HasRow, TRow? Row, bool HasPrevious, TRow? Previous)> _pendingChanges = [];
     private readonly CoordinatorTxIdTracker _txIds = new();
 
+    private abstract record StreamAttachmentState
+    {
+        public sealed record Detached : StreamAttachmentState;
+
+        public sealed record CatchingUp(
+            ShapeStream Stream,
+            IDisposable Subscription,
+            TaskCompletionSource UpToDateSignal,
+            bool ReexecutePending = false) : StreamAttachmentState;
+
+        public sealed record UpToDate(
+            ShapeStream Stream,
+            IDisposable Subscription,
+            TaskCompletionSource UpToDateSignal) : StreamAttachmentState;
+
+        public sealed record Faulted(Exception Error) : StreamAttachmentState;
+    }
+
+    private enum SlotLoadPhase
+    {
+        Idle,
+        Loading,
+        LoadingRefreshQueued,
+        Released,
+    }
+
     private LiveColumnResolver<TRow> _columnResolver = LiveColumnResolver<TRow>.Default;
     private int _inFlightLoads;
-    private ShapeStream? _stream;
-    private IDisposable? _streamSubscription;
-    private TaskCompletionSource _upToDateTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private bool _streamUpToDate;
-    private bool _reexecutePending;
-    private Exception? _streamError;
+    private StreamAttachmentState _streamState = new StreamAttachmentState.Detached();
 
     private ElectricSubsetCoordinator(
         IElectricClient client,
@@ -139,14 +160,14 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             lock (_gate)
             {
                 EnsureStreamAttachedLocked();
-                if (_streamError is not null)
+                if (_streamState is StreamAttachmentState.Faulted faulted)
                 {
-                    immediateError = _streamError;
+                    immediateError = faulted.Error;
                 }
                 else
                 {
                     _batchObservers.Add(observer);
-                    replayReady = _streamUpToDate;
+                    replayReady = _streamState is StreamAttachmentState.UpToDate;
                 }
             }
 
@@ -202,9 +223,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             lock (_gate)
             {
                 EnsureStreamAttachedLocked();
-                if (_streamError is not null)
+                if (_streamState is StreamAttachmentState.Faulted faulted)
                 {
-                    immediateError = _streamError;
+                    immediateError = faulted.Error;
                 }
                 else
                 {
@@ -263,8 +284,12 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     {
                         _subsets.Remove(subset);
                         _dirtySlots.Remove(currentSlot);
-                        currentSlot.IsReleased = true;
-                        currentSlot.RefreshPending = false;
+                        if (currentSlot.IsLoading)
+                        {
+                            DecrementInFlightLoadsLocked();
+                        }
+
+                        currentSlot.LoadPhase = SlotLoadPhase.Released;
                         cancelSlot = currentSlot.Cts;
                         ReleaseSlotKeysLocked(currentSlot);
                         if (_subsets.Count == 0)
@@ -311,52 +336,75 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     private void EnsureStreamAttachedLocked()
     {
-        if (_streamSubscription is not null && _stream is not null && _stream.Error is null && !_stream.Completion.IsCompleted)
+        IDisposable? oldSub = null;
+        switch (_streamState)
         {
-            return;
+            case StreamAttachmentState.CatchingUp { Stream: var s, Subscription: var sub }
+                when s.Error is null && !s.Completion.IsCompleted:
+                return;
+            case StreamAttachmentState.UpToDate { Stream: var s, Subscription: var sub }
+                when s.Error is null && !s.Completion.IsCompleted:
+                return;
+            case StreamAttachmentState.CatchingUp c:
+                oldSub = c.Subscription;
+                break;
+            case StreamAttachmentState.UpToDate u:
+                oldSub = u.Subscription;
+                break;
         }
 
-        _streamSubscription?.Dispose();
-        _streamSubscription = null;
-        _streamError = null;
-        _streamUpToDate = false;
-        _upToDateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        oldSub?.Dispose();
         _txIds.ResetError();
 
         var stream = _client.GetShapeStream(_changesOnlyOptions);
-        _stream = stream;
-        _streamSubscription = stream.Subscribe(OnMessagesAsync, OnStreamError, OnStreamCompleted);
+        var upToDateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Assign CatchingUp before Subscribe in case Subscribe replays synchronously:
+        _streamState = new StreamAttachmentState.CatchingUp(stream, Disposable.Empty, upToDateTcs);
+        var subscription = stream.Subscribe(OnMessagesAsync, OnStreamError, OnStreamCompleted);
+        _streamState = _streamState switch
+        {
+            StreamAttachmentState.CatchingUp c => c with { Subscription = subscription },
+            StreamAttachmentState.UpToDate u => u with { Subscription = subscription },
+            _ => _streamState,
+        };
     }
 
     private IDisposable? DetachStreamIfIdleLocked()
     {
-        if (_batchObservers.Count > 0 || _subsets.Count > 0 || _streamSubscription is null)
+        if (_batchObservers.Count > 0 || _subsets.Count > 0)
         {
             return null;
         }
 
-        var sub = _streamSubscription;
-        _streamSubscription = null;
+        IDisposable? sub = _streamState switch
+        {
+            StreamAttachmentState.CatchingUp c => c.Subscription,
+            StreamAttachmentState.UpToDate u => u.Subscription,
+            _ => null,
+        };
+        if (sub is not null)
+        {
+            _streamState = new StreamAttachmentState.Detached();
+        }
+
         return sub;
     }
 
     private bool TryClaimSlotLoadLocked(SubsetSlot slot)
     {
-        if (slot.IsReleased)
+        switch (slot.LoadPhase)
         {
-            return false;
+            case SlotLoadPhase.Released:
+                return false;
+            case SlotLoadPhase.Loading:
+            case SlotLoadPhase.LoadingRefreshQueued:
+                slot.LoadPhase = SlotLoadPhase.LoadingRefreshQueued;
+                return false;
+            default:
+                slot.LoadPhase = SlotLoadPhase.Loading;
+                _inFlightLoads++;
+                return true;
         }
-
-        if (slot.IsLoading)
-        {
-            slot.RefreshPending = true;
-            return false;
-        }
-
-        slot.IsLoading = true;
-        slot.RefreshPending = false;
-        _inFlightLoads++;
-        return true;
     }
 
     private void FinishSlotLoadLocked(SubsetSlot slot)
@@ -366,7 +414,12 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             return;
         }
 
-        slot.IsLoading = false;
+        slot.LoadPhase = SlotLoadPhase.Idle;
+        DecrementInFlightLoadsLocked();
+    }
+
+    private void DecrementInFlightLoadsLocked()
+    {
         if (_inFlightLoads > 0 && --_inFlightLoads == 0)
         {
             _deletedDuringLoads.Clear();
@@ -411,7 +464,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                         var nextKeys = new HashSet<string>(StringComparer.Ordinal);
                         foreach (var change in snapshot.Data)
                         {
-                            if (!slot.RefreshPending && _deletedDuringLoads.Contains(change.Key))
+                            if (slot.LoadPhase != SlotLoadPhase.LoadingRefreshQueued && _deletedDuringLoads.Contains(change.Key))
                             {
                                 continue;
                             }
@@ -445,9 +498,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                         rowsToDeliver = rows;
                         callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
 
-                        if (slot.RefreshPending && !slot.IsReleased)
+                        if (slot.LoadPhase == SlotLoadPhase.LoadingRefreshQueued)
                         {
-                            slot.RefreshPending = false;
+                            slot.LoadPhase = SlotLoadPhase.Loading;
                             loopAgain = true;
                         }
                         else
@@ -509,18 +562,20 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         lock (_gate)
         {
             EnsureStreamAttachedLocked();
-            if (_streamError is not null)
+            switch (_streamState)
             {
-                ExceptionDispatchInfo.Capture(_streamError).Throw();
+                case StreamAttachmentState.Faulted faulted:
+                    ExceptionDispatchInfo.Capture(faulted.Error).Throw();
+                    return null!;
+                case StreamAttachmentState.UpToDate upToDate:
+                    return upToDate.Stream;
+                case StreamAttachmentState.CatchingUp catchingUp:
+                    stream = catchingUp.Stream;
+                    wait = catchingUp.UpToDateSignal.Task;
+                    break;
+                default:
+                    throw new InvalidOperationException("Shape stream is unexpectedly detached.");
             }
-
-            stream = _stream!;
-            if (_streamUpToDate)
-            {
-                return stream;
-            }
-
-            wait = _upToDateTcs.Task;
         }
 
         await wait.WaitAsync(ct).ConfigureAwait(false);
@@ -597,20 +652,32 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             _dirtySlots.Clear();
                             _pendingChanges.Clear();
                             _txIds.ResetAll();
-                            _streamUpToDate = false;
-                            _upToDateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                            _reexecutePending = _subsets.Count > 0;
+                            var newTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            _streamState = _streamState switch
+                            {
+                                StreamAttachmentState.CatchingUp c => new StreamAttachmentState.CatchingUp(c.Stream, c.Subscription, newTcs, ReexecutePending: _subsets.Count > 0),
+                                StreamAttachmentState.UpToDate u => new StreamAttachmentState.CatchingUp(u.Stream, u.Subscription, newTcs, ReexecutePending: _subsets.Count > 0),
+                                _ => _streamState,
+                            };
                             break;
 
                         case ControlMessage { Control: ControlMessage.UpToDate }:
-                            var firstUpToDate = !_streamUpToDate;
-                            _streamUpToDate = true;
-                            signalUpToDate = _upToDateTcs;
+                            var firstUpToDate = _streamState is not StreamAttachmentState.UpToDate;
+                            var wasReexecutePending = _streamState is StreamAttachmentState.CatchingUp { ReexecutePending: true };
+                            if (_streamState is StreamAttachmentState.CatchingUp catching)
+                            {
+                                signalUpToDate = catching.UpToDateSignal;
+                                _streamState = new StreamAttachmentState.UpToDate(catching.Stream, catching.Subscription, catching.UpToDateSignal);
+                            }
+                            else if (_streamState is StreamAttachmentState.UpToDate alreadyUp)
+                            {
+                                signalUpToDate = alreadyUp.UpToDateSignal;
+                            }
+
                             commitTxIds = true;
 
-                            if (_reexecutePending)
+                            if (wasReexecutePending)
                             {
-                                _reexecutePending = false;
                                 _dirtySlots.Clear();
                                 reexecute = true;
                             }
@@ -908,7 +975,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             deletes.ExceptWith(upserts.Keys);
         }
 
-        return new SyncBatch<TRow, TKey>([.. upserts.Values], [.. deletes], IsReset: false, IsSynced: _streamUpToDate);
+        return new SyncBatch<TRow, TKey>([.. upserts.Values], [.. deletes], IsReset: false, IsSynced: _streamState is StreamAttachmentState.UpToDate);
     }
 
     private async Task ReexecuteActiveSubsetsAsync()
@@ -1044,23 +1111,56 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     {
         IObserver<SyncBatch<TRow, TKey>>[] batchObs;
         Action<Exception>[] subsetErrors;
-        TaskCompletionSource upToDate;
+        TaskCompletionSource? upToDate;
+        CancellationTokenSource[] slotCtsToCancel;
 
         lock (_deliveryGate)
         {
             lock (_gate)
             {
-                _streamError = error;
-                _streamUpToDate = false;
-                _streamSubscription = null;
-                upToDate = _upToDateTcs;
+                upToDate = _streamState switch
+                {
+                    StreamAttachmentState.CatchingUp c => c.UpToDateSignal,
+                    StreamAttachmentState.UpToDate u => u.UpToDateSignal,
+                    _ => null,
+                };
+                _streamState = new StreamAttachmentState.Faulted(error);
                 batchObs = [.. _batchObservers];
                 _batchObservers.Clear();
-                subsetErrors = [.. _subsets.Values.Where(static s => !s.HasLoaded).SelectMany(static s => s.Listeners).Select(static l => l.OnError)];
+
+                var allSlots = _subsets.Values.ToArray();
+                subsetErrors = [.. allSlots.Where(static s => !s.HasLoaded).SelectMany(static s => s.Listeners).Select(static l => l.OnError)];
+                slotCtsToCancel = new CancellationTokenSource[allSlots.Length];
+                for (var i = 0; i < allSlots.Length; i++)
+                {
+                    allSlots[i].LoadPhase = SlotLoadPhase.Released;
+                    allSlots[i].ElectricKeys.Clear();
+                    slotCtsToCancel[i] = allSlots[i].Cts;
+                }
+
                 _subsets.Clear();
+                _dirtySlots.Clear();
+                _materializedRows.Clear();
+                _snapshotKeyRefs.Clear();
+                _deletedDuringLoads.Clear();
+                _pendingChanges.Clear();
+                _inFlightLoads = 0;
             }
 
-            upToDate.TrySetException(error);
+            foreach (var cts in slotCtsToCancel)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+#pragma warning disable CA1031
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                }
+            }
+
+            upToDate?.TrySetException(error);
             _txIds.Fail(error);
 
             foreach (var cb in subsetErrors)
@@ -1078,20 +1178,24 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private void OnStreamCompleted()
     {
         IObserver<SyncBatch<TRow, TKey>>[] batchObs;
-        TaskCompletionSource upToDate;
+        TaskCompletionSource? upToDate;
 
         lock (_deliveryGate)
         {
             lock (_gate)
             {
-                _streamUpToDate = false;
-                _streamSubscription = null;
-                upToDate = _upToDateTcs;
+                upToDate = _streamState switch
+                {
+                    StreamAttachmentState.CatchingUp c => c.UpToDateSignal,
+                    StreamAttachmentState.UpToDate u => u.UpToDateSignal,
+                    _ => null,
+                };
+                _streamState = new StreamAttachmentState.Detached();
                 batchObs = [.. _batchObservers];
                 _batchObservers.Clear();
             }
 
-            upToDate.TrySetException(new InvalidOperationException("The shape stream completed before it was up to date."));
+            upToDate?.TrySetException(new InvalidOperationException("The shape stream completed before it was up to date."));
             _txIds.Complete();
 
             foreach (var obs in batchObs)
@@ -1134,11 +1238,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
         public bool HasLoaded { get; set; }
 
-        public bool IsLoading { get; set; }
+        public SlotLoadPhase LoadPhase { get; set; }
 
-        public bool RefreshPending { get; set; }
+        public bool IsLoading => LoadPhase is SlotLoadPhase.Loading or SlotLoadPhase.LoadingRefreshQueued;
 
-        public bool IsReleased { get; set; }
+        public bool IsReleased => LoadPhase == SlotLoadPhase.Released;
 
         public CancellationTokenSource Cts { get; } = new();
     }
