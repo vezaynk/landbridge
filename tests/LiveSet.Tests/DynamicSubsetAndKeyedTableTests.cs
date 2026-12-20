@@ -622,12 +622,14 @@ public sealed class DynamicSubsetAndKeyedTableTests
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Todo, int>("eager", t => t.Id, t => t.InMemory(source))
-            .AddTable<Todo, int>("ondemand", t => t.Id, t => t.InMemory(source).OnDemand());
+            .AddTable<Todo, int>("ondemand", t => t.Id, t => t.InMemory(source).OnDemand())
+            .AddTable<Todo, int>("strict", t => t.Id, t => t.InMemory(source).OnDemand(o => o.Strict = true));
 
         await using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
         var eager = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("eager");
         var onDemand = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("ondemand");
+        var strict = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("strict");
 
         foreach (var table in new[] { eager, onDemand })
         {
@@ -671,12 +673,14 @@ public sealed class DynamicSubsetAndKeyedTableTests
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Todo, int>("eager", t => t.Id, t => t.InMemory(source))
-            .AddTable<Todo, int>("ondemand", t => t.Id, t => t.InMemory(source).OnDemand());
+            .AddTable<Todo, int>("ondemand", t => t.Id, t => t.InMemory(source).OnDemand())
+            .AddTable<Todo, int>("strict", t => t.Id, t => t.InMemory(source).OnDemand(o => o.Strict = true));
 
         await using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
         var eager = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("eager");
         var onDemand = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("ondemand");
+        var strict = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<Todo, int>>("strict");
 
         static Expression<Func<Todo, bool>> BuildRuntimeProjectPredicate(int projectId)
         {
@@ -728,5 +732,24 @@ public sealed class DynamicSubsetAndKeyedTableTests
         exprVar.Value = null;
         Assert.Equal([1, 2, 3], onDemandCache.Keys.OrderBy(static k => k));
         Assert.Equal([1, 2, 3], eagerCache.Keys.OrderBy(static k => k));
+
+        // Non-ReactiveVar observables (BehaviorSubject, Select, chained CombineLatest) also snapshot in TranslateCurrentSubset()
+        // and enforce Strict construction-time validation:
+        using var subject = new BehaviorSubject<Expression<Func<Todo, bool>>?>(BuildRuntimeProjectPredicate(20));
+        var projectedStream = subject.Select(static expr => expr);
+        Assert.Equal(
+            new LiveSubset(where: LiveWhereNode.Compare(nameof(Todo.ProjectId), LiveComparisonOperator.Equal, 20, columnCanBeNull: false)),
+            onDemand.Where(projectedStream).TranslateCurrentSubset());
+
+        using var badSubject = new BehaviorSubject<Expression<Func<Todo, bool>>?>(t => t.Title.Length > 2);
+        Assert.Throws<LiveSubsetTranslationException>(() => strict.Where(badSubject));
+
+        // TryFailSubset delivers transient error while allowing subsequent TryCompleteSubset recovery:
+        source.Default.DeferSubsetLoads = true;
+        var recoverSubset = new LiveSubset(where: LiveWhereNode.Compare(nameof(Todo.ProjectId), LiveComparisonOperator.Equal, 99, columnCanBeNull: false));
+        using var recoverCache = onDemand.Query(recoverSubset).AsObservableCache();
+        Assert.True(source.Default.TryFailSubset(recoverSubset, new InvalidOperationException("transient subset failure")));
+        Assert.True(source.Default.TryCompleteSubset(recoverSubset));
+        source.Default.DeferSubsetLoads = false;
     }
 }

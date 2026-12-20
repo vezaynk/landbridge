@@ -213,30 +213,67 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             return true;
         }
 
-        if (_reactiveWhere is not IReactiveVar rv)
+        Expression<Func<TRow, bool>>? initialExpr = null;
+        var hasValue = false;
+        if (_reactiveWhere is IReactiveVar rv)
         {
-            return false;
-        }
+            if (rv.BoxedValue is null)
+            {
+                return true;
+            }
 
-        if (rv.BoxedValue is null)
-        {
-            return true;
-        }
-
-        if (rv.BoxedValue is Expression<Func<TRow, bool>> expr)
-        {
-            var prep = PreparedPredicate<TRow>.From(expr);
-            if (!prep.CanCaptureInitialSynchronously)
+            if (rv.BoxedValue is not Expression<Func<TRow, bool>> rvExpr)
             {
                 return false;
             }
 
-            prepared = prep;
-            snapshot = prep.CaptureInitialSnapshot();
+            initialExpr = rvExpr;
+            hasValue = true;
+        }
+        else
+        {
+            IDisposable? probeSub = null;
+            try
+            {
+                probeSub = _reactiveWhere.Subscribe(
+                    expr =>
+                    {
+                        initialExpr = expr;
+                        hasValue = true;
+                    },
+                    _ => { });
+            }
+#pragma warning disable CA1031
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+                return false;
+            }
+            finally
+            {
+                probeSub?.Dispose();
+            }
+        }
+
+        if (!hasValue)
+        {
+            return false;
+        }
+
+        if (initialExpr is null)
+        {
             return true;
         }
 
-        return false;
+        var prep = PreparedPredicate<TRow>.From(initialExpr);
+        if (!prep.CanCaptureInitialSynchronously)
+        {
+            return false;
+        }
+
+        prepared = prep;
+        snapshot = prep.CaptureInitialSnapshot();
+        return true;
     }
 
     private IObservable<(PreparedPredicate<TRow>? Prepared, object?[] Snapshot)> ObserveDynamicWhere()
@@ -998,7 +1035,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         LiveSubset? lastDirectSubset = _directSubset;
         var hasParamState = false;
 
-        var skipInitialReport = _reactiveSubset is null
+        var skipInitialReport = options.OnUntranslated is not null
+            && _reactiveSubset is null
             && (_where is null || _where.CanCaptureInitialSynchronously)
             && (_reactiveWhere is null || TryCaptureInitialDynamicWhere(out _, out _));
 

@@ -374,7 +374,7 @@ query operators so `UseLiveQuery` automatically infers which tables or subset lo
 - **Table-head `Filter` (in-memory delegate) vs `Where` (expression pushdown + in-memory filter):**
   - Because C# cannot disambiguate `Func<TRow, bool>` and `Expression<Func<TRow, bool>>` overloads for lambdas on the same receiver, `ILiveTable<TRow, TKey>` splits them cleanly by name:
     - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.
-    - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, and automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), and **always** evaluates the full C# predicate in memory as well.
+    - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression, and `table.Where(IObservable<Expression<Func<TRow, bool>>?>)` / `LiveTableQuery.Where(IObservable<Expression<Func<TRow, bool>>?>)` for runtime-built reactive expression trees where `null` matches all rows) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), switches reactive subsets with stale-while-revalidate continuity, and **always** evaluates the full C# predicate in memory as well.
     - Past the table head (on `LiveStream<T, TKey>` and `IObservable<IChangeSet<T, TKey>>`), both `Where(Func<T, bool>)` and `Filter(Func<T, bool>)` remain pure in-memory operators.
   - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.Filter(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
   - **Direct `LiveSubset` AST queries, `.DynamicColumns(...)`, and `TrustSourceOrdering`:**
@@ -418,7 +418,7 @@ it once and query with `Where(index.Is(value))` on a table, with a fixed value o
 `ReactiveVar<T>`:
 
 ```csharp
-static readonly LiveIndex<Todo, Guid> ByProject = new(t => t.ProjectId);
+static readonly LiveIndex<Todo, Guid> ByProject = LiveIndex.By((Todo t) => t.ProjectId);
 
 todos.Where(ByProject.Is(projectId));   // LiveStream<Todo, Guid>
 todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
@@ -447,7 +447,7 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
   stays subscribed for its next value). A selector that throws for a row puts it in no group and fails the queries on
   that index with the exception, as a throwing `Where` predicate fails its query; the table's own `Error` is not set,
   and new queries work again once the row changes or leaves. A query whose subscriber throws ends alone.
-- **Relationship to expression `Where`.** `ByProject.Is(x)` groups in-memory rows in O(1) across hundreds of concurrent per-key queries on large eager/progressive tables, whereas `table.Where(t => t.ProjectId == p)` pushes the filter down to `.OnDemand()` / `.Progressive()` connectors via `LiveSubset`. Automatic routing of expression `Where` onto a registered `LiveIndex` and range/ordered indexes remain future optimizations.
+- **Expression vs. delegate indexes and `.OnDemand()` pushdown.** `LiveIndex.By(Expression<Func<TRow, TValue>>)` inspects the member expression so it groups in-memory rows in O(1) across hundreds of concurrent per-key queries **and** pushes down `column = value` `LiveSubset` leases (with stale-while-revalidate on reactive lookup streams) on `.OnDemand()` and Phase-1 `.Progressive()` tables. The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown fails fast rather than returning zero rows. Automatic routing of general `table.Where(t => t.ProjectId == p)` expressions onto a registered `LiveIndex` and range/ordered indexes remain future optimizations.
 
 ## 8. Blazor (`LiveSet.Blazor`)
 
@@ -798,7 +798,8 @@ pulls); identical `(PartitionKey, LiveSubset)` pulls are reference-counted and s
 `PollInterval` only while active, and refreshed together on `RefetchAsync` / `RefreshAsync`.
 When an API or GraphQL mutation returns the authoritative row(s) directly (or when applying a push event or single-node
 fetch), `WriteUpsert`, `WriteDelete` and `WriteBatch` (`ILiveFetchWriteBatch<TRow, in TKey>`, mirroring TanStack DB's
-`writeUpsert` / `writeDelete` / `writeBatch`) on `MutationContext`, `BatchMutationContext`, `LiveTransactionContext` and
+`writeUpsert` / `writeDelete` / `writeBatch`) on `MutationContext`, `BatchMutationContext`, `LiveTransactionContext`,
+`LivePacedContext` (plus `RefetchAsync(table)`) and
 `ILiveTable` apply an incremental `SyncBatch(IsReset: false)` to the partition's shared `.Fetch` store (and active subset
 caches in `.OnDemand()` / `.Progressive()`), retiring the transaction's optimistic overlay in the same `LiveScope` turn
 and automatically skipping the post-handler `RefetchAsync()` even when `refetchAfterMutations` is left at its default

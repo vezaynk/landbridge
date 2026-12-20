@@ -2372,6 +2372,48 @@ public sealed class FetchDirectWriteTests
         Assert.Equal("from-refetch", table.Lookup(1).Value.Title);
     }
 
+    [Fact]
+    public async Task FetchLiveSync_DisposedSynchronouslyFromOnError_StillDisposesInternalCancellationTokenSource()
+    {
+        var services = new ServiceCollection();
+        await using var sp = services.BuildServiceProvider();
+        var sync = new FetchLiveSync<Todo, int>(
+            request: () => new FetchRequest(sp, new LiveContext(new ClaimsPrincipal())),
+            scope: null,
+            release: null,
+            keySelector: static t => t.Id,
+            fetch: static (_, _) => Task.FromException<IEnumerable<Todo>>(new HttpRequestException("terminal initial failure")),
+            options: new LiveFetchOptions(),
+            time: TimeProvider.System,
+            seed: null);
+
+        var ctsField = typeof(FetchLiveSync<Todo, int>).GetField("_disposeCts", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var internalCts = (CancellationTokenSource)ctsField.GetValue(sync)!;
+        var onErrorDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var sub = sync.Subscribe(System.Reactive.Observer.Create<SyncBatch<Todo, int>>(
+            _ => { },
+            _ =>
+            {
+                sync.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                onErrorDisposed.TrySetResult();
+            }));
+
+        await onErrorDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() =>
+        {
+            try
+            {
+                _ = internalCts.Token;
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return true;
+            }
+        });
+    }
+
     private sealed class NoopBatchObserver : IObserver<SyncBatch<Todo, int>>
     {
         public void OnCompleted()

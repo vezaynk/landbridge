@@ -530,12 +530,15 @@ public sealed class InMemoryLiveSync<TRow, TKey>
 
                     switch (slot.State)
                     {
-                        case SubsetSlotState.Faulted faulted:
-                            immediateError = faulted.Error;
-                            break;
                         case SubsetSlotState.Loaded loaded:
                             slot.Listeners.Add(listener);
                             immediateSnapshot = loaded.Rows;
+                            break;
+                        case SubsetSlotState.Deferred when !_deferSubsetLoads:
+                            var evaluated = LiveSubsetEvaluator.Evaluate(_rows.Values, subset, _columnResolver, _keyTieBreaker);
+                            slot.State = new SubsetSlotState.Loaded(evaluated);
+                            slot.Listeners.Add(listener);
+                            immediateSnapshot = evaluated;
                             break;
                         case SubsetSlotState.Deferred:
                             slot.Listeners.Add(listener);
@@ -648,7 +651,6 @@ public sealed class InMemoryLiveSync<TRow, TKey>
             {
                 if (_subsets.TryGetValue(subset, out var slot) && slot.State is SubsetSlotState.Deferred && slot.Listeners.Count > 0)
                 {
-                    slot.State = new SubsetSlotState.Faulted(error);
                     callbacks = [.. slot.Listeners.Select(static l => l.OnError)];
                 }
             }
@@ -674,8 +676,6 @@ public sealed class InMemoryLiveSync<TRow, TKey>
         public sealed record Deferred : SubsetSlotState;
 
         public sealed record Loaded(IReadOnlyList<TRow> Rows) : SubsetSlotState;
-
-        public sealed record Faulted(Exception Error) : SubsetSlotState;
     }
 
     private sealed class SubsetSlot(LiveSubset subset, SubsetSlotState initialState)

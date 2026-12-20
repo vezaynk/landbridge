@@ -137,10 +137,10 @@ internal sealed class StorageWatch : IDisposable
 
     private async Task StartAsync(IJSRuntime js, string function, string name)
     {
+        DotNetObjectReference<StorageWatch>? self = null;
         try
         {
             var module = await BrowserStorageModule.ImportAsync(js).ConfigureAwait(false);
-            DotNetObjectReference<StorageWatch> self;
             lock (_gate)
             {
                 if (_state is WatchState.Disposed)
@@ -153,6 +153,8 @@ internal sealed class StorageWatch : IDisposable
             }
 
             var handle = await module.InvokeAsync<IJSObjectReference>(function, name, self).ConfigureAwait(false);
+            var allocatedSelf = self;
+            self = null;
             var releaseNow = false;
             lock (_gate)
             {
@@ -162,35 +164,29 @@ internal sealed class StorageWatch : IDisposable
                 }
                 else
                 {
-                    _state = new WatchState.Active(self, handle);
+                    _state = new WatchState.Active(allocatedSelf, handle);
                 }
             }
 
             if (releaseNow)
             {
-                await ReleaseAsync(handle, self).ConfigureAwait(false);
+                await ReleaseAsync(handle, allocatedSelf).ConfigureAwait(false);
             }
         }
 #pragma warning disable CA1031 // No JS (prerendering, tests, a closed circuit): the table works without cross-tab sync.
         catch (Exception ex)
 #pragma warning restore CA1031
         {
-            // No listener was installed, so nothing in the page holds the reference: release it if still Subscribing.
-            DotNetObjectReference<StorageWatch>? selfToDispose = null;
+            // No listener was installed, so nothing in the page holds the reference: release it even if Dispose ran mid-Subscribing.
             lock (_gate)
             {
-                if (_state is WatchState.Subscribing sub)
-                {
-                    selfToDispose = sub.Self;
-                    _state = new WatchState.Inactive();
-                }
-                else if (_state is WatchState.Importing)
+                if (_state is WatchState.Subscribing or WatchState.Importing)
                 {
                     _state = new WatchState.Inactive();
                 }
             }
 
-            selfToDispose?.Dispose();
+            self?.Dispose();
             LogWatchFailed(_logger, _target, ex);
         }
         finally

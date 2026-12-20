@@ -412,7 +412,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
 
         public sealed record Running(Task Loop) : SyncLifecycle;
 
-        public sealed record Faulted(Exception Error) : SyncLifecycle;
+        public sealed record Faulted(Exception Error, bool LoopExited = false) : SyncLifecycle;
 
         public sealed record Disposing(Task? Loop = null) : SyncLifecycle;
 
@@ -911,9 +911,13 @@ internal sealed class FetchLiveSync<TRow, TKey>
                     _lifecycle = new SyncLifecycle.Disposed();
                     disposeCts = true;
                     break;
-                case SyncLifecycle.Faulted:
+                case SyncLifecycle.Faulted { LoopExited: true }:
                     // RunLoopAsync already exited and disposed _disposeCts in its finally block.
                     _lifecycle = new SyncLifecycle.Disposed();
+                    break;
+                case SyncLifecycle.Faulted { LoopExited: false }:
+                    // HandleFailure notified OnError before RunLoopAsync's finally ran; let finally transition to Disposed and dispose _disposeCts.
+                    _lifecycle = new SyncLifecycle.Disposing();
                     break;
                 case SyncLifecycle.Starting:
                     // Subscribe is between _gate and Task.Run: transition to Disposing(null); either Subscribe's
@@ -1251,8 +1255,9 @@ internal sealed class FetchLiveSync<TRow, TKey>
                         _lifecycle = new SyncLifecycle.Disposed();
                         disposeCts = true;
                         break;
-                    case SyncLifecycle.Faulted:
-                        // Loop ended permanently due to terminal failure; release _disposeCts now.
+                    case SyncLifecycle.Faulted faulted:
+                        // Loop ended permanently due to terminal failure; release _disposeCts now and record that finally ran.
+                        _lifecycle = faulted with { LoopExited = true };
                         disposeCts = true;
                         break;
                     case SyncLifecycle.Starting or SyncLifecycle.Running:

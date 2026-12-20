@@ -645,7 +645,8 @@ var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, Guid>>();
 
 // 1. Seed initial synced rows before or after subscribing:
 var id = Guid.NewGuid();
-source.Default.Reset([new Todo(id, null, "Write docs", Done: false, DateTimeOffset.UtcNow)]);
+var ownerId = Guid.NewGuid();
+source.Default.Reset([new Todo(id, ProjectId: null, ownerId, "Write docs", Done: false, DateTimeOffset.UtcNow)]);
 
 using var sub = todos.Connect().Subscribe();
 
