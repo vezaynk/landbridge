@@ -2529,9 +2529,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                         var windowTouched = rebuild || boundary is null;
                         foreach (var c in changes)
                         {
-                            if (entries.Remove(c.Key, out var previous))
+                            var existed = entries.Remove(c.Key, out var previous);
+                            if (existed)
                             {
-                                windowTouched = windowTouched || entryComparer.Compare(previous, boundary!) <= 0;
+                                windowTouched = windowTouched || entryComparer.Compare(previous, boundary.GetValueOrDefault()) <= 0;
 
                                 // A comparer that is not deterministic can leave the entry unfindable; fall back
                                 // to re-sorting from the key map rather than letting the set drift.
@@ -2543,14 +2544,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                 continue;
                             }
 
-                            var next = new WindowEntry(c.Key, c.Current, previous?.Sequence ?? nextSequence++);
+                            var next = new WindowEntry(c.Key, c.Current, existed ? previous.Sequence : nextSequence++);
                             entries[c.Key] = next;
                             if (!rebuild)
                             {
                                 sorted.Add(next);
                             }
 
-                            windowTouched = windowTouched || entryComparer.Compare(next, boundary!) <= 0;
+                            windowTouched = windowTouched || entryComparer.Compare(next, boundary.GetValueOrDefault()) <= 0;
                         }
 
                         if (rebuild)
@@ -2598,15 +2599,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     }
 
     /// <summary>One row held by <see cref="ApplyWindowOperator"/>'s sorted state.</summary>
-    private sealed class WindowEntry(TKey key, TRow row, long sequence)
-    {
-        public TKey Key { get; } = key;
-
-        public TRow Row { get; } = row;
-
-        /// <summary>Insertion order of the key, kept across updates; the last tie-breaker.</summary>
-        public long Sequence { get; } = sequence;
-    }
+    /// <param name="Sequence">Insertion order of the key, kept across updates; the last tie-breaker.</param>
+    private readonly record struct WindowEntry(TKey Key, TRow Row, long Sequence);
 
     /// <summary>
     /// Orders <see cref="WindowEntry"/>s by the query order, then by key (as <see cref="SliceWindow"/> does), then by
@@ -2616,27 +2610,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     {
         private static readonly Comparer<TKey> KeyTieBreaker = Comparer<TKey>.Default;
 
-        // Comparer<TKey>.Default throws for keys that implement neither comparable interface. The first throw turns
-        // key comparison off for TKey; every earlier attempt also threw (and counted as a tie), so ordering is stable.
+        // Comparer<TKey>.Default throws ArgumentException for keys that implement neither comparable interface. The
+        // first throw turns key comparison off for TKey; every earlier attempt also threw (and counted as a tie), so
+        // ordering is stable. Any other exception from a key's CompareTo propagates and errors the query.
         private static volatile bool KeysComparable = true;
 
-        public int Compare(WindowEntry? x, WindowEntry? y)
+        public int Compare(WindowEntry x, WindowEntry y)
         {
-            if (ReferenceEquals(x, y))
-            {
-                return 0;
-            }
-
-            if (x is null)
-            {
-                return -1;
-            }
-
-            if (y is null)
-            {
-                return 1;
-            }
-
             var c = order?.Compare(x.Row, y.Row) ?? 0;
             if (c != 0)
             {
@@ -2649,9 +2629,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 {
                     c = KeyTieBreaker.Compare(x.Key, y.Key);
                 }
-#pragma warning disable CA1031
-                catch (Exception)
-#pragma warning restore CA1031
+                catch (ArgumentException)
                 {
                     KeysComparable = false;
                     c = 0;
