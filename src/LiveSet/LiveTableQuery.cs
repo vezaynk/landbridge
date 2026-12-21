@@ -2493,38 +2493,99 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         IEqualityComparer<TRow> rowComparer)
     {
         var keyComparer = EqualityComparer<TKey>.Default;
+
+        // Rows past this many positions are outside the window; null when there is no limit (offset only).
+        long? windowEnd = limit is { } max ? (long)offset + max : null;
+
         return Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
             var gate = new Lock();
-            var all = new Dictionary<TKey, TRow>(keyComparer);
+
+            // Incremental state: every upstream row, kept sorted by (order, key, insertion sequence) so a change
+            // costs O(log n) to place instead of re-sorting the whole input. The sequence makes the order total
+            // even when keys are not comparable, which SortedSet needs to keep rows that tie.
+            var entryComparer = new WindowEntryComparer(order);
+            var entries = new Dictionary<TKey, WindowEntry>(keyComparer);
+            var sorted = new SortedSet<WindowEntry>(entryComparer);
             var emitted = new Dictionary<TKey, TRow>(keyComparer);
+            long nextSequence = 0;
+
+            // The last row inside a full window. When every changed row sorts after it both before and after the
+            // change, the window's rows are untouched and the batch emits nothing without being sliced.
+            WindowEntry? boundary = null;
+
+            // The SortedSet constructor sorts once and builds a balanced tree in O(n), far cheaper than n inserts.
+            void Rebuild() => sorted = new SortedSet<WindowEntry>(entries.Values, entryComparer);
 
             return source.Subscribe(
                 changes =>
                 {
-                    ChangeSet<TRow, TKey>? diff;
+                    ChangeSet<TRow, TKey>? diff = null;
                     lock (gate)
                     {
+                        // A batch that rewrites a large share of the rows (the initial load, a reset) is cheaper to
+                        // apply to the key map and re-sort in one pass than to place row by row.
+                        var rebuild = changes.Count > 32 && changes.Count >= entries.Count / 2;
+                        var windowTouched = rebuild || boundary is null;
                         foreach (var c in changes)
                         {
+                            var existed = entries.Remove(c.Key, out var previous);
+                            if (existed)
+                            {
+                                windowTouched = windowTouched || entryComparer.Compare(previous, boundary.GetValueOrDefault()) <= 0;
+
+                                // A comparer that is not deterministic can leave the entry unfindable; fall back
+                                // to re-sorting from the key map rather than letting the set drift.
+                                rebuild = rebuild || !sorted.Remove(previous);
+                            }
+
                             if (c.Reason == ChangeReason.Remove)
                             {
-                                all.Remove(c.Key);
+                                continue;
                             }
-                            else
+
+                            var next = new WindowEntry(c.Key, c.Current, existed ? previous.Sequence : nextSequence++);
+                            entries[c.Key] = next;
+                            if (!rebuild)
                             {
-                                all[c.Key] = c.Current;
+                                sorted.Add(next);
                             }
+
+                            windowTouched = windowTouched || entryComparer.Compare(next, boundary.GetValueOrDefault()) <= 0;
                         }
 
-                        var list = new List<(TKey Key, TRow Row)>(all.Count);
-                        foreach (var (k, r) in all)
+                        if (rebuild)
                         {
-                            list.Add((k, r));
+                            Rebuild();
+                            windowTouched = true;
                         }
 
-                        var target = SliceWindow(list, order, offset, limit, keyComparer);
-                        diff = DiffSnapshots(emitted, target, rowComparer);
+                        if (windowTouched)
+                        {
+                            var target = new Dictionary<TKey, TRow>(keyComparer);
+                            boundary = null;
+                            long position = 0;
+                            foreach (var entry in sorted)
+                            {
+                                if (windowEnd is { } end && position >= end)
+                                {
+                                    break;
+                                }
+
+                                if (position >= offset)
+                                {
+                                    target[entry.Key] = entry.Row;
+                                }
+
+                                position++;
+                                if (windowEnd is { } last && position == last)
+                                {
+                                    boundary = entry;
+                                }
+                            }
+
+                            diff = DiffSnapshots(emitted, target, rowComparer);
+                        }
                     }
 
                     if (diff is { Count: > 0 })
@@ -2535,6 +2596,53 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 observer.OnError,
                 observer.OnCompleted);
         });
+    }
+
+    /// <summary>One row held by <see cref="ApplyWindowOperator"/>'s sorted state.</summary>
+    /// <param name="Sequence">Insertion order of the key, kept across updates; the last tie-breaker.</param>
+    private readonly record struct WindowEntry(TKey Key, TRow Row, long Sequence);
+
+    /// <summary>
+    /// Orders <see cref="WindowEntry"/>s by the query order, then by key (as <see cref="SliceWindow"/> does), then by
+    /// <see cref="WindowEntry.Sequence"/> so two distinct rows never compare equal.
+    /// </summary>
+    private sealed class WindowEntryComparer(IComparer<TRow>? order) : IComparer<WindowEntry>
+    {
+        private static readonly Comparer<TKey> KeyTieBreaker = Comparer<TKey>.Default;
+
+        // Comparer<TKey>.Default throws ArgumentException for keys that implement neither comparable interface. The
+        // first throw turns key comparison off for TKey; every earlier attempt also threw (and counted as a tie), so
+        // ordering is stable. Any other exception from a key's CompareTo propagates and errors the query.
+        private static volatile bool KeysComparable = true;
+
+        public int Compare(WindowEntry x, WindowEntry y)
+        {
+            var c = order?.Compare(x.Row, y.Row) ?? 0;
+            if (c != 0)
+            {
+                return c;
+            }
+
+            if (KeysComparable)
+            {
+                try
+                {
+                    c = KeyTieBreaker.Compare(x.Key, y.Key);
+                }
+                catch (ArgumentException)
+                {
+                    KeysComparable = false;
+                    c = 0;
+                }
+
+                if (c != 0)
+                {
+                    return c;
+                }
+            }
+
+            return x.Sequence.CompareTo(y.Sequence);
+        }
     }
 
     internal sealed record OrderSpec(
