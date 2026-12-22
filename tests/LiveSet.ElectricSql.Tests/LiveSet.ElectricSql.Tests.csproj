@@ -21,5 +21,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\LiveSet.ElectricSql\LiveSet.ElectricSql.csproj" />
+    <ProjectReference Include="..\..\src\ElectricSql.AspNetCore\ElectricSql.AspNetCore.csproj" />
   </ItemGroup>
 </Project>

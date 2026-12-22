@@ -648,10 +648,17 @@ public sealed class LiveTableOptions<TRow, TKey>
         var effectiveTypeInfo = RowTypeInfo ?? PersistTypeInfo ?? fallbackTypeInfo;
         if (fallbackTypeInfo is null || effectiveTypeInfo == (RowTypeInfo ?? PersistTypeInfo))
         {
-            return _columnResolver ??= new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo, DynamicColumnGetter);
+            return _columnResolver ??= CreateColumnResolver(effectiveTypeInfo);
         }
 
-        return new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, effectiveTypeInfo, DynamicColumnGetter);
+        return CreateColumnResolver(effectiveTypeInfo);
+    }
+
+    private LiveColumnResolver<TRow> CreateColumnResolver(JsonTypeInfo<TRow>? typeInfo)
+    {
+        var resolver = new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, typeInfo, DynamicColumnGetter);
+        resolver.EqualityKeyColumn = EqualityKeyColumnFor(resolver);
+        return resolver;
     }
 
     internal string? GetKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
@@ -664,7 +671,10 @@ public sealed class LiveTableOptions<TRow, TKey>
         return GetEqualityKeyColumn(fallbackTypeInfo);
     }
 
-    internal string? GetEqualityKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
+    internal string? GetEqualityKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null) =>
+        GetColumnResolver(fallbackTypeInfo).EqualityKeyColumn;
+
+    private string? EqualityKeyColumnFor(LiveColumnResolver<TRow> resolver)
     {
         var keyType = Nullable.GetUnderlyingType(typeof(TKey)) ?? typeof(TKey);
         if (keyType == typeof(float) || keyType == typeof(double))
@@ -679,7 +689,7 @@ public sealed class LiveTableOptions<TRow, TKey>
 
         if ((ExplicitKeyProperty ?? DiscoveredKeyProperty) is { } keyProp)
         {
-            return GetColumnResolver(fallbackTypeInfo).ResolveProperty(keyProp);
+            return resolver.ResolveProperty(keyProp);
         }
 
         return null;

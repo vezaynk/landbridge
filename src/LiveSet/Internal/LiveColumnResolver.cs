@@ -53,6 +53,12 @@ internal sealed class LiveColumnResolver<TRow>
         }
     }
 
+    /// <summary>
+    /// The column holding the table's key, compared by equality (<see langword="null"/> when it is unknown or is a
+    /// floating-point type). Sources can use it to page through rows in a stable order.
+    /// </summary>
+    public string? EqualityKeyColumn { get; internal set; }
+
     public string ResolveProperty(PropertyInfo property)
     {
         if (_propertyToColumn.TryGetValue(property.Name, out var mapped))
