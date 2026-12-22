@@ -392,7 +392,9 @@ internal static class SubsetValidator
             return new ProxyRejection(403, "subset-order-by-not-allowed", "This shape does not allow subset ordering.");
         }
 
-        return present.Contains("limit") ? null : BadRequest("Subset snapshots must set a limit.");
+        return present.Contains("limit")
+            ? null
+            : BadRequest($"Subset snapshots must set a limit between 1 and {policy.MaxLimit.ToString(CultureInfo.InvariantCulture)}.");
     }
 
     private static ProxyRejection? CheckRange(string field, int value, ElectricSubsetPolicy policy) => field switch

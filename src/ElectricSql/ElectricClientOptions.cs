@@ -50,6 +50,26 @@ public sealed class ElectricClientOptions
     public BackoffOptions Backoff { get; set; } = BackoffOptions.Default;
 
     /// <summary>
+    /// The most rows LiveSet.ElectricSql asks for in one subset snapshot. A query with no limit, or with a larger one,
+    /// is fetched in pages of this size, each continuing after the last row of the previous page. Keep it at or below
+    /// the <c>MaxLimit</c> of the endpoint's subset policy (the ASP.NET Core shape proxy requires a limit on every
+    /// subset and allows 1,000 by default). <see langword="null"/> sends each subset as one request, unbounded.
+    /// </summary>
+    public int? SubsetPageSize
+    {
+        get;
+        set
+        {
+            if (value is < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "The subset page size must be at least 1.");
+            }
+
+            field = value;
+        }
+    } = 1_000;
+
+    /// <summary>
     /// Resolves <see cref="JsonTypeInfo{T}"/> contracts for <see cref="IElectricClient.GetShape{TRow}(ShapeStreamOptions, JsonTypeInfo{TRow}?)"/>
     /// when a call site does not pass one explicitly. Set this to a source-generated
     /// <see cref="System.Text.Json.Serialization.JsonSerializerContext"/> (for example <c>AppJson.Default</c>) for AOT-compatible resolution.

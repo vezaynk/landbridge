@@ -31,3 +31,11 @@ builder.Services.AddLiveSet()
   via `ShapeStream.RequestSnapshotAsync`, collapsing identical subsets across scopes, merging `Replica.Default` partial
   updates, and reloading active subsets on 409 rotations. `.Progressive()` serves fast initial query subsets over
   `ChangesOnly` while syncing the full `LogMode.Full` shape in the background.
+- **Bounded subset requests:** a query with no server-side limit (a `Where` without `Take`, a `Skip` without `Take`, a
+  client-only `Filter`, a join's foreign-key batch) or with a limit above `ElectricClientOptions.SubsetPageSize`
+  (default 1,000) is fetched in pages of that size. Each page continues after the last row of the previous one, in the
+  query's order with the key as tie-breaker (or by key alone when the query isn't sliced), so the ASP.NET Core shape
+  proxy, which requires a limit of at most its `MaxLimit` (1,000 by default), accepts every request. Keep the page size
+  at or below the proxy's `MaxLimit`; set it to `null` to send each subset as one unbounded request. Behind the proxy,
+  register an on-demand table's shape with `Log = LogMode.ChangesOnly` and a subset policy, for example
+  `shapes.Add(ShapeDefinition.Create(todos.Options with { Log = LogMode.ChangesOnly }, todos.TypeInfo), o => o.Subsets = new())`.

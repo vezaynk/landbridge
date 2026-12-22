@@ -148,9 +148,13 @@ public sealed class ElectricSubsetTests
         await TestExtensions.WaitUntilAsync(() => queryStatus.IsSynced && cache.Count == 1);
         Assert.Equal(busyWorker1, cache.Items.Single().Id);
 
+        // The query's Limit(1) is withheld: the request is a key-ordered page (bounded for proxies) over every busy row,
+        // not the top row by active_count, so `skip-top` can't push `worker-1` out on the server.
         var initialReq = Assert.Single(snapshotRequests);
         Assert.Equal("\"status\" = $1", initialReq["subset__where"]);
-        Assert.False(initialReq.Query.ContainsKey("subset__limit"));
+        Assert.Equal("\"id\" NULLS FIRST", initialReq["subset__order_by"]);
+        Assert.Equal("1000", initialReq["subset__limit"]);
+        Assert.False(initialReq.Query.ContainsKey("subset__offset"));
 
         // 3. Incremental live insert failing client filter (`skip-huge`, active_count=999) is ignored;
         //    incremental live insert passing client filter (`worker-top`, active_count=50) displaces `worker-1` in Limit(1)!

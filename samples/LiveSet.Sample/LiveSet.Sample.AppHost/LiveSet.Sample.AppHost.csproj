@@ -11,6 +11,8 @@
     <PackageReference Include="Aspire.Hosting.PostgreSQL" Version="13.6.5" />
     <!-- StreamJsonRpc pulls a vulnerable MessagePack; warnings are errors in this repo. -->
     <PackageReference Include="MessagePack" Version="2.5.307" />
+    <!-- Aspire hosting pulls YamlDotNet 18.1.0, which has a high-severity advisory (GHSA-r5w3-c3gf-w53h). -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup>

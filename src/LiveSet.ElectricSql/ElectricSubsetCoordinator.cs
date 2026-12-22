@@ -444,6 +444,23 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     return;
                 }
 
+                LiveColumnResolver<TRow> resolver;
+                lock (_gate)
+                {
+                    resolver = _columnResolver;
+                }
+
+                var pager = ElectricSubsetPager.TryCreate(slot.Params, resolver.EqualityKeyColumn, _client.Options.SubsetPageSize);
+                if (pager is not null)
+                {
+                    if (await LoadSubsetPagesAsync(stream, slot, pager, ct).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
+                    return;
+                }
+
                 var snapshot = await stream.RequestSnapshotAsync(slot.Params, ct).ConfigureAwait(false);
 
                 Action<IReadOnlyList<TRow>>[]? callbacks = null;
@@ -553,6 +570,126 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Loads <paramref name="slot"/> as several bounded snapshots. Each page is merged into the slot as soon as it
+    /// arrives, as a single snapshot would be, so live changes that land between pages apply to rows already loaded.
+    /// After the last page, keys the slot held before the load that no page returned and no live change added are
+    /// dropped, and listeners get the slot's rows once. Returns <see langword="true"/> when a refresh was queued during
+    /// the load and the slot must load again.
+    /// </summary>
+    private async Task<bool> LoadSubsetPagesAsync(ShapeStream stream, SubsetSlot slot, ElectricSubsetPager pager, CancellationToken ct)
+    {
+        HashSet<string> keysBefore;
+        lock (_gate)
+        {
+            keysBefore = new HashSet<string>(slot.ElectricKeys, StringComparer.Ordinal);
+            slot.LiveAddedDuringLoad.Clear();
+        }
+
+        var returned = new HashSet<string>(StringComparer.Ordinal);
+        var request = pager.First;
+        while (true)
+        {
+            var page = await stream.RequestSnapshotAsync(request, ct).ConfigureAwait(false);
+            lock (_deliveryGate)
+            {
+                lock (_gate)
+                {
+                    if (slot.IsReleased || ct.IsCancellationRequested)
+                    {
+                        FinishSlotLoadLocked(slot);
+                        return false;
+                    }
+
+                    foreach (var change in page.Data)
+                    {
+                        if (slot.LoadPhase != SlotLoadPhase.LoadingRefreshQueued && _deletedDuringLoads.Contains(change.Key))
+                        {
+                            continue;
+                        }
+
+                        if (!TryDeserialize(change.Value, out var parsed))
+                        {
+                            if (!_materializedRows.TryGetValue(change.Key, out parsed!))
+                            {
+                                continue;
+                            }
+                        }
+
+                        if (!slot.IsWhereExact && !MatchesSlotWhereLocked(slot, parsed))
+                        {
+                            continue;
+                        }
+
+                        _materializedRows[change.Key] = parsed;
+                        AddKeyToSlotLocked(slot, change.Key);
+                        returned.Add(change.Key);
+                    }
+                }
+            }
+
+            if (!pager.TryNext(page.Data, out request))
+            {
+                break;
+            }
+        }
+
+        Action<IReadOnlyList<TRow>>[] callbacks;
+        List<TRow> rows;
+        var loopAgain = false;
+        lock (_deliveryGate)
+        {
+            lock (_gate)
+            {
+                if (slot.IsReleased || ct.IsCancellationRequested)
+                {
+                    FinishSlotLoadLocked(slot);
+                    return false;
+                }
+
+                // Drop keys the slot held before this load that no page returned. The stream holds live changes while a
+                // snapshot is in flight and applies them in the gaps between pages, so a key a live change (re)added
+                // during the load is kept even though its page, read earlier, didn't return it.
+                foreach (var key in keysBefore)
+                {
+                    if (!returned.Contains(key) && !slot.LiveAddedDuringLoad.Contains(key))
+                    {
+                        RemoveKeyFromSlotLocked(slot, key);
+                    }
+                }
+
+                slot.LiveAddedDuringLoad.Clear();
+                rows = new List<TRow>(slot.ElectricKeys.Count);
+                foreach (var key in slot.ElectricKeys)
+                {
+                    if (_materializedRows.TryGetValue(key, out var row))
+                    {
+                        rows.Add(row);
+                    }
+                }
+
+                slot.HasLoaded = true;
+                callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
+                if (slot.LoadPhase == SlotLoadPhase.LoadingRefreshQueued)
+                {
+                    slot.LoadPhase = SlotLoadPhase.Loading;
+                    loopAgain = true;
+                }
+                else
+                {
+                    FinishSlotLoadLocked(slot);
+                }
+            }
+
+            foreach (var cb in callbacks)
+            {
+                cb(rows);
+            }
+        }
+
+        return loopAgain;
     }
 
     private async Task<ShapeStream> WaitForStreamUpToDateAsync(CancellationToken ct)
@@ -783,6 +920,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     else if (MatchesSlotWhereLocked(slot, row))
                     {
                         AddKeyToSlotLocked(slot, key);
+                        if (slot.IsLoading)
+                        {
+                            slot.LiveAddedDuringLoad.Add(key);
+                        }
+
                         retainedInAny = true;
                     }
                     else
@@ -848,6 +990,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     else if (MatchesSlotWhereLocked(slot, row))
                     {
                         AddKeyToSlotLocked(slot, key);
+                        if (slot.IsLoading)
+                        {
+                            slot.LiveAddedDuringLoad.Add(key);
+                        }
+
                         retainedInAny = true;
                     }
                     else
@@ -1235,6 +1382,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         public List<SubsetListener> Listeners { get; } = [];
 
         public HashSet<string> ElectricKeys { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>Keys live changes added to this slot during a paged load, which the load must not drop.</summary>
+        public HashSet<string> LiveAddedDuringLoad { get; } = new(StringComparer.Ordinal);
 
         public bool HasLoaded { get; set; }
 
