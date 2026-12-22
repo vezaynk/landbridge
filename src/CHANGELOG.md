@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.2](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.1...nuget-v0.1.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **liveset-electricsql:** page subset snapshots so the shape proxy accepts them ([#452](https://github.com/vezaynk/landbridge/issues/452)) ([8916ca8](https://github.com/vezaynk/landbridge/commit/8916ca89c836f1ef56fef8f6c4e6416eb1e405ae))
+
+
+### Performance Improvements
+
+* **liveset:** maintain OrderBy + Limit/Offset windows incrementally ([#450](https://github.com/vezaynk/landbridge/issues/450)) ([c29e2b2](https://github.com/vezaynk/landbridge/commit/c29e2b24289a4bc00a62be502ebf170b37bcdae5))
+
 ## [0.1.1](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.0...nuget-v0.1.1) (2026-12-20)
 
 

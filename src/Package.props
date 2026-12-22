@@ -21,7 +21,7 @@
     <NoWarn>$(NoWarn.Replace('CS1591', ''))</NoWarn>
     <!-- ShapeStream keeps the name used by every Electric client; LiveCollection is not a System.Collections type. -->
     <NoWarn>$(NoWarn);CA1711</NoWarn>
-    <Version Condition="'$(Version)' == ''">0.1.1</Version>
+    <Version Condition="'$(Version)' == ''">0.1.2</Version>
   </PropertyGroup>
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="/"/>
