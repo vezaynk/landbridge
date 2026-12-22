@@ -29,6 +29,10 @@ public sealed class ProxySubsetTests
     private static readonly ShapeDefinition<FakeSessionRow> Sessions =
         ShapeDefinition.ForTable("sessions", typeInfo: TestElectricJsonContext.Default.FakeSessionRow);
 
+    /// <summary>Rows whose key (<c>int8</c>) and <c>seen_at</c> (<c>timestamptz</c>) Electric's parsers deliver typed.</summary>
+    private static readonly ShapeDefinition<TypedRow> Typed =
+        ShapeDefinition.ForTable("typed", typeInfo: TestElectricJsonContext.Default.TypedRow);
+
     public sealed record SessionView(Guid Id, string Title, string? RunnerLabel);
 
     /// <summary>Ten runners: active_count 0..9, even counts busy, odd idle.</summary>
@@ -219,6 +223,58 @@ public sealed class ProxySubsetTests
         null,
         []);
 
+    [Fact]
+    public async Task Paging_continues_on_parser_typed_timestamp_and_bigint_columns()
+    {
+        // seen_at reaches the client as DateTimeOffset and id as long; rows 3 and 4 tie on seen_at across a page boundary.
+        var start = new DateTimeOffset(2026, 1, 1, 10, 0, 0, TimeSpan.Zero).AddTicks(1_234_560);
+        var typed = Enumerable.Range(1, 9)
+            .Select(i => new TypedRow(i, i % 2 == 0, start.AddSeconds(i == 4 ? 3 : i), [], []))
+            .ToList();
+        await using var rig = await Rig.StartAsync([], maxLimit: 3, client: o => o.SubsetPageSize = 3, typed: typed);
+        using var cache = rig.TypedTable.OrderBy(r => r.SeenAt).Take(7).AsObservableCache();
+
+        var expected = typed.OrderBy(r => r.SeenAt).ThenBy(r => r.Id).Take(7).Select(r => r.Id).ToHashSet();
+        await rig.WaitForAsync(() => cache.Count == 7);
+        Assert.True(expected.SetEquals(cache.Keys), $"expected [{string.Join(",", expected)}] got [{string.Join(",", cache.Keys)}]");
+        Assert.Equal([3, 3, 1], rig.Electric.SubsetRequests.Where(r => r.Table == "typed").Select(r => r.Limit ?? 0));
+    }
+
+    [Fact]
+    public void Pager_formats_parser_typed_timestamps_as_text_Postgres_reads_back()
+    {
+        var subset = new SubsetParams
+        {
+            OrderByExpr =
+            [
+                new SubsetOrderBy("seen_at", SortDirection.Ascending, NullsOrder.First),
+                new SubsetOrderBy("local_at", SortDirection.Ascending, NullsOrder.First),
+            ],
+            Limit = 4,
+        };
+        var pager = ElectricSubsetPager.TryCreate(subset, "id", pageSize: 2)!;
+
+        // Exactly the values ShapeStream hands over: the client's own parsers turn Postgres text into typed JSON values.
+        JsonObject Typed(long id, string seenAt, string localAt) => new()
+        {
+            ["id"] = JsonValue.Create(id),
+            ["seen_at"] = PgParsers.TimestampWithTimeZone(seenAt, null!),
+            ["local_at"] = PgParsers.Timestamp(localAt, null!),
+        };
+
+        var first = Typed(1, "2026-01-01 10:00:00+00", "2026-01-01 10:00:00");
+        var last = Typed(2, "2026-01-01 10:00:00.123456+00", "2026-01-01 09:30:00.5");
+        Assert.True(pager.TryNext([new(first["id"]!.ToString(), ChangeOperation.Insert, first, null, []), new("2", ChangeOperation.Insert, last, null, [])], out var next));
+
+        // Continuation: seen_at > $1, or seen_at = $2 and local_at > $3, or (that seen_at and) local_at = $4 and id > $5.
+        Assert.Equal(
+            ["2026-01-01T10:00:00.1234560+00:00", "2026-01-01T10:00:00.1234560+00:00", "2026-01-01T09:30:00.5000000", "2026-01-01T09:30:00.5000000", "2"],
+            next.Params);
+        Assert.Equal(
+            DateTimeOffset.Parse("2026-01-01 10:00:00.123456+00", CultureInfo.InvariantCulture),
+            DateTimeOffset.Parse(next.Params![0], CultureInfo.InvariantCulture));
+    }
+
     private static Guid Id(int n) => new($"00000000-0000-0000-0000-{n:D12}");
 
     /// <summary>A LiveSet scope whose Electric client goes through the proxy to <see cref="SubsetElectric"/>.</summary>
@@ -249,13 +305,16 @@ public sealed class ProxySubsetTests
 
         public ILiveTable<FakeSessionRow, Guid> SessionTable => _scope.ServiceProvider.GetRequiredService<ILiveTable<FakeSessionRow, Guid>>();
 
+        public ILiveTable<TypedRow, long> TypedTable => _scope.ServiceProvider.GetRequiredService<ILiveTable<TypedRow, long>>();
+
         public static async Task<Rig> StartAsync(
             IEnumerable<FakeRunnerRow> runners,
             IEnumerable<FakeSessionRow>? sessions = null,
             int maxLimit = 1_000,
-            Action<ElectricClientOptions>? client = null)
+            Action<ElectricClientOptions>? client = null,
+            IEnumerable<TypedRow>? typed = null)
         {
-            var electric = await SubsetElectric.StartAsync(runners, sessions ?? []);
+            var electric = await SubsetElectric.StartAsync(runners, sessions ?? [], typed ?? []);
 
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -276,7 +335,8 @@ public sealed class ProxySubsetTests
             proxy.MapElectricShapes("/electric/v1/shape", shapes => shapes
                 // On-demand tables stream the changes-only log, so the proxy must allow that log mode.
                 .Add(ShapeDefinition.Create(Runners.Options with { Log = LogMode.ChangesOnly }, Runners.TypeInfo), o => o.Subsets = new ElectricSubsetPolicy { MaxLimit = maxLimit })
-                .Add(Sessions));
+                .Add(Sessions)
+                .Add(ShapeDefinition.Create(Typed.Options with { Log = LogMode.ChangesOnly }, Typed.TypeInfo), o => o.Subsets = new ElectricSubsetPolicy { MaxLimit = maxLimit }));
             await proxy.StartAsync();
 
             var options = new ElectricClientOptions
@@ -294,7 +354,8 @@ public sealed class ProxySubsetTests
             services.AddSingleton<IElectricClient>(electricClient);
             services.AddLiveSet()
                 .AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand())
-                .AddTable<FakeSessionRow, Guid>(s => s.Id, t => t.Shape(Sessions));
+                .AddTable<FakeSessionRow, Guid>(s => s.Id, t => t.Shape(Sessions))
+                .AddTable<TypedRow, long>(r => r.Id, t => t.Shape(Typed).OnDemand());
             return new Rig(electric, proxy, electricClient, services.BuildServiceProvider()) { MaxLimit = maxLimit, Responses = recorder };
         }
 
@@ -346,6 +407,12 @@ public sealed class ProxySubsetTests
         }
     }
 
+    /// <summary>A value sent to the client exactly as given (for jsonb and array columns the fake doesn't filter on).</summary>
+    private sealed record PgText(string Text) : IComparable
+    {
+        public int CompareTo(object? obj) => string.CompareOrdinal(Text, (obj as PgText)?.Text);
+    }
+
     /// <summary>One subset snapshot request as Electric received it.</summary>
     public sealed record SubsetRequest(string Table, int? Limit, int? Offset, string OrderBy, string Where)
     {
@@ -378,7 +445,10 @@ public sealed class ProxySubsetTests
 
         public Table RunnersTable => _tables["runners"];
 
-        public static async Task<SubsetElectric> StartAsync(IEnumerable<FakeRunnerRow> runners, IEnumerable<FakeSessionRow> sessions)
+        private const string TypedSchema =
+            """{"id":{"type":"int8","not_null":true},"enabled":{"type":"bool"},"seen_at":{"type":"timestamptz"},"meta":{"type":"jsonb"},"scores":{"type":"int4","dims":1}}""";
+
+        public static async Task<SubsetElectric> StartAsync(IEnumerable<FakeRunnerRow> runners, IEnumerable<FakeSessionRow> sessions, IEnumerable<TypedRow> typed)
         {
             var runnerTable = new Table("runners", FakeElectric.RunnerSchema, "h-runners");
             foreach (var r in runners)
@@ -392,10 +462,24 @@ public sealed class ProxySubsetTests
                 sessionTable.Put(Session(s));
             }
 
+            var typedTable = new Table("typed", TypedSchema, "h-typed");
+            foreach (var t in typed)
+            {
+                typedTable.Put(new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["id"] = t.Id,
+                    ["enabled"] = t.Enabled,
+                    ["seen_at"] = t.SeenAt,
+                    ["meta"] = new PgText("{}"),
+                    ["scores"] = new PgText("{}"),
+                });
+            }
+
             var electric = new SubsetElectric(new Dictionary<string, Table>(StringComparer.Ordinal)
             {
                 ["runners"] = runnerTable,
                 ["sessions"] = sessionTable,
+                ["typed"] = typedTable,
             });
             electric.Fake = await FakeElectric.StartAsync(electric.HandleAsync);
             return electric;
@@ -639,6 +723,9 @@ public sealed class ProxySubsetTests
         {
             Guid g => g.CompareTo(Guid.Parse(parameter)),
             int i => i.CompareTo(int.Parse(parameter, CultureInfo.InvariantCulture)),
+            long l => l.CompareTo(long.Parse(parameter, CultureInfo.InvariantCulture)),
+            bool b => b.CompareTo(bool.Parse(parameter)),
+            DateTimeOffset t => t.CompareTo(DateTimeOffset.Parse(parameter, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal)),
             string s => string.CompareOrdinal(s, parameter),
             _ => throw new NotSupportedException(column.GetType().Name),
         };
@@ -681,7 +768,7 @@ public sealed class ProxySubsetTests
         internal sealed class Table(string name, string schema, string handle)
         {
             private readonly Lock _gate = new();
-            private readonly Dictionary<Guid, Dictionary<string, object?>> _rows = [];
+            private readonly Dictionary<object, Dictionary<string, object?>> _rows = [];
             private readonly List<string> _log = [];
             private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -703,12 +790,12 @@ public sealed class ProxySubsetTests
             {
                 lock (_gate)
                 {
-                    _rows[(Guid)row["id"]!] = row;
+                    _rows[row["id"]!] = row;
                 }
             }
 
             /// <summary>Changes a row and appends the matching live message (insert, full-row update, or delete).</summary>
-            public void Change(Guid id, Dictionary<string, object?>? row)
+            public void Change(object id, Dictionary<string, object?>? row)
             {
                 TaskCompletionSource signal;
                 lock (_gate)
@@ -734,18 +821,28 @@ public sealed class ProxySubsetTests
 
             public string InsertJson(Dictionary<string, object?> row) => Message(row, "insert");
 
-            private string Key(Guid id) => $"{Name}/{id}";
+            private string Key(object id) => $"{Name}/{id}";
 
             private string Message(Dictionary<string, object?> row, string operation)
             {
                 var value = new JsonObject();
                 foreach (var (column, v) in row)
                 {
-                    value[column] = v is null ? null : Convert.ToString(v, CultureInfo.InvariantCulture);
+                    value[column] = PostgresText(v);
                 }
 
-                return $$$"""{"key":"{{{Key((Guid)row["id"]!)}}}","headers":{"operation":"{{{operation}}}"},"value":{{{value.ToJsonString()}}}}""";
+                return $$$"""{"key":"{{{Key(row["id"]!)}}}","headers":{"operation":"{{{operation}}}"},"value":{{{value.ToJsonString()}}}}""";
             }
+
+            /// <summary>A value as Postgres (and so Electric) prints it.</summary>
+            private static string? PostgresText(object? v) => v switch
+            {
+                null => null,
+                PgText raw => raw.Text,
+                bool b => b ? "t" : "f",
+                DateTimeOffset t => t.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "+00",
+                _ => Convert.ToString(v, CultureInfo.InvariantCulture),
+            };
 
             /// <summary>Serves the shape log: the initial request gets the rows (full shapes) or nothing (changes_only).</summary>
             public async Task ServeLogAsync(HttpContext ctx, bool fullSnapshot)

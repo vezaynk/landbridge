@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ElectricSql;
@@ -201,13 +202,36 @@ internal sealed class ElectricSubsetPager
         return SubsetExpression.Param(parameters.Count);
     }
 
-    /// <summary>A snapshot value as the text Electric binds a parameter from.</summary>
-    private static string? Text(JsonNode? node) => node switch
+    /// <summary>
+    /// A snapshot value as text Postgres can read back as the column's type. Electric's parsers type some values
+    /// (<c>timestamptz</c> as <see cref="DateTimeOffset"/>, <c>timestamp</c> as <see cref="DateTime"/>, integers, booleans),
+    /// so a value of JSON kind string is not always a CLR string.
+    /// </summary>
+    private static string? Text(JsonNode? node)
     {
-        null => null,
-        JsonValue v when v.GetValueKind() == JsonValueKind.String => v.GetValue<string>(),
-        JsonValue v when v.GetValueKind() == JsonValueKind.Null => null,
-        JsonValue v => v.ToJsonString(),
-        _ => throw new InvalidOperationException("Can't page the subset on a JSON array or object column."),
-    };
+        switch (node)
+        {
+            case null:
+                return null;
+            case JsonValue v when v.TryGetValue<string>(out var text):
+                return text;
+            case JsonValue v when v.TryGetValue<DateTimeOffset>(out var instant):
+                return instant.ToString("o", CultureInfo.InvariantCulture);
+            case JsonValue v when v.TryGetValue<DateTime>(out var local):
+                return local.ToString("o", CultureInfo.InvariantCulture);
+            case JsonValue v when v.GetValueKind() == JsonValueKind.Null:
+                return null;
+            case JsonValue v when v.GetValueKind() == JsonValueKind.String:
+            {
+                // Another typed value that serializes as a JSON string: use its JSON text, unquoted.
+                using var document = JsonDocument.Parse(v.ToJsonString());
+                return document.RootElement.GetString();
+            }
+
+            case JsonValue v:
+                return v.ToJsonString();
+            default:
+                throw new InvalidOperationException("Can't page the subset on a JSON array or object column.");
+        }
+    }
 }
