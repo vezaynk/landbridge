@@ -6,6 +6,35 @@ namespace LiveSet.Blazor.Tests;
 public sealed class PacedMutationHookTests
 {
     [Fact]
+    public async Task SameLinePacedMutations_KeepTheirOwnPersistAndStrategy()
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Row, int>(r => r.Id, b => b.Local([new Row(1, "a")]));
+        await using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Row, int>>();
+        var tx = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        var saved = new List<string>();
+        Action<string, ILiveTransactionBuilder> edit = (title, b) => b.Update(table, 1, r => r with { Title = title });
+        Func<LivePacedContext, Task> first = _ => { saved.Add("first"); return Task.CompletedTask; };
+        Func<LivePacedContext, Task> second = _ => { saved.Add("second"); return Task.CompletedTask; };
+        var now = LivePacingStrategy.Queue(TimeSpan.Zero);
+        var later = LivePacingStrategy.Debounce(TimeSpan.FromHours(1));
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+
+        (LivePacedMutations<string> A, LivePacedMutations<string> B) Persists() => (binder.UsePacedMutations(tx, edit, first, now), binder.UsePacedMutations(tx, edit, second, now));
+        (LivePacedMutations<string> A, LivePacedMutations<string> B) Strategies() => (binder.UsePacedMutations(tx, edit, first, now), binder.UsePacedMutations(tx, edit, first, later));
+        var persists = Persists();
+        var strategies = Strategies();
+        Assert.Equal(persists, Persists());
+        Assert.Equal(strategies, Strategies());
+
+        await persists.A.Mutate("x").IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await persists.B.Mutate("y").IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["first", "second"], saved);
+    }
+
+    [Fact]
     public async Task UsePacedMutations_IsOnePerCallSite_AndDisposingTheBinderPersistsWhatIsPending()
     {
         var source = new InMemoryLiveSource<Row, int>(r => r.Id);

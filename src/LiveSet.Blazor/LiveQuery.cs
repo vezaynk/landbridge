@@ -4,7 +4,7 @@ namespace LiveSet.Blazor;
 
 /// <summary>
 /// The live result of a query pipeline, kept up to date on the component's renderer (spec §8.1). Created by
-/// <see cref="LiveComponentBase.UseLiveQuery{TView, TKey}(Func{IObservable{DynamicData.IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?)"/>
+/// <see cref="LiveComponentBase.UseLiveQuery{TView, TKey}(Func{IObservable{DynamicData.IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?)"/>
 /// or <see cref="LiveBinder"/>.
 /// </summary>
 /// <typeparam name="TView">The row or view type the pipeline produces.</typeparam>
