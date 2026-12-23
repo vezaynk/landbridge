@@ -440,6 +440,18 @@ public sealed class ProxySubsetTests
 
     private static Guid Id(int n) => new($"00000000-0000-0000-0000-{n:D12}");
 
+    [Fact]
+    public async Task ProgressiveTable_WorksThroughOneProxyEntry_ForItsSubsetsAndItsFullShape()
+    {
+        var rows = Enumerable.Range(1, 5).Select(n => new FakeRunnerRow(Id(n), "r" + n, n == 1 ? "idle" : "busy", n)).ToArray();
+        await using var rig = await Rig.StartAsync(rows, progressive: true);
+        using var idle = rig.RunnerTable.Where(r => r.Status == "idle").AsObservableCache();
+        using var all = rig.RunnerTable.Query().AsObservableCache();
+
+        await rig.WaitForAsync(() => idle.Count == 1 && all.Count == 5 && ((ILiveStatus)rig.RunnerTable).IsSynced);
+        Assert.DoesNotContain(rig.ProxyResponses, r => r.Contains("-> 403", StringComparison.Ordinal));
+    }
+
     /// <summary>A LiveSet scope whose Electric client goes through the proxy to <see cref="SubsetElectric"/>.</summary>
     private sealed class Rig : IAsyncDisposable
     {
@@ -464,6 +476,8 @@ public sealed class ProxySubsetTests
 
         private RecordingHandler Responses { get; init; } = null!;
 
+        public IReadOnlyList<string> ProxyResponses => Responses.Log;
+
         /// <summary>The offsets the client has asked the log for, in order.</summary>
         public IReadOnlyList<string> LogOffsets =>
             [.. Responses.Log.Select(l => System.Text.RegularExpressions.Regex.Match(l, "^GET (?!.*subset__).*[?&]offset=([^& ]+)")).Where(m => m.Success).Select(m => m.Groups[1].Value)];
@@ -482,7 +496,8 @@ public sealed class ProxySubsetTests
             IEnumerable<FakeSessionRow>? sessions = null,
             int maxLimit = 1_000,
             Action<ElectricClientOptions>? client = null,
-            IEnumerable<TypedRow>? typed = null)
+            IEnumerable<TypedRow>? typed = null,
+            bool progressive = false)
         {
             var electric = await SubsetElectric.StartAsync(runners, sessions ?? [], typed ?? []);
 
@@ -503,8 +518,8 @@ public sealed class ProxySubsetTests
                 return next(context);
             });
             proxy.MapElectricShapes("/electric/v1/shape", shapes => shapes
-                // On-demand tables stream the changes-only log, so the proxy must allow that log mode.
-                .Add(ShapeDefinition.Create(Runners.Options with { Log = LogMode.ChangesOnly }, Runners.TypeInfo), o => o.Subsets = new ElectricSubsetPolicy { MaxLimit = maxLimit })
+                // The client's own definition: allowing subsets also allows the changes-only log on-demand tables stream.
+                .Add(Runners, o => o.Subsets = new ElectricSubsetPolicy { MaxLimit = maxLimit })
                 .Add(Sessions)
                 .Add(ShapeDefinition.Create(Typed.Options with { Log = LogMode.ChangesOnly }, Typed.TypeInfo), o => o.Subsets = new ElectricSubsetPolicy { MaxLimit = maxLimit }));
             await proxy.StartAsync();
@@ -523,7 +538,7 @@ public sealed class ProxySubsetTests
             var services = new ServiceCollection();
             services.AddSingleton<IElectricClient>(electricClient);
             services.AddLiveSet()
-                .AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand())
+                .AddTable<FakeRunnerRow, Guid>(r => r.Id, t => _ = progressive ? t.Shape(Runners).Progressive() : t.Shape(Runners).OnDemand())
                 .AddTable<FakeSessionRow, Guid>(s => s.Id, t => t.Shape(Sessions))
                 .AddTable<TypedRow, long>(r => r.Id, t => t.Shape(Typed).OnDemand());
             return new Rig(electric, proxy, electricClient, services.BuildServiceProvider()) { MaxLimit = maxLimit, Responses = recorder };

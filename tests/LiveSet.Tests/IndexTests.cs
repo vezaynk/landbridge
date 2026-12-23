@@ -297,6 +297,39 @@ public sealed class IndexTests
         Assert.Empty(matched.Items);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NonNullableIndex_TakesANullableLookupValue_AndNullMatchesNothing(bool onDemand)
+    {
+        var byProject = LiveIndex.By((Todo t) => t.ProjectId);
+        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        source.Default.Reset([new Todo(1, "a", ProjectId: 0), new Todo(2, "b", ProjectId: 1)]);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(
+            t => t.Id, t => _ = onDemand ? t.InMemory(source).OnDemand(o => o.Strict = true) : t.InMemory(source));
+        using var root = services.BuildServiceProvider();
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        int? selected = null;
+        using var none = new Recorder<Todo, int>(table.Where(byProject.Is(selected)));
+        Assert.Empty(none.Items); // not the rows whose value is default(int)
+
+        selected = 1;
+        using var one = new Recorder<Todo, int>(table.Where(byProject.Is(selected)));
+        Assert.Equal([2], one.Items.Keys);
+
+        using var reactive = new ReactiveVar<int?>(null);
+        using var latest = new Recorder<Todo, int>(table.Where(byProject.Is(reactive)));
+        Assert.Empty(latest.Items);
+        reactive.Value = 1;
+        Assert.Equal([2], latest.Items.Keys);
+
+        Assert.Same(byProject.Is(selected).Index, byProject.Is(reactive).Index); // one set of groups
+        Assert.Contains("typed null", Assert.Throws<ArgumentNullException>(() => byProject.Is(null!)).Message, StringComparison.Ordinal);
+    }
+
     // PR #414 review Finding 2: scope disposal completes indexed queries (unsubscribing external ReactiveVars even on
     // null lookup) and post-dispose subscriptions throw/fail with ObjectDisposedException instead of hanging.
     [Fact]

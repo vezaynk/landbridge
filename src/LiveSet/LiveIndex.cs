@@ -63,6 +63,12 @@ public sealed class LiveIndex<TRow, TValue>
     /// </summary>
     public Expression<Func<TRow, TValue>>? Expression { get; }
 
+    // The same index over TValue?, for lookups with a nullable value: made once, so queries share its groups.
+    private object? _nullable;
+
+    internal LiveIndex<TRow, TNullable> AsNullable<TNullable>(Func<LiveIndex<TRow, TNullable>> create) =>
+        (LiveIndex<TRow, TNullable>)(Volatile.Read(ref _nullable) ?? Interlocked.CompareExchange(ref _nullable, create(), null) ?? _nullable);
+
     /// <summary>
     /// The condition "the indexed value equals <paramref name="value"/>", for <c>Where</c>. A <see langword="null"/>
     /// lookup value matches nothing (spec §7.4).
@@ -77,7 +83,12 @@ public sealed class LiveIndex<TRow, TValue>
     /// </summary>
     public LiveIndexMatch<TRow, TValue> Is(IObservable<TValue?> value)
     {
-        ArgumentNullException.ThrowIfNull(value);
+        if (value is null)
+        {
+            // Is(null) on an index over a non-nullable value type binds here.
+            throw new ArgumentNullException(nameof(value), "Pass a value or an observable of values. To match no rows, pass a typed null, such as (Guid?)null.");
+        }
+
         return new LiveIndexMatch<TRow, TValue>(this, value);
     }
 }
@@ -123,6 +134,35 @@ public sealed class LiveIndexMatch<TRow, TValue>
 /// <summary>Index-backed queries over tables (spec §7.4).</summary>
 public static class LiveIndexExtensions
 {
+    /// <summary>
+    /// The condition "the indexed value equals <paramref name="value"/>" for an index over a non-nullable value, such as
+    /// a selection that may be empty: <see langword="null"/> matches nothing.
+    /// </summary>
+    public static LiveIndexMatch<TRow, TValue?> Is<TRow, TValue>(this LiveIndex<TRow, TValue> index, TValue? value)
+        where TRow : notnull
+        where TValue : struct =>
+        Nullable(index).Is(value);
+
+    /// <summary>
+    /// The condition "the indexed value equals the latest <paramref name="value"/>" for an index over a non-nullable
+    /// value: while it is <see langword="null"/>, nothing matches.
+    /// </summary>
+    public static LiveIndexMatch<TRow, TValue?> Is<TRow, TValue>(this LiveIndex<TRow, TValue> index, IObservable<TValue?> value)
+        where TRow : notnull
+        where TValue : struct =>
+        Nullable(index).Is(value);
+
+    private static LiveIndex<TRow, TValue?> Nullable<TRow, TValue>(LiveIndex<TRow, TValue> index)
+        where TRow : notnull
+        where TValue : struct
+    {
+        ArgumentNullException.ThrowIfNull(index);
+        return index.AsNullable(() => index.Expression is { } selector
+            ? LiveIndex<TRow, TValue?>.FromExpression(
+                Expression.Lambda<Func<TRow, TValue?>>(Expression.Convert(selector.Body, typeof(TValue?)), selector.Parameters))
+            : new LiveIndex<TRow, TValue?>(row => index.Selector(row)));
+    }
+
     /// <summary>
     /// The rows of <paramref name="table"/> matching <paramref name="match"/>, read from the index. On
     /// <see cref="LiveSyncMode.OnDemand"/> tables, requires an expression-backed index created with

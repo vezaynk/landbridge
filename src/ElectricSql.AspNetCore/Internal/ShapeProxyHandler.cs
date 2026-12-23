@@ -138,6 +138,7 @@ internal sealed class ShapeProxyHandler
 
         ShapeEntry? matched = null;
         ShapeStreamOptions? matchedDefinition = null;
+        var matchedExactly = false;
         ShapeEntry? mismatched = null;
         IReadOnlyList<string>? mismatchKeys = null;
         ShapeEntry? deniedEntry = null;
@@ -180,6 +181,16 @@ internal sealed class ShapeProxyHandler
                 continue;
             }
 
+            // An entry that allows subsets also serves the changes-only log of its shape, which on-demand and progressive
+            // tables stream beside their subsets: the same rows, minus the initial ones. Never the other way round.
+            var narrowed = entry.Options.Subsets is not null
+                && definition!.Log == LogMode.Full
+                && string.Equals(query.GetSingleOrNull("log"), "changes_only", StringComparison.Ordinal);
+            if (narrowed)
+            {
+                definition = definition! with { Log = LogMode.ChangesOnly };
+            }
+
             if (reject)
             {
                 var diff = await DiffAsync(query, definition!, context.RequestAborted).ConfigureAwait(false);
@@ -191,10 +202,12 @@ internal sealed class ShapeProxyHandler
                 }
             }
 
-            if (matched is null)
+            // An entry declared changes-only wins over one that was narrowed to it: its subset policy is the specific one.
+            if (matched is null || (!matchedExactly && !narrowed))
             {
                 matched = entry;
                 matchedDefinition = definition;
+                matchedExactly = !narrowed;
             }
         }
 

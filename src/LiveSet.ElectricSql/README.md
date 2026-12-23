@@ -37,5 +37,7 @@ builder.Services.AddLiveSet()
   query's order with the key as tie-breaker (or by key alone when the query isn't sliced), so the ASP.NET Core shape
   proxy, which requires a limit of at most its `MaxLimit` (1,000 by default), accepts every request. Keep the page size
   at or below the proxy's `MaxLimit`; set it to `null` to send each subset as one unbounded request. Behind the proxy,
-  register an on-demand table's shape with `Log = LogMode.ChangesOnly` and a subset policy, for example
-  `shapes.Add(ShapeDefinition.Create(todos.Options with { Log = LogMode.ChangesOnly }, todos.TypeInfo), o => o.Subsets = new())`.
+  register an on-demand or progressive table's shape with a subset policy, using the same definition as the client:
+  `shapes.Add(todos, o => o.Subsets = new())`. That also allows the `changes_only` log these tables stream. To allow
+  only that log, and not a full download of the shape, add `todos` with `Log = LogMode.ChangesOnly` instead (on-demand
+  tables only).

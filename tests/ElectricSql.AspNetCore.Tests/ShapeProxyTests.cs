@@ -201,6 +201,57 @@ public sealed class ShapeProxyTests
         Assert.Empty(fixture.Electric.Requests);
     }
 
+    [Theory]
+    [InlineData(ShapeDefinitionMismatch.Reject)]
+    [InlineData(ShapeDefinitionMismatch.Ignore)]
+    public async Task A_shape_that_allows_subsets_also_serves_its_changes_only_log(ShapeDefinitionMismatch mode)
+    {
+        await using var fixture = await ProxyFixture.StartAsync(
+            shapes => shapes.Add(Sessions, o => o.Subsets = new()), proxy: o => o.DefinitionMismatch = mode);
+        using var browser = fixture.Browser();
+
+        foreach (var log in new[] { "changes_only", "full" })
+        {
+            var response = await browser.GetAsync(ProxyFixture.Query(Sessions.Options, ("log", log)));
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        Assert.Equal(["changes_only", "full"], fixture.UpstreamInitialRequests().Select(r => r["log"]));
+    }
+
+    [Fact]
+    public async Task A_changes_only_shape_never_serves_the_full_log()
+    {
+        await using var fixture = await ProxyFixture.StartAsync(shapes => shapes.Add(
+            ShapeDefinition.Create(Sessions.Options with { Log = LogMode.ChangesOnly }, Sessions.TypeInfo), o => o.Subsets = new()));
+        using var browser = fixture.Browser();
+
+        var response = await browser.GetAsync(ProxyFixture.Query(Sessions.Options, ("log", "full")));
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(fixture.Electric.Requests);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_shape_declared_changes_only_is_preferred_for_that_log(bool declaredFirst)
+    {
+        await using var fixture = await ProxyFixture.StartAsync(shapes =>
+        {
+            void Full() => shapes.Add("full", Sessions, o => o.Subsets = new());
+            if (!declaredFirst) { Full(); }
+            shapes.Add("changes", ShapeDefinition.Create(Sessions.Options with { Log = LogMode.ChangesOnly }, Sessions.TypeInfo), o => o.Subsets = new() { AllowWhere = false });
+            if (declaredFirst) { Full(); }
+        });
+        using var browser = fixture.Browser();
+
+        var response = await browser.GetAsync(ProxyFixture.Query(
+            Sessions.Options, ("log", "changes_only"), ("subset__limit", "1"), ("subset__where", "true")));
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode); // the changes-only entry's policy: no subset__where
+    }
+
     [Fact]
     public async Task A_real_client_with_the_shared_definition_passes_the_check()
     {

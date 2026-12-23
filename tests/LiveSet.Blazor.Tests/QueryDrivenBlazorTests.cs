@@ -58,6 +58,40 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task DependenciesAndAReactiveVar_InOneQuery_LoadForTheRecordAndKeepRowsForTheSearch()
+    {
+        // The guide's combined example.
+        _source.Default.Reset([
+            new Item(1, "p1-red", ProjectId: 1), new Item(2, "p1-blue", ProjectId: 1), new Item(3, "p2-blue", ProjectId: 2),
+        ]);
+        var table = _ctx.Services.GetRequiredService<ILiveTable<Item, int>>();
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        var project = 1;
+        using var search = new ReactiveVar<string>("red");
+        LiveQuery<Item> Render()
+        {
+            var id = project;
+            return binder.UseLiveQuery(() => table.Where(r => r.ProjectId == id && r.Title.Contains(search.Value)), dependencies: id);
+        }
+
+        Assert.Equal(["p1-red"], Render().Items.Select(i => i.Title));
+
+        _source.Default.DeferSubsetLoads = true;
+        search.Value = "blue";
+        Assert.False(Render().IsLoading);
+        Assert.Equal(["p1-red"], Render().Items.Select(i => i.Title));
+        await Task.Run(() => _source.Default.CompleteDeferredSubsets());
+        Assert.Equal(["p1-blue"], Render().Items.Select(i => i.Title));
+
+        project = 2;
+        Assert.True(Render().IsLoading);
+        Assert.Empty(Render().Items);
+        await Task.Run(() => _source.Default.CompleteDeferredSubsets());
+        await Render().WaitForLoadAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["p2-blue"], Render().Items.Select(i => i.Title));
+    }
+
+    [Fact]
     public async Task PerQueryIsLoading_TracksEachSubsetsInitialLoadIndependently_AndReplaysCollapsedSubsetsReadyOnFirstRender()
     {
         _source.Default.Reset([
