@@ -188,7 +188,19 @@ public sealed class ProxySubsetTests
 
         await rig.Coordinator.WaitForTxAsync(60, TimeSpan.FromSeconds(5), default);
         Assert.Contains("-1", rig.LogOffsets);
+        Assert.True(rig.Coordinator.IsDeliveringOrSeen(60));
+
+        // Still confirmed after more changes than the streams remember, without downloading the history again.
+        for (var i = 0; i < 300; i++)
+        {
+            rig.Electric.RunnersTable.Patch(Id(0), 1000 + (ulong)i, ("label", $"later {i}"));
+        }
+
+        await rig.Coordinator.WaitForTxAsync(1299, TimeSpan.FromSeconds(5), default);
+        Assert.False(rig.Coordinator.IsDeliveringOrSeen(60));
+        await rig.Coordinator.WaitForTxAsync(60, TimeSpan.FromSeconds(5), default);
         await Assert.ThrowsAsync<TimeoutException>(() => rig.Coordinator.WaitForTxAsync(999, TimeSpan.FromSeconds(2), default));
+        Assert.Single(rig.LogOffsets, "-1");
     }
 
     [Fact]

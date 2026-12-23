@@ -81,6 +81,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     /// </summary>
     private readonly HashSet<ulong> _coveredTxIds = [];
 
+    /// <summary>The log's history as read for one connection of the shared stream; see <see cref="GetHistoryAsync"/>.</summary>
+    private (TaskCompletionSource Connected, Task<HashSet<ulong>> TxIds, CancellationTokenSource Stop)? _history;
+
     private ElectricSubsetCoordinator(
         IElectricClient client,
         ShapeStreamOptions changesOnlyOptions,
@@ -163,8 +166,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     /// <summary>
     /// Waits for <paramref name="token"/> on the shared stream. That stream starts at the log's end, so a write that
-    /// committed while it was connecting never arrives on it. When the token is late, also look for it in the log's
-    /// history, on a stream of its own that ends with the wait.
+    /// committed before it connected never arrives on it. When the token is late, also look for it in the log's history.
     /// </summary>
     private async Task WaitForTxCoreAsync(ulong token, CancellationToken cancellationToken)
     {
@@ -172,13 +174,22 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         var live = _txIds.WaitAsync(token, RetainStreamHandle, stop.Token);
         try
         {
-            if (await Task.WhenAny(live, Task.Delay(HistoryLookupDelay, _time, stop.Token)).ConfigureAwait(false) != live
+            // The history is read once per connection, so looking again is cheap and only matters after a reconnect.
+            while (await Task.WhenAny(live, Task.Delay(HistoryLookupDelay, _time, stop.Token)).ConfigureAwait(false) != live
                 && !cancellationToken.IsCancellationRequested)
             {
-                var history = FindInHistoryAsync(token, stop.Token);
-                if (await Task.WhenAny(live, history).ConfigureAwait(false) == history && await history.ConfigureAwait(false))
+                var history = GetHistoryAsync();
+                if (await Task.WhenAny(live, history).WaitAsync(stop.Token).ConfigureAwait(false) == history
+                    && (await history.ConfigureAwait(false)).Contains(token))
                 {
-                    return;
+                    // Settles like a change a snapshot already has, which completes this wait and any later one.
+                    lock (_gate)
+                    {
+                        _coveredTxIds.Add(token);
+                    }
+
+                    SettleCoveredTxIds();
+                    break;
                 }
             }
 
@@ -191,19 +202,81 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         }
     }
 
-    private async Task<bool> FindInHistoryAsync(ulong token, CancellationToken cancellationToken)
+    /// <summary>
+    /// The transactions in the log before the shared stream connected. Read once per connection and shared by every wait:
+    /// anything later arrives on the shared stream itself.
+    /// </summary>
+    private Task<HashSet<ulong>> GetHistoryAsync()
     {
+        lock (_gate)
+        {
+            var connected = _streamState switch
+            {
+                StreamAttachmentState.CatchingUp c => c.UpToDateSignal,
+                StreamAttachmentState.UpToDate u => u.UpToDateSignal,
+                _ => null,
+            };
+            if (connected is null)
+            {
+                return Task.FromResult<HashSet<ulong>>([]);
+            }
+
+            if (_history is not { } history || history.Connected != connected)
+            {
+                DropHistoryLocked();
+                var stop = new CancellationTokenSource();
+                history = (connected, Task.Run(() => ReadHistoryAsync(connected.Task, stop.Token)), stop);
+                _history = history;
+            }
+
+            return history.TxIds;
+        }
+    }
+
+    private async Task<HashSet<ulong>> ReadHistoryAsync(Task connected, CancellationToken cancellationToken)
+    {
+        var txIds = new HashSet<ulong>();
         try
         {
-            await _client.GetShapeStream(_changesOnlyOptions with { Offset = null }).WaitForTxIdAsync(token, cancellationToken).ConfigureAwait(false);
-            return true;
+            // Reading only once connected leaves no gap between the end of the history and the shared stream's start.
+            await connected.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var stream = _client.CreateShapeStream(_changesOnlyOptions with { Offset = null });
+            using var subscription = stream.Subscribe(
+                (messages, _) =>
+                {
+                    foreach (var message in messages)
+                    {
+                        if (message is ChangeMessage change && !done.Task.IsCompleted)
+                        {
+                            CoordinatorTxIdTracker.ReadTxIds(change, txIds);
+                        }
+                        else if (message is ControlMessage { Control: ControlMessage.UpToDate })
+                        {
+                            done.TrySetResult();
+                        }
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                error => done.TrySetException(error),
+                () => done.TrySetCanceled(CancellationToken.None));
+            await done.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return txIds;
         }
-#pragma warning disable CA1031 // Only a second place to look: the shared stream decides whether the wait fails.
+#pragma warning disable CA1031 // Only a second place to look: the shared stream decides whether a wait fails.
         catch (Exception)
 #pragma warning restore CA1031
         {
-            return false;
+            return [];
         }
+    }
+
+    private void DropHistoryLocked()
+    {
+        // CancelAsync: the read's cleanup must not run under the lock.
+        _ = _history?.Stop.CancelAsync();
+        _history = null;
     }
 
     public IDisposable SubscribeBatches(IObserver<SyncBatch<TRow, TKey>> observer)
@@ -496,6 +569,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         if (sub is not null)
         {
             _streamState = new StreamAttachmentState.Detached();
+            DropHistoryLocked();
         }
 
         return sub;
@@ -1422,6 +1496,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     _ => null,
                 };
                 _streamState = new StreamAttachmentState.Faulted(error);
+                DropHistoryLocked();
                 batchObs = [.. _batchObservers];
                 _batchObservers.Clear();
 
@@ -1488,6 +1563,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     _ => null,
                 };
                 _streamState = new StreamAttachmentState.Detached();
+                DropHistoryLocked();
                 batchObs = [.. _batchObservers];
                 _batchObservers.Clear();
             }
