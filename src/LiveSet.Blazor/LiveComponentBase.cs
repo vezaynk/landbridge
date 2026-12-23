@@ -113,7 +113,7 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         where TKey : notnull =>
         Binder.UseLiveQuery(pipeline, waitFor, order, dependencies, comparer, key, callerFile, callerLine, callerExpression);
 
-    /// <inheritdoc cref="LiveBinder.UseLiveRow{TRow, TKey}(ILiveTable{TRow, TKey}, TKey, IEqualityComparer{TRow}?, string?, string, int, string?)"/>
+    /// <inheritdoc cref="LiveBinder.UseLiveRow{TRow, TKey}(ILiveTable{TRow, TKey}, TKey, IEqualityComparer{TRow}?, string?, string, int, string?, string?)"/>
     protected LiveRow<TRow> UseLiveRow<TRow, TKey>(
         ILiveTable<TRow, TKey> table,
         TKey rowKey,
@@ -121,10 +121,11 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
-        [CallerArgumentExpression(nameof(rowKey))] string? callerExpression = null)
+        [CallerArgumentExpression(nameof(rowKey))] string? callerExpression = null,
+        [CallerArgumentExpression(nameof(table))] string? callerTable = null)
         where TRow : notnull
         where TKey : notnull =>
-        Binder.UseLiveRow(table, rowKey, comparer, key, callerFile, callerLine, callerExpression);
+        Binder.UseLiveRow(table, rowKey, comparer, key, callerFile, callerLine, callerExpression, callerTable);
 
     /// <inheritdoc cref="LiveBinder.UseLiveValue{T}(Func{IObservable{T}}, T, object?, string?, string, int, string?)"/>
     protected LiveValue<T> UseLiveValue<T>(

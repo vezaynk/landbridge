@@ -214,7 +214,8 @@ public sealed class LiveBinder : IDisposable
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
-        [CallerArgumentExpression(nameof(rowKey))] string? callerExpression = null)
+        [CallerArgumentExpression(nameof(rowKey))] string? callerExpression = null,
+        [CallerArgumentExpression(nameof(table))] string? callerTable = null)
         where TRow : notnull
         where TKey : notnull
     {
@@ -222,7 +223,7 @@ public sealed class LiveBinder : IDisposable
         ArgumentNullException.ThrowIfNull(rowKey);
         object deps = (table, rowKey);
         return Bind<LiveRowBinding<TRow, TKey>>(
-            new HookSlot(key, callerFile, callerLine, callerExpression),
+            new HookSlot(key, callerFile, callerLine, $"{callerTable}, {callerExpression}"),
             deps,
             () => new LiveRowBinding<TRow, TKey>(table, rowKey, comparer, deps, _invokeAsync, _stateHasChanged));
     }

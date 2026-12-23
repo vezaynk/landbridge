@@ -532,6 +532,14 @@ public sealed class LiveQueryTests : IAsyncDisposable
             Assert.Equal((1, 2), (left.Value, right.Value));
         }
 
+        // Rows of two tables with the same key expression, on one line and over several renders.
+        using var other = new FakeLiveTable<Row, int>(r => r.Id);
+        const int id = 1;
+        (LiveRow<Row> First, LiveRow<Row> Second) Rows() => (binder.UseLiveRow(_table, id), binder.UseLiveRow(other, id));
+        var rows = Rows();
+        Assert.NotSame(rows.First, rows.Second);
+        Assert.Equal(rows, Rows());
+
         // The same call again, as on the next render, is the same binding.
         var before = binder.ActiveBindings;
         LiveValue<int> Again() => binder.UseLiveValue(() => one, 0);
