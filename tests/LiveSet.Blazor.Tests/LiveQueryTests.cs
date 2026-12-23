@@ -510,7 +510,37 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
-    public void LiveBinder_CallSitesAreIndependent_AndKeysOverrideThem()
+    public void LiveBinder_HooksOnOneLineAreIndependent_AndAKeyAddsToTheCallSite()
+    {
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        var one = new ReactiveVar<int>(1);
+        var two = new ReactiveVar<int>(2);
+
+        // Two hooks on one line.
+        var (a, b) = (binder.UseLiveValue(() => one, 0), binder.UseLiveValue(() => two, 0));
+        Assert.Equal((1, 2), (a.Value, b.Value));
+
+        // A one-line conditional switches with its condition.
+        int Pick(bool first) => (first ? binder.UseLiveValue(() => one, 0) : binder.UseLiveValue(() => two, 0)).Value;
+        Assert.Equal((1, 2, 1), (Pick(true), Pick(false), Pick(true)));
+
+        // Two hooks in a loop body can share the item's key, and each item keeps its own.
+        foreach (var item in new[] { "x", "y" })
+        {
+            var left = binder.UseLiveValue(() => one, 0, key: item);
+            var right = binder.UseLiveValue(() => two, 0, key: item);
+            Assert.Equal((1, 2), (left.Value, right.Value));
+        }
+
+        // The same call again, as on the next render, is the same binding.
+        var before = binder.ActiveBindings;
+        LiveValue<int> Again() => binder.UseLiveValue(() => one, 0);
+        Assert.Same(Again(), Again());
+        Assert.Equal(before + 1, binder.ActiveBindings);
+    }
+
+    [Fact]
+    public void LiveBinder_CallSitesAreIndependent_AndKeysTellRepeatsApart()
     {
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
         var a = binder.UseLiveQuery(() => _table.Connect());
