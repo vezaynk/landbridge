@@ -842,8 +842,47 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
                IsExemptChainWithLocalAliases(prefix, state, depth: 0);
     }
 
+    /// <summary>
+    /// True for a local or parameter that can't change while the hook's binder lives: the binder is a local made with
+    /// <c>new LiveBinder(...)</c> inside the variable's scope, and the variable is never assigned after its declaration.
+    /// </summary>
+    private static bool IsFixedForBinderLifetime(ISymbol symbol, WalkState state)
+    {
+        if (symbol is not (ILocalSymbol { IsRef: false } or IParameterSymbol { RefKind: RefKind.None }) ||
+            symbol.DeclaringSyntaxReferences.Length != 1 ||
+            state.LocalBinderDeclaration is not { } binder)
+        {
+            return false;
+        }
+
+        var ct = state.Context.CancellationToken;
+        var declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax(ct);
+        var scope = declaration switch
+        {
+            VariableDeclaratorSyntax { Initializer: not null, Parent.Parent: LocalDeclarationStatementSyntax statement } =>
+                statement.Parent is GlobalStatementSyntax global ? global.Parent : statement.Parent,
+            VariableDeclaratorSyntax { Initializer: not null, Parent.Parent: UsingStatementSyntax usingStatement } => usingStatement,
+            ParameterSyntax { Parent: SimpleLambdaExpressionSyntax lambda } => lambda,
+            ParameterSyntax { Parent: ParameterListSyntax { Parent: not TypeDeclarationSyntax } list } => list.Parent,
+            _ => null,
+        };
+        return scope is not null &&
+               scope.SyntaxTree == binder.SyntaxTree &&
+               scope.Span.Contains(binder.Span) &&
+               !HasAnyWriteOrRefToSymbol(scope, symbol, state.GetSemanticModel(scope.SyntaxTree), ignoreNode: null, ct);
+    }
+
+    /// <summary>The declaration of the local the hook is called on, when that local is the binder's only origin.</summary>
+    private static SyntaxNode? FindLocalBinderDeclaration(WalkState state) =>
+        UnwrapValueConversions(state.RootInvocation.Instance) is ILocalReferenceOperation { Local: var local } &&
+        TryGetSingleDeclarationInitializer(local, state, out var initializer) &&
+        UnwrapValueConversions(initializer) is IObjectCreationOperation
+            ? local.DeclaringSyntaxReferences[0].GetSyntax(state.Context.CancellationToken)
+            : null;
+
     private static bool IsExemptChainWithLocalAliases(ImmutableArray<ISymbol> chain, WalkState state, int depth) =>
         state.Known.IsExemptChain(chain) ||
+        (chain.Length > 0 && IsFixedForBinderLifetime(chain[0], state) && state.Known.IsExemptChain(chain, rootIsFixed: true)) ||
         (chain.Length == 1 && IsSingleSymbolDefinitelyThis(chain[0], state)) ||
         (depth < 6 && chain.Length > 0 && chain[0] is ILocalSymbol local &&
          TryGetSingleDeclarationInitializer(local, state, out var rhs) &&
@@ -1642,6 +1681,23 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public HashSet<ILocalSymbol> VisitedLocals { get; } = new(SymbolEqualityComparer.Default);
         public HashSet<ISymbol> VisitedMembers { get; } = new(SymbolEqualityComparer.Default);
 
+        private SyntaxNode? _localBinderDeclaration;
+        private bool _localBinderResolved;
+
+        public SyntaxNode? LocalBinderDeclaration
+        {
+            get
+            {
+                if (!_localBinderResolved)
+                {
+                    _localBinderDeclaration = FindLocalBinderDeclaration(this);
+                    _localBinderResolved = true;
+                }
+
+                return _localBinderDeclaration;
+            }
+        }
+
         public SemanticModel GetSemanticModel(SyntaxTree tree)
         {
             if (RootInvocation.SemanticModel is { } hint && hint.SyntaxTree == tree) { return hint; }
@@ -1804,11 +1860,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         public bool EndsOnDirectOnlyExemptObject(ImmutableArray<ISymbol> symbols) =>
             !symbols.IsEmpty && GetSymbolType(symbols[symbols.Length - 1]) is { TypeKind: not TypeKind.Error } lastType && IsDirectOnlyExemptType(lastType);
 
-        public bool IsExemptChain(ImmutableArray<ISymbol> chain)
+        public bool IsExemptChain(ImmutableArray<ISymbol> chain, bool rootIsFixed = false)
         {
             if (chain.IsEmpty || GetSymbolType(chain[0]) is not { TypeKind: not TypeKind.Error } rootType) { return true; }
 
-            var rootIsIntrinsicOrAmbient = IsIntrinsicRootExempt(chain[0]) || MatchesType(rootType, _ambientServiceTypes);
+            var rootIsIntrinsicOrAmbient = rootIsFixed || IsIntrinsicRootExempt(chain[0]) || MatchesType(rootType, _ambientServiceTypes);
             var rootIsDirectOnly = IsDirectOnlyExemptType(rootType);
             if (chain.Length == 1) { return rootIsIntrinsicOrAmbient || rootIsDirectOnly; }
             if (!rootIsIntrinsicOrAmbient && !rootIsDirectOnly) { return false; }

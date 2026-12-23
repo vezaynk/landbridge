@@ -341,7 +341,7 @@ through `MapElectricShapes` (WASM path). The recorded upstream query strings mus
 | Browser can | Browser cannot |
 | --- | --- |
 | Pick an allow-listed name | Reach any other table or shape |
-| Send protocol positions (`offset`, `handle`, `cursor`, `live`, `live_sse`, `expired_handle`, `cache-buster`) | Set `where`, `params`, `columns`, `replica`, `log`, custom params |
+| Send protocol positions (`offset`, `handle`, `cursor`, `live`, `live_sse`, `expired_handle`, `cache-buster`) | Set `where`, `params`, `columns`, `replica`, custom params, or `log` (except `changes_only` on an entry that allows subsets, below) |
 | Send subset parameters, only if the entry allows them and within limits | Send or learn the secret; any `secret` it sends is dropped |
 | Send `If-None-Match`, `Accept-Encoding` | Send other headers upstream (cookies and `Authorization` never leave the proxy) |
 
