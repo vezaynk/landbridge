@@ -80,8 +80,26 @@ internal sealed class StorageWatch : IDisposable
     /// </summary>
     public Task Listening => _listening.Task;
 
-    /// <summary>Called from JS with the changed row names as a JSON array, or null when anything may have changed.</summary>
-    [JSInvokable]
+    /// <summary>The installed listener's JS object, or null before it is installed, if installing failed, and once disposed.</summary>
+    public IJSObjectReference? Handle
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (_state as WatchState.Active)?.Handle;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Called from JS with the changed row names as a JSON array, or null when anything may have changed. Returns at
+    /// once: the answer tells JS that the message arrived, and a slow read must not look like a lost message.
+    /// </summary>
+    [JSInvokable("OnChanged")]
+    public void Receive(string? names) => _ = OnChanged(names);
+
+    /// <summary>Applies a change made elsewhere. Never faults; a failure is logged.</summary>
     public async Task OnChanged(string? names)
     {
         lock (_gate)

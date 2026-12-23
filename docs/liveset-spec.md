@@ -759,9 +759,13 @@ LiveSet's.
   name they are stored under, are kept verbatim and not loaded; only the first occurrence of a repeated name counts; a
   value that is unreadable or repeats a name is copied to `"{key}.unreadable"`. Browser storage can't be read while prerendering, so pages using it render without
   prerendering or show a loading state. On Blazor Server the value crosses SignalR, so tables over 32 KB need a larger
-  `MaximumReceiveMessageSize`. Each save rewrites the key. For `localStorage`, other tabs' writes arrive through the
-  `storage` event: the key is read again and the difference applied as synced rows, so the next save includes them.
-  Two tabs saving at nearly the same moment still race (the later save wins, and both tabs then show it).
+  `MaximumReceiveMessageSize`. Each save rewrites the key, but changes only the mutation's rows: the others are copied
+  as stored text. For `localStorage`, other tabs' writes arrive through the `storage` event: the key is read again and
+  the difference applied as synced rows. A save never relies on having heard them: in the page, under a Web Lock the
+  origin's tabs share, it is written only if the key still holds what this tab last exchanged with it. Otherwise the
+  save gets the current text, applies the mutation to that and tries again, then has the table read the other tab's
+  rows. So tabs lose no rows by saving at once or by missing an event; for the same row the later save wins. A
+  notification that can't reach .NET (a circuit reconnecting) is retried until it does, as "anything may have changed".
 - **`.IndexedDB(database, typeInfo)`** (`LiveSet.BrowserStorage`, TanStack DB's `indexedDBCollectionOptions`): one
   IndexedDB database per table, one record per row (the row's JSON text, keyed by the row key's name). It implements
   `IIncrementalLocalStore`, so each mutation writes only its rows, in one IndexedDB transaction, and an aborted write is

@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using DynamicData;
 using LiveSet.BrowserStorage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.JSInterop;
 
 namespace LiveSet.BrowserStorage.Tests;
@@ -38,6 +39,161 @@ public sealed class CrossTabTests
         await browser.Settled();
         await WaitUntil(() => b.Cache.Count == 1);
         Assert.Equal([2], b.Cache.Keys);
+    }
+
+    [Fact]
+    public async Task LocalStorage_AMissedEvent_LosesNoRows_AndTheNextSaveShowsThem()
+    {
+        var browser = new FakeBrowser();
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        using var b = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+        await b.Loaded();
+        await browser.Watching(2);
+
+        // B's circuit is reconnecting (or its page is frozen): A's writes reach storage, but no event reaches B.
+        browser.DropEvents = true;
+        for (var id = 1; id <= 5; id++)
+        {
+            await a.Table.Insert(new Note(id, "from A")).IsPersisted;
+        }
+
+        browser.DropEvents = false;
+        Assert.Empty(b.Cache.Items);
+
+        await b.Table.Insert(new Note(6, "from B")).IsPersisted;
+
+        Assert.Equal(["1", "2", "3", "4", "5", "6"], browser.LocalNames("notes"));
+        await WaitUntil(() => a.Cache.Count == 6 && b.Cache.Count == 6);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LocalStorage_TabsSavingAtOnce_KeepEveryRow(bool withModule)
+    {
+        // Without the module there is no lock, but a save still starts from what is stored; the fake runs one JS call at a
+        // time, so without the module the tabs take turns here.
+        var browser = new FakeBrowser { NoModule = !withModule };
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        using var b = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+        await b.Loaded();
+
+        async Task Add(Tab tab, int from)
+        {
+            for (var id = from; id < from + 10; id++)
+            {
+                await tab.Table.Insert(new Note(id, "x")).IsPersisted;
+            }
+        }
+
+        if (withModule)
+        {
+            await Task.WhenAll(Add(a, 1), Add(b, 11));
+        }
+        else
+        {
+            await Add(a, 1);
+            await Add(b, 11);
+            await a.Table.Update(1, n => n with { Text = "edited" }).IsPersisted;
+        }
+
+        Assert.Equal(20, browser.LocalNames("notes").Length);
+    }
+
+    [Fact]
+    public async Task LocalStorage_ARowAnotherTabDeleted_DoesNotComeBack()
+    {
+        var browser = new FakeBrowser();
+        browser.Local["notes"] = """{"1":{"Id":1,"Text":"one"},"2":{"Id":2,"Text":"two"}}""";
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        using var b = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+        await b.Loaded();
+        await browser.Watching(2);
+
+        browser.DropEvents = true;
+        await a.Table.Delete(1).IsPersisted;
+        browser.DropEvents = false;
+        await b.Table.Update(2, n => n with { Text = "TWO" }).IsPersisted;
+
+        Assert.Equal(["2"], browser.LocalNames("notes"));
+        await WaitUntil(() => b.Cache.Count == 1);
+    }
+
+    [Fact]
+    public async Task LocalStorage_AnOlderTab_KeepsTheFieldsItDoesNotKnow_OnRowsItDoesNotEdit()
+    {
+        var browser = new FakeBrowser();
+        browser.Local["notes"] = """{"1":{"Id":1,"Text":"one","Color":"red"},"2":{"Id":2,"Text":"two","Size":9007199254740993}}""";
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+
+        await a.Table.Update(1, n => n with { Text = "ONE" }).IsPersisted;
+
+        Assert.Equal("""{"1":{"Id":1,"Text":"ONE"},"2":{"Id":2,"Text":"two","Size":9007199254740993}}""", browser.Local["notes"]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LocalStorage_AReplyThatNeverArrived_IsNotTakenAsSeen(bool read)
+    {
+        // The page ran the call, but its reply was lost with the connection. The store must not go on as if it knew what
+        // the page then held.
+        var browser = new FakeBrowser();
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+        await browser.Watching(1);
+
+        if (read)
+        {
+            browser.Local["notes"] = """{"1":{"Id":1,"Text":"other tab"}}""";
+            browser.LoseNextReply = "read";
+            browser.Raise(new FakeTab(browser), "storage", "notes", null);
+            await browser.Settled();
+        }
+        else
+        {
+            browser.LoseNextReply = "write";
+            await Assert.ThrowsAsync<JSException>(() => a.Table.Insert(new Note(1, "landed")).IsPersisted);
+        }
+
+        await a.Table.Insert(new Note(2, "two")).IsPersisted;
+        Assert.Equal(["1", "2"], browser.LocalNames("notes"));
+        await WaitUntil(() => a.Cache.Count == 2);
+    }
+
+    [Fact]
+    public async Task AChangeMessage_IsAnsweredBeforeTheRowsAreRead()
+    {
+        // The page sends a message again when it gets no answer in time, so a slow read must not hold the answer back.
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var js = new FakeTab(new FakeBrowser());
+        using var watch = StorageWatch.Start(js, "watchStorage", "notes", "notes", _ => { reads++; return hold.Task; }, NullLogger.Instance);
+        await watch.Listening;
+
+        watch.Receive(null);
+
+        Assert.Equal(1, reads);
+        Assert.False(hold.Task.IsCompleted);
+        hold.SetResult();
+    }
+
+    [Fact]
+    public async Task LocalStorage_ValueReplacedByAnUnreadableOne_IsSetAsideBeforeTheSave()
+    {
+        var browser = new FakeBrowser();
+        using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
+        await a.Loaded();
+        browser.Local["notes"] = "not json";
+
+        await a.Table.Insert(new Note(1, "one")).IsPersisted;
+
+        Assert.Equal("not json", browser.Local["notes.unreadable"]);
+        Assert.Equal(["1"], browser.LocalNames("notes"));
     }
 
     [Fact]
@@ -402,6 +558,18 @@ public sealed class CrossTabTests
 
         public Dictionary<string, string> Local { get; } = [];
 
+        /// <summary>The names of the rows stored under a localStorage key.</summary>
+        public string[] LocalNames(string key) => [.. JsonNode.Parse(Local[key])!.AsObject().Select(p => p.Key).Order()];
+
+        /// <summary>While set, other tabs don't hear about writes (a circuit reconnecting, a frozen page).</summary>
+        public bool DropEvents { get; set; }
+
+        /// <summary>The module can't be loaded.</summary>
+        public bool NoModule { get; set; }
+
+        /// <summary>The next call of this function on a localStorage handle runs, but its reply is lost.</summary>
+        public string? LoseNextReply { get; set; }
+
         public List<(FakeTab Tab, string Summary)> Applies { get; } = [];
 
         public List<(FakeTab Tab, string[] Names)> Reads { get; } = [];
@@ -487,7 +655,7 @@ public sealed class CrossTabTests
                 _listeners.Add(entry);
             }
 
-            return new Handle(() =>
+            return new Handle(this, tab, name, () =>
             {
                 lock (_gate)
                 {
@@ -499,6 +667,11 @@ public sealed class CrossTabTests
         // Like the storage event and BroadcastChannel: every other tab listening to the same target hears it.
         public void Raise(FakeTab writer, string kind, string name, string? names)
         {
+            if (DropEvents)
+            {
+                return;
+            }
+
             lock (_gate)
             {
                 foreach (var (tab, listenerKind, listenerName, listener) in _listeners)
@@ -514,16 +687,74 @@ public sealed class CrossTabTests
             }
         }
 
-        private sealed class Handle(Action dispose) : IJSObjectReference
+        // What watchStorage returns: read, write and dispose, as in liveset-browser-storage.js.
+        private sealed class Handle(FakeBrowser browser, FakeTab tab, string key, Action dispose) : IJSObjectReference
         {
+            private (int Version, string? Text)? _seen;
+
             public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
                 InvokeAsync<TValue>(identifier, CancellationToken.None, args);
 
             public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
             {
-                Assert.Equal("dispose", identifier);
-                dispose();
-                return ValueTask.FromResult(default(TValue)!);
+                if (identifier == "dispose")
+                {
+                    dispose();
+                    return ValueTask.FromResult(default(TValue)!);
+                }
+
+                return new ValueTask<TValue>(RunAsync<TValue>(identifier, args!));
+            }
+
+            private async Task<TValue> RunAsync<TValue>(string identifier, object?[] args)
+            {
+                await Task.Yield();
+                string? reply;
+                lock (browser._gate)
+                {
+                    reply = identifier switch
+                    {
+                        "read" => Read((int)args[0]!),
+                        "write" => Write((int)args[0]!, (string)args[1]!, (int)args[2]!),
+                        _ => throw new InvalidOperationException(identifier),
+                    };
+                    if (browser.LoseNextReply == identifier)
+                    {
+                        browser.LoseNextReply = null;
+                        throw new JSException("The connection was lost.");
+                    }
+                }
+
+                return (TValue)(object?)reply!;
+            }
+
+            private string? Read(int version)
+            {
+                Interlocked.Increment(ref browser.SnapshotReads);
+                if (browser.FailNextGetItem)
+                {
+                    browser.FailNextGetItem = false;
+                    throw new JSException("SecurityError");
+                }
+
+                var text = browser.Local.GetValueOrDefault(key);
+                _seen = (version, text);
+                return text;
+            }
+
+            private string? Write(int held, string text, int version)
+            {
+                var current = browser.Local.GetValueOrDefault(key);
+                if (_seen != (held, current))
+                {
+                    _seen = (version, current);
+                    return current ?? "";
+                }
+
+                browser.Local[key] = text;
+                _seen = (version, text);
+                browser.Raise(tab, "storage", key, null);
+                return null;
             }
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -556,6 +787,11 @@ public sealed class CrossTabTests
             switch (identifier)
             {
                 case "import":
+                    if (browser.NoModule)
+                    {
+                        throw new JSException("Failed to fetch dynamically imported module");
+                    }
+
                     Assert.Equal("./_content/LiveSet.BrowserStorage/liveset-browser-storage.js", args[0]);
                     result = this;
                     break;

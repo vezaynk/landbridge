@@ -20,16 +20,17 @@ public enum BrowserStorageKind
 
 /// <summary>
 /// An <see cref="ILocalStore{TRow}"/> over <c>localStorage</c> or <c>sessionStorage</c>. All rows are stored under one
-/// key as a JSON object of row key → row, read once when the table is first used and rewritten after each mutation.
+/// key as a JSON object of row key → row, read when the table is first used and written after each mutation. A save
+/// changes only the mutation's own rows and keeps every other stored row as it is, character for character.
 /// For <c>localStorage</c>, another tab's writes are picked up through the <c>storage</c> event and applied as synced
-/// rows. Two tabs saving at nearly the same moment still race: the later save replaces the earlier one, and both tabs
-/// then show it.
+/// rows. A save that finds rows this tab hasn't heard of (tabs saving at once, a missed event) keeps them and then
+/// shows them. When two tabs change the same row, the later save of that row wins.
 /// Row keys become property names through their invariant-culture string form, or the given key format; they must be
 /// unique.
-/// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/>, so it is trimming- and AOT-safe and needs no
-/// JavaScript file.
+/// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/>, so it is trimming- and AOT-safe. It works
+/// without the package's JavaScript file, minus cross-tab sync and the lock that keeps two tabs' saves apart.
 /// </summary>
-public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow, TKey>
+public sealed class BrowserStorageStore<TRow, TKey> : IIncrementalLocalStore<TRow, TKey>, IWatchableLocalStore<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
@@ -47,9 +48,18 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
     private readonly BrowserStorageKind _kind;
     private readonly RowCodec<TRow, TKey> _codec;
     private readonly ILogger _logger;
-    // Rows kept as stored because they don't read, written back on save. Replaced only by a load that succeeded.
-    private Dictionary<string, string> _unreadableRows = new(StringComparer.Ordinal);
+
+    // What the key held when this tab last read or wrote it. Replaced only by a read or write that succeeded, and used
+    // only under the local source's write lock.
+    private Contents? _held;
+
+    // Names each read and write for the page, which remembers the text it last exchanged and under which version. A reply
+    // that got lost leaves the page's version ahead of _held's, so the next save reads again instead of assuming.
+    private int _version;
     private StorageWatch? _watch;
+
+    /// <summary>A read or written value: each row's JSON as stored, and the keys of the rows this tab can read.</summary>
+    private sealed record Contents(int Version, string? Text, OrderedDictionary<string, string> Rows, Dictionary<string, TKey> Keys);
 
     /// <summary>Creates the store.</summary>
     public BrowserStorageStore(
@@ -100,8 +110,8 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
     /// Reads the stored rows. Missing data loads as empty. Nothing stored is thrown away:
     /// <list type="bullet">
     /// <item>A row that doesn't deserialize, or whose key doesn't format to the property name it is stored under (a
-    /// missing or unbound key field, a row filed under another name), is skipped with a warning and kept as-is, and
-    /// written back on every save unless a row with the same key has replaced it.</item>
+    /// missing or unbound key field, a row filed under another name), is skipped with a warning and kept as-is by every
+    /// save, unless a row with the same key replaces it.</item>
     /// <item>A property name that appears more than once: only its first occurrence counts (loaded or kept as above).
     /// The original value is copied to <c>"{key}.unreadable"</c> first, so the later occurrences survive the next save.</item>
     /// <item>Data that isn't a JSON object of rows loads as empty with a warning, after being copied to
@@ -116,41 +126,172 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
             await watch.Listening.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var json = await _js.InvokeAsync<string?>(_area + ".getItem", cancellationToken, _key).ConfigureAwait(false);
-        if (string.IsNullOrEmpty(json))
+        var version = ++_version;
+        var text = _watch?.Handle is { } page
+            ? await page.InvokeAsync<string?>("read", cancellationToken, version).ConfigureAwait(false)
+            : await GetItemAsync(cancellationToken).ConfigureAwait(false);
+        List<TRow> rows = [];
+        _held = await ParseAsync(version, text, rows, cancellationToken).ConfigureAwait(false);
+        return rows;
+    }
+
+    /// <summary>
+    /// Stores <paramref name="upserts"/> and removes <paramref name="deletes"/>, keeping every other stored row,
+    /// including rows other tabs added since this one last read. A failure (for example, the storage quota is full, or
+    /// two keys format to the same property name) rolls the mutation back.
+    /// </summary>
+    public async ValueTask ApplyAsync(IReadOnlyCollection<TRow> upserts, IReadOnlyCollection<TKey> deletes, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(upserts);
+        ArgumentNullException.ThrowIfNull(deletes);
+        if (_held is null)
         {
-            _unreadableRows = new(StringComparer.Ordinal);
-            return [];
+            await LoadAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var behind = false;
+        while (true)
+        {
+            var next = Change(_held!, upserts, deletes);
+
+            // Cancelled before the write: nothing is written. Once started, wait for it rather than abandon it in the page.
+            cancellationToken.ThrowIfCancellationRequested();
+            var (saved, current) = await TryWriteAsync(_held!, next).ConfigureAwait(false);
+            if (saved)
+            {
+                _held = next;
+                break;
+            }
+
+            // Another tab wrote since this one last read: apply the change to what is stored now.
+            behind = true;
+            _held = await ParseAsync(next.Version, current, rows: null, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (behind)
+        {
+            // Show what the other tab wrote, in case its storage event never comes. Not awaited: it waits for this write.
+            _ = _watch?.OnChanged(null);
+        }
+    }
+
+    /// <summary>
+    /// Makes the stored rows <paramref name="rows"/>: writes them all and removes the other readable rows this tab knows
+    /// of. (The local source writes only what changed and doesn't call this.)
+    /// </summary>
+    public async ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (_held is null)
+        {
+            await LoadAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        HashSet<TKey> keep = [.. rows.Select(_codec.KeyOf)];
+        await ApplyAsync(rows, [.. _held!.Keys.Values.Where(key => !keep.Contains(key))], cancellationToken).ConfigureAwait(false);
+    }
+
+    private Contents Change(Contents held, IReadOnlyCollection<TRow> upserts, IReadOnlyCollection<TKey> deletes)
+    {
+        var rows = new OrderedDictionary<string, string>(held.Rows, StringComparer.Ordinal);
+        var keys = new Dictionary<string, TKey>(held.Keys, StringComparer.Ordinal);
+        foreach (var key in deletes)
+        {
+            var name = _codec.Name(key);
+            rows.Remove(name);
+            keys.Remove(name);
+        }
+
+        HashSet<string> written = new(StringComparer.Ordinal);
+        foreach (var row in upserts)
+        {
+            var key = _codec.KeyOf(row);
+            var name = _codec.Name(key);
+            if (!written.Add(name) || (keys.TryGetValue(name, out var existing) && !EqualityComparer<TKey>.Default.Equals(existing, key)))
+            {
+                throw RowCodec<TRow, TKey>.DuplicateName(name);
+            }
+
+            rows[name] = _codec.Text(row);
+            keys[name] = key;
+        }
+
+        var buffer = new ArrayBufferWriter<byte>(256);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var (name, json) in rows)
+            {
+                writer.WritePropertyName(name);
+                writer.WriteRawValue(json, skipInputValidation: true);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return new Contents(++_version, Encoding.UTF8.GetString(buffer.WrittenSpan), rows, keys);
+    }
+
+    // Writes next if the key still holds what this tab last saw; otherwise writes nothing and returns what it holds.
+    private async ValueTask<(bool Saved, string? Current)> TryWriteAsync(Contents held, Contents next)
+    {
+        if (_watch?.Handle is { } page)
+        {
+            // Compared and written in the page, under a lock the origin's tabs share. Null means written.
+            var current = await page.InvokeAsync<string?>("write", CancellationToken.None, held.Version, next.Text, next.Version).ConfigureAwait(false);
+            return (current is null, current);
+        }
+
+        // sessionStorage has no other tabs to compare with. localStorage without the module: another tab can still get in
+        // between these two calls, but not with anything it wrote before them.
+        if (_kind == BrowserStorageKind.Local)
+        {
+            var current = await GetItemAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!string.Equals(current, held.Text, StringComparison.Ordinal))
+            {
+                return (false, current);
+            }
+        }
+
+        await _js.InvokeVoidAsync(_area + ".setItem", CancellationToken.None, _key, next.Text).ConfigureAwait(false);
+        return (true, null);
+    }
+
+    private ValueTask<string?> GetItemAsync(CancellationToken cancellationToken) =>
+        _js.InvokeAsync<string?>(_area + ".getItem", cancellationToken, _key);
+
+    // Reads a stored value, adding the rows this tab can read to rows. What it can't keep in place, it sets aside first.
+    private async ValueTask<Contents> ParseAsync(int version, string? text, List<TRow>? rows, CancellationToken cancellationToken)
+    {
+        var contents = new Contents(version, text, new(StringComparer.Ordinal), new(StringComparer.Ordinal));
+        if (string.IsNullOrEmpty(text))
+        {
+            return contents;
         }
 
         JsonDocument document;
         try
         {
-            document = JsonDocument.Parse(json);
+            document = JsonDocument.Parse(text);
         }
         catch (JsonException ex)
         {
-            await SetAsideAsync(json, ex, cancellationToken).ConfigureAwait(false);
-            _unreadableRows = new(StringComparer.Ordinal);
-            return [];
+            await SetAsideAsync(text, ex, cancellationToken).ConfigureAwait(false);
+            return contents;
         }
 
         using (document)
         {
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
-                await SetAsideAsync(json, new JsonException("Expected a JSON object of rows."), cancellationToken).ConfigureAwait(false);
-                _unreadableRows = new(StringComparer.Ordinal);
-                return [];
+                await SetAsideAsync(text, new JsonException("Expected a JSON object of rows."), cancellationToken).ConfigureAwait(false);
+                return contents;
             }
 
-            List<TRow> rows = [];
-            Dictionary<string, string> unreadable = new(StringComparer.Ordinal);
-            HashSet<string> seen = new(StringComparer.Ordinal);
             var setAside = false;
             foreach (var property in document.RootElement.EnumerateObject())
             {
-                if (!seen.Add(property.Name))
+                if (!contents.Rows.TryAdd(property.Name, property.Value.GetRawText()))
                 {
                     // A repeated name: the first occurrence owns it (it is what loads and what the save writes). The
                     // others can't be written back under that name, so the original goes aside once, before any save.
@@ -159,66 +300,21 @@ public sealed class BrowserStorageStore<TRow, TKey> : IWatchableLocalStore<TRow,
                         setAside = true;
                         var aside = _key + ".unreadable";
                         LogDuplicateRow(_logger, _area, _key, property.Name, aside, null);
-                        await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, aside, json).ConfigureAwait(false);
+                        await _js.InvokeVoidAsync(_area + ".setItem", cancellationToken, aside, text).ConfigureAwait(false);
                     }
 
                     continue;
                 }
 
-                if (_codec.TryRead(property, out var row, out _))
+                if (_codec.TryRead(property, out var row, out var key))
                 {
-                    rows.Add(row);
-                    continue;
-                }
-
-                unreadable[property.Name] = property.Value.GetRawText();
-            }
-
-            _unreadableRows = unreadable;
-            return rows;
-        }
-    }
-
-    /// <summary>
-    /// Writes every row, plus any unreadable rows kept from the load. A failure (for example, the storage quota is
-    /// full, or two keys format to the same property name) rolls the mutation back.
-    /// </summary>
-    public async ValueTask SaveAsync(IReadOnlyCollection<TRow> rows, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(rows);
-        HashSet<string> names = new(StringComparer.Ordinal);
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            foreach (var row in rows)
-            {
-                var name = _codec.Name(_codec.KeyOf(row));
-                if (!names.Add(name))
-                {
-                    throw RowCodec<TRow, TKey>.DuplicateName(name);
-                }
-
-                _codec.Write(writer, name, row);
-            }
-
-            foreach (var (name, raw) in _unreadableRows)
-            {
-                if (names.Add(name))
-                {
-                    writer.WritePropertyName(name);
-                    writer.WriteRawValue(raw, skipInputValidation: true);
+                    contents.Keys[property.Name] = key;
+                    rows?.Add(row);
                 }
             }
-
-            writer.WriteEndObject();
         }
 
-        var json = Encoding.UTF8.GetString(buffer.WrittenSpan);
-
-        // Cancelled before the write: nothing is written. Once started, wait for it rather than abandon it in the page.
-        cancellationToken.ThrowIfCancellationRequested();
-        await _js.InvokeVoidAsync(_area + ".setItem", CancellationToken.None, _key, json).ConfigureAwait(false);
+        return contents;
     }
 
     private async ValueTask SetAsideAsync(string json, Exception error, CancellationToken cancellationToken)

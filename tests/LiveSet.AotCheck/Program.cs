@@ -567,6 +567,8 @@ internal sealed class MemoryStorage : IJSRuntime
             switch (identifier)
             {
                 case "watchStorage":
+                    return new((TValue)(object)new LocalHandle(owner, (string)args![0]!));
+
                 case "idbWatch":
                     return new((TValue)(object)new NoopHandle());
 
@@ -653,6 +655,30 @@ internal sealed class MemoryStorage : IJSRuntime
 
             return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
+    }
+
+    /// <summary>What <c>watchStorage</c> returns. With one tab, every write follows its last read.</summary>
+    private sealed class LocalHandle(MemoryStorage owner, string key) : IJSObjectReference
+    {
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+        public ValueTask<TValue> InvokeAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            if (identifier == "read")
+            {
+                return new((TValue)(object?)owner.Items.GetValueOrDefault(key)!);
+            }
+
+            if (identifier == "write")
+            {
+                owner.Items[key] = (string)args![1]!;
+            }
+
+            return default;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class NoopHandle : IJSObjectReference
