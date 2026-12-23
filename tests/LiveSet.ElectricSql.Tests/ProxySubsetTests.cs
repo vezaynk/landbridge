@@ -204,6 +204,39 @@ public sealed class ProxySubsetTests
     }
 
     [Fact]
+    public async Task An_edit_the_stream_has_yet_to_deliver_is_not_confirmed_from_history()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Electric.HoldLive = release.Task;
+        rig.Electric.RunnersTable.Patch(Id(0), 80, ("label", "slow"));
+        var wait = rig.Coordinator.WaitForTxAsync(80, TimeSpan.FromSeconds(10), default);
+        await rig.WaitForAsync(() => rig.LogOffsets.Contains("-1"));
+        await Task.Delay(1500); // Long enough to read the history and look in it again.
+        Assert.False(wait.IsCompleted);
+
+        release.SetResult();
+        await wait;
+        Assert.Equal("slow", busy.Lookup(Id(0)).Value.Label);
+    }
+
+    [Fact]
+    public async Task A_history_read_that_failed_is_tried_again()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        rig.Electric.RunnersTable.Patch(Id(0), 60, ("label", "mine"));
+        rig.Electric.RefuseHistory = 1;
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+
+        await rig.Coordinator.WaitForTxAsync(60, TimeSpan.FromSeconds(8), default);
+        Assert.Equal(2, rig.LogOffsets.Count(offset => offset == "-1"));
+    }
+
+    [Fact]
     public async Task Edits_that_cannot_change_a_subsets_rows_do_not_reload_it()
     {
         await using var rig = await Rig.StartAsync(TenRunners());
@@ -580,6 +613,12 @@ public sealed class ProxySubsetTests
         /// <summary>Runs after each subset snapshot is computed and before it is sent; the argument is its 0-based number.</summary>
         public Action<int>? OnSnapshotServed { get; set; }
 
+        /// <summary>Holds back answers to live log requests until it completes.</summary>
+        public Task HoldLive { get; set; } = Task.CompletedTask;
+
+        /// <summary>How many requests for the log's history to refuse.</summary>
+        public int RefuseHistory;
+
         /// <summary>Snapshots report transactions below this id as visible to them.</summary>
         public ulong VisibleBelow { get; set; } = 1;
 
@@ -650,7 +689,13 @@ public sealed class ProxySubsetTests
                 return;
             }
 
-            await table.ServeLogAsync(ctx, fullSnapshot: ctx.Request.Query["log"] != "changes_only");
+            if (ctx.Request.Query["offset"] == "-1" && Interlocked.Decrement(ref RefuseHistory) >= 0)
+            {
+                ctx.Response.StatusCode = 400;
+                return;
+            }
+
+            await table.ServeLogAsync(ctx, fullSnapshot: ctx.Request.Query["log"] != "changes_only", () => HoldLive);
         }
 
         /// <summary>Subset fields from a GET query (<c>subset__*</c>) or a POST body, or null for a plain shape request.</summary>
@@ -988,7 +1033,7 @@ public sealed class ProxySubsetTests
                     }
 
                     _rows[id] = row;
-                    _log.Add($$$"""{"key":"{{{Key(id)}}}","headers":{"operation":"update","txids":[{{{txid}}}]},"value":{{{value.ToJsonString()}}}}""");
+                    _log.Add($$$"""{"key":"{{{Key(id)}}}","headers":{"operation":"update","txids":[{{{txid}}}],"lsn":"0","op_position":{{{_log.Count + 1}}}},"value":{{{value.ToJsonString()}}}}""");
                     signal = _changed;
                     _changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 }
@@ -1023,7 +1068,7 @@ public sealed class ProxySubsetTests
             };
 
             /// <summary>Serves the shape log: the initial request gets the rows (full shapes) or nothing (changes_only).</summary>
-            public async Task ServeLogAsync(HttpContext ctx, bool fullSnapshot)
+            public async Task ServeLogAsync(HttpContext ctx, bool fullSnapshot, Func<Task> holdLive)
             {
                 var reqOffset = ctx.Request.Query["offset"].ToString();
                 if (reqOffset is "-1" or "now")
@@ -1063,6 +1108,15 @@ public sealed class ProxySubsetTests
 
                     if (body is not null)
                     {
+                        try
+                        {
+                            await holdLive().WaitAsync(ctx.RequestAborted);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+
                         await FakeElectric.WriteJsonAsync(ctx, body, handle: Handle, offset: $"0_{next}", cursor: $"0_{next}", schema: Schema);
                         return;
                     }

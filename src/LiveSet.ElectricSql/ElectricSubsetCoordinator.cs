@@ -82,7 +82,10 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private readonly HashSet<ulong> _coveredTxIds = [];
 
     /// <summary>The log's history as read for one connection of the shared stream; see <see cref="GetHistoryAsync"/>.</summary>
-    private (TaskCompletionSource Connected, Task<HashSet<ulong>> TxIds, CancellationTokenSource Stop)? _history;
+    private (TaskCompletionSource Connected, Task<HashSet<ulong>?> TxIds, CancellationTokenSource Stop)? _history;
+
+    /// <summary>Where the shared stream was when it became up to date: it delivers what comes after, and nothing before.</summary>
+    private Offset _connectedAt;
 
     private ElectricSubsetCoordinator(
         IElectricClient client,
@@ -180,7 +183,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             {
                 var history = GetHistoryAsync();
                 if (await Task.WhenAny(live, history).WaitAsync(stop.Token).ConfigureAwait(false) == history
-                    && (await history.ConfigureAwait(false)).Contains(token))
+                    && await history.ConfigureAwait(false) is { } txIds && txIds.Contains(token))
                 {
                     // Settles like a change a snapshot already has, which completes this wait and any later one.
                     lock (_gate)
@@ -203,10 +206,10 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     }
 
     /// <summary>
-    /// The transactions in the log before the shared stream connected. Read once per connection and shared by every wait:
-    /// anything later arrives on the shared stream itself.
+    /// The transactions in the log before the shared stream connected, or null if they couldn't be read. Read once per
+    /// connection and shared by every wait; a failed read is tried again by the next look.
     /// </summary>
-    private Task<HashSet<ulong>> GetHistoryAsync()
+    private Task<HashSet<ulong>?> GetHistoryAsync()
     {
         lock (_gate)
         {
@@ -218,10 +221,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             };
             if (connected is null)
             {
-                return Task.FromResult<HashSet<ulong>>([]);
+                return Task.FromResult<HashSet<ulong>?>(null);
             }
 
-            if (_history is not { } history || history.Connected != connected)
+            if (_history is not { } history || history.Connected != connected
+                || history.TxIds is { IsCompletedSuccessfully: true, Result: null })
             {
                 DropHistoryLocked();
                 var stop = new CancellationTokenSource();
@@ -233,13 +237,19 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         }
     }
 
-    private async Task<HashSet<ulong>> ReadHistoryAsync(Task connected, CancellationToken cancellationToken)
+    private async Task<HashSet<ulong>?> ReadHistoryAsync(Task connected, CancellationToken cancellationToken)
     {
         var txIds = new HashSet<ulong>();
         try
         {
             // Reading only once connected leaves no gap between the end of the history and the shared stream's start.
             await connected.WaitAsync(cancellationToken).ConfigureAwait(false);
+            Offset connectedAt;
+            lock (_gate)
+            {
+                connectedAt = _connectedAt;
+            }
+
             var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await using var stream = _client.CreateShapeStream(_changesOnlyOptions with { Offset = null });
             using var subscription = stream.Subscribe(
@@ -249,6 +259,12 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     {
                         if (message is ChangeMessage change && !done.Task.IsCompleted)
                         {
+                            // The log goes on past that point, but those changes count only once the shared stream delivers them.
+                            if (change.LogOffset is { } offset && Offset.IsStrictlyAhead(offset, connectedAt))
+                            {
+                                continue;
+                            }
+
                             CoordinatorTxIdTracker.ReadTxIds(change, txIds);
                         }
                         else if (message is ControlMessage { Control: ControlMessage.UpToDate })
@@ -268,7 +284,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         catch (Exception)
 #pragma warning restore CA1031
         {
-            return [];
+            return null;
         }
     }
 
@@ -517,6 +533,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         if (stream.IsUpToDate && _streamState is StreamAttachmentState.CatchingUp ready)
         {
             _streamState = new StreamAttachmentState.UpToDate(ready.Stream, ready.Subscription, ready.UpToDateSignal);
+            _connectedAt = ready.Stream.LastOffset;
             ready.UpToDateSignal.TrySetResult();
             if (ready.ReexecutePending)
             {
@@ -996,6 +1013,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             {
                                 signalUpToDate = catching.UpToDateSignal;
                                 _streamState = new StreamAttachmentState.UpToDate(catching.Stream, catching.Subscription, catching.UpToDateSignal);
+                                _connectedAt = catching.Stream.LastOffset;
                             }
                             else if (_streamState is StreamAttachmentState.UpToDate alreadyUp)
                             {
