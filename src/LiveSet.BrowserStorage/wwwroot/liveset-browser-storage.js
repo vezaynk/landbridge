@@ -4,37 +4,38 @@
 
 const tabId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 
-// Tells .NET that rows changed elsewhere: which ones, or null for "anything". On Blazor Server, a call made while the
-// circuit reconnects is lost: its promise never settles. So a call without an answer in time is made again, until one
-// gets through, as null: what else was missed meanwhile is unknown. Reading once too often does no harm.
+// Tells .NET that rows changed elsewhere: which ones, or null for "anything". .NET answers when it has the message, not
+// when it has read the rows. On Blazor Server, a call made while the circuit reconnects is lost: its promise never
+// settles. So while a call has had no answer in time, null is sent until one does: what else was missed is unknown.
 function notifier(listener) {
   const firstWait = 2000;
+  const unanswered = new Set();
   let disposed = false;
   let retrying = false;
-  let missed = false;
-  const reached = (names, wait) => new Promise(resolve => {
-    const timer = setTimeout(() => resolve(false), wait);
-    const answered = () => { clearTimeout(timer); resolve(true); };
+  // Resolves when answered or after the wait. An answer counts however late, for every message the call covers.
+  const call = (names, covered, wait) => new Promise(resolve => {
+    const timer = setTimeout(resolve, wait);
+    const answered = () => {
+      covered.forEach(message => unanswered.delete(message));
+      clearTimeout(timer);
+      resolve();
+    };
     try {
       listener.invokeMethodAsync('OnChanged', names).then(answered, () => {});
     } catch {
-      // Not sent; the timer has it tried again.
+      // Not sent, so still unanswered.
     }
   });
   const send = async names => {
-    if (await reached(names, firstWait)) {
-      return;
-    }
-    missed = true;
+    const message = {};
+    unanswered.add(message);
+    await call(names, [message], firstWait);
     if (retrying) {
       return;
     }
     retrying = true;
-    for (let wait = firstWait; missed && !disposed; wait = Math.min(wait * 2, 10000)) {
-      missed = false;
-      if (!await reached(null, wait)) {
-        missed = true;
-      }
+    for (let wait = firstWait; unanswered.size > 0 && !disposed; wait = Math.min(wait * 2, 10000)) {
+      await call(null, [...unanswered], wait);
     }
     retrying = false;
   };

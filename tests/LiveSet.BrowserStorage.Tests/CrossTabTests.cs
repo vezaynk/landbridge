@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using DynamicData;
 using LiveSet.BrowserStorage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.JSInterop;
 
 namespace LiveSet.BrowserStorage.Tests;
@@ -162,6 +163,23 @@ public sealed class CrossTabTests
         await a.Table.Insert(new Note(2, "two")).IsPersisted;
         Assert.Equal(["1", "2"], browser.LocalNames("notes"));
         await WaitUntil(() => a.Cache.Count == 2);
+    }
+
+    [Fact]
+    public async Task AChangeMessage_IsAnsweredBeforeTheRowsAreRead()
+    {
+        // The page sends a message again when it gets no answer in time, so a slow read must not hold the answer back.
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var js = new FakeTab(new FakeBrowser());
+        using var watch = StorageWatch.Start(js, "watchStorage", "notes", "notes", _ => { reads++; return hold.Task; }, NullLogger.Instance);
+        await watch.Listening;
+
+        watch.Receive(null);
+
+        Assert.Equal(1, reads);
+        Assert.False(hold.Task.IsCompleted);
+        hold.SetResult();
     }
 
     [Fact]
