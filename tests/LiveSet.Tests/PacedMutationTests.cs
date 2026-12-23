@@ -802,12 +802,18 @@ public sealed class PacedMutationTests : IDisposable
         var heldInsidePersist = false;
         using var paced = Create(LivePacingStrategy.Queue(TimeSpan.Zero), _ =>
         {
-            heldInsidePersist = !Task.Run(() =>
+            // Its own thread, not the pool's: a busy pool may not start a task for a while, which says nothing about the gate.
+            var enter = new Thread(() =>
             {
                 using (tableScope.Enter())
                 {
                 }
-            }).Wait(TimeSpan.FromMilliseconds(200));
+            })
+            {
+                IsBackground = true,
+            };
+            enter.Start();
+            heldInsidePersist = !enter.Join(TimeSpan.FromSeconds(5));
             return Task.CompletedTask;
         });
 

@@ -69,6 +69,13 @@ internal sealed class LiveColumnResolver<TRow>
         return _cache.GetOrAdd(property, m => ComputeColumnName((PropertyInfo)m, null, _typeInfo))!;
     }
 
+    /// <summary>
+    /// The row's JSON name for <paramref name="columnName"/>, which differs from it after a <c>.Column(...)</c> override;
+    /// a column that isn't a row property keeps its name.
+    /// </summary>
+    public string ToJsonName(string columnName) =>
+        _columnToProperty.TryGetValue(columnName, out var prop) ? ComputeColumnName(prop, null, _typeInfo) : columnName;
+
     public bool TryGetColumnValue(TRow row, string columnName, out object? value)
     {
         if (_columnToProperty.TryGetValue(columnName, out var prop))

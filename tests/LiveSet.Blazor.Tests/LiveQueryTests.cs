@@ -510,7 +510,90 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
-    public void LiveBinder_CallSitesAreIndependent_AndKeysOverrideThem()
+    public void LiveBinder_HooksOnOneLineAreIndependent_AndAKeyAddsToTheCallSite()
+    {
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        var one = new ReactiveVar<int>(1);
+        var two = new ReactiveVar<int>(2);
+
+        // Two hooks on one line.
+        var (a, b) = (binder.UseLiveValue(() => one, 0), binder.UseLiveValue(() => two, 0));
+        Assert.Equal((1, 2), (a.Value, b.Value));
+
+        // A one-line conditional switches with its condition.
+        int Pick(bool first) => (first ? binder.UseLiveValue(() => one, 0) : binder.UseLiveValue(() => two, 0)).Value;
+        Assert.Equal((1, 2, 1), (Pick(true), Pick(false), Pick(true)));
+
+        // Two hooks in a loop body can share the item's key, and each item keeps its own.
+        foreach (var item in new[] { "x", "y" })
+        {
+            var left = binder.UseLiveValue(() => one, 0, key: item);
+            var right = binder.UseLiveValue(() => two, 0, key: item);
+            Assert.Equal((1, 2), (left.Value, right.Value));
+        }
+
+        // Rows of two tables with the same key expression, on one line and over several renders.
+        using var other = new FakeLiveTable<Row, int>(r => r.Id);
+        const int id = 1;
+        (LiveRow<Row> First, LiveRow<Row> Second) Rows() => (binder.UseLiveRow(_table, id), binder.UseLiveRow(other, id));
+        var rows = Rows();
+        Assert.NotSame(rows.First, rows.Second);
+        Assert.Equal(rows, Rows());
+
+        // The same query with different limits or dependencies, on one line: both stay live over several renders.
+        (LiveQuery<Row> One, LiveQuery<Row> Two) Limits() => (binder.UseLiveQuery(_table, limit: 1), binder.UseLiveQuery(_table, limit: 2));
+        (LiveValue<int> X, LiveValue<int> Y) Deps() => (binder.UseLiveValue(() => one, 0, dependencies: "x"), binder.UseLiveValue(() => one, 0, dependencies: "y"));
+        var limits = Limits();
+        var deps = Deps();
+        Assert.Equal(limits, Limits());
+        Assert.Equal(deps, Deps());
+        _table.Upsert(new Row(1, "a"), new Row(2, "b"), new Row(3, "c"));
+        one.Value = 7;
+        Assert.Equal((1, 2), (limits.One.Count, limits.Two.Count));
+        Assert.Equal((7, 7), (deps.X.Value, deps.Y.Value));
+
+        // The same call again, as on the next render, is the same binding.
+        var before = binder.ActiveBindings;
+        LiveValue<int> Again() => binder.UseLiveValue(() => one, 0);
+        Assert.Same(Again(), Again());
+        Assert.Equal(before + 1, binder.ActiveBindings);
+    }
+
+    [Fact]
+    public void SameLineHooks_ThatDifferInOneArgument_AreIndependent()
+    {
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        using var synced = new FakeLiveTable<Row, int>(r => r.Id);
+        using var unsynced = new FakeLiveTable<Row, int>(r => r.Id);
+        synced.SetSynced(true);
+        _table.Upsert(new Row(1, "a", Note: "old"));
+        var byTitle = EqualityComparer<Row>.Create((x, y) => x?.Title == y?.Title, r => r.Title.GetHashCode(StringComparison.Ordinal));
+        var all = EqualityComparer<Row>.Default;
+        var never = new ReactiveVar<int>(0).Skip(1);
+
+        (LiveQuery<Row> A, LiveQuery<Row> B) Waits() => (binder.UseLiveQuery(() => _table.Connect(), waitFor: [synced]), binder.UseLiveQuery(() => _table.Connect(), waitFor: [unsynced]));
+        (LiveQuery<Row> A, LiveQuery<Row> B) Queries() => (binder.UseLiveQuery(_table, comparer: byTitle), binder.UseLiveQuery(_table, comparer: all));
+        (LiveRow<Row> A, LiveRow<Row> B) Rows() => (binder.UseLiveRow(_table, 1, byTitle), binder.UseLiveRow(_table, 1, all));
+        (LiveValue<int> A, LiveValue<int> B) Values() => (binder.UseLiveValue(() => never, 1), binder.UseLiveValue(() => never, 2));
+        (ReactiveVar<Row> A, ReactiveVar<Row> B) Vars(Row row) => (binder.UseReactiveVar(row, byTitle), binder.UseReactiveVar(row, all));
+
+        var (waits, queries, rows, values) = (Waits(), Queries(), Rows(), Values());
+        Vars(new Row(1, "a", Note: "old"));
+        Assert.Equal((waits, queries, rows, values), (Waits(), Queries(), Rows(), Values()));
+
+        var edited = new Row(1, "a", Note: "new");
+        _table.Upsert(edited);
+        var vars = Vars(edited);
+
+        Assert.Equal((false, true), (waits.A.IsLoading, waits.B.IsLoading));
+        Assert.Equal(("old", "new"), (queries.A.Items[0].Note, queries.B.Items[0].Note));
+        Assert.Equal(("old", "new"), (rows.A.Value!.Note, rows.B.Value!.Note));
+        Assert.Equal((1, 2), (values.A.Value, values.B.Value));
+        Assert.Equal(("old", "new"), (vars.A.Value.Note, vars.B.Value.Note));
+    }
+
+    [Fact]
+    public void LiveBinder_CallSitesAreIndependent_AndKeysTellRepeatsApart()
     {
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
         var a = binder.UseLiveQuery(() => _table.Connect());

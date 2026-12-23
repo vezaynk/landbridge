@@ -510,7 +510,7 @@ public static class LiveQueryExtensions
         ArgumentNullException.ThrowIfNull(predicate);
         return new LiveTableQuery<TRow, TKey>(
             table,
-            reactiveInMemoryFilter: variables.First.CombineLatest(variables.Second, (a, b) => (Func<TRow, bool>)(row => predicate(row, a, b))));
+            reactiveInMemoryFilter: variables.First.InScope(table.ReactiveInputScope()).CombineLatest(variables.Second.InScope(table.ReactiveInputScope()), (a, b) => (Func<TRow, bool>)(row => predicate(row, a, b))));
     }
 
     /// <summary>Filters <paramref name="table"/> strictly in memory by <paramref name="predicate"/> and three reactive parameters.</summary>
@@ -528,7 +528,7 @@ public static class LiveQueryExtensions
         ArgumentNullException.ThrowIfNull(predicate);
         return new LiveTableQuery<TRow, TKey>(
             table,
-            reactiveInMemoryFilter: variables.First.CombineLatest(variables.Second, variables.Third, (a, b, c) => (Func<TRow, bool>)(row => predicate(row, a, b, c))));
+            reactiveInMemoryFilter: variables.First.InScope(table.ReactiveInputScope()).CombineLatest(variables.Second.InScope(table.ReactiveInputScope()), variables.Third.InScope(table.ReactiveInputScope()), (a, b, c) => (Func<TRow, bool>)(row => predicate(row, a, b, c))));
     }
 
     /// <summary>

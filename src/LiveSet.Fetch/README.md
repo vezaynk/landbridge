@@ -14,7 +14,9 @@ builder.Services.AddLiveSet()
   row does not surface as an update.
 - **Refetch after mutations.** Insert, update, delete and batch handlers that do not call `WriteUpsert` / `WriteDelete` /
   `WriteBatch` pull again after they return, unless the table is built with `refetchAfterMutations: false`. The
-  optimistic row drops only once that pull is applied.
+  optimistic row drops only once that pull is applied. If that automatic pull fails or outlasts the fence timeout, the
+  mutation still succeeds, because the server accepted it: what you saved stays until the next pull that works, and
+  the error goes to `OnPollError`. A handler that awaits `RefetchAsync` itself still sees the failure.
 - **Direct synced writes (`WriteUpsert`, `WriteDelete`, `WriteBatch`).** When an HTTP `POST` / `PATCH` or GraphQL
   mutation already returns the authoritative row(s) (or when fanning out a nested GraphQL payload or a SignalR / SSE
   push event), write directly to the `.Fetch` synced store instead of re-pulling the entire table (calling `ctx.Write*`

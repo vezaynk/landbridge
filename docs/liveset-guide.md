@@ -449,7 +449,7 @@ When using `.Fetch(...)`, you don't need to re-download an entire collection aft
 - **Inside multi-table `ILiveTransactions` (`Execute` / `AddAction`) and `LivePacedMutations` (`CreatePacedMutations` / `UsePacedMutations`) `persist` callbacks:**
   Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefetchAsync(table)`.
 - **Outside handlers (e.g., SignalR/WebSocket push listener):**
-  Call `table.WriteUpsert(row)`, `table.WriteDelete(key)`, or `table.WriteBatch(b => ...)` directly on `ILiveTable<TRow, TKey>`, or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
+  Create a writer when you subscribe to the push channel, `var writer = table.BindWriter();`, and call `writer.WriteUpsert(row)`, `writer.WriteDelete(key)`, or `writer.WriteBatch(b => ...)` for each push. The writer is tied to the source the table reads now: once the user or tenant changes, it writes nothing and returns `false`. (`table.WriteUpsert(row)` writes to whatever source is current when it runs, so a late push could put the previous user's row into the next one's shared rows.) Or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
 
 ---
 
@@ -471,7 +471,7 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 | `ObserveStatus(table1, table2)` | Re-renders the component when `IsSynced`, `Error`, or `PendingCount` changes on tables not already observed via `UseLiveQuery`. |
 | `UsePersistedTable(table)` | Persists/restores synced rows across SSR prerendering and interactive startup (`OnInitialized`). |
 
-> **Call-site identity & loops:** Hooks are keyed by `[CallerFilePath]` + `[CallerLineNumber]`. Never call a hook conditionally inside an `if` branch unless each call has its own line, and always pass `key: itemId.ToString()` if calling a hook inside a `@foreach` loop.
+> **Call-site identity & loops:** Hooks are keyed by `[CallerFilePath]` + `[CallerLineNumber]`. The expression you pass counts too, so two different hooks may share a line or a `a ? b : c`. Repeats of the *same* call can't be told apart: pass `key: itemId.ToString()` when a hook runs inside a `@foreach` loop or in a helper method you call more than once per render. The key adds to the call site, so several hooks in one loop body can use the same item key.
 
 ### Mastering the `LIVESET001` Exhaustive-Dependencies Analyzer
 

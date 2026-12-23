@@ -81,6 +81,9 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         Changes = BuildEagerPipeline();
     }
 
+    /// <summary>The gate every reactive input of this query enters before any of the query's own locks.</summary>
+    private LiveScope? QueryScope => _table.ReactiveInputScope();
+
     /// <summary>Adds a conjunctive (<c>&amp;&amp;</c>) filter expression to this table query.</summary>
     public LiveTableQuery<TRow, TKey> Where(Expression<Func<TRow, bool>> predicate)
     {
@@ -99,7 +102,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         ArgumentNullException.ThrowIfNull(predicates);
         var nextReactiveWhere = _reactiveWhere is null
             ? predicates
-            : _reactiveWhere.CombineLatest(predicates, CombineNullablePredicates);
+            : _reactiveWhere.InScope(QueryScope).CombineLatest(predicates.InScope(QueryScope), CombineNullablePredicates);
         return new LiveTableQuery<TRow, TKey>(_table, _where, _inMemoryFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, nextReactiveWhere);
     }
 
@@ -285,7 +288,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         }
 
         return _reactiveWhere
-            .Select(static expr =>
+            .InScope(QueryScope)
+            .Select(expr =>
             {
                 if (expr is null)
                 {
@@ -293,7 +297,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 }
 
                 var prepared = PreparedPredicate<TRow>.From(expr);
-                return prepared.ObserveParameters().Select(snap => ((PreparedPredicate<TRow>?)prepared, snap));
+                return prepared.ObserveParameters(QueryScope).Select(snap => ((PreparedPredicate<TRow>?)prepared, snap));
             })
             .Switch();
     }
@@ -541,7 +545,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var bound = _where.Bind(snapshot, resolver, options);
             whereNode = LiveWhereNode.And(whereNode, bound.Where);
             var exprPred = bound.Predicate;
-            wherePred = wherePred is null ? exprPred : row => wherePred(row) && exprPred(row);
+            wherePred = AndAlso(wherePred, exprPred);
             if (bound.Untranslated.Count > 0)
             {
                 whereWasBroadened = true;
@@ -558,7 +562,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var dynBound = dynamicWhere.Bind(dynamicWhereSnap ?? [], resolver, options);
             whereNode = LiveWhereNode.And(whereNode, dynBound.Where);
             var dynPred = dynBound.Predicate;
-            wherePred = wherePred is null ? dynPred : row => wherePred(row) && dynPred(row);
+            wherePred = AndAlso(wherePred, dynPred);
             if (dynBound.Untranslated.Count > 0)
             {
                 whereWasBroadened = true;
@@ -751,6 +755,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         return false;
     }
 
+    /// <summary>
+    /// Both predicates in turn. Takes them as parameters on purpose: a lambda assigned back to the variable it reads
+    /// (<c>p = row => p(row) &amp;&amp; q(row)</c>) would call itself.
+    /// </summary>
+    private static Func<TRow, bool> AndAlso(Func<TRow, bool>? first, Func<TRow, bool> second) =>
+        first is null ? second : row => first(row) && second(row);
+
     // Avoid double-reporting OnUntranslated on the initial static bind when ValidateInitialTranslationIfPossible already ran.
     private static LiveSubsetOptions? SuppressDuplicateInitialReport(LiveSubsetOptions? opt) =>
         opt is { Strict: true } ? new LiveSubsetOptions { Strict = true } : null;
@@ -824,14 +835,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                     if (staticBoundWhere is { } bw)
                     {
                         var bwPred = bw.Predicate;
-                        residual = residual is null ? bwPred : row => residual(row) && bwPred(row);
+                        residual = AndAlso(residual, bwPred);
                     }
                 }
 
                 if (_inMemoryFilter is not null)
                 {
                     var imf = _inMemoryFilter;
-                    residual = residual is null ? imf : row => residual(row) && imf(row);
+                    residual = AndAlso(residual, imf);
                 }
 
                 var winReq = new OrderedWindowRequest<TRow>(planToken, effectiveOffset ?? 0, effectiveLimit!.Value, residual);
@@ -867,7 +878,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             else if (_where is { IsReactive: true })
             {
                 var first = _where.CanCaptureInitialSynchronously;
-                stream = stream.Filter(_where.ObserveParameters().Select(snap =>
+                stream = stream.Filter(_where.ObserveParameters(QueryScope).Select(snap =>
                 {
                     var opt = first ? null : options;
                     first = false;
@@ -896,7 +907,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         if (_reactiveInMemoryFilter is not null)
         {
-            stream = stream.Filter(_reactiveInMemoryFilter);
+            stream = stream.Filter(_reactiveInMemoryFilter.InScope(QueryScope));
         }
 
         if (effectiveLimit is not null || effectiveOffset is > 0)
@@ -1451,7 +1462,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
             if (_reactiveSubset is not null)
             {
-                subs.Add(_reactiveSubset.Subscribe(
+                subs.Add(_reactiveSubset.InScope(QueryScope).Subscribe(
                     ds => ApplyParameterUpdate(
                         () =>
                         {
@@ -1464,7 +1475,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
             if (_where is not null)
             {
-                subs.Add(_where.ObserveParameters().Subscribe(
+                subs.Add(_where.ObserveParameters(QueryScope).Subscribe(
                     snap => ApplyParameterUpdate(() =>
                     {
                         latestSnap = snap;
@@ -1487,7 +1498,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
             if (_reactiveInMemoryFilter is not null)
             {
-                subs.Add(_reactiveInMemoryFilter.Subscribe(
+                subs.Add(_reactiveInMemoryFilter.InScope(QueryScope).Subscribe(
                     rf => ApplyParameterUpdate(() =>
                     {
                         latestDynFilter = _inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row);
@@ -2346,11 +2357,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
             else
             {
-                var dsStream = _reactiveSubset is not null ? _reactiveSubset.Select(static s => (LiveSubset?)s) : Observable.Return(_directSubset);
-                var snapStream = _where is not null ? _where.ObserveParameters() : Observable.Return(Array.Empty<object?>());
+                var dsStream = _reactiveSubset is not null ? _reactiveSubset.InScope(QueryScope).Select(static s => (LiveSubset?)s) : Observable.Return(_directSubset);
+                var snapStream = _where is not null ? _where.ObserveParameters(QueryScope) : Observable.Return(Array.Empty<object?>());
                 var dynWhereStream = ObserveDynamicWhere();
                 var filterStream = _reactiveInMemoryFilter is not null
-                    ? _reactiveInMemoryFilter.Select(rf => (Func<TRow, bool>?)(_inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row)))
+                    ? _reactiveInMemoryFilter.InScope(QueryScope).Select(rf => (Func<TRow, bool>?)(_inMemoryFilter is null ? rf : row => _inMemoryFilter(row) && rf(row)))
                     : Observable.Return(_inMemoryFilter);
 
                 paramsSub = dsStream

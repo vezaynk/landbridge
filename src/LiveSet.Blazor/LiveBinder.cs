@@ -33,8 +33,8 @@ public sealed class LiveBinder : IDisposable
 {
     private readonly Func<Action, Task> _invokeAsync;
     private readonly Action _stateHasChanged;
-    private readonly Dictionary<string, ILiveBindingHolder> _slots = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, IDisposable> _vars = new(StringComparer.Ordinal);
+    private readonly Dictionary<HookSlot, ILiveBindingHolder> _slots = [];
+    private readonly Dictionary<HookSlot, IDisposable> _vars = [];
     private readonly Dictionary<ILiveStatus, StatusBinding> _statuses = new(ReferenceEqualityComparer.Instance);
     private long _mutationSeq;
     private long _settledMutationSeq;
@@ -76,14 +76,19 @@ public sealed class LiveBinder : IDisposable
         IEqualityComparer<TRow>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(table))] string? callerTable = null,
+        [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
+        [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
         object bindingDeps = (table, limit, dependencies);
         return Bind<LiveQueryBinding<TRow, TKey>>(
-            SlotKey(key, callerFile, callerLine),
+            new HookSlot(typeof(LiveQueryBinding<TRow, TKey>), key, callerFile, callerLine, callerTable, callerOrder, callerLimit, callerDependencies, callerComparer),
             bindingDeps,
             () =>
             {
@@ -110,14 +115,19 @@ public sealed class LiveBinder : IDisposable
         IEqualityComparer<TView>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(query))] string? callerQuery = null,
+        [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
+        [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(query);
         object bindingDeps = (limit, dependencies);
         return Bind<LiveQueryBinding<TView, TKey>>(
-            SlotKey(key, callerFile, callerLine),
+            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer),
             bindingDeps,
             () =>
             {
@@ -155,13 +165,17 @@ public sealed class LiveBinder : IDisposable
         IEqualityComparer<TView>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(pipeline))] string? callerPipeline = null,
+        [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(pipeline);
         return Bind<LiveQueryBinding<TView, TKey>>(
-            SlotKey(key, callerFile, callerLine),
+            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerPipeline, callerOrder, callerDependencies, callerComparer),
             dependencies,
             () => new LiveQueryBinding<TView, TKey>(pipeline, null, order, comparer, dependencies, _invokeAsync, _stateHasChanged));
     }
@@ -187,14 +201,19 @@ public sealed class LiveBinder : IDisposable
         IEqualityComparer<TView>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(pipeline))] string? callerPipeline = null,
+        [CallerArgumentExpression(nameof(waitFor))] string? callerWaitFor = null,
+        [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(pipeline);
         ArgumentNullException.ThrowIfNull(waitFor);
         return Bind<LiveQueryBinding<TView, TKey>>(
-            SlotKey(key, callerFile, callerLine),
+            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerPipeline, callerWaitFor, callerOrder, callerDependencies, callerComparer),
             dependencies,
             () => new LiveQueryBinding<TView, TKey>(pipeline, waitFor, order, comparer, dependencies, _invokeAsync, _stateHasChanged));
     }
@@ -209,7 +228,10 @@ public sealed class LiveBinder : IDisposable
         IEqualityComparer<TRow>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(table))] string? callerTable = null,
+        [CallerArgumentExpression(nameof(rowKey))] string? callerRowKey = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TRow : notnull
         where TKey : notnull
     {
@@ -217,7 +239,7 @@ public sealed class LiveBinder : IDisposable
         ArgumentNullException.ThrowIfNull(rowKey);
         object deps = (table, rowKey);
         return Bind<LiveRowBinding<TRow, TKey>>(
-            SlotKey(key, callerFile, callerLine),
+            new HookSlot(typeof(LiveRowBinding<TRow, TKey>), key, callerFile, callerLine, callerTable, callerRowKey, callerComparer),
             deps,
             () => new LiveRowBinding<TRow, TKey>(table, rowKey, comparer, deps, _invokeAsync, _stateHasChanged));
     }
@@ -238,11 +260,14 @@ public sealed class LiveBinder : IDisposable
         object? dependencies = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(value))] string? callerValue = null,
+        [CallerArgumentExpression(nameof(initial))] string? callerInitial = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null)
     {
         ArgumentNullException.ThrowIfNull(value);
         return Bind<LiveValueBinding<T>>(
-            SlotKey(key, callerFile, callerLine),
+            new HookSlot(typeof(LiveValueBinding<T>), key, callerFile, callerLine, callerValue, callerInitial, callerDependencies),
             dependencies,
             () => new LiveValueBinding<T>(value, initial, dependencies, _invokeAsync, _stateHasChanged));
     }
@@ -256,10 +281,12 @@ public sealed class LiveBinder : IDisposable
         IEqualityComparer<T>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(value))] string? callerValue = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var slot = SlotKey(key, callerFile, callerLine);
+        var slot = new HookSlot(typeof(ReactiveVar<T>), key, callerFile, callerLine, callerValue, callerComparer);
         if (_vars.TryGetValue(slot, out var existing) && existing is ReactiveVar<T> typed)
         {
             typed.Value = value;
@@ -286,14 +313,18 @@ public sealed class LiveBinder : IDisposable
         LivePacingStrategy strategy,
         string? key = null,
         [CallerFilePath] string callerFile = "",
-        [CallerLineNumber] int callerLine = 0)
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(transactions))] string? callerTransactions = null,
+        [CallerArgumentExpression(nameof(onMutate))] string? callerOnMutate = null,
+        [CallerArgumentExpression(nameof(persist))] string? callerPersist = null,
+        [CallerArgumentExpression(nameof(strategy))] string? callerStrategy = null)
     {
         ArgumentNullException.ThrowIfNull(transactions);
         ArgumentNullException.ThrowIfNull(onMutate);
         ArgumentNullException.ThrowIfNull(persist);
         ArgumentNullException.ThrowIfNull(strategy);
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var slot = SlotKey(key, callerFile, callerLine);
+        var slot = new HookSlot(typeof(LivePacedMutations<TInput>), key, callerFile, callerLine, callerTransactions, callerOnMutate, callerPersist, callerStrategy);
         if (_vars.TryGetValue(slot, out var existing) && existing is LivePacedMutations<TInput> typed && typed.Uses(transactions, strategy))
         {
             // One instance per call site, following the latest render's callbacks (like React's usePacedMutations),
@@ -492,10 +523,7 @@ public sealed class LiveBinder : IDisposable
         }
     }
 
-    private static string SlotKey(string? key, string callerFile, int callerLine) =>
-        key ?? string.Concat(callerFile, ":", callerLine.ToString(System.Globalization.CultureInfo.InvariantCulture));
-
-    private TBinding Bind<TBinding>(string slot, object? dependencies, Func<TBinding> create)
+    private TBinding Bind<TBinding>(HookSlot slot, object? dependencies, Func<TBinding> create)
         where TBinding : class, ILiveBindingHolder
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -515,4 +543,22 @@ public sealed class LiveBinder : IDisposable
         existing?.Binding.Dispose();
         return created;
     }
+
+    /// <summary>
+    /// Identifies a hook call: which hook, where it is, the caller's key, and the text of every argument in order. The
+    /// text tells apart calls on one source line; it is not the values, which may change between renders. The key tells
+    /// apart repeats of one call, as in a loop, and adds to the call site rather than replacing it, so two hooks in a
+    /// loop body can use the same item key.
+    /// </summary>
+    private readonly record struct HookSlot(
+        Type Kind,
+        string? Key,
+        string File,
+        int Line,
+        string? Arg1,
+        string? Arg2 = null,
+        string? Arg3 = null,
+        string? Arg4 = null,
+        string? Arg5 = null,
+        string? Arg6 = null);
 }
