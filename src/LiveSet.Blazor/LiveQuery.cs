@@ -77,11 +77,11 @@ public abstract class LiveQuery<TView>
     public Exception? Error { get; private protected set; }
 
     /// <summary>
-    /// For queries created with <c>waitFor</c>: <see langword="true"/> until every listed table has reported
-    /// <see cref="ILiveStatus.IsSynced"/> once (it clears for empty tables too, because it follows their status streams
-    /// rather than the rows). Once cleared it stays cleared for the life of the query; observe
-    /// <see cref="ILiveStatus.IsSynced"/> with <c>ObserveStatus</c> for live status. Always <see langword="false"/> for
-    /// queries created without <c>waitFor</c>: a pipeline alone can't tell an empty synced source from one still loading.
+    /// <see langword="true"/> until every table or on-demand subset the query reads has loaded once (it clears for empty
+    /// tables too, because it follows their status rather than the rows). Once cleared it stays cleared until
+    /// <c>dependencies</c> changes, which starts a new query: a <see cref="ReactiveVar{T}"/> parameter keeps the old rows
+    /// while the new ones load, without setting it. Queries built from a raw change stream follow the tables in
+    /// <c>waitFor</c>, and are never loading without it: a pipeline alone can't tell an empty source from one loading.
     /// </summary>
     public bool IsLoading { get; private protected set; }
 

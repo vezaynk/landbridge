@@ -204,7 +204,7 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            if (ctx.Request.Query["offset"] == "-1")
+            if (ctx.Request.Query["offset"].ToString() is "-1" or "now")
             {
                 Assert.Equal("changes_only", ctx.Request.Query["log"].ToString());
             }
@@ -297,7 +297,7 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            if (ctx.Request.Query["offset"] == "-1")
+            if (ctx.Request.Query["offset"].ToString() is "-1" or "now")
             {
                 await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: handle, offset: "0_1", cursor: "0_1");
                 return;
@@ -361,7 +361,7 @@ public sealed class ElectricSubsetTests
 
             if (logMode == "changes_only")
             {
-                if (ctx.Request.Query["offset"] == "-1")
+                if (ctx.Request.Query["offset"].ToString() is "-1" or "now")
                 {
                     await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-changes", offset: "0_1", cursor: "0_1");
                     return;
@@ -372,7 +372,7 @@ public sealed class ElectricSubsetTests
             }
 
             // Full log stream: hold initial sync until the test verifies Phase-1 fast subset paint!
-            if (ctx.Request.Query["offset"] == "-1")
+            if (ctx.Request.Query["offset"].ToString() is "-1" or "now")
             {
                 await releaseFullSync.Task.WaitAsync(ctx.RequestAborted);
                 var r1 = FakeElectric.Insert($"r/{busyId}", busyId, "fast-busy", status: "busy", active: 2);
@@ -696,7 +696,7 @@ public sealed class ElectricSubsetTests
                 return;
             }
 
-            if (offset == "-1")
+            if (offset is "-1" or "now")
             {
                 await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: "h-err", offset: "0_0", cursor: "0_0");
                 return;
@@ -795,7 +795,7 @@ public sealed class ElectricSubsetTests
         public async Task ServePollAsync(HttpContext ctx)
         {
             var reqOffset = ctx.Request.Query["offset"].ToString();
-            if (reqOffset == "-1")
+            if (reqOffset is "-1" or "now")
             {
                 int cur;
                 lock (_gate)

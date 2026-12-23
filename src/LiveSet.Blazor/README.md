@@ -62,8 +62,9 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
   delegates to avoid false positives (details in the `ExhaustiveDependenciesAnalyzer` doc comment).
 - `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
   `MutationError`.
-- `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` (waitFor only) clears once every
-  listed table has been synced, and stays cleared; `WaitForLoadAsync()` awaits it (useful while prerendering).
+- `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` clears once every table (or
+  on-demand subset) the query reads has loaded, and stays cleared until `dependencies` changes. To show a loading state
+  when switching records on an on-demand table, pass the id as `dependencies`: a `ReactiveVar` keeps the old rows instead; `WaitForLoadAsync()` awaits it (useful while prerendering).
 - Components that can't inherit use `LiveBinder` (`new LiveBinder(InvokeAsync, StateHasChanged)`, disposed with the
   component).
 

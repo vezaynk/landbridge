@@ -480,6 +480,19 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 - **Preferred fix (zero pipeline rebuilds):** Wrap the parameter or field in `var filter = UseReactiveVar(_filter);` and either reference `filter.Value` inside an expression-backed `table.Where(x => x.Tag == filter.Value)` or pass `filter` as a reactive stream (`stream.Where(filter, (x, f) => ...)`). LiveSet updates the filter dynamically without tearing down joins or subset leases!
 - **Alternative fix (pipeline rebuild on change):** Pass `dependencies: _selectedTab` (or a tuple `dependencies: (_tab, _includeArchived)`), which tears down and recreates the query pipeline whenever the dependency tuple changes.
 
+**Choosing between them on `.OnDemand()` tables.** When the new rows have to be fetched, the two differ in what the user sees meanwhile:
+
+| | While the new rows load | Use it for |
+|---|---|---|
+| `UseReactiveVar(_runId)` | The **old** rows stay, and `IsLoading` stays `false` | Search boxes, sorting, filters: no flicker |
+| `dependencies: _runId` | `IsLoading` is `true` at once, and the old rows are gone (rows for the new value that are already loaded show immediately) | Switching to another record, where the old rows would be wrong |
+
+```csharp
+var runId = _runId;
+var answers = UseLiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
+if (answers.IsLoading) { /* spinner */ }
+```
+
 ### Trim- & AOT-Safe Prerender Seeding
 
 To eliminate loading flashes when transitioning from Blazor Static SSR prerendering to Interactive Server, WebAssembly, or Auto mode:

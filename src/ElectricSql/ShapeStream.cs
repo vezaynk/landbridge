@@ -589,6 +589,12 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
     }
 
+    /// <summary>
+    /// Raised for each live change that isn't published because a subset snapshot already has it, before the rest of its
+    /// batch is published. A subscriber that tracks transaction ids needs it: nothing else carries the change's ids.
+    /// </summary>
+    internal event Action<ChangeMessage>? ChangeCoveredBySnapshot;
+
     /// <summary>Adds txid evidence carried by a seed (see <see cref="ShapeSeed{TRow}.Snapshots"/>).</summary>
     internal void ImportTxIdEvidence(IEnumerable<SnapshotMetadata> snapshots, IEnumerable<ulong> txIds) =>
         _txIds.Import(snapshots, txIds);
@@ -1298,6 +1304,9 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
                     _snapshots.LastSeenLsn(change.Lsn);
                     if (_snapshots.ShouldReject(change))
                     {
+                        // Subscribers don't get the change (a snapshot they loaded has it), but its transaction is synced.
+                        ChangeCoveredBySnapshot?.Invoke(change);
+                        _txIds.RecordPending(change);
                         continue;
                     }
                 }

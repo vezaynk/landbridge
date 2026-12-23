@@ -148,6 +148,142 @@ public sealed class ProxySubsetTests
     }
 
     [Fact]
+    public async Task The_shared_stream_starts_at_the_end_of_the_log()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        rig.Electric.RunnersTable.Patch(Id(0), 40, ("label", "history"));
+
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+
+        Assert.Equal("now", rig.LogOffsets[0]);
+        Assert.DoesNotContain("-1", rig.LogOffsets);
+        rig.Electric.RunnersTable.Patch(Id(0), 41, ("label", "live"));
+        await rig.WaitForAsync(() => busy.Lookup(Id(0)).Value.Label == "live");
+    }
+
+    [Fact]
+    public async Task An_edit_a_snapshot_already_contains_is_confirmed()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        rig.Electric.VisibleBelow = 100;
+
+        // The snapshot has transaction 50, so the stream drops its change; the change's id must still count.
+        rig.Electric.OnSnapshotServed = _ => rig.Electric.RunnersTable.Patch(Id(0), 50, ("label", "mine"));
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+
+        await rig.Coordinator.WaitForTxAsync(50, TimeSpan.FromSeconds(5), default);
+        Assert.Equal(5, busy.Count);
+        Assert.DoesNotContain("-1", rig.LogOffsets);
+    }
+
+    [Fact]
+    public async Task An_edit_committed_before_the_stream_connected_is_confirmed_from_history()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        rig.Electric.RunnersTable.Patch(Id(0), 60, ("label", "mine"));
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+        Assert.DoesNotContain("-1", rig.LogOffsets);
+
+        await rig.Coordinator.WaitForTxAsync(60, TimeSpan.FromSeconds(5), default);
+        Assert.Contains("-1", rig.LogOffsets);
+        Assert.True(rig.Coordinator.IsDeliveringOrSeen(60));
+
+        // Still confirmed after more changes than the streams remember, without downloading the history again.
+        for (var i = 0; i < 300; i++)
+        {
+            rig.Electric.RunnersTable.Patch(Id(0), 1000 + (ulong)i, ("label", $"later {i}"));
+        }
+
+        await rig.Coordinator.WaitForTxAsync(1299, TimeSpan.FromSeconds(5), default);
+        Assert.False(rig.Coordinator.IsDeliveringOrSeen(60));
+        await rig.Coordinator.WaitForTxAsync(60, TimeSpan.FromSeconds(5), default);
+        await Assert.ThrowsAsync<TimeoutException>(() => rig.Coordinator.WaitForTxAsync(999, TimeSpan.FromSeconds(2), default));
+        Assert.Single(rig.LogOffsets, "-1");
+    }
+
+    [Fact]
+    public async Task An_edit_the_stream_has_yet_to_deliver_is_not_confirmed_from_history()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Electric.HoldLive = release.Task;
+        rig.Electric.RunnersTable.Patch(Id(0), 80, ("label", "slow"));
+        var wait = rig.Coordinator.WaitForTxAsync(80, TimeSpan.FromSeconds(10), default);
+        await rig.WaitForAsync(() => rig.LogOffsets.Contains("-1"));
+        await Task.Delay(1500); // Long enough to read the history and look in it again.
+        Assert.False(wait.IsCompleted);
+
+        release.SetResult();
+        await wait;
+        Assert.Equal("slow", busy.Lookup(Id(0)).Value.Label);
+    }
+
+    [Fact]
+    public async Task A_history_read_that_failed_is_tried_again()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        rig.Electric.RunnersTable.Patch(Id(0), 60, ("label", "mine"));
+        rig.Electric.RefuseHistory = 1;
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+
+        await rig.Coordinator.WaitForTxAsync(60, TimeSpan.FromSeconds(8), default);
+        Assert.Equal(2, rig.LogOffsets.Count(offset => offset == "-1"));
+    }
+
+    [Fact]
+    public async Task Edits_that_cannot_change_a_subsets_rows_do_not_reload_it()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        var topQuery = rig.RunnerTable.Where(r => r.Status == "busy").OrderBy(r => r.ActiveCount).ThenBy(r => r.Id).Take(3);
+        using var top = topQuery.AsObservableCache();
+
+        // The first query's rows can fill the second before its own load is done, so counting rows isn't enough.
+        await rig.WaitForAsync(() => busy.Count == 5 && top.Count == 3
+            && rig.Electric.SubsetRequests.Count == 2 && topQuery.Sources.All(source => source.IsSynced));
+        var before = rig.Electric.SubsetRequests.Count;
+
+        // Runner 1 is idle, so neither query holds it. The edit to runner 0, which both hold, marks the end of the log.
+        for (var i = 0; i < 5; i++)
+        {
+            rig.Electric.RunnersTable.Patch(Id(1), 70, ("label", $"note {i}"));
+        }
+
+        rig.Electric.RunnersTable.Patch(Id(0), 71, ("label", "seen"));
+        await rig.WaitForAsync(() => busy.Lookup(Id(0)).Value.Label == "seen");
+        await Task.Delay(100);
+        Assert.InRange(rig.Electric.SubsetRequests.Count - before, 0, 1); // the window reloads for its own row only
+
+        // Columns the queries use still bring the row in.
+        rig.Electric.RunnersTable.Patch(Id(1), 72, ("status", "busy"));
+        await rig.WaitForAsync(() => busy.Lookup(Id(1)).HasValue && top.Lookup(Id(1)).HasValue);
+        Assert.Equal("note 4", busy.Lookup(Id(1)).Value.Label);
+    }
+
+    [Fact]
+    public async Task An_edit_to_a_row_still_loading_is_not_lost()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+
+        // The snapshot carries runner 0's old label, and the edit can arrive before the snapshot's rows are in place.
+        rig.Electric.OnSnapshotServed = mark =>
+        {
+            if (mark == 0)
+            {
+                rig.Electric.RunnersTable.Patch(Id(0), 80, ("label", "new"));
+            }
+        };
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5 && busy.Lookup(Id(0)).Value.Label == "new");
+    }
+
+    [Fact]
     public async Task Opening_another_subset_keeps_changes_the_first_one_still_needs()
     {
         await using var rig = await Rig.StartAsync(TenRunners());
@@ -328,6 +464,13 @@ public sealed class ProxySubsetTests
 
         private RecordingHandler Responses { get; init; } = null!;
 
+        /// <summary>The offsets the client has asked the log for, in order.</summary>
+        public IReadOnlyList<string> LogOffsets =>
+            [.. Responses.Log.Select(l => System.Text.RegularExpressions.Regex.Match(l, "^GET (?!.*subset__).*[?&]offset=([^& ]+)")).Where(m => m.Success).Select(m => m.Groups[1].Value)];
+
+        public ElectricSubsetCoordinator<FakeRunnerRow, Guid> Coordinator =>
+            ElectricSubsetCoordinator<FakeRunnerRow, Guid>.GetOrCreate(_client, Runners.Options, Runners.TypeInfo!, static r => r.Id, TimeProvider.System);
+
         public ILiveTable<FakeRunnerRow, Guid> RunnerTable => _scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
 
         public ILiveTable<FakeSessionRow, Guid> SessionTable => _scope.ServiceProvider.GetRequiredService<ILiveTable<FakeSessionRow, Guid>>();
@@ -470,6 +613,15 @@ public sealed class ProxySubsetTests
         /// <summary>Runs after each subset snapshot is computed and before it is sent; the argument is its 0-based number.</summary>
         public Action<int>? OnSnapshotServed { get; set; }
 
+        /// <summary>Holds back answers to live log requests until it completes.</summary>
+        public Task HoldLive { get; set; } = Task.CompletedTask;
+
+        /// <summary>How many requests for the log's history to refuse.</summary>
+        public int RefuseHistory;
+
+        /// <summary>Snapshots report transactions below this id as visible to them.</summary>
+        public ulong VisibleBelow { get; set; } = 1;
+
         public Table RunnersTable => _tables["runners"];
 
         private const string TypedSchema =
@@ -537,7 +689,13 @@ public sealed class ProxySubsetTests
                 return;
             }
 
-            await table.ServeLogAsync(ctx, fullSnapshot: ctx.Request.Query["log"] != "changes_only");
+            if (ctx.Request.Query["offset"] == "-1" && Interlocked.Decrement(ref RefuseHistory) >= 0)
+            {
+                ctx.Response.StatusCode = 400;
+                return;
+            }
+
+            await table.ServeLogAsync(ctx, fullSnapshot: ctx.Request.Query["log"] != "changes_only", () => HoldLive);
         }
 
         /// <summary>Subset fields from a GET query (<c>subset__*</c>) or a POST body, or null for a plain shape request.</summary>
@@ -610,7 +768,7 @@ public sealed class ProxySubsetTests
             ctx.Response.Headers["electric-offset"] = table.LogEnd;
             ctx.Response.ContentType = "application/json";
             await ctx.Response.WriteAsync(
-                $$$"""{"metadata":{"snapshot_mark":{{{mark}}},"database_lsn":"1","xmin":"1","xmax":"1","xip_list":[]},"data":[{{{data}}}]}""");
+                $$$"""{"metadata":{"snapshot_mark":{{{mark}}},"database_lsn":"1","xmin":"{{{VisibleBelow}}}","xmax":"{{{VisibleBelow}}}","xip_list":[]},"data":[{{{data}}}]}""");
         }
 
         private static int? ReadInt(JsonNode? node) => node switch
@@ -860,9 +1018,33 @@ public sealed class ProxySubsetTests
                 signal.TrySetResult();
             }
 
+            /// <summary>Changes some columns, sending only those and the key as Electric does by default.</summary>
+            public void Patch(object id, ulong txid, params (string Column, object? Value)[] columns)
+            {
+                TaskCompletionSource signal;
+                lock (_gate)
+                {
+                    var value = new JsonObject { ["id"] = PostgresText(id) };
+                    var row = new Dictionary<string, object?>(_rows[id], StringComparer.Ordinal);
+                    foreach (var (column, v) in columns)
+                    {
+                        row[column] = v;
+                        value[column] = PostgresText(v);
+                    }
+
+                    _rows[id] = row;
+                    _log.Add($$$"""{"key":"{{{Key(id)}}}","headers":{"operation":"update","txids":[{{{txid}}}],"lsn":"0","op_position":{{{_log.Count + 1}}}},"value":{{{value.ToJsonString()}}}}""");
+                    signal = _changed;
+                    _changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+
+                signal.TrySetResult();
+            }
+
             public string InsertJson(Dictionary<string, object?> row) => Message(row, "insert");
 
-            private string Key(object id) => $"{Name}/{id}";
+            /// <summary>Electric's key format, escaped for JSON.</summary>
+            private string Key(object id) => "\\\"public\\\".\\\"" + Name + "\\\"/\\\"" + id + "\\\"";
 
             private string Message(Dictionary<string, object?> row, string operation)
             {
@@ -886,17 +1068,17 @@ public sealed class ProxySubsetTests
             };
 
             /// <summary>Serves the shape log: the initial request gets the rows (full shapes) or nothing (changes_only).</summary>
-            public async Task ServeLogAsync(HttpContext ctx, bool fullSnapshot)
+            public async Task ServeLogAsync(HttpContext ctx, bool fullSnapshot, Func<Task> holdLive)
             {
                 var reqOffset = ctx.Request.Query["offset"].ToString();
-                if (reqOffset == "-1")
+                if (reqOffset is "-1" or "now")
                 {
                     string body;
                     int cur;
                     lock (_gate)
                     {
                         cur = _log.Count;
-                        var rows = fullSnapshot ? _rows.Values.Select(InsertJson) : [];
+                        var rows = fullSnapshot ? _rows.Values.Select(InsertJson) : reqOffset == "-1" ? _log : [];
                         body = $"[{string.Join(',', rows.Append(FakeElectric.UpToDate))}]";
                     }
 
@@ -926,6 +1108,15 @@ public sealed class ProxySubsetTests
 
                     if (body is not null)
                     {
+                        try
+                        {
+                            await holdLive().WaitAsync(ctx.RequestAborted);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+
                         await FakeElectric.WriteJsonAsync(ctx, body, handle: Handle, offset: $"0_{next}", cursor: $"0_{next}", schema: Schema);
                         return;
                     }

@@ -68,9 +68,24 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         Released,
     }
 
+    /// <summary>How long a transaction wait stays on the shared stream before it also reads the log's history.</summary>
+    private static readonly TimeSpan HistoryLookupDelay = TimeSpan.FromSeconds(1);
+
     private LiveColumnResolver<TRow> _columnResolver = LiveColumnResolver<TRow>.Default;
     private int _inFlightLoads;
     private StreamAttachmentState _streamState = new StreamAttachmentState.Detached();
+
+    /// <summary>
+    /// Transactions of changes the stream dropped because a snapshot has them. They count as synced once no load is in
+    /// flight, so an edit never settles before the snapshot holding its row has been delivered.
+    /// </summary>
+    private readonly HashSet<ulong> _coveredTxIds = [];
+
+    /// <summary>The log's history as read for one connection of the shared stream; see <see cref="GetHistoryAsync"/>.</summary>
+    private (TaskCompletionSource Connected, Task<HashSet<ulong>?> TxIds, CancellationTokenSource Stop)? _history;
+
+    /// <summary>Where the shared stream was when it became up to date: it delivers what comes after, and nothing before.</summary>
+    private Offset _connectedAt;
 
     private ElectricSubsetCoordinator(
         IElectricClient client,
@@ -94,9 +109,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         Func<TRow, TKey> keySelector,
         TimeProvider? timeProvider)
     {
-        var changesOnly = baseOptions.Log == LogMode.ChangesOnly
-            ? baseOptions
-            : baseOptions with { Log = LogMode.ChangesOnly, Offset = null, Handle = null };
+        // Rows come from subset snapshots taken after the stream is live, so the log's history would only be downloaded and
+        // thrown away. Start at its end.
+        var changesOnly = baseOptions with { Log = LogMode.ChangesOnly, Offset = Offset.Now, Handle = null };
         var map = Coordinators.GetValue(client, static _ => new ConcurrentDictionary<(ShapeStreamOptions, object), object>());
         return (ElectricSubsetCoordinator<TRow, TKey>)map.GetOrAdd(
             (changesOnly, typeInfo),
@@ -136,7 +151,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         cancellationToken.ThrowIfCancellationRequested();
         if (timeout == Timeout.InfiniteTimeSpan)
         {
-            await _txIds.WaitAsync(token, RetainStreamHandle, cancellationToken).ConfigureAwait(false);
+            await WaitForTxCoreAsync(token, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -144,12 +159,140 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         try
         {
-            await _txIds.WaitAsync(token, RetainStreamHandle, linked.Token).ConfigureAwait(false);
+            await WaitForTxCoreAsync(token, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException($"Transaction {token} was not synced into shape '{_changesOnlyOptions.Table}' within {timeout}.");
         }
+    }
+
+    /// <summary>
+    /// Waits for <paramref name="token"/> on the shared stream. That stream starts at the log's end, so a write that
+    /// committed before it connected never arrives on it. When the token is late, also look for it in the log's history.
+    /// </summary>
+    private async Task WaitForTxCoreAsync(ulong token, CancellationToken cancellationToken)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var live = _txIds.WaitAsync(token, RetainStreamHandle, stop.Token);
+        try
+        {
+            // The history is read once per connection, so looking again is cheap and only matters after a reconnect.
+            while (await Task.WhenAny(live, Task.Delay(HistoryLookupDelay, _time, stop.Token)).ConfigureAwait(false) != live
+                && !cancellationToken.IsCancellationRequested)
+            {
+                var history = GetHistoryAsync();
+                if (await Task.WhenAny(live, history).WaitAsync(stop.Token).ConfigureAwait(false) == history
+                    && await history.ConfigureAwait(false) is { } txIds && txIds.Contains(token))
+                {
+                    // Settles like a change a snapshot already has, which completes this wait and any later one.
+                    lock (_gate)
+                    {
+                        _coveredTxIds.Add(token);
+                    }
+
+                    SettleCoveredTxIds();
+                    break;
+                }
+            }
+
+            await live.ConfigureAwait(false);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            _ = live.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    /// <summary>
+    /// The transactions in the log before the shared stream connected, or null if they couldn't be read. Read once per
+    /// connection and shared by every wait; a failed read is tried again by the next look.
+    /// </summary>
+    private Task<HashSet<ulong>?> GetHistoryAsync()
+    {
+        lock (_gate)
+        {
+            var connected = _streamState switch
+            {
+                StreamAttachmentState.CatchingUp c => c.UpToDateSignal,
+                StreamAttachmentState.UpToDate u => u.UpToDateSignal,
+                _ => null,
+            };
+            if (connected is null)
+            {
+                return Task.FromResult<HashSet<ulong>?>(null);
+            }
+
+            if (_history is not { } history || history.Connected != connected
+                || history.TxIds is { IsCompletedSuccessfully: true, Result: null })
+            {
+                DropHistoryLocked();
+                var stop = new CancellationTokenSource();
+                history = (connected, Task.Run(() => ReadHistoryAsync(connected.Task, stop.Token)), stop);
+                _history = history;
+            }
+
+            return history.TxIds;
+        }
+    }
+
+    private async Task<HashSet<ulong>?> ReadHistoryAsync(Task connected, CancellationToken cancellationToken)
+    {
+        var txIds = new HashSet<ulong>();
+        try
+        {
+            // Reading only once connected leaves no gap between the end of the history and the shared stream's start.
+            await connected.WaitAsync(cancellationToken).ConfigureAwait(false);
+            Offset connectedAt;
+            lock (_gate)
+            {
+                connectedAt = _connectedAt;
+            }
+
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var stream = _client.CreateShapeStream(_changesOnlyOptions with { Offset = null });
+            using var subscription = stream.Subscribe(
+                (messages, _) =>
+                {
+                    foreach (var message in messages)
+                    {
+                        if (message is ChangeMessage change && !done.Task.IsCompleted)
+                        {
+                            // The log goes on past that point, but those changes count only once the shared stream delivers them.
+                            if (change.LogOffset is { } offset && Offset.IsStrictlyAhead(offset, connectedAt))
+                            {
+                                continue;
+                            }
+
+                            CoordinatorTxIdTracker.ReadTxIds(change, txIds);
+                        }
+                        else if (message is ControlMessage { Control: ControlMessage.UpToDate })
+                        {
+                            done.TrySetResult();
+                        }
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                error => done.TrySetException(error),
+                () => done.TrySetCanceled(CancellationToken.None));
+            await done.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return txIds;
+        }
+#pragma warning disable CA1031 // Only a second place to look: the shared stream decides whether a wait fails.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return null;
+        }
+    }
+
+    private void DropHistoryLocked()
+    {
+        // CancelAsync: the read's cleanup must not run under the lock.
+        _ = _history?.Stop.CancelAsync();
+        _history = null;
     }
 
     public IDisposable SubscribeBatches(IObserver<SyncBatch<TRow, TKey>> observer)
@@ -365,11 +508,19 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         oldSub?.Dispose();
         _txIds.ResetError();
 
+        // Subsets loaded from a stream that ended miss what was logged until the new one starts: load them again.
+        var reexecute = _subsets.Values.Any(static slot => slot.HasLoaded);
         var stream = _client.GetShapeStream(_changesOnlyOptions);
         var upToDateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // Assign CatchingUp before Subscribe in case Subscribe replays synchronously:
-        _streamState = new StreamAttachmentState.CatchingUp(stream, Disposable.Empty, upToDateTcs);
-        var subscription = stream.Subscribe(OnMessagesAsync, OnStreamError, OnStreamCompleted);
+        _streamState = new StreamAttachmentState.CatchingUp(stream, Disposable.Empty, upToDateTcs, ReexecutePending: reexecute);
+        stream.ChangeCoveredBySnapshot += OnChangeCoveredBySnapshot;
+        var messages = stream.Subscribe(OnMessagesAsync, OnStreamError, OnStreamCompleted);
+        var subscription = Disposable.Create(() =>
+        {
+            stream.ChangeCoveredBySnapshot -= OnChangeCoveredBySnapshot;
+            messages.Dispose();
+        });
         _streamState = _streamState switch
         {
             StreamAttachmentState.CatchingUp c => c with { Subscription = subscription },
@@ -382,7 +533,40 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         if (stream.IsUpToDate && _streamState is StreamAttachmentState.CatchingUp ready)
         {
             _streamState = new StreamAttachmentState.UpToDate(ready.Stream, ready.Subscription, ready.UpToDateSignal);
+            _connectedAt = ready.Stream.LastOffset;
             ready.UpToDateSignal.TrySetResult();
+            if (ready.ReexecutePending)
+            {
+                LaunchDetached(ReexecuteActiveSubsetsAsync);
+            }
+        }
+    }
+
+    private void OnChangeCoveredBySnapshot(ChangeMessage change)
+    {
+        lock (_gate)
+        {
+            CoordinatorTxIdTracker.ReadTxIds(change, _coveredTxIds);
+        }
+    }
+
+    private void SettleCoveredTxIds()
+    {
+        lock (_deliveryGate)
+        {
+            ulong[] settled;
+            lock (_gate)
+            {
+                if (_inFlightLoads > 0 || _coveredTxIds.Count == 0)
+                {
+                    return;
+                }
+
+                settled = [.. _coveredTxIds];
+                _coveredTxIds.Clear();
+            }
+
+            _txIds.Commit(settled);
         }
     }
 
@@ -402,6 +586,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         if (sub is not null)
         {
             _streamState = new StreamAttachmentState.Detached();
+            DropHistoryLocked();
         }
 
         return sub;
@@ -444,6 +629,12 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     }
 
     private async Task LoadSubsetSlotAsync(SubsetSlot slot)
+    {
+        await LoadSubsetSlotCoreAsync(slot).ConfigureAwait(false);
+        SettleCoveredTxIds();
+    }
+
+    private async Task LoadSubsetSlotCoreAsync(SubsetSlot slot)
     {
         var ct = slot.Cts.Token;
         try
@@ -822,6 +1013,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             {
                                 signalUpToDate = catching.UpToDateSignal;
                                 _streamState = new StreamAttachmentState.UpToDate(catching.Stream, catching.Subscription, catching.UpToDateSignal);
+                                _connectedAt = catching.Stream.LastOffset;
                             }
                             else if (_streamState is StreamAttachmentState.UpToDate alreadyUp)
                             {
@@ -887,6 +1079,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 if (commitTxIds)
                 {
                     _txIds.CommitBatch();
+                    SettleCoveredTxIds();
                 }
             }
         }
@@ -965,10 +1158,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 if (!existed && _changesOnlyOptions.Replica != Replica.Full)
                 {
                     // Under Replica.Default, an unknown key may have just been updated to match an active Where or
-                    // enter a Limit/Offset window. Re-request snapshots for every active slot that lacks this key.
+                    // enter a Limit/Offset window. Re-request snapshots for every active slot that lacks this key, unless
+                    // the update changed nothing the slot filters or sorts by.
                     foreach (var slot in _subsets.Values)
                     {
-                        if (!slot.IsReleased && !slot.ElectricKeys.Contains(key))
+                        if (!slot.IsReleased && !slot.ElectricKeys.Contains(key) && MayEnterSlotLocked(slot, change))
                         {
                             _dirtySlots.Add(slot);
                         }
@@ -1070,6 +1264,37 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             }
         }
     }
+
+    /// <summary>
+    /// Whether an update to a row <paramref name="slot"/> doesn't hold could bring it in. A slot that is loading may be
+    /// about to receive an older copy of the row, so it must always load again.
+    /// </summary>
+    private bool MayEnterSlotLocked(SubsetSlot slot, ChangeMessage change)
+    {
+        if (slot.IsLoading || !slot.HasLoaded)
+        {
+            return true;
+        }
+
+        foreach (var (column, value) in change.Value)
+        {
+            if (slot.Columns.Contains(column) && !IsRowKey(column, value, change.Key))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Updates always carry the primary key, which they can't change. Electric's key for the row ends with its value, so
+    /// check it there: the table's key column needn't be the primary key. Anything unclear counts as changed.
+    /// </summary>
+    private bool IsRowKey(string column, JsonNode? value, string electricKey) =>
+        string.Equals(column, _columnResolver.EqualityKeyColumn, StringComparison.Ordinal)
+        && value is JsonValue
+        && electricKey.EndsWith($"/\"{value}\"", StringComparison.Ordinal);
 
     private bool MatchesSlotWhereLocked(SubsetSlot slot, TRow row) =>
         slot.Subset.Where is null || LiveSubsetEvaluator.EvaluateNode(row, slot.Subset.Where, _columnResolver);
@@ -1289,6 +1514,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     _ => null,
                 };
                 _streamState = new StreamAttachmentState.Faulted(error);
+                DropHistoryLocked();
                 batchObs = [.. _batchObservers];
                 _batchObservers.Clear();
 
@@ -1355,6 +1581,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     _ => null,
                 };
                 _streamState = new StreamAttachmentState.Detached();
+                DropHistoryLocked();
                 batchObs = [.. _batchObservers];
                 _batchObservers.Clear();
             }
@@ -1394,6 +1621,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
         public bool IsWhereExact { get; } = isWhereExact;
 
+        /// <summary>The columns the subset filters or sorts by.</summary>
+        public HashSet<string> Columns { get; } = CollectColumns(subset);
+
         public bool IsWindowed => Subset.Limit.HasValue || Subset.Offset is > 0;
 
         public List<SubsetListener> Listeners { get; } = [];
@@ -1412,6 +1642,38 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         public bool IsReleased => LoadPhase == SlotLoadPhase.Released;
 
         public CancellationTokenSource Cts { get; } = new();
+
+        private static HashSet<string> CollectColumns(LiveSubset subset)
+        {
+            var columns = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var clause in subset.OrderBy)
+            {
+                columns.Add(clause.Column);
+            }
+
+            if (subset.Where is not null)
+            {
+                Visit(subset.Where);
+            }
+
+            return columns;
+
+            void Visit(LiveWhereNode node)
+            {
+                switch (node)
+                {
+                    case LiveWhereComparison n: columns.Add(n.Column); break;
+                    case LiveWhereIsNull n: columns.Add(n.Column); break;
+                    case LiveWhereIn n: columns.Add(n.Column); break;
+                    case LiveWhereString n: columns.Add(n.Column); break;
+                    case LiveWhereNot n: Visit(n.Operand); break;
+                    case LiveWhereAnd n: foreach (var clause in n.Clauses) { Visit(clause); } break;
+                    case LiveWhereOr n: foreach (var clause in n.Clauses) { Visit(clause); } break;
+                    case LiveWhereConstant: break;
+                    default: throw new NotSupportedException($"Unknown subset condition '{node.GetType().Name}'.");
+                }
+            }
+        }
     }
 
     private sealed class NopBatchObserver : IObserver<SyncBatch<TRow, TKey>>
@@ -1460,23 +1722,63 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             }
         }
 
-        public void RecordPending(ChangeMessage change)
+        public static void ReadTxIds(ChangeMessage change, HashSet<ulong> into)
         {
-            if (change.Headers["txids"] is not JsonArray array || array.Count == 0)
+            if (change.Headers["txids"] is not JsonArray array)
             {
                 return;
             }
 
-            lock (_gate)
+            foreach (var item in array)
             {
-                foreach (var item in array)
+                if (TryReadU64(item, out var txid))
                 {
-                    if (TryReadU64(item, out var txid))
-                    {
-                        _pending.Add(txid);
-                    }
+                    into.Add(txid);
                 }
             }
+        }
+
+        public void RecordPending(ChangeMessage change)
+        {
+            lock (_gate)
+            {
+                ReadTxIds(change, _pending);
+            }
+        }
+
+        /// <summary>Marks <paramref name="txids"/> as synced now, leaving a batch in progress alone.</summary>
+        public void Commit(ulong[] txids)
+        {
+            List<TaskCompletionSource>? ready;
+            lock (_gate)
+            {
+                foreach (var txid in txids)
+                {
+                    RememberLocked(txid);
+                }
+
+                ready = TakeReadyLocked();
+            }
+
+            foreach (var tcs in ready ?? [])
+            {
+                tcs.TrySetResult();
+            }
+        }
+
+        private List<TaskCompletionSource>? TakeReadyLocked()
+        {
+            List<TaskCompletionSource>? ready = null;
+            for (var i = _waiters.Count - 1; i >= 0; i--)
+            {
+                if (_seen.Contains(_waiters[i].TxId))
+                {
+                    (ready ??= []).Add(_waiters[i].Tcs);
+                    _waiters.RemoveAt(i);
+                }
+            }
+
+            return ready;
         }
 
         public void Stage()
@@ -1514,14 +1816,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 _staged.Clear();
                 _pending.Clear();
 
-                for (var i = _waiters.Count - 1; i >= 0; i--)
-                {
-                    if (_seen.Contains(_waiters[i].TxId))
-                    {
-                        (ready ??= []).Add(_waiters[i].Tcs);
-                        _waiters.RemoveAt(i);
-                    }
-                }
+                ready = TakeReadyLocked();
             }
 
             if (ready is not null)
