@@ -3,7 +3,7 @@
   <PropertyGroup>
     <RootNamespace>LiveSet.Blazor</RootNamespace>
     <PackageId>LiveSet.Blazor</PackageId>
-    <Description>Blazor integration for LiveSet: UseLiveQuery/UseLiveValue hooks, glitch-free render batching, auth-driven identity and prerender seeding. Blazor Server and WebAssembly.</Description>
+    <Description>Blazor integration for LiveSet: LiveQuery/LiveRow/LiveValue live queries for components, glitch-free render batching, auth-driven identity and prerender seeding. Blazor Server and WebAssembly.</Description>
     <IsAotCompatible>true</IsAotCompatible>
     <PackageTags>blazor;reactive;dynamicdata;sync;local-first;liveset</PackageTags>
   </PropertyGroup>

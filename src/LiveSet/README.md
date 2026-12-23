@@ -17,7 +17,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 | Package | Role |
 |---|---|
 | **`LiveSet`** | Core tables, incremental queries & joins, `LiveSubset` AST, `LiveIndex`, `ReactiveVar<T>`, optimistic transactions, paced mutations, and `.Local()` tables. |
-| **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery` / `UseLiveRow` / `UseLiveValue` / `UseReactiveVar` / `UsePacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
+| **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `UseReactiveVar` / `UsePacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
 | **`LiveSet.ElectricSql`** | [ElectricSQL](https://electric-sql.com) shape connector (`.Shape(...)`), Postgres `txid` read-your-writes fence (`ITxFence<ulong>`), SQL subset pushdown, and WASM tab-visibility pausing. |
 | **`LiveSet.Fetch`** | Pull/polling connector (`.Fetch(...)`) with per-user/tenant partition sharing, post-mutation revalidation, and zero-flicker direct writes (`WriteUpsert` / `WriteDelete` / `WriteBatch`). |
 | **`LiveSet.BrowserStorage`** | Local tables persisted in browser `localStorage`, `sessionStorage`, or `IndexedDB` with automatic cross-tab sync. |
@@ -137,7 +137,7 @@ else
     private LiveQuery<(Todo Todo, string? ProjectName)> RenderQuery()
     {
         var search = UseReactiveVar(_search);
-        return UseLiveQuery(
+        return LiveQuery(
             () => Todos
                 .Where(t => t.Title.Contains(search.Value, StringComparison.OrdinalIgnoreCase))
                 .LeftJoin(Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),

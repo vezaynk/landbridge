@@ -6,31 +6,37 @@ using Microsoft.Extensions.DependencyInjection;
 namespace LiveSet.Blazor;
 
 /// <summary>
-/// A component base with hook-style live queries (spec §8.1). Call <c>UseLiveQuery</c>, <c>UseLiveRow</c>,
-/// <c>UseLiveValue</c>, <c>UseReactiveVar</c> and <c>ObserveStatus</c> from markup or lifecycle methods; the component
-/// re-renders only when a query's final output (or an observed table status) changes, and every subscription is released
-/// synchronously on disposal.
+/// A component base with live queries (spec §8.1). Create them with <c>LiveQuery</c>, <c>LiveRow</c> and
+/// <c>LiveValue</c> in <c>OnInitialized</c> or <c>OnParametersSet</c> and keep them in fields, or call them from markup,
+/// hook style. The component re-renders only when a query's final output (or an observed table status) changes, and every
+/// subscription is released synchronously on disposal.
 /// </summary>
 /// <remarks>
-/// <para>Hooks are keyed by call site (caller file and line) or an explicit <c>key</c>; see <see cref="LiveBinder"/>
+/// <para>Calls are keyed by call site (caller file and line) or an explicit <c>key</c>; see <see cref="LiveBinder"/>
 /// for the rules. Components that can't inherit from this class use <see cref="LiveBinder"/> directly.</para>
 /// <example>
 /// <code>
 /// @inherits LiveComponentBase
 /// @inject ILiveTable&lt;Todo, Guid&gt; Todos
-/// @{
-///     var search = UseReactiveVar(_searchText);
-///     var todos = UseLiveQuery(
-///         () =&gt; Todos.Where(search, (t, s) =&gt; t.Title.Contains(s, StringComparison.OrdinalIgnoreCase)),
-///         order: LiveOrder.By((Todo t) =&gt; t.Title));
+/// &lt;input @bind="_search.Value" @bind:event="oninput" /&gt;
+/// @if (_todos is null or { IsLoading: true }) { &lt;p&gt;Loading…&lt;/p&gt; }
+/// else { @foreach (var todo in _todos.Items) { &lt;TodoRow Todo="todo" /&gt; } }
+/// @code {
+///     [Parameter] public Guid ProjectId { get; set; }
+///     private readonly ReactiveVar&lt;string&gt; _search = new("");
+///     private LiveQuery&lt;Todo&gt;? _todos;
+///     protected override void OnParametersSet()
+///     {
+///         var projectId = ProjectId;
+///         _todos = LiveQuery(
+///             () =&gt; Todos.Where(t =&gt; t.ProjectId == projectId &amp;&amp; t.Title.Contains(_search.Value)),
+///             dependencies: projectId);
+///     }
 /// }
-/// @if (todos.IsLoading) { &lt;p&gt;Loading…&lt;/p&gt; }
-/// else { @foreach (var todo in todos.Items) { &lt;TodoRow Todo="todo" /&gt; } }
-/// @code { private string _searchText = ""; }
 /// </code>
 /// </example>
 /// </remarks>
-public abstract class LiveComponentBase : ComponentBase, IDisposable
+public abstract partial class LiveComponentBase : ComponentBase, IDisposable
 {
     private LiveBinder? _binder;
     private LiveSeedState? _seeds;
@@ -54,8 +60,8 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
     /// <inheritdoc cref="LiveBinder.ClearMutationError"/>
     protected void ClearMutationError() => _binder?.ClearMutationError();
 
-    /// <inheritdoc cref="LiveBinder.UseLiveQuery{TRow, TKey}(ILiveTable{TRow, TKey}, IComparer{TRow}?, int?, object?, IEqualityComparer{TRow}?, string?, string, int, string?, string?, string?, string?, string?)"/>
-    protected LiveQuery<TRow> UseLiveQuery<TRow, TKey>(
+    /// <inheritdoc cref="LiveBinder.LiveQuery{TRow, TKey}(ILiveTable{TRow, TKey}, IComparer{TRow}?, int?, object?, IEqualityComparer{TRow}?, string?, string, int, string?, string?, string?, string?, string?)"/>
+    protected LiveQuery<TRow> LiveQuery<TRow, TKey>(
         ILiveTable<TRow, TKey> table,
         IComparer<TRow>? order = null,
         int? limit = null,
@@ -71,10 +77,10 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TRow : notnull
         where TKey : notnull =>
-        Binder.UseLiveQuery(table, order, limit, dependencies, comparer, key, callerFile, callerLine, callerTable, callerOrder, callerLimit, callerDependencies, callerComparer);
+        Binder.LiveQuery(table, order, limit, dependencies, comparer, key, callerFile, callerLine, callerTable, callerOrder, callerLimit, callerDependencies, callerComparer);
 
-    /// <inheritdoc cref="LiveBinder.UseLiveQuery{TView, TKey}(Func{LiveStream{TView, TKey}}, IComparer{TView}?, int?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?, string?)"/>
-    protected LiveQuery<TView> UseLiveQuery<TView, TKey>(
+    /// <inheritdoc cref="LiveBinder.LiveQuery{TView, TKey}(Func{LiveStream{TView, TKey}}, IComparer{TView}?, int?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?, string?)"/>
+    protected LiveQuery<TView> LiveQuery<TView, TKey>(
         Func<LiveStream<TView, TKey>> query,
         IComparer<TView>? order = null,
         int? limit = null,
@@ -90,10 +96,10 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull =>
-        Binder.UseLiveQuery(query, order, limit, dependencies, comparer, key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer);
+        Binder.LiveQuery(query, order, limit, dependencies, comparer, key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer);
 
-    /// <inheritdoc cref="LiveBinder.UseLiveQuery{TView, TKey}(Func{IObservable{IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?)"/>
-    protected LiveQuery<TView> UseLiveQuery<TView, TKey>(
+    /// <inheritdoc cref="LiveBinder.LiveQuery{TView, TKey}(Func{IObservable{IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?)"/>
+    protected LiveQuery<TView> LiveQuery<TView, TKey>(
         Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
         IComparer<TView>? order = null,
         object? dependencies = null,
@@ -107,10 +113,10 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull =>
-        Binder.UseLiveQuery(pipeline, order, dependencies, comparer, key, callerFile, callerLine, callerPipeline, callerOrder, callerDependencies, callerComparer);
+        Binder.LiveQuery(pipeline, order, dependencies, comparer, key, callerFile, callerLine, callerPipeline, callerOrder, callerDependencies, callerComparer);
 
-    /// <inheritdoc cref="LiveBinder.UseLiveQuery{TView, TKey}(Func{IObservable{IChangeSet{TView, TKey}}}, IReadOnlyList{ILiveStatus}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?, string?)"/>
-    protected LiveQuery<TView> UseLiveQuery<TView, TKey>(
+    /// <inheritdoc cref="LiveBinder.LiveQuery{TView, TKey}(Func{IObservable{IChangeSet{TView, TKey}}}, IReadOnlyList{ILiveStatus}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?, string?)"/>
+    protected LiveQuery<TView> LiveQuery<TView, TKey>(
         Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
         IReadOnlyList<ILiveStatus> waitFor,
         IComparer<TView>? order = null,
@@ -126,10 +132,10 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull =>
-        Binder.UseLiveQuery(pipeline, waitFor, order, dependencies, comparer, key, callerFile, callerLine, callerPipeline, callerWaitFor, callerOrder, callerDependencies, callerComparer);
+        Binder.LiveQuery(pipeline, waitFor, order, dependencies, comparer, key, callerFile, callerLine, callerPipeline, callerWaitFor, callerOrder, callerDependencies, callerComparer);
 
-    /// <inheritdoc cref="LiveBinder.UseLiveRow{TRow, TKey}(ILiveTable{TRow, TKey}, TKey, IEqualityComparer{TRow}?, string?, string, int, string?, string?, string?)"/>
-    protected LiveRow<TRow> UseLiveRow<TRow, TKey>(
+    /// <inheritdoc cref="LiveBinder.LiveRow{TRow, TKey}(ILiveTable{TRow, TKey}, TKey, IEqualityComparer{TRow}?, string?, string, int, string?, string?, string?)"/>
+    protected LiveRow<TRow> LiveRow<TRow, TKey>(
         ILiveTable<TRow, TKey> table,
         TKey rowKey,
         IEqualityComparer<TRow>? comparer = null,
@@ -141,10 +147,10 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TRow : notnull
         where TKey : notnull =>
-        Binder.UseLiveRow(table, rowKey, comparer, key, callerFile, callerLine, callerTable, callerRowKey, callerComparer);
+        Binder.LiveRow(table, rowKey, comparer, key, callerFile, callerLine, callerTable, callerRowKey, callerComparer);
 
-    /// <inheritdoc cref="LiveBinder.UseLiveValue{T}(Func{IObservable{T}}, T, object?, string?, string, int, string?, string?, string?)"/>
-    protected LiveValue<T> UseLiveValue<T>(
+    /// <inheritdoc cref="LiveBinder.LiveValue{T}(Func{IObservable{T}}, T, object?, string?, string, int, string?, string?, string?)"/>
+    protected LiveValue<T> LiveValue<T>(
         Func<IObservable<T>> value,
         T initial,
         object? dependencies = null,
@@ -154,7 +160,7 @@ public abstract class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(value))] string? callerValue = null,
         [CallerArgumentExpression(nameof(initial))] string? callerInitial = null,
         [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null) =>
-        Binder.UseLiveValue(value, initial, dependencies, key, callerFile, callerLine, callerValue, callerInitial, callerDependencies);
+        Binder.LiveValue(value, initial, dependencies, key, callerFile, callerLine, callerValue, callerInitial, callerDependencies);
 
     /// <inheritdoc cref="LiveBinder.UsePacedMutations{TInput}(ILiveTransactions, Action{TInput, ILiveTransactionBuilder}, Func{LivePacedContext, Task}, LivePacingStrategy, string?, string, int, string?, string?, string?, string?)"/>
     protected LivePacedMutations<TInput> UsePacedMutations<TInput>(

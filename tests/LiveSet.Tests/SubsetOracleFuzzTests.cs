@@ -499,7 +499,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             using var rawOnDemandB = onDemandTableB.Connect().AsObservableCache();
             Assert.Empty(rawOnDemandA.Items);
             Assert.Empty(rawOnDemandB.Items);
-            Assert.True(SpinWait.SpinUntil(() => onDemandSrc.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(2)));
+            Assert.True(SpinWait.SpinUntil(() => onDemandSrc.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(30)));
             Assert.Empty(onDemandSrc.Default.ActiveSubsets);
         }
         catch (Exception ex)

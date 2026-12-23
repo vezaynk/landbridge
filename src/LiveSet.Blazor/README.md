@@ -17,7 +17,36 @@ builder.Services.AddLiveSet()
 `IObservable<ClaimsPrincipal> User` from `AuthenticationStateProvider` and never blocks DI resolution. It is not
 `ILiveContext`; the core composes that user with any `WithContext` values.
 
-## Hooks
+## Queries in components
+
+Keep each query in a field and create it in `OnInitialized`, or in `OnParametersSet` if it depends on a parameter:
+
+```razor
+@inherits LiveComponentBase
+@inject ILiveTable<Todo, Guid> Todos
+
+<input @bind="_search.Value" @bind:event="oninput" />
+@if (_todos is null or { IsLoading: true }) { <p>Loading…</p> }
+else { @foreach (var todo in _todos.Items) { <TodoRow Todo="todo" /> } }
+
+@code {
+    [Parameter] public Guid ProjectId { get; set; }
+
+    private readonly ReactiveVar<string> _search = new("");
+    private LiveQuery<Todo>? _todos;
+
+    protected override void OnParametersSet()
+    {
+        var projectId = ProjectId;
+        _todos = LiveQuery(
+            () => Todos.Where(t => t.ProjectId == projectId && t.Title.Contains(_search.Value)),
+            dependencies: projectId);
+    }
+}
+```
+
+The query is rebuilt only when `dependencies` changes, and ends with the component. The same methods can be called in the
+markup, hook style, where every render's call returns the same query:
 
 ```razor
 @inherits LiveComponentBase
@@ -25,7 +54,7 @@ builder.Services.AddLiveSet()
 @inject ILiveTable<Project, Guid> Projects
 @{
     var search = UseReactiveVar(_search);
-    var todos = UseLiveQuery(
+    var todos = LiveQuery(
         () => Todos
             .Where(search, (t, s) => t.Title.Contains(s, StringComparison.OrdinalIgnoreCase))
             .LeftJoin(Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
@@ -36,16 +65,19 @@ else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName=
 @code { private string _search = ""; }
 ```
 
-- `UseLiveQuery(table, order?, limit?)` and `UseLiveQuery(() => LiveStream, order?, limit?)` discover every table (or
+(`LiveQuery`, `LiveRow` and `LiveValue` were `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` up to 0.1.4; those names
+still work.)
+
+- `LiveQuery(table, order?, limit?)` and `LiveQuery(() => LiveStream, order?, limit?)` discover every table (or
   per-query subset load on `.OnDemand()` / `.Progressive()` tables) the query touches (`Where`, `Filter`, `Select`,
   `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for `IsLoading`, `Error`, and fluent `OrderBy`
   comparers; raw `IObservable<IChangeSet<TView, TKey>>` overloads remain available.
-- `UseLiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
+- `LiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
 - `UsePacedMutations(transactions, onMutate, persist, strategy)` creates a component-lifetime `LivePacedMutations<TInput>` (`Debounce`, `Throttle`, `Queue`) that updates callbacks across renders and flushes pending edits on unmount.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
-  `UseLiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue`
+  `LiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue`
   (`value`, `initial`) and warns
   when an argument captures an untracked parameter, mutable field/property or local without wrapping it in
   `UseReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for

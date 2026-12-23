@@ -214,7 +214,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 _scope.Dispose();
                 foreach (var key in SourceKeys)
                 {
-                    Assert.Equal(0, _host.Todos[key].SubscriberCount);
+                    // A completion still leaving the scope's gate on another thread may be the one that lets go of the source.
+                    Assert.True(SpinWait.SpinUntil(() => _host.Todos[key].SubscriberCount == 0, TimeSpan.FromSeconds(30)), $"source {key} still has a subscriber");
                 }
             }
             finally

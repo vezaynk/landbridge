@@ -4,7 +4,7 @@
 @inject DashboardDb Db
 
 @{
-    var webhookSetting = UseLiveRow(Db.SystemSettings, DashboardTables.ClassifierWebhookSettingKey);
+    var webhookSetting = LiveRow(Db.SystemSettings, DashboardTables.ClassifierWebhookSettingKey);
 }
 
 <h2>Settings &amp; Onboarding</h2>

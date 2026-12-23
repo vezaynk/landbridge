@@ -34,10 +34,10 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
         LiveQuery<Item> Rebuilt()
         {
             var id = project;
-            return binder.UseLiveQuery(() => table.Where(r => r.ProjectId == id), dependencies: id);
+            return binder.LiveQuery(() => table.Where(r => r.ProjectId == id), dependencies: id);
         }
 
-        LiveQuery<Item> Reactive() => binder.UseLiveQuery(() => table.Where(r => r.ProjectId == reactive.Value));
+        LiveQuery<Item> Reactive() => binder.LiveQuery(() => table.Where(r => r.ProjectId == reactive.Value));
         Assert.Equal(["p1-task"], Rebuilt().Items.Select(i => i.Title));
         Assert.Equal(["p1-task"], Reactive().Items.Select(i => i.Title));
 
@@ -71,7 +71,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
         LiveQuery<Item> Render()
         {
             var id = project;
-            return binder.UseLiveQuery(() => table.Where(r => r.ProjectId == id && r.Title.Contains(search.Value)), dependencies: id);
+            return binder.LiveQuery(() => table.Where(r => r.ProjectId == id && r.Title.Contains(search.Value)), dependencies: id);
         }
 
         Assert.Equal(["p1-red"], Render().Items.Select(i => i.Title));
@@ -246,7 +246,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
             var project = UseReactiveVar(ProjectId);
-            var query = Last = UseLiveQuery(() => Table.Where(r => r.ProjectId == project.Value));
+            var query = Last = LiveQuery(() => Table.Where(r => r.ProjectId == project.Value));
             LoadingHistory.Add(query.IsLoading);
             ItemCountHistory.Add(query.Items.Count);
             builder.OpenElement(0, "div");

@@ -35,12 +35,12 @@ dotnet run -c Release --project benchmarks/LiveSet.Benchmarks -- --worker-fanout
 2. **Staged Per-Circuit Managed Memory**:
    - Shared upstream (`.Fetch(...).Public()` `FetchLiveSync` + `LiveSourceSharing.ByKey`)
    - Per-circuit `LiveTable` attached (`IsSyncedChanged` observer, 0 query pipelines)
-   - Downstream `LiveBinder.UseLiveQuery` + materialized `.Items`:
+   - Downstream `LiveBinder.LiveQuery` + materialized `.Items`:
      - Selective static `Where` (~50 rows, ordered)
      - Selective reactive `Where(ReactiveVar)` (~50 rows, ordered)
      - Unselective static `Where` (~90% of rows, ordered, unlimited vs `limit: 50`)
    - Per-user partitioned `.Fetch(...)` table (`200` rows/user via per-circuit `AuthenticationStateProvider`)
 3. **Late-Circuit (`N + 1`) Join Latency & Allocations**:
-   - Time and managed bytes allocated for circuit `N + 1` to create a DI scope, subscribe `UseLiveQuery`, replay the initial snapshot (`IsSynced == true`), and materialize `query.Items`.
+   - Time and managed bytes allocated for circuit `N + 1` to create a DI scope, subscribe `LiveQuery`, replay the initial snapshot (`IsSynced == true`), and materialize `query.Items`.
 4. **Batch Fan-Out CPU & Managed Allocations**:
    - Incremental `SyncBatch(IsReset: false)` (`1` and `50` upserted rows) fanned out via `LiveSourceSharing.ByKey` across all `100` and `500` circuits (verifying every scope's gate applied the batch), compared against `.Fetch().Public()` full-reset poll (`IsReset: true`).

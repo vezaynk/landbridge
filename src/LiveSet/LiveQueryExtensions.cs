@@ -161,7 +161,7 @@ public static class LiveQueryExtensions
 
     /// <summary>
     /// Wraps a raw DynamicData or ReactiveUI change-set pipeline back into a <see cref="LiveStream{T, TKey}"/> backed by
-    /// <paramref name="sources"/>, preserving <c>UseLiveQuery</c>'s automatic loading/error tracking and <c>limit</c>.
+    /// <paramref name="sources"/>, preserving <c>LiveQuery</c>'s automatic loading/error tracking and <c>limit</c>.
     /// </summary>
     public static LiveStream<T, TKey> ToLiveStream<T, TKey>(
         this IObservable<IChangeSet<T, TKey>> source,
@@ -385,7 +385,7 @@ public static class LiveQueryExtensions
 
     private const string StreamOrderBy =
         "This query has no order of its own (it comes from an index lookup, a join or a projection). Pass order: and limit: "
-        + "to UseLiveQuery, or start from an expression: table.Where(row => row.Key == value).OrderBy(...).";
+        + "to LiveQuery, or start from an expression: table.Where(row => row.Key == value).OrderBy(...).";
 
     /// <summary>Not supported: here so that the compiler says what to use instead.</summary>
     [Obsolete(StreamOrderBy, error: true)]

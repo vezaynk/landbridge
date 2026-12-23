@@ -3,7 +3,7 @@ using DynamicData;
 namespace LiveSet;
 
 /// <summary>
-/// A typed change stream paired with the <see cref="ILiveStatus"/> sources it reads, so <c>UseLiveQuery</c> can track
+/// A typed change stream paired with the <see cref="ILiveStatus"/> sources it reads, so <c>LiveQuery</c> can track
 /// loading and errors automatically without an explicit <c>waitFor</c> list. Implements
 /// <see cref="IObservable{T}"/> of <see cref="IChangeSet{TObject, TKey}"/>, so every DynamicData operator composes
 /// directly on top of it.

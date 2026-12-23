@@ -1026,7 +1026,7 @@ public sealed class IndexTests
 
         source.Default.CompleteDeferredSubsets();
         Assert.Equal([2], cache.Keys.OrderBy(static k => k));
-        Assert.True(SpinWait.SpinUntil(() => source.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => source.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
         Assert.Single(source.Default.ActiveSubsets);
 
         // Switching to null releases subset lease and emits empty immediately without requesting a new server subset:

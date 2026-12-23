@@ -8,7 +8,7 @@ using Microsoft.CodeAnalysis.Operations;
 namespace LiveSet.Blazor.Analyzers;
 
 /// <summary>
-/// Reports <c>LIVESET001</c> when a <c>UseLiveQuery</c>, <c>UseLiveRow</c> or <c>UseLiveValue</c> hook argument captures an untracked
+/// Reports <c>LIVESET001</c> when a <c>LiveQuery</c>, <c>LiveRow</c> or <c>LiveValue</c> argument (or one of their earlier <c>Use…</c> names) captures an untracked
 /// non-reactive value without wrapping it in <c>UseReactiveVar</c> or listing it in <c>dependencies</c>.
 /// </summary>
 /// <remarks>
@@ -41,7 +41,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         category: "LiveSet.Blazor",
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true,
-        description: "Factory lambdas passed to UseLiveQuery and UseLiveValue run once per call site unless 'dependencies' changes. Wrap reactive inputs in UseReactiveVar(...) or pass them in 'dependencies'.");
+        description: "Factory lambdas passed to LiveQuery and LiveValue run once per call site unless 'dependencies' changes. Wrap reactive inputs in UseReactiveVar(...) or pass them in 'dependencies'.");
 
     private const int MaxInlineDepth = 16;
 
@@ -68,7 +68,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     {
         var invocation = (IInvocationOperation)context.Operation;
         var targetMethod = invocation.TargetMethod;
-        if (targetMethod.Name is not ("UseLiveQuery" or "UseLiveValue" or "UseLiveRow") ||
+        if (QueryMethodName(targetMethod) is null ||
             !known.IsHookHost(targetMethod.ContainingType) ||
             known.IsHookHost(context.ContainingSymbol?.ContainingType))
         {
@@ -86,17 +86,26 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
+    /// <summary>The current name of the query method called, also for its earlier <c>Use…</c> name; null for any other method.</summary>
+    private static string? QueryMethodName(IMethodSymbol method) => method.Name switch
+    {
+        "LiveQuery" or "UseLiveQuery" => "LiveQuery",
+        "LiveRow" or "UseLiveRow" => "LiveRow",
+        "LiveValue" or "UseLiveValue" => "LiveValue",
+        _ => null,
+    };
+
     private static List<IArgumentOperation> FindInspectedArguments(IInvocationOperation invocation)
     {
         var results = new List<IArgumentOperation>(capacity: 3);
-        var methodName = invocation.TargetMethod.Name;
+        var methodName = QueryMethodName(invocation.TargetMethod);
         foreach (var arg in invocation.Arguments)
         {
             if (arg.ArgumentKind == ArgumentKind.DefaultValue) { continue; }
             var paramName = arg.Parameter?.Name;
-            if ((methodName == "UseLiveQuery" && paramName is "query" or "pipeline" or "waitFor" or "order" or "comparer") ||
-                (methodName == "UseLiveValue" && paramName is "value" or "initial") ||
-                (methodName == "UseLiveRow" && paramName == "comparer"))
+            if ((methodName == "LiveQuery" && paramName is "query" or "pipeline" or "waitFor" or "order" or "comparer") ||
+                (methodName == "LiveValue" && paramName is "value" or "initial") ||
+                (methodName == "LiveRow" && paramName == "comparer"))
             {
                 results.Add(arg);
             }

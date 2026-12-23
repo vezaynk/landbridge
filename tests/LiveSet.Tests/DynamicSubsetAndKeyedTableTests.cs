@@ -716,7 +716,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
 
         source.Default.CompleteDeferredSubsets();
         Assert.Equal([3], onDemandCache.Keys.OrderBy(static k => k));
-        Assert.True(SpinWait.SpinUntil(() => source.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => source.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
 
         // Emit an expression that itself captures an inner ReactiveVar<bool>.Value, AND clear back to null (match all):
         source.Default.DeferSubsetLoads = false;

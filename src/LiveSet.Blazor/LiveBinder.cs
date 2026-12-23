@@ -25,11 +25,11 @@ namespace LiveSet.Blazor;
 ///     private LiveBinder Live => _live ??= new LiveBinder(InvokeAsync, StateHasChanged);
 ///     public void Dispose() => _live?.Dispose();
 /// }
-/// @foreach (var todo in Live.UseLiveQuery(Todos).Items) { ... }
+/// @foreach (var todo in Live.LiveQuery(Todos).Items) { ... }
 /// </code>
 /// </example>
 /// </remarks>
-public sealed class LiveBinder : IDisposable
+public sealed partial class LiveBinder : IDisposable
 {
     private readonly Func<Action, Task> _invokeAsync;
     private readonly Action _stateHasChanged;
@@ -68,7 +68,7 @@ public sealed class LiveBinder : IDisposable
     /// Binds all visible rows of <paramref name="table"/> directly, tracking <paramref name="table"/>'s loading and
     /// error status automatically.
     /// </summary>
-    public LiveQuery<TRow> UseLiveQuery<TRow, TKey>(
+    public LiveQuery<TRow> LiveQuery<TRow, TKey>(
         ILiveTable<TRow, TKey> table,
         IComparer<TRow>? order = null,
         int? limit = null,
@@ -107,7 +107,7 @@ public sealed class LiveBinder : IDisposable
     /// <c>LeftJoin</c>, <c>InnerJoin</c> or <c>Query()</c>), automatically wiring <see cref="LiveQuery{TView}.IsLoading"/>
     /// and <see cref="LiveQuery{TView}.Error"/> to every table the query touches.
     /// </summary>
-    public LiveQuery<TView> UseLiveQuery<TView, TKey>(
+    public LiveQuery<TView> LiveQuery<TView, TKey>(
         Func<LiveStream<TView, TKey>> query,
         IComparer<TView>? order = null,
         int? limit = null,
@@ -158,7 +158,7 @@ public sealed class LiveBinder : IDisposable
     /// <param name="key">Identifies the call site explicitly (loops).</param>
     /// <param name="callerFile">Filled in by the compiler.</param>
     /// <param name="callerLine">Filled in by the compiler.</param>
-    public LiveQuery<TView> UseLiveQuery<TView, TKey>(
+    public LiveQuery<TView> LiveQuery<TView, TKey>(
         Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
         IComparer<TView>? order = null,
         object? dependencies = null,
@@ -193,7 +193,7 @@ public sealed class LiveBinder : IDisposable
     /// <param name="key">Identifies the call site explicitly (loops).</param>
     /// <param name="callerFile">Filled in by the compiler.</param>
     /// <param name="callerLine">Filled in by the compiler.</param>
-    public LiveQuery<TView> UseLiveQuery<TView, TKey>(
+    public LiveQuery<TView> LiveQuery<TView, TKey>(
         Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
         IReadOnlyList<ILiveStatus> waitFor,
         IComparer<TView>? order = null,
@@ -222,7 +222,7 @@ public sealed class LiveBinder : IDisposable
     /// Binds a single row in <paramref name="table"/> by <paramref name="rowKey"/> (TanStack DB's <c>findOne</c>).
     /// Rebinds automatically if <paramref name="rowKey"/> changes across renders.
     /// </summary>
-    public LiveRow<TRow> UseLiveRow<TRow, TKey>(
+    public LiveRow<TRow> LiveRow<TRow, TKey>(
         ILiveTable<TRow, TKey> table,
         TKey rowKey,
         IEqualityComparer<TRow>? comparer = null,
@@ -254,7 +254,7 @@ public sealed class LiveBinder : IDisposable
     /// <param name="key">Identifies the call site explicitly (loops).</param>
     /// <param name="callerFile">Filled in by the compiler.</param>
     /// <param name="callerLine">Filled in by the compiler.</param>
-    public LiveValue<T> UseLiveValue<T>(
+    public LiveValue<T> LiveValue<T>(
         Func<IObservable<T>> value,
         T initial,
         object? dependencies = null,

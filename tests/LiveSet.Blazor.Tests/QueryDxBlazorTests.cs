@@ -263,7 +263,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
 
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
-            Last = UseLiveQuery(() => Table.Where(r => r.Id > 0), LiveOrder.By((Row r) => r.Id), Limit);
+            Last = LiveQuery(() => Table.Where(r => r.Id > 0), LiveOrder.By((Row r) => r.Id), Limit);
             builder.AddContent(0, string.Join(",", Last.Items.Select(r => r.Title)));
         }
     }
@@ -288,7 +288,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
             Renders++;
-            Last = UseLiveQuery(Table, Order, Limit);
+            Last = LiveQuery(Table, Order, Limit);
             builder.AddContent(0, string.Join(",", Last.Items.Select(r => r.Title)));
         }
     }
@@ -303,7 +303,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
 
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
-            var row = UseLiveRow(Table, RowId);
+            var row = LiveRow(Table, RowId);
             builder.AddContent(0, $"{(row.IsLoading ? "loading" : "ready")}:{(row.HasValue ? row.Value!.Title : "missing")}");
         }
     }
@@ -322,7 +322,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
             var showDone = UseReactiveVar(ShowDone);
-            var rows = UseLiveQuery(
+            var rows = LiveQuery(
                 () =>
                 {
                     OnPipelineBuilt?.Invoke();
@@ -342,7 +342,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
 
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
-            _ = UseLiveQuery(Table);
+            _ = LiveQuery(Table);
             builder.AddContent(0, MutationError is { } ex ? $"err:{ex.Message}" : "ok");
         }
     }

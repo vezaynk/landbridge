@@ -8,14 +8,14 @@
     var sessionId = UseReactiveVar(Id);
     var nullableSessionId = UseReactiveVar<Guid?>(Id);
 
-    var header = UseLiveQuery(
+    var header = LiveQuery(
         () => Db.Sessions
             .Where(DashboardTables.SessionsById.Is(sessionId))
             .LeftJoin(Db.Runners, static s => s.RunnerId, static (s, r) => new SessionHeaderView(s, r?.Label)));
-    var messages = UseLiveQuery(
+    var messages = LiveQuery(
         () => Db.Messages.Where(DashboardTables.MessagesBySession.Is(sessionId)),
         order: LiveOrder.By(static (SessionMessageShapeRow m) => m.Seq));
-    var spans = UseLiveQuery(
+    var spans = LiveQuery(
         () => Db.Spans.Where(DashboardTables.SpansBySession.Is(nullableSessionId)),
         order: LiveOrder.By(static (TelemetrySpanShapeRow s) => s.StartTime));
 
