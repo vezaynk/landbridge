@@ -6,6 +6,8 @@ namespace LiveSet.Tests;
 /// Setting a query's reactive parameter on one thread while the source delivers rows on another must not deadlock. Every
 /// step is counted, so a hang shows as a thread that stopped making progress.
 /// </summary>
+[Collection(nameof(ReactiveInputLockOrderTests))]
+[CollectionDefinition(nameof(ReactiveInputLockOrderTests), DisableParallelization = true)] // keeps two threads busy: don't starve timing-sensitive tests
 public sealed class ReactiveInputLockOrderTests
 {
     [Theory]
