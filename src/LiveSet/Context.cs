@@ -118,6 +118,13 @@ public sealed class LiveContext
         throw new InvalidOperationException($"LiveContext value '{key.Name}' is a {value.GetType()} but was read as {typeof(T)}.");
     }
 
+    /// <summary>
+    /// Whether this is the same user and context values as <paramref name="other"/>, though perhaps a newer instance (a
+    /// token refresh). A table whose source does change fails its own pending transactions.
+    /// </summary>
+    internal bool IsSamePartitionAs(LiveContext other) =>
+        ReferenceEquals(this, other) || (PartitionKey is { } key && string.Equals(key, other.PartitionKey, StringComparison.Ordinal));
+
     private string? ComputePartitionKey()
     {
         List<ClaimsIdentity>? authenticated = null;

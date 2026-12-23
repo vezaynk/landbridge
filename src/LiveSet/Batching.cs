@@ -499,7 +499,7 @@ public sealed class LiveDraftTransaction : IDisposable
                                 if (tableContext is not null)
                                 {
                                     if (stepContext is not null &&
-                                        (tableContext.Sequence != stepContext.Sequence || !ReferenceEquals(tableContext, stepContext)))
+                                        !tableContext.IsSamePartitionAs(stepContext))
                                     {
                                         contextMismatch = true;
                                         break;
@@ -1579,7 +1579,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
                         if (tableContext is not null)
                         {
                             if (capturedContext is not null &&
-                                (tableContext.Sequence != capturedContext.Sequence || !ReferenceEquals(tableContext, capturedContext)))
+                                !tableContext.IsSamePartitionAs(capturedContext))
                             {
                                 contextMismatch = true;
                                 break;
