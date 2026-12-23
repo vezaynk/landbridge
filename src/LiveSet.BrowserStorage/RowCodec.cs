@@ -64,7 +64,7 @@ internal sealed class RowCodec<TRow, TKey>
         }
     }
 
-    /// <summary>The row's JSON text, as stored in an IndexedDB record.</summary>
+    /// <summary>The row's JSON text, as stored.</summary>
     public string Text(TRow row) => JsonSerializer.Serialize(row, _typeInfo);
 
     private bool TryRead(string propertyName, JsonElement value, out TRow row, out TKey key)
@@ -96,12 +96,6 @@ internal sealed class RowCodec<TRow, TKey>
         row = default!;
         key = default!;
         return false;
-    }
-
-    public void Write(Utf8JsonWriter writer, string name, TRow row)
-    {
-        writer.WritePropertyName(name);
-        JsonSerializer.Serialize(writer, row, _typeInfo);
     }
 
     public static InvalidOperationException DuplicateName(string name) => new(

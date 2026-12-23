@@ -1,18 +1,91 @@
-// LiveSet.BrowserStorage: cross-tab change notifications and IndexedDB access for local LiveSet tables.
+// LiveSet.BrowserStorage: cross-tab change notifications, localStorage saves and IndexedDB access for local LiveSet tables.
 // Rows cross the interop boundary as JSON text (an object of row name -> row), which .NET (de)serializes with the
 // table's JsonTypeInfo, so the .NET side stays trimming- and AOT-safe.
 
 const tabId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 
+// Tells .NET that rows changed elsewhere: which ones, or null for "anything". On Blazor Server, a call made while the
+// circuit reconnects is lost: its promise never settles. So a call without an answer in time is made again, until one
+// gets through, as null: what else was missed meanwhile is unknown. Reading once too often does no harm.
+function notifier(listener) {
+  const firstWait = 2000;
+  let disposed = false;
+  let retrying = false;
+  let missed = false;
+  const reached = (names, wait) => new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false), wait);
+    const answered = () => { clearTimeout(timer); resolve(true); };
+    try {
+      listener.invokeMethodAsync('OnChanged', names).then(answered, () => {});
+    } catch {
+      // Not sent; the timer has it tried again.
+    }
+  });
+  const send = async names => {
+    if (await reached(names, firstWait)) {
+      return;
+    }
+    missed = true;
+    if (retrying) {
+      return;
+    }
+    retrying = true;
+    for (let wait = firstWait; missed && !disposed; wait = Math.min(wait * 2, 10000)) {
+      missed = false;
+      if (!await reached(null, wait)) {
+        missed = true;
+      }
+    }
+    retrying = false;
+  };
+  // A page restored from the back/forward cache heard nothing while it was in there.
+  const restored = event => { if (event.persisted) { send(null); } };
+  window.addEventListener('pageshow', restored);
+  return {
+    send,
+    dispose: () => {
+      disposed = true;
+      window.removeEventListener('pageshow', restored);
+    },
+  };
+}
+
+// One tab at a time per name, across the origin. Without Web Locks (an insecure origin) the action just runs.
+function locked(name, action) {
+  return globalThis.navigator?.locks ? navigator.locks.request(name, action) : action();
+}
+
 // localStorage: another tab's setItem/removeItem/clear raises "storage" here (never for this tab's own writes).
+// The result also reads and writes the key. Each read or write names a version; "seen" is the text last exchanged with
+// .NET and its version. A write based on any other version or text is refused, and returns the current text instead
+// ("" for none), so .NET can apply its change to that and try again.
 export function watchStorage(key, listener) {
+  const { send, dispose } = notifier(listener);
   const handler = event => {
     if (event.storageArea === localStorage && (event.key === null || event.key === key)) {
-      listener.invokeMethodAsync('OnChanged', null).catch(() => {});
+      send(null);
     }
   };
   window.addEventListener('storage', handler);
-  return { dispose: () => window.removeEventListener('storage', handler) };
+  let seen;
+  return {
+    read: version => {
+      const text = localStorage.getItem(key);
+      seen = { version, text };
+      return text;
+    },
+    write: (held, text, version) => locked(`liveset:${key}`, () => {
+      const current = localStorage.getItem(key);
+      if (!seen || seen.version !== held || seen.text !== current) {
+        seen = { version, text: current };
+        return current ?? '';
+      }
+      localStorage.setItem(key, text);
+      seen = { version, text };
+      return null;
+    }),
+    dispose: () => { window.removeEventListener('storage', handler); dispose(); },
+  };
 }
 
 // IndexedDB: one database per table, holding one "rows" store of row name -> the row's JSON text as .NET wrote it
@@ -116,13 +189,14 @@ export async function idbApply(name, putsJson, deletes, replace) {
 }
 
 export function idbWatch(name, listener) {
+  const { send, dispose } = notifier(listener);
   const handler = event => {
     const message = event.data;
     if (message && message.tabId !== tabId) {
-      listener.invokeMethodAsync('OnChanged', message.keys ? JSON.stringify(message.keys) : null).catch(() => {});
+      send(message.keys ? JSON.stringify(message.keys) : null);
     }
   };
   const found = channel(name);
   found.addEventListener('message', handler);
-  return { dispose: () => found.removeEventListener('message', handler) };
+  return { dispose: () => { found.removeEventListener('message', handler); dispose(); } };
 }
