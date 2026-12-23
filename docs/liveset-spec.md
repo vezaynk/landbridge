@@ -470,7 +470,7 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 ### 8.1 Hooks
 
 `LiveComponentBase : ComponentBase, IDisposable` provides hooks keyed by call site (`[CallerFilePath]` +
-`[CallerLineNumber]`, with an explicit `key` override for loops), carried over from `ElectricComponentBase`. Components
+`[CallerLineNumber]`, plus the expression passed, with an added `key` for loops), carried over from `ElectricComponentBase`. Components
 that cannot inherit use `LiveBinder`, a disposable helper constructed with the component's `InvokeAsync` and
 `StateHasChanged`.
 

@@ -339,6 +339,18 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     IDisposable ILiveSubsetTable<TRow, TKey>.SubscribeEffectiveRowsUnderGate(IObserver<IChangeSet<TRow, TKey>> observer) =>
         _rows.Connect().DistinctRecords(_options.Comparer).Subscribe(new GuardedObserver<IChangeSet<TRow, TKey>>(observer, ReportLocalError));
 
+    /// <summary>The context this table last accepted, or <see langword="null"/> before the first.</summary>
+    internal LiveContext? CurrentContext
+    {
+        get
+        {
+            using (_scope.Enter())
+            {
+                return _context;
+            }
+        }
+    }
+
     /// <summary>The source currently attached (tests).</summary>
     internal LiveSourceRef? AttachedSource
     {

@@ -550,6 +550,28 @@ public static class FetchLiveSetExtensions
         ExecuteOnLiveTable(live, transactions: null, originContext: null, Optional<TKey>.None, write);
     }
 
+    /// <summary>
+    /// A writer for rows pushed from outside a handler (SignalR, server-sent events) that is tied to the source
+    /// <paramref name="table"/> reads now. Create it when you subscribe to the push channel. If the user or tenant has
+    /// changed by the time a push arrives, the writer refuses it, where <c>table.WriteUpsert</c> would put the old
+    /// user's row into the new one's shared rows.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The table's context has not resolved yet, so there is no source to bind to.</exception>
+    public static LiveFetchWriter<TRow, TKey> BindWriter<TRow, TKey>(this ILiveTable<TRow, TKey> table)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        if (table is not LiveTable<TRow, TKey> live)
+        {
+            throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not support Fetch direct writes.");
+        }
+
+        var context = live.CurrentContext
+            ?? throw new InvalidOperationException("The table's user or context has not resolved yet. Bind the writer after the table has loaded.");
+        return new LiveFetchWriter<TRow, TKey>(write => ExecuteOnLiveTable(live, transactions: null, context, Optional<TKey>.None, write));
+    }
+
     private static Func<TimeSpan, CancellationToken, Task>? ExecuteOnLiveTable<TRow, TKey>(
         LiveTable<TRow, TKey> live,
         LiveTransaction? transaction,
@@ -625,6 +647,61 @@ public static class FetchLiveSetExtensions
         ?? throw new InvalidOperationException(
             $"Direct synced writes (WriteUpsert, WriteDelete, WriteBatch) require a LiveSet.Fetch table; the source for {typeof(TRow).Name} does not support Fetch direct writes.");
 
+    /// <summary>
+    /// The refetch LiveSet adds after a handler. The handler returned, so the server has the write: if the list can't be
+    /// read back (an error, or a pull slower than the fence timeout), failing the transaction would take a saved row off
+    /// the screen and invite a duplicate retry. Keep what was saved in the synced rows instead; the next pull that
+    /// succeeds replaces it. A failed pull still reaches <see cref="LiveFetchOptions.OnPollError"/>, and a handler that
+    /// awaits <c>RefetchAsync</c> itself still sees the exception.
+    /// </summary>
+    private static async Task RefetchOrKeepAsync(
+        Func<CancellationToken, Task> refetch,
+        LiveTransaction transaction,
+        Action keep,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await refetch(default).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // Any reason the list can't be read back is the same to a write the server accepted.
+        catch (Exception ex) when (!WasAborted(ex))
+#pragma warning restore CA1031
+        {
+            try
+            {
+                keep();
+            }
+            catch (Exception writeError) when (!WasAborted(writeError))
+            {
+                // The source has ended, so there are no synced rows to write to. The write still succeeded.
+            }
+        }
+
+        // The user or tenant changed, or the scope ended: the transaction was failed for that reason, not by the pull.
+        bool WasAborted(Exception ex) =>
+            ex is LiveContextChangedException or ObjectDisposedException
+            || transaction.State == LiveTransactionState.Failed
+            || cancellationToken.IsCancellationRequested;
+    }
+
+    private static void WriteAccepted<TRow, TKey>(IReadOnlyList<TableMutation<TRow, TKey>> mutations, ILiveFetchWriteBatch<TRow, TKey> batch)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        foreach (var mutation in mutations)
+        {
+            if (mutation.Kind == LiveMutationKind.Delete)
+            {
+                batch.Delete(mutation.Key);
+            }
+            else
+            {
+                batch.Upsert(mutation.Modified!);
+            }
+        }
+    }
+
     private static void WrapHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder)
         where TRow : notnull
         where TKey : notnull
@@ -636,7 +713,7 @@ public static class FetchLiveSetExtensions
                 await (insert(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
                 if (!ctx.HasDirectSourceWrite)
                 {
-                    await ctx.RefetchAsync().ConfigureAwait(false);
+                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Modified!), ctx.CancellationToken).ConfigureAwait(false);
                 }
             });
         }
@@ -648,7 +725,7 @@ public static class FetchLiveSetExtensions
                 await (update(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
                 if (!ctx.HasDirectSourceWrite)
                 {
-                    await ctx.RefetchAsync().ConfigureAwait(false);
+                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Modified!), ctx.CancellationToken).ConfigureAwait(false);
                 }
             });
         }
@@ -660,7 +737,7 @@ public static class FetchLiveSetExtensions
                 await (delete(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
                 if (!ctx.HasDirectSourceWrite)
                 {
-                    await ctx.RefetchAsync().ConfigureAwait(false);
+                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteDelete(ctx.Key), ctx.CancellationToken).ConfigureAwait(false);
                 }
             });
         }
@@ -672,7 +749,7 @@ public static class FetchLiveSetExtensions
                 await (batch(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
                 if (!ctx.HasDirectSourceWrite)
                 {
-                    await ctx.RefetchAsync().ConfigureAwait(false);
+                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteBatch(b => WriteAccepted(ctx.Mutations, b)), ctx.CancellationToken).ConfigureAwait(false);
                 }
             });
         }
