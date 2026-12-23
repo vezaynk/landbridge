@@ -196,8 +196,12 @@ public sealed class ProxySubsetTests
     {
         await using var rig = await Rig.StartAsync(TenRunners());
         using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
-        using var top = rig.RunnerTable.Where(r => r.Status == "busy").OrderBy(r => r.ActiveCount).ThenBy(r => r.Id).Take(3).AsObservableCache();
-        await rig.WaitForAsync(() => busy.Count == 5 && top.Count == 3);
+        var topQuery = rig.RunnerTable.Where(r => r.Status == "busy").OrderBy(r => r.ActiveCount).ThenBy(r => r.Id).Take(3);
+        using var top = topQuery.AsObservableCache();
+
+        // The first query's rows can fill the second before its own load is done, so counting rows isn't enough.
+        await rig.WaitForAsync(() => busy.Count == 5 && top.Count == 3
+            && rig.Electric.SubsetRequests.Count == 2 && topQuery.Sources.All(source => source.IsSynced));
         var before = rig.Electric.SubsetRequests.Count;
 
         // Runner 1 is idle, so neither query holds it. The edit to runner 0, which both hold, marks the end of the log.
