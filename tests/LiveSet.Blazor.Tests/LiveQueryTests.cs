@@ -540,6 +540,18 @@ public sealed class LiveQueryTests : IAsyncDisposable
         Assert.NotSame(rows.First, rows.Second);
         Assert.Equal(rows, Rows());
 
+        // The same query with different limits or dependencies, on one line: both stay live over several renders.
+        (LiveQuery<Row> One, LiveQuery<Row> Two) Limits() => (binder.UseLiveQuery(_table, limit: 1), binder.UseLiveQuery(_table, limit: 2));
+        (LiveValue<int> X, LiveValue<int> Y) Deps() => (binder.UseLiveValue(() => one, 0, dependencies: "x"), binder.UseLiveValue(() => one, 0, dependencies: "y"));
+        var limits = Limits();
+        var deps = Deps();
+        Assert.Equal(limits, Limits());
+        Assert.Equal(deps, Deps());
+        _table.Upsert(new Row(1, "a"), new Row(2, "b"), new Row(3, "c"));
+        one.Value = 7;
+        Assert.Equal((1, 2), (limits.One.Count, limits.Two.Count));
+        Assert.Equal((7, 7), (deps.X.Value, deps.Y.Value));
+
         // The same call again, as on the next render, is the same binding.
         var before = binder.ActiveBindings;
         LiveValue<int> Again() => binder.UseLiveValue(() => one, 0);
