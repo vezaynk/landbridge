@@ -67,7 +67,7 @@ internal sealed class PreparedPredicate<TRow>
         return snap;
     }
 
-    public IObservable<object?[]> ObserveParameters()
+    public IObservable<object?[]> ObserveParameters(LiveScope? scope)
     {
         if (_streams.Count == 0)
         {
@@ -76,10 +76,10 @@ internal sealed class PreparedPredicate<TRow>
 
         if (_streams.Count == 1)
         {
-            return _streams[0].Select(static v => new object?[] { v });
+            return _streams[0].InScope(scope).Select(static v => new object?[] { v });
         }
 
-        return _streams.CombineLatest(static list => list.ToArray());
+        return _streams.Select(stream => stream.InScope(scope)).CombineLatest(static list => list.ToArray());
     }
 
     public static PreparedPredicate<TRow> From(Expression<Func<TRow, bool>> expression)
