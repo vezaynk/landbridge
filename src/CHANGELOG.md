@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.5](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.4...nuget-v0.1.5) (2026-12-23)
+
+
+### Features
+
+* **blazor:** LiveQuery, LiveRow and LiveValue, and a guide that keeps queries in fields ([#461](https://github.com/vezaynk/landbridge/issues/461)) ([8a11e80](https://github.com/vezaynk/landbridge/commit/8a11e8098a4e219781be7f9c0eaab8e2eb113713))
+
+
+### Bug Fixes
+
+* **blazor:** no LIVESET001 for variables that outlive a local binder ([#460](https://github.com/vezaynk/landbridge/issues/460)) ([dbfe3fb](https://github.com/vezaynk/landbridge/commit/dbfe3fb3aeb195279e57fae64a8a3909ae847bf4))
+
 ## [0.1.4](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.3...nuget-v0.1.4) (2026-12-23)
 
 
