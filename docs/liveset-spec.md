@@ -726,7 +726,10 @@ network fetch.
   `PgArray.Literal` for `= ANY($n)` and 3-valued null-safe `!=`), collapses identical subset requests across queries and
   scopes into a single `ShapeStream.RequestSnapshotAsync` call, merges `Replica.Default` partial live updates into
   retained rows, re-executes active subsets automatically on 409 `must-refetch` rotations, and preserves synchronous
-  `ITxFence<ulong>` ordering.
+  `ITxFence<ulong>` ordering. The stream starts at the log's end (`offset=now`), since rows come from snapshots taken
+  after it is live. An update to a row a subset doesn't hold reloads that subset only if it changed a column the subset
+  filters or sorts by. A change the stream drops because a snapshot already has it still resolves its txid, once no
+  snapshot is in flight; a txid that hasn't arrived after a second is also looked up in the log's history.
 - **`.Progressive()`** serves fast initial query subsets through the `ChangesOnly` coordinator while syncing the full
   `LogMode.Full` shape in the background via `ElectricLiveSync`, detaching the `ChangesOnly` coordinator permanently once
   the full shape catches up.
