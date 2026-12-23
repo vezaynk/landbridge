@@ -209,6 +209,40 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
+    public async Task ReassignedVariables_ReadWhileBuildingAFixedStreamOrDelegate_AreStillReported()
+    {
+        const string source = ClientPreamble + """
+
+            public static class Harness
+            {
+                public static void Run(string teacher)
+                {
+                    var client = new LiveClient(teacher);
+                    var category = 1;
+                    var priority = 1;
+                    var project = 1;
+                    using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+
+                    var stream = client.Todos.Where(t => t.CategoryId == category);
+                    Func<LiveStream<Todo, int>> make = () => client.Todos.Where(t => t.Priority == priority);
+                    var changes = client.Todos.Where(t => t.ProjectId == project);
+
+                    _ = binder.UseLiveQuery(() => stream);
+                    _ = binder.UseLiveQuery(() => make());
+                    _ = binder.UseLiveQuery(() => changes.Changes);
+                    category = 2;
+                    priority = 2;
+                    project = 2;
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(["stream", "make", "changes"], diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+        Assert.Equal(["'category'", "'priority'", "'project'"], diagnostics.Select(d => "'" + d.GetMessage().Split('\'')[1] + "'").ToArray());
+    }
+
+    [Fact]
     public async Task LiveBinderOverloads_AndRawPipelineOverloads_ReportUntrackedCaptures()
     {
         const string source = CommonPreamble + """

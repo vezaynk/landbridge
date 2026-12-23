@@ -263,7 +263,6 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             if (operation is ILocalReferenceOperation localRef &&
                 !localRef.Local.IsConst &&
                 !IsDeclaredWithinInspectedScope(localRef.Local, rootArgSyntax, scopeMethod) &&
-                !IsFixedForBinderLifetime(localRef.Local, state) &&
                 state.Known.ShouldInspectLocalInitializer(localRef.Local.Type))
             {
                 if (!IsLocalDirectlyInDependencies(localRef.Local, state.DependencyPaths) &&
