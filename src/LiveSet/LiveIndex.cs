@@ -72,7 +72,8 @@ public sealed class LiveIndex<TRow, TValue>
 
     /// <summary>
     /// The condition "the indexed value equals the latest <paramref name="value"/>", for <c>Where</c>. A new value switches
-    /// the query to its group in one step: the old group's rows are removed and the new group's added.
+    /// the query to its group in one step: the old group's rows are removed and the new group's added. On an on-demand
+    /// table that step happens when the new group has loaded; until then the query keeps the old group's rows.
     /// </summary>
     public LiveIndexMatch<TRow, TValue> Is(IObservable<TValue?> value)
     {

@@ -24,6 +24,40 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
     public ValueTask DisposeAsync() => _ctx.DisposeAsync();
 
     [Fact]
+    public async Task SwitchingWithDependencies_ShowsLoadingAndNeverTheOldRows_WhileAReactiveVarKeepsThem()
+    {
+        _source.Default.Reset([new Item(1, "p1-task", ProjectId: 1), new Item(2, "p2-task", ProjectId: 2)]);
+        var table = _ctx.Services.GetRequiredService<ILiveTable<Item, int>>();
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        var project = 1;
+        using var reactive = new ReactiveVar<int>(1);
+        LiveQuery<Item> Rebuilt()
+        {
+            var id = project;
+            return binder.UseLiveQuery(() => table.Where(r => r.ProjectId == id), dependencies: id);
+        }
+
+        LiveQuery<Item> Reactive() => binder.UseLiveQuery(() => table.Where(r => r.ProjectId == reactive.Value));
+        Assert.Equal(["p1-task"], Rebuilt().Items.Select(i => i.Title));
+        Assert.Equal(["p1-task"], Reactive().Items.Select(i => i.Title));
+
+        _source.Default.DeferSubsetLoads = true;
+        project = 2;
+        reactive.Value = 2;
+
+        Assert.True(Rebuilt().IsLoading);
+        Assert.Empty(Rebuilt().Items);
+        Assert.False(Reactive().IsLoading);
+        Assert.Equal(["p1-task"], Reactive().Items.Select(i => i.Title));
+
+        await Task.Run(() => _source.Default.CompleteDeferredSubsets());
+        await Rebuilt().WaitForLoadAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(Rebuilt().IsLoading);
+        Assert.Equal(["p2-task"], Rebuilt().Items.Select(i => i.Title));
+        Assert.Equal(["p2-task"], Reactive().Items.Select(i => i.Title));
+    }
+
+    [Fact]
     public async Task PerQueryIsLoading_TracksEachSubsetsInitialLoadIndependently_AndReplaysCollapsedSubsetsReadyOnFirstRender()
     {
         _source.Default.Reset([
