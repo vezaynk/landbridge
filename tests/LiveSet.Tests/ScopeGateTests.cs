@@ -178,6 +178,49 @@ public sealed class ScopeGateTests
     }
 
     [Fact]
+    public async Task AFeedThatNeverPauses_DoesNotHoldTheThreadThatEntersOrLeavesTheGate()
+    {
+        // Each delivery finds the next one already posted, as with a source that posts faster than batches are applied.
+        // The thread using the scope runs what was queued before it, not everything that keeps arriving.
+        var scope = new LiveScope();
+        var stop = false;
+        var delivered = 0;
+        void Deliver()
+        {
+            Interlocked.Increment(ref delivered);
+            if (!Volatile.Read(ref stop))
+            {
+                scope.EnqueueOnly(Deliver);
+            }
+        }
+
+        scope.EnqueueOnly(Deliver);
+        try
+        {
+            var caller = Task.Factory.StartNew(
+                () =>
+                {
+                    for (var i = 0; i < 100; i++)
+                    {
+                        using (scope.Enter())
+                        {
+                        }
+                    }
+                },
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            await caller.WaitAsync(Timeout);
+
+            // The rest isn't stranded: it goes on without anyone using the scope.
+            var seen = Volatile.Read(ref delivered);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref delivered) > seen + 100, Timeout));
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+        }
+    }
+
+    [Fact]
     public async Task Post_OnAFreeGate_RunsWhatItDefers_AfterItReturns_OffTheDeliveringThread()
     {
         // A source delivering to several scopes posts on its own thread: what the batch defers (an abort drain, a

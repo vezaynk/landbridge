@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using DynamicData;
 
 namespace LiveSet.Tests;
@@ -28,16 +29,24 @@ public sealed class ConcurrencyTests
         scope.Identity.Set(TestIdentity.Principal("a"));
         var table = scope.Todos;
         using var rows = table.Connect().AsObservableCache();
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-        var token = stop.Token;
+        // A clock, not a timer: a timer's callback needs a pool thread, and on a small machine the workers hold them all.
+        var clock = Stopwatch.StartNew();
+        bool Running() => clock.Elapsed < TimeSpan.FromSeconds(1);
 
         var workers = new List<Task>
         {
             Task.Run(() =>
             {
                 var rng = new Random(1);
-                while (!token.IsCancellationRequested)
+                for (var n = 1; Running(); n++)
                 {
+                    if (n % 100 == 0)
+                    {
+                        // Let the table catch up, as a real source's network does. Without it this loop posts batches
+                        // faster than any table applies them, and the time to work off the backlog has no limit.
+                        _ = table.Lookup(1);
+                    }
+
                     var key = rng.Next(2) == 0 ? "a" : "b";
                     host.Todos[key].Upsert(new Todo(rng.Next(1, 25), $"{key}{rng.Next(100)}"));
                     if (rng.Next(10) == 0)
@@ -49,7 +58,7 @@ public sealed class ConcurrencyTests
             Task.Run(() =>
             {
                 var rng = new Random(2);
-                while (!token.IsCancellationRequested)
+                while (Running())
                 {
                     try
                     {
@@ -79,7 +88,7 @@ public sealed class ConcurrencyTests
             Task.Run(() =>
             {
                 var rng = new Random(3);
-                while (!token.IsCancellationRequested)
+                while (Running())
                 {
                     using var subscription = table.Connect().Subscribe();
                     using var status = table.IsSyncedChanged.Subscribe();
@@ -89,7 +98,7 @@ public sealed class ConcurrencyTests
             Task.Run(async () =>
             {
                 var rng = new Random(4);
-                while (!token.IsCancellationRequested)
+                while (Running())
                 {
                     scope.Identity.Set(TestIdentity.Principal(rng.Next(2) == 0 ? "a" : "b"));
                     await Task.Yield();

@@ -578,8 +578,7 @@ public sealed class DraftTransactionTests
         Assert.True(step1Entered.Wait(TimeSpan.FromSeconds(5)));
 
         // Start Commit() on another thread while Mutate #1 is still blocked in its callback:
-        var commit1Task = Task.Run(() => draft1.CommitAsync());
-        Thread.Sleep(30);
+        var commit1Task = StartUntilBlocked(() => draft1.CommitAsync());
         Assert.False(commit1Task.IsCompleted);
 
         releaseStep1.Set();
@@ -617,19 +616,21 @@ public sealed class DraftTransactionTests
 
         Assert.True(firstMutateEntered.Wait(TimeSpan.FromSeconds(5)));
 
-        var secondTask = Task.Run(() => draft2.Mutate(tx =>
+        var secondTask = StartUntilBlocked(() =>
         {
-            secondMutateRanCallback.Set();
-            tx.Update(scope.Todos, 1, t => t with { Title = t.Title + "+second-admitted" });
-        }));
+            draft2.Mutate(tx =>
+            {
+                secondMutateRanCallback.Set();
+                tx.Update(scope.Todos, 1, t => t with { Title = t.Title + "+second-admitted" });
+            });
+            return Task.CompletedTask;
+        });
 
         // Second Mutate waits at admission until First Mutate finishes staging & publishing:
-        Thread.Sleep(30);
         Assert.False(secondMutateRanCallback.IsSet);
 
         // Queue Commit() behind Second Mutate as well:
-        var commit2Task = Task.Run(() => draft2.CommitAsync());
-        Thread.Sleep(20);
+        var commit2Task = StartUntilBlocked(() => draft2.CommitAsync());
         Assert.False(commit2Task.IsCompleted);
 
         releaseFirstMutate.Set();
@@ -638,5 +639,30 @@ public sealed class DraftTransactionTests
         Assert.Equal(LiveTransactionState.Completed, draft2.State);
         Assert.Equal(2, persistedMutations.Count);
         Assert.Equal("from-first-admitted+second-admitted", cache.Lookup(1).Value.Title);
+    }
+
+    // Starts the call on its own thread and returns once that thread waits, so the caller knows the call has been
+    // admitted behind the one that is running. (A pool thread might not have started it yet, however long we sleep.)
+    private static Task StartUntilBlocked(Func<Task> call)
+    {
+        var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var called = false;
+        var thread = new Thread(() =>
+        {
+            Volatile.Write(ref called, true);
+            try
+            {
+                call().ContinueWith(t => result.SetFromTask(t), TaskScheduler.Default);
+            }
+            catch (Exception ex)
+            {
+                result.SetException(ex);
+            }
+        }) { IsBackground = true };
+        thread.Start();
+        Assert.True(SpinWait.SpinUntil(
+            () => Volatile.Read(ref called) && (thread.ThreadState & ThreadState.WaitSleepJoin) != 0,
+            TimeSpan.FromSeconds(5)));
+        return result.Task;
     }
 }
