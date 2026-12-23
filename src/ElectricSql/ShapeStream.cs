@@ -536,7 +536,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         AcquireSnapshotPause();
         try
         {
-            var (result, responseOffset, responseHandle, rotated, snapshotGeneration) = await FetchSnapshotCoreAsync(subset, cancellationToken).ConfigureAwait(false);
+            var (result, responseHandle, rotated, snapshotGeneration) = await FetchSnapshotCoreAsync(subset, cancellationToken).ConfigureAwait(false);
 
             await _processLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -565,19 +565,14 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
                 _txIds.CommitBatch();
 
-                if ((responseHandle is not null || responseOffset is not null) && (rotated is not null || !HasResetSince(snapshotGeneration)))
+                // Take the shape's handle, but never the response's offset. That offset is the log's current end, while the
+                // snapshot covers only its own subset: jumping there would skip changes other subsets still need. The log
+                // is read on from where it was, and changes already visible in the snapshot are dropped by _snapshots.
+                if (responseHandle is not null && (rotated is not null || !HasResetSince(snapshotGeneration)))
                 {
                     lock (_gate)
                     {
-                        if (responseHandle is not null)
-                        {
-                            _handle = responseHandle;
-                        }
-
-                        if (responseOffset is { } offset)
-                        {
-                            _offset = offset;
-                        }
+                        _handle = responseHandle;
                     }
                 }
             }
@@ -602,7 +597,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     public async Task<SnapshotResult> FetchSnapshotAsync(SubsetParams subset, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(subset);
-        var (result, _, _, _, _) = await FetchSnapshotCoreAsync(subset, cancellationToken).ConfigureAwait(false);
+        var (result, _, _, _) = await FetchSnapshotCoreAsync(subset, cancellationToken).ConfigureAwait(false);
         return result;
     }
 
@@ -653,16 +648,15 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
             var wasNotStarted = _lifecycle == StreamLifecycle.NotStarted;
             _lifecycle = StreamLifecycle.Disposed;
-            _lifetime.Cancel();
-            if (wasNotStarted)
-            {
-                notifyIdleDispose = true;
-                _completion.TrySetResult();
-            }
+            notifyIdleDispose = wasNotStarted;
         }
 
+        // Cancel outside the lock: it can run the loop's last steps, and so subscribers' completion callbacks, on this
+        // thread. Those take their own locks, which other threads hold while reading this stream's state.
+        _lifetime.Cancel();
         if (notifyIdleDispose)
         {
+            _completion.TrySetResult();
             _txIds.Fail(new OperationCanceledException(_lifetime.Token));
         }
     }
@@ -1664,7 +1658,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     /// learns about the rotation from its own next request, or from <see cref="RequestSnapshotAsync"/> when it injects
     /// the result. <c>RotatedHandle</c> is that new handle, if any.
     /// </summary>
-    private async Task<(SnapshotResult Result, Offset? Offset, string? Handle, string? RotatedHandle, long ResetGeneration)> FetchSnapshotCoreAsync(SubsetParams subset, CancellationToken ct)
+    private async Task<(SnapshotResult Result, string? Handle, string? RotatedHandle, long ResetGeneration)> FetchSnapshotCoreAsync(SubsetParams subset, CancellationToken ct)
     {
         string? snapshotBaseHandle;
         Offset snapshotBaseOffset;
@@ -1743,8 +1737,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
             }
 
             var data = root["data"] is JsonArray array ? _parser.ParseArray(array, schema).OfType<ChangeMessage>().ToList() : [];
-            var responseOffset = GetHeader(response, "electric-offset") is { Length: > 0 } o ? new Offset(o) : (Offset?)null;
-            return (new SnapshotResult(ParseSnapshotMetadata(metadataNode), data), responseOffset, GetHeader(response, "electric-handle"), rotated, snapshotGeneration);
+            return (new SnapshotResult(ParseSnapshotMetadata(metadataNode), data), GetHeader(response, "electric-handle"), rotated, snapshotGeneration);
         }
     }
 

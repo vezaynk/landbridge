@@ -456,11 +456,67 @@ public sealed class ShapeStreamTests
     }
 
     [Fact]
+    public async Task Dispose_DoesNotHoldTheStreamsLock_WhileCompletionCallbacksRun()
+    {
+        var snapshotRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            if (ctx.Request.Query.ContainsKey("subset__limit"))
+            {
+                snapshotRequested.TrySetResult();
+            }
+            else if (ctx.Request.Query["offset"] == "-1")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]");
+                return;
+            }
+
+            await FakeElectric.HangAsync(ctx);
+        });
+        await using var client = server.CreateElectricClient();
+        var stream = client.CreateShapeStream(Runners with { Log = LogMode.ChangesOnly });
+        var subscriberLock = new object();
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = stream.Subscribe(
+            (_, _) => ValueTask.CompletedTask,
+            null,
+            () =>
+            {
+                lock (subscriberLock)
+                {
+                    completed.TrySetResult();
+                }
+            });
+        await TestExtensions.WaitUntilAsync(() => stream.IsUpToDate);
+
+        // A snapshot in flight pauses the stream's loop, and cancelling a paused loop finishes it on the disposing thread.
+        var snapshot = stream.RequestSnapshotAsync(new SubsetParams { Limit = 1, OrderBy = "id" });
+        await snapshotRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+
+        // A subscriber that reads the stream's state while holding its own lock, as LiveSet's coordinator does.
+        Task dispose;
+        lock (subscriberLock)
+        {
+            dispose = Task.Run(stream.Dispose);
+            Thread.Sleep(200);
+            var readable = new Thread(() => _ = stream.LastOffset) { IsBackground = true };
+            readable.Start();
+            Assert.True(readable.Join(TimeSpan.FromSeconds(5)), "Dispose holds the stream's lock while a callback waits.");
+        }
+
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAnyAsync<Exception>(() => snapshot.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
     public async Task RequestSnapshot_InjectsRows_AndSkipsLiveChangesAlreadyInSnapshot()
     {
         var r1 = Guid.NewGuid();
         var r2 = Guid.NewGuid();
         var liveSent = 0;
+        var snapshotServed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
         {
             if (ctx.Request.Query.ContainsKey("subset__where"))
@@ -473,6 +529,7 @@ public sealed class ShapeStreamTests
                     {"metadata":{"snapshot_mark":7,"database_lsn":"100","xmin":"50","xmax":"60","xip_list":["55"]},
                      "data":[{{FakeElectric.Insert("r1", r1, "from-snapshot")}}]}
                     """);
+                snapshotServed.TrySetResult();
                 return;
             }
 
@@ -482,8 +539,9 @@ public sealed class ShapeStreamTests
                 return;
             }
 
-            // After the snapshot the stream resumes from the snapshot's offset.
-            if (ctx.Request.Query["offset"] == "5_0" && Interlocked.Exchange(ref liveSent, 1) == 0)
+            // The stream reads on from where it was, not from the snapshot's offset (5_0): changes in between may belong to
+            // rows this snapshot doesn't cover.
+            if (ctx.Request.Query["offset"] == "0_0" && snapshotServed.Task.IsCompleted && Interlocked.Exchange(ref liveSent, 1) == 0)
             {
                 // txid 40 < xmin: already visible in the snapshot, so it must be dropped. txid 70 is new.
                 await FakeElectric.WriteJsonAsync(

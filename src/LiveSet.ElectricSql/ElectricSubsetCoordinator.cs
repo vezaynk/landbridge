@@ -27,6 +27,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private readonly IElectricClient _client;
     private readonly ShapeStreamOptions _changesOnlyOptions;
     private readonly JsonTypeInfo<TRow> _typeInfo;
+    private readonly ElectricEnumFormatter _enums;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly TimeProvider _time;
 
@@ -81,6 +82,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         _client = client;
         _changesOnlyOptions = changesOnlyOptions;
         _typeInfo = typeInfo;
+        _enums = new ElectricEnumFormatter(typeInfo);
         _keySelector = keySelector;
         _time = time;
     }
@@ -205,7 +207,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         ArgumentNullException.ThrowIfNull(onSnapshot);
         ArgumentNullException.ThrowIfNull(onError);
 
-        var (alwaysEmpty, isWhereExact, subsetParams) = ElectricSubsetTranslator.TranslateCore(subset);
+        var (alwaysEmpty, isWhereExact, subsetParams) = ElectricSubsetTranslator.TranslateCore(subset, _enums);
         if (alwaysEmpty)
         {
             onSnapshot([]);
@@ -367,6 +369,14 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
             StreamAttachmentState.UpToDate u => u with { Subscription = subscription },
             _ => _streamState,
         };
+
+        // A cached stream may already be live. Its next up-to-date message can be a whole long poll away, so don't wait
+        // for it: messages it publishes from here on are handled after this, under the gate.
+        if (stream.IsUpToDate && _streamState is StreamAttachmentState.CatchingUp ready)
+        {
+            _streamState = new StreamAttachmentState.UpToDate(ready.Stream, ready.Subscription, ready.UpToDateSignal);
+            ready.UpToDateSignal.TrySetResult();
+        }
     }
 
     private IDisposable? DetachStreamIfIdleLocked()

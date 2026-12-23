@@ -148,6 +148,33 @@ public sealed class ProxySubsetTests
     }
 
     [Fact]
+    public async Task Opening_another_subset_keeps_changes_the_first_one_still_needs()
+    {
+        await using var rig = await Rig.StartAsync(TenRunners());
+        using var busy = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => busy.Count == 5);
+
+        // Commit a busy runner while the idle subset's snapshot is in flight: that snapshot doesn't include it.
+        rig.Electric.OnSnapshotServed = _ => rig.Electric.RunnersTable.Change(Id(50), SubsetElectric.Runner(new FakeRunnerRow(Id(50), "new", "busy", 50)));
+        using var idle = rig.RunnerTable.Where(r => r.Status == "idle").AsObservableCache();
+
+        await rig.WaitForAsync(() => idle.Count == 5 && busy.Lookup(Id(50)).HasValue);
+    }
+
+    [Fact]
+    public async Task Switching_to_another_subset_does_not_wait_for_the_next_long_poll()
+    {
+        // The fake's long poll never returns on its own, so a subset that waits for it never loads.
+        await using var rig = await Rig.StartAsync(TenRunners());
+        var first = rig.RunnerTable.Where(r => r.Status == "busy").AsObservableCache();
+        await rig.WaitForAsync(() => first.Count == 5);
+        first.Dispose();
+
+        using var second = rig.RunnerTable.Where(r => r.Status == "idle").AsObservableCache();
+        await rig.WaitForAsync(() => second.Count == 5);
+    }
+
+    [Fact]
     public async Task A_paged_reload_drops_rows_that_no_longer_match()
     {
         // Six busy runners (10..60) and one idle (70), three per page.
@@ -578,6 +605,9 @@ public sealed class ProxySubsetTests
             OnSnapshotServed?.Invoke(mark - 1);
             ctx.Response.Headers["electric-handle"] = table.Handle;
             ctx.Response.Headers["electric-schema"] = table.Schema;
+
+            // Like Electric, report the log's current end, which can be past changes this subset doesn't include.
+            ctx.Response.Headers["electric-offset"] = table.LogEnd;
             ctx.Response.ContentType = "application/json";
             await ctx.Response.WriteAsync(
                 $$$"""{"metadata":{"snapshot_mark":{{{mark}}},"database_lsn":"1","xmin":"1","xmax":"1","xip_list":[]},"data":[{{{data}}}]}""");
@@ -777,6 +807,17 @@ public sealed class ProxySubsetTests
             public string Schema { get; } = schema;
 
             public string Handle { get; } = handle;
+
+            public string LogEnd
+            {
+                get
+                {
+                    lock (_gate)
+                    {
+                        return $"0_{_log.Count}";
+                    }
+                }
+            }
 
             public List<Dictionary<string, object?>> Snapshot()
             {

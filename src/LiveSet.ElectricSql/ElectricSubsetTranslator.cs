@@ -22,7 +22,7 @@ public static class ElectricSubsetTranslator
         return (isAlwaysEmpty, subsetParams);
     }
 
-    internal static (bool IsAlwaysEmpty, bool IsWhereExact, SubsetParams Params) TranslateCore(LiveSubset subset)
+    internal static (bool IsAlwaysEmpty, bool IsWhereExact, SubsetParams Params) TranslateCore(LiveSubset subset, ElectricEnumFormatter? enums = null)
     {
         ArgumentNullException.ThrowIfNull(subset);
         if (subset.Where is LiveWhereConstant { Value: false } or LiveWhereIn { Values.Count: 0 })
@@ -35,7 +35,7 @@ public static class ElectricSubsetTranslator
         var whereExact = true;
         if (subset.Where is not null)
         {
-            var (expr, isExact) = TranslateWhere(subset.Where, parameters);
+            var (expr, isExact) = TranslateWhere(subset.Where, parameters, enums);
             whereExact = isExact;
             whereExpr = expr;
         }
@@ -69,7 +69,7 @@ public static class ElectricSubsetTranslator
         return (false, whereExact, result);
     }
 
-    private static (SubsetExpression? Expr, bool IsExact) TranslateWhere(LiveWhereNode node, List<string> parameters)
+    private static (SubsetExpression? Expr, bool IsExact) TranslateWhere(LiveWhereNode node, List<string> parameters, ElectricEnumFormatter? enums)
     {
         switch (node)
         {
@@ -81,8 +81,14 @@ public static class ElectricSubsetTranslator
 
             case LiveWhereComparison cmp:
             {
-                if (!TryFormatScalar(cmp.Value, out var formatted))
+                if (!TryFormatValue(cmp.Column, cmp.Value, enums, out var formatted, out var isEnumName))
                 {
+                    return (null, false);
+                }
+
+                if (isEnumName && cmp.Operator is not (LiveComparisonOperator.Equal or LiveComparisonOperator.NotEqual))
+                {
+                    // The database would compare names alphabetically (or in its enum's own order), not by value.
                     return (null, false);
                 }
 
@@ -120,7 +126,7 @@ public static class ElectricSubsetTranslator
                 var elements = new string?[inNode.Values.Count];
                 for (var i = 0; i < inNode.Values.Count; i++)
                 {
-                    if (!TryFormatScalar(inNode.Values[i], out var formatted))
+                    if (!TryFormatValue(inNode.Column, inNode.Values[i], enums, out var formatted, out _))
                     {
                         return (null, false);
                     }
@@ -139,7 +145,7 @@ public static class ElectricSubsetTranslator
             case LiveWhereNot not:
             {
                 var checkpoint = parameters.Count;
-                var (inner, innerExact) = TranslateWhere(not.Operand, parameters);
+                var (inner, innerExact) = TranslateWhere(not.Operand, parameters, enums);
                 if (inner is null || !innerExact)
                 {
                     // Never negate a broadened approximation: roll back its parameters and broaden to unconditional.
@@ -161,7 +167,7 @@ public static class ElectricSubsetTranslator
                 foreach (var clause in and.Clauses)
                 {
                     var checkpoint = parameters.Count;
-                    var (expr, exact) = TranslateWhere(clause, parameters);
+                    var (expr, exact) = TranslateWhere(clause, parameters, enums);
                     if (expr is not null)
                     {
                         children.Add(expr);
@@ -193,7 +199,7 @@ public static class ElectricSubsetTranslator
                 var allExact = true;
                 foreach (var clause in or.Clauses)
                 {
-                    var (expr, exact) = TranslateWhere(clause, parameters);
+                    var (expr, exact) = TranslateWhere(clause, parameters, enums);
                     if (expr is null)
                     {
                         // An unconditional branch inside OR makes the whole OR unconditional.
@@ -306,6 +312,13 @@ public static class ElectricSubsetTranslator
         }
 
         return sb.ToString();
+    }
+
+    private static bool TryFormatValue(string column, object value, ElectricEnumFormatter? enums, out string formatted, out bool isEnumName)
+    {
+        isEnumName = false;
+        return value is Enum e && enums is not null && enums.TryFormat(column, e, out formatted, out isEnumName)
+            || TryFormatScalar(value, out formatted);
     }
 
     private static bool TryFormatScalar(object value, out string formatted)
