@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.2...nuget-v0.1.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* critical data-loss, crash and deadlock bugs from the 0.1.2 review ([#453](https://github.com/vezaynk/landbridge/issues/453)) ([9da10eb](https://github.com/vezaynk/landbridge/commit/9da10eba92b280e2055710ae0cd6277a5cb83b69))
+* stop on-demand tables downloading history and reloading for unrelated edits ([#454](https://github.com/vezaynk/landbridge/issues/454)) ([258f032](https://github.com/vezaynk/landbridge/commit/258f0325774228a6bdc299d0189683ac56dc5b4c))
+
 ## [0.1.2](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.1...nuget-v0.1.2) (2026-12-22)
 
 
