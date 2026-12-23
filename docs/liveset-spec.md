@@ -506,7 +506,8 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   `LiveStream`, `LiveIndex<TRow, TValue>`, `LiveIndexMatch<TRow, TValue>`, `ReactiveVar<T>`, `IObservable<T>`, DynamicData caches/lists, and observable status
   members such as `IsSyncedChanged` / `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when
   subscribed directly, whereas synchronous snapshot reads (`Value`, `IsSynced`, `PendingCount`, `Error`) warn unless
-  listed in `dependencies`.
+  listed in `dependencies`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
+  parameters whose scope contains the binder and that are never reassigned are exempt too: they outlive its queries.
 - `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items`, `int Count`, `bool IsLoading` and `Exception? Error`. When
   `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.
 - Every query overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`

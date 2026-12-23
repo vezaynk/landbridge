@@ -113,6 +113,101 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
     }
 
+    private const string ClientPreamble = CommonPreamble + """
+
+        public sealed class LiveClient(string user) : IAsyncDisposable
+        {
+            public string User { get; } = user;
+            public ILiveTable<Todo, int> Todos { get; } = default!;
+            public ValueTask DisposeAsync() => default;
+        }
+        """;
+
+    [Fact]
+    public async Task VariablesThatOutliveALocalBinder_AreNotReported()
+    {
+        const string source = ClientPreamble + """
+
+            public static class Harness
+            {
+                private static readonly LiveIndex<Todo, int> ByProject = LiveIndex.By((Todo t) => t.ProjectId);
+
+                public static async Task Run(string teacher, int category)
+                {
+                    await using var client = new LiveClient(teacher);
+                    var answers = client.Todos;
+                    using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+
+                    LiveQuery<Todo> Render(int scanId, int? runId)
+                    {
+                        var run = binder.UseReactiveVar(runId);
+                        return binder.UseLiveQuery(() => client.Todos.Where(ByProject.Is(run)), dependencies: scanId);
+                    }
+
+                    LiveQuery<Todo> RenderAlias()
+                    {
+                        var todos = client.Todos;
+                        return binder.UseLiveQuery(() => todos.Where(t => t.CategoryId == category));
+                    }
+
+                    _ = Render(1, null);
+                    _ = RenderAlias();
+                    _ = binder.UseLiveQuery(() => answers.Where(t => t.Title == client.User));
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    [Fact]
+    public async Task VariablesThatCanChangeWhileTheBinderLives_AreStillReported()
+    {
+        const string source = ClientPreamble + """
+
+            public sealed class Harness
+            {
+                private readonly LiveBinder _binder = new(a => { a(); return Task.CompletedTask; }, () => { });
+
+                public void Run(string teacher, LiveBinder passedIn)
+                {
+                    var reassigned = new LiveClient(teacher);
+                    var changedLater = 1;
+                    using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+                    var alias = _binder;
+                    var client = new LiveClient(teacher);
+
+                    LiveQuery<Todo> Render(int projectId)
+                    {
+                        var inner = projectId + 1;
+                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == projectId));
+                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == inner));
+                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == changedLater));
+                        return binder.UseLiveQuery(() => reassigned.Todos.Where(t => t.Done));
+                    }
+
+                    _ = Render(1);
+                    reassigned = new LiveClient("other");
+                    changedLater++;
+                    for (var i = 0; i < 2; i++)
+                    {
+                        var perPass = i;
+                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == perPass));
+                    }
+
+                    _ = _binder.UseLiveQuery(() => client.Todos.Where(t => t.Done));
+                    _ = passedIn.UseLiveQuery(() => client.Todos.Where(t => t.Done));
+                    _ = alias.UseLiveQuery(() => client.Todos.Where(t => t.Done));
+                }
+            }
+            """;
+
+        var diagnostics = await GetAnalyzerDiagnosticsAsync(source);
+        Assert.Equal(
+            ["projectId", "inner", "changedLater", "reassigned.Todos", "perPass", "client.Todos", "client.Todos", "client.Todos"],
+            diagnostics.Select(d => GetHighlightedText(source, d)).ToArray());
+    }
+
     [Fact]
     public async Task LiveBinderOverloads_AndRawPipelineOverloads_ReportUntrackedCaptures()
     {
