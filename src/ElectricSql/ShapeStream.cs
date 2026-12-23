@@ -970,7 +970,11 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         lock (_gate)
         {
             _requestCts = requestCts;
-            if (IsPausedLocked || (_refreshTick is not null && !refreshing && _phase == SyncPhase.Live))
+
+            // Also stop if a snapshot rotated the shape while this request was being built (its headers may be async): a
+            // live request for the old shape would hang until the server gives up on it.
+            if (IsPausedLocked || _resetGeneration != request.ResetGeneration
+                || (_refreshTick is not null && !refreshing && _phase == SyncPhase.Live))
             {
                 requestCts.Cancel();
             }

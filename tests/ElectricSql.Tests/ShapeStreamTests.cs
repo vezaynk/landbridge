@@ -515,7 +515,6 @@ public sealed class ShapeStreamTests
     {
         var r1 = Guid.NewGuid();
         var r2 = Guid.NewGuid();
-        var liveSent = 0;
         var snapshotServed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
         {
@@ -540,8 +539,8 @@ public sealed class ShapeStreamTests
             }
 
             // The stream reads on from where it was, not from the snapshot's offset (5_0): changes in between may belong to
-            // rows this snapshot doesn't cover.
-            if (ctx.Request.Query["offset"] == "0_0" && snapshotServed.Task.IsCompleted && Interlocked.Exchange(ref liveSent, 1) == 0)
+            // rows this snapshot doesn't cover. Every such request gets the answer: a cancelled one can arrive late.
+            if (ctx.Request.Query["offset"] == "0_0" && snapshotServed.Task.IsCompleted)
             {
                 // txid 40 < xmin: already visible in the snapshot, so it must be dropped. txid 70 is new.
                 await FakeElectric.WriteJsonAsync(
