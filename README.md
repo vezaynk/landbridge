@@ -151,7 +151,7 @@ sequenceDiagram
 | `src/ElectricSql` | Standalone AOT-compatible C# + `System.Reactive.Linq` client for ElectricSQL v1 Shapes (`/v1/shape` + `live_sse`). Zero ASP.NET or Landbridge dependencies. |
 | `src/ElectricSql.AspNetCore` | ASP.NET Core authorizing shape proxy for ElectricSQL. |
 | `src/LiveSet` | AOT-compatible reactive relational state layer (`LiveTable`, `LiveStream`, `LiveIndex`, `LeftJoin`/`InnerJoin`, optimistic transactions, `ReactiveVar<T>`). |
-| `src/LiveSet.Blazor` | Blazor integration for LiveSet (`LiveComponentBase`, `LiveBinder`, `UseLiveQuery`/`UseLiveRow`/`UseLiveValue` hooks, auth identity, prerender seeding). |
+| `src/LiveSet.Blazor` | Blazor integration for LiveSet (`LiveComponentBase`, `LiveBinder`, `LiveQuery`/`LiveRow`/`LiveValue` hooks, auth identity, prerender seeding). |
 | `src/LiveSet.ElectricSql` | ElectricSQL connector for LiveSet (`Shape(...)`, `ITxFence<ulong>` read-your-writes handoff, `AddElectricBrowserVisibility` for Blazor WebAssembly). |
 | `src/LiveSet.BrowserStorage` | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB with cross-tab sync. |
 | `src/LiveSet.Fetch` | Pull/polling table connector with shared per-partition fetches and post-mutation revalidation. |

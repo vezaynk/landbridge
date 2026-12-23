@@ -793,7 +793,7 @@ public sealed class DirectSeededPage : Microsoft.AspNetCore.Components.Component
     protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
     {
         _binder ??= new LiveBinder(InvokeAsync, StateHasChanged);
-        var rows = _binder.UseLiveQuery(() => Table.Connect(), [Table], SortById.Instance);
+        var rows = _binder.LiveQuery(() => Table.Connect(), [Table], SortById.Instance);
         builder.AddContent(0, $"{(rows.IsLoading ? "loading" : "ready")}:{string.Join(",", rows.Items.Select(r => r.Title))}");
     }
 

@@ -9,8 +9,8 @@
     // All todos (counter, toggle-all, footer), and the routed view: filtered incrementally on the model by a reactive
     // route variable. Each query updates only when its own output changes.
     var filter = UseReactiveVar(TodoFilterExtensions.FromRoute(Filter));
-    var all = UseLiveQuery(Todos, order: Todo.Order);
-    var visible = UseLiveQuery(() => Todos.Filter(filter, static (todo, f) => f.Includes(todo)), order: Todo.Order);
+    var all = LiveQuery(Todos, order: Todo.Order);
+    var visible = LiveQuery(() => Todos.Filter(filter, static (todo, f) => f.Includes(todo)), order: Todo.Order);
     var activeCount = all.Items.Count(t => !t.Completed);
 }
 

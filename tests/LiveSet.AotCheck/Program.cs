@@ -141,11 +141,11 @@ if (indexed.Count != 1
 
 using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => { });
 var boundVar = binder.UseReactiveVar("a");
-var boundTop = binder.UseLiveQuery(
+var boundTop = binder.LiveQuery(
     () => todos.Where(boundVar, (row, q) => row.Title.Contains(q, StringComparison.OrdinalIgnoreCase)),
     order: LiveOrder.By((Item i) => i.Id),
     limit: 1);
-var boundRow = binder.UseLiveRow(todos, 1);
+var boundRow = binder.LiveRow(todos, 1);
 var filteredInMem = todos.Filter(static row => row.ProjectId == 1);
 using var filteredCache = filteredInMem.AsObservableCache();
 if (boundTop.Count != 1 || !boundRow.HasValue || boundRow.Value?.Title != "alpha" || filteredCache.Count != 2)

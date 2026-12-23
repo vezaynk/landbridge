@@ -37,7 +37,7 @@ directly (`ElectricSql.Blazor` was retired; §11).
 | Package | Depends on | Contents |
 | --- | --- | --- |
 | `LiveSet` | `DynamicData` (>= 9.5.0), `System.Reactive` (>= 7.0.0) | Sync contracts, `LiveTable`, optimistic transactions, status, `ReactiveVar<T>`, query extensions, `InMemoryLiveSync` |
-| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `UseLiveQuery`, `UseLiveValue`, status observation, identity stream, prerender seeding |
+| `LiveSet.Blazor` | `LiveSet`, `Microsoft.AspNetCore.Components` (10.0) | `LiveComponentBase`, `LiveBinder`, `LiveQuery`, `LiveValue`, status observation, identity stream, prerender seeding |
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql`, `Microsoft.JSInterop` (10.0) | Electric connector, `ITxFence<ulong>`, DI registration, `BrowserVisibility` (WebAssembly) |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB (§9.6) |
 | `LiveSet.Fetch` | `LiveSet` | Pull snapshots from an async delegate, polling, refetch after mutations (§9.7) |
@@ -357,7 +357,7 @@ public static IObservable<IChangeSet<T, TKey>> DistinctRecords<T, TKey>(
     => source.IgnoreUpdateWhen((current, previous) => (comparer ?? EqualityComparer<T>.Default).Equals(current, previous));
 ```
 
-Applied inside `LiveTable.Connect()` (so every pipeline benefits, not only Blazor) and again by `UseLiveQuery` after
+Applied inside `LiveTable.Connect()` (so every pipeline benefits, not only Blazor) and again by `LiveQuery` after
 the user's projection, so updates to unprojected columns never reach a component. Documented caveat: records compare
 collection members by reference; a row with an array or `jsonb` member deserialized afresh on every update always
 counts as changed. Pass a comparer for such types.
@@ -378,7 +378,7 @@ implemented on DynamicData's `Filter(IObservable<Func<T, bool>>)`.
 ### 7.3 LINQ operators, `Filter` vs `Where`, `LiveTableQuery`, `LiveStream`, `LiveOrder` and Joins
 
 `LiveStream<T, TKey>` wraps `IObservable<IChangeSet<T, TKey>>` while carrying `IReadOnlyList<ILiveStatus> Sources` (and optional `IComparer<T>? Order`) across
-query operators so `UseLiveQuery` automatically infers which tables or subset loads govern loading, error status, and ordering.
+query operators so `LiveQuery` automatically infers which tables or subset loads govern loading, error status, and ordering.
 
 - **Table-head `Filter` (in-memory delegate) vs `Where` (expression pushdown + in-memory filter):**
   - Because C# cannot disambiguate `Func<TRow, bool>` and `Expression<Func<TRow, bool>>` overloads for lambdas on the same receiver, `ILiveTable<TRow, TKey>` splits them cleanly by name:
@@ -399,7 +399,7 @@ query operators so `UseLiveQuery` automatically infers which tables or subset lo
   - `Select` on tables, `LiveStream<T, TKey>`, and raw DynamicData change sets.
   - `Watch(key)` returns `IObservable<Optional<TRow>>` for one key (replaying the current `Optional` immediately and
     suppressing unchanged updates); on `OnDemand` / `Progressive` tables with a discoverable non-floating-point primary
-    key (including `string`/`char`), `Watch(key)` and `UseLiveRow(table, key)` push `EqualityKeyColumn == key` rather than
+    key (including `string`/`char`), `Watch(key)` and `LiveRow(table, key)` push `EqualityKeyColumn == key` rather than
     `LiveSubset.All`.
   - `LiveOrder.By` / `ByDescending` / `ThenBy` / `ThenByDescending` / `Reverse` constructs AOT-safe `IComparer<T>` chains.
 - **Incremental many-to-one joins (`LeftJoin`, `LeftJoinOptional`, `InnerJoin`):**
@@ -468,7 +468,12 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 
 ## 8. Blazor (`LiveSet.Blazor`)
 
-### 8.1 Hooks
+### 8.1 Queries and hooks
+
+Queries can be created in lifecycle methods and kept in fields (the style the guide leads with), or called while
+rendering, hook style: a binding lasts until the component is disposed or its `dependencies` change, whether or not later
+renders repeat the call. `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` are the earlier names of `LiveQuery`, `LiveRow`
+and `LiveValue`, and forward to them.
 
 `LiveComponentBase : ComponentBase, IDisposable` provides hooks keyed by call site (`[CallerFilePath]` +
 `[CallerLineNumber]`, plus the expression passed, with an added `key` for loops), carried over from `ElectricComponentBase`. Components
@@ -476,18 +481,18 @@ that cannot inherit use `LiveBinder`, a disposable helper constructed with the c
 `StateHasChanged`.
 
 ```csharp
-LiveQuery<TRow> UseLiveQuery<TRow, TKey>(ILiveTable<TRow, TKey> table,
+LiveQuery<TRow> LiveQuery<TRow, TKey>(ILiveTable<TRow, TKey> table,
                                          IComparer<TRow>? order = null, int? limit = null, object? dependencies = null);
-LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<LiveStream<TView, TKey>> query,
+LiveQuery<TView> LiveQuery<TView, TKey>(Func<LiveStream<TView, TKey>> query,
                                            IComparer<TView>? order = null, int? limit = null, object? dependencies = null);
-LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
+LiveQuery<TView> LiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
                                            IComparer<TView>? order = null, object? dependencies = null);
-LiveQuery<TView> UseLiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
+LiveQuery<TView> LiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
                                            IReadOnlyList<ILiveStatus> waitFor,
                                            IComparer<TView>? order = null, object? dependencies = null);
-LiveRow<TRow> UseLiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
+LiveRow<TRow> LiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
 ReactiveVar<T> UseReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
-LiveValue<T> UseLiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
+LiveValue<T> LiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
 void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
 void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ```
@@ -496,8 +501,8 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   watched `table` / `rowKey`) changes. Reactive filter parameters go through `UseReactiveVar<T>` / `ReactiveVar<T>`, not
   `dependencies`.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` ships a bundled Roslyn analyzer
-  (`ExhaustiveDependenciesAnalyzer` in `analyzers/dotnet/cs`) that inspects `UseLiveQuery` (`query`/`pipeline`,
-  `waitFor`, `order`, `comparer`), `UseLiveRow` (`comparer`) and `UseLiveValue` (`value`, `initial`) arguments (including `.razor` markup via
+  (`ExhaustiveDependenciesAnalyzer` in `analyzers/dotnet/cs`) that inspects `LiveQuery` (`query`/`pipeline`,
+  `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue` (`value`, `initial`) arguments (including `.razor` markup via
   source-generated `#line` mappings) and warns (`LIVESET001`) when an outer parameter, mutable field/property or local is
   captured without wrapping it in `UseReactiveVar(...)` at the render site or passing it in `dependencies` (single value,
   tuple or anonymous object; member-access prefixes such as `Filter` cover `Filter.CategoryId`, stopping at stable
@@ -518,12 +523,12 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   is `false`). On `OnDemand` and Phase-1 `Progressive` tables, each `LiveTableQuery` supplies its own per-query
   `ILiveStatus` in `Sources`, so `IsLoading` stays `true` on initial mount until *that query's* subset snapshot has landed
   (even if another subset on the same table already loaded), and stays `false` during stale-while-revalidate reactive
-  parameter changes. When `order` is omitted on `UseLiveQuery`, it automatically inherits `LiveStream.Order` from fluent
+  parameter changes. When `order` is omitted on `LiveQuery`, it automatically inherits `LiveStream.Order` from fluent
   `OrderBy` / `ThenBy` clauses.
-- `UseLiveRow` binds a single key via `Watch(key)` and exposes `Value`, `HasValue`, `IsLoading` and `Error`.
+- `LiveRow` binds a single key via `Watch(key)` and exposes `Value`, `HasValue`, `IsLoading` and `Error`.
 - `TrackMutation` observes `LiveTransaction.IsPersisted` without `async void`, surfacing the latest fault in
   `MutationError` (cleared by newer settled mutations or `ClearMutationError()`).
-- `UseLiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)
+- `LiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)
   and status streams.
 - `ObserveStatus` re-renders on `IsSynced`, `Error` and `PendingCount` changes of the given tables, including an empty
   table becoming synced.
@@ -849,8 +854,8 @@ public snapshot and must only be fed authoritative server responses.
 Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` to `LiveSet` + `LiveSet.Blazor` +
 `LiveSet.ElectricSql`:
 
-- **Removed `ElectricSql.Blazor`.** Blazor apps use `LiveSet.Blazor` (`LiveComponentBase`, `LiveBinder`, `UseLiveQuery`,
-  `UseLiveRow`, `UseLiveValue`, `UseReactiveVar`) with `LiveSet.ElectricSql` directly.
+- **Removed `ElectricSql.Blazor`.** Blazor apps use `LiveSet.Blazor` (`LiveComponentBase`, `LiveBinder`, `LiveQuery`,
+  `LiveRow`, `LiveValue`, `UseReactiveVar`) with `LiveSet.ElectricSql` directly.
 - **`BrowserVisibility` moved to `LiveSet.ElectricSql`.** `AddElectricBrowserVisibility()` registers `BrowserVisibility`
   (`IRuntimeVisibility`) in Blazor WebAssembly so streams pause in background tabs and catch up when shown, while acting
   as a no-op outside the browser where streams are shared across users.

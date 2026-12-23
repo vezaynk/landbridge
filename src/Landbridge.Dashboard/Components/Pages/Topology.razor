@@ -4,12 +4,12 @@
 @inject DashboardDb Db
 
 @{
-    var scopes = UseLiveQuery(
+    var scopes = LiveQuery(
         () => Db.Scopes.Filter(static s => s.ArchivedAt is null),
         order: LiveOrder.By(static (ScopeShapeRow s) => s.Label, StringComparer.Ordinal));
-    var runners = UseLiveQuery(
+    var runners = LiveQuery(
         () => Db.Runners.Select(static r => new TopologyRunnerSummary(r.Id, r.Label, r.Connected)));
-    var sessions = UseLiveQuery(
+    var sessions = LiveQuery(
         () => Db.Sessions.LeftJoin(
             Db.Runners,
             static s => s.RunnerId,
@@ -23,17 +23,17 @@
                 s.ObservedState,
                 s.CreatedAt)),
         order: LiveOrder.ByDescending(static (TopologySessionItem s) => s.CreatedAt));
-    var edgeSpans = UseLiveQuery(
+    var edgeSpans = LiveQuery(
         () => Db.Spans
             .Filter(static s => !string.IsNullOrEmpty(s.SourceNode) && !string.IsNullOrEmpty(s.TargetNode))
             .Select(static s => new SpanEdgeSample(s.SpanId, s.SourceNode!, s.TargetNode!, s.StartTime)));
-    var previews = UseLiveQuery(
+    var previews = LiveQuery(
         Db.OpenPreviews,
         order: LiveOrder.By(static (PreviewShapeRow p) => p.Slug, StringComparer.Ordinal));
-    var tunnels = UseLiveQuery(
+    var tunnels = LiveQuery(
         Db.OpenTunnels,
         order: LiveOrder.ByDescending(static (TunnelShapeRow t) => t.CreatedAt));
-    var openAttention = UseLiveQuery(Db.AttentionItems);
+    var openAttention = LiveQuery(Db.AttentionItems);
 
     var error = scopes.Error ?? runners.Error ?? sessions.Error ?? edgeSpans.Error ?? previews.Error ?? tunnels.Error ?? openAttention.Error;
     var isLoading = scopes.IsLoading || runners.IsLoading || sessions.IsLoading || edgeSpans.IsLoading || previews.IsLoading || tunnels.IsLoading || openAttention.IsLoading;

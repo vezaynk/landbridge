@@ -5,7 +5,7 @@
 @inject ServerApiClient Api
 
 @{
-    var attention = UseLiveQuery(
+    var attention = LiveQuery(
         Db.AttentionItems,
         order: LiveOrder.ByDescending(static (AttentionItemShapeRow a) => a.CreatedAt));
 }

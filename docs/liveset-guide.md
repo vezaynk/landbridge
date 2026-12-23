@@ -301,7 +301,7 @@ var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 
 A selection that may be empty needs no cast: with `LiveIndex<Answer, Guid> ByRun` and a `Guid? _runId`, `answers.Where(ByRun.Is(_runId))` matches nothing while `_runId` is `null`.
 
-An index lookup has no `OrderBy` of its own. Pass `order:` and `limit:` to `UseLiveQuery`, or write the filter as an expression, `issues.Where(i => i.Status == activeTab).OrderByDescending(i => i.CreatedAt)`, which uses the same buckets if the index is registered with `.AddIndex(IssuesByStatus)`.
+An index lookup has no `OrderBy` of its own. Pass `order:` and `limit:` to `LiveQuery`, or write the filter as an expression, `issues.Where(i => i.Status == activeTab).OrderByDescending(i => i.CreatedAt)`, which uses the same buckets if the index is registered with `.AddIndex(IssuesByStatus)`.
 
 > **Expression vs. delegate indexes & `null` semantics:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. Automatic `Where(r => r.AssigneeId == null)` / `LiveWhereNode.IsNull(...)` routing matches `null`-valued rows in $O(1)$, whereas explicit `index.Is(null)` continues to match nothing (spec §7.4). The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
 
@@ -311,7 +311,7 @@ An index lookup has no `OrderBy` of its own. Pass `order:` and `limit:` to `UseL
 - **In-memory snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();` (returns currently materialized effective rows in memory without leasing `LiveSubset.All`; on `.OnDemand()` tables, subscribe to `issues.Query()` when you want to fetch all rows).
 - **Reactive single-row watch:** `IObservable<Optional<Issue>> stream = issues.Watch(issueId);` (on `.OnDemand()` / `.Progressive()` tables, automatically pushes down a `key == issueId` subset query for mapped non-floating-point primary keys, falling back to `LiveSubset.All` for computed or `float`/`double` keys).
 - **Optimistic row metadata:** `issues.QueryWithMetadata()` (or `issues.ConnectWithMetadata()` on `Eager` / synced `Progressive` tables; on `.OnDemand()` tables use `QueryWithMetadata()`, which leases `LiveSubset.All`, since raw `ConnectWithMetadata()` observes only in-memory rows) streams `LiveItem<Issue>(Value, IsOptimistic)` so UI rows can render a subtle saving indicator while `IsOptimistic` is `true`.
-- **Full DynamicData operators:** Any `LiveStream<T, TKey>` exposes `.Changes` (and implements `IObservable<IChangeSet<T, TKey>>` directly). After applying custom DynamicData operators (`GroupOn`, `TransformMany`, `DistinctValues`, aggregations), wrap back into a source-tracked stream with `.ToLiveStream(issues, projects)` so Blazor's `UseLiveQuery` continues tracking loading and error states.
+- **Full DynamicData operators:** Any `LiveStream<T, TKey>` exposes `.Changes` (and implements `IObservable<IChangeSet<T, TKey>>` directly). After applying custom DynamicData operators (`GroupOn`, `TransformMany`, `DistinctValues`, aggregations), wrap back into a source-tracked stream with `.ToLiveStream(issues, projects)` so Blazor's `LiveQuery` continues tracking loading and error states.
 
 ---
 
@@ -459,27 +459,70 @@ When using `.Fetch(...)`, you don't need to re-download an entire collection aft
 
 ## 6. Blazor Integration (`LiveSet.Blazor`)
 
-### Hooks on `LiveComponentBase` (and `LiveBinder`)
+### Live queries in components
 
-Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that already have another base class):
+Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that already have another base class). Keep each query in a field and create it in the lifecycle method that fits: `OnInitialized` for a query that stays the same, `OnParametersSet` for one that depends on a `[Parameter]`.
 
-| Hook / Helper | Purpose |
+```razor
+@inherits LiveComponentBase
+@inject ILiveTable<Answer, Guid> Answers
+
+<input @bind="_search.Value" @bind:event="oninput" />
+
+@if (_answers is null or { IsLoading: true }) { <p>Loading…</p> }
+else { @foreach (var answer in _answers.Items) { <AnswerRow Answer="answer" /> } }
+
+@code {
+    [Parameter] public Guid RunId { get; set; }
+
+    private readonly ReactiveVar<string> _search = new("");
+    private LiveQuery<Answer>? _answers;
+
+    protected override void OnParametersSet()
+    {
+        var runId = RunId;
+        _answers = LiveQuery(
+            () => Answers.Where(a => a.RunId == runId && a.Text.Contains(_search.Value)),
+            dependencies: runId);
+    }
+}
+```
+
+- `OnParametersSet` runs often, but the query is only rebuilt when `dependencies` changes. Otherwise the call returns the same query.
+- What the user changes inside the component goes in a `ReactiveVar` field: the rows update without restarting the query.
+- Queries re-render the component when their result changes, and end when the component is disposed.
+- The `null` check matters if the component also has an `OnInitializedAsync` that awaits something: Blazor then renders once before `OnParametersSet` runs.
+
+**Shorthand: query in the markup.** The same methods can be called while rendering. Every render makes the call again, and LiveSet recognises it by its place in the source and returns the same query. `UseReactiveVar(_search)` does the same for a plain field or parameter.
+
+```razor
+@{
+    var search = UseReactiveVar(_search);
+    var answers = LiveQuery(() => Answers.Where(a => a.Text.Contains(search.Value)));
+}
+```
+
+It is shorter, with rules of its own (see *Call-site identity* below). The two styles can be mixed in one component.
+
+> `LiveQuery`, `LiveRow` and `LiveValue` were called `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` up to 0.1.4. The old names still work and do the same.
+
+| Method | Purpose |
 |---|---|
-| `UseLiveQuery(table, order?, limit?)` | Subscribes to all effective rows of `table` and exposes `Items`, `IsLoading`, `Error`, and `WaitForLoadAsync()`. |
-| `UseLiveQuery(() => stream, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
-| `UseLiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when `rowKey` changes. |
-| `UseLiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`). |
+| `LiveQuery(table, order?, limit?)` | Subscribes to all effective rows of `table` and exposes `Items`, `IsLoading`, `Error`, and `WaitForLoadAsync()`. |
+| `LiveQuery(() => stream, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
+| `LiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when `rowKey` changes. |
+| `LiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`). |
 | `UseReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
 | `UsePacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
 | `TrackMutation(transaction, onError?)` | Observes `transaction.IsPersisted` safely without `async void`, storing any rollback failure on `MutationError` (`ClearMutationError()` resets it) and triggering `StateHasChanged`. |
-| `ObserveStatus(table1, table2)` | Re-renders the component when `IsSynced`, `Error`, or `PendingCount` changes on tables not already observed via `UseLiveQuery`. |
+| `ObserveStatus(table1, table2)` | Re-renders the component when `IsSynced`, `Error`, or `PendingCount` changes on tables not already observed via `LiveQuery`. |
 | `UsePersistedTable(table)` | Persists/restores synced rows across SSR prerendering and interactive startup (`OnInitialized`). |
 
-> **Call-site identity & loops:** Hooks are keyed by `[CallerFilePath]` + `[CallerLineNumber]`. The expression you pass counts too, so two different hooks may share a line or a `a ? b : c`. Repeats of the *same* call can't be told apart: pass `key: itemId.ToString()` when a hook runs inside a `@foreach` loop or in a helper method you call more than once per render. The key adds to the call site, so several hooks in one loop body can use the same item key.
+> **Call-site identity & loops:** Calls are keyed by `[CallerFilePath]` + `[CallerLineNumber]`. The expression you pass counts too, so two different calls may share a line or a `a ? b : c`. Repeats of the *same* call can't be told apart: pass `key: itemId.ToString()` when a call runs inside a `@foreach` loop or in a helper method you call more than once per render. The key adds to the call site, so several calls in one loop body can use the same item key.
 
 ### Mastering the `LIVESET001` Exhaustive-Dependencies Analyzer
 
-`LiveSet.Blazor` bundles a Roslyn analyzer (`LIVESET001`) modeled on React's `exhaustive-deps`. Because `UseLiveQuery(() => ...)` builds the reactive pipeline **once** (unless `dependencies:` changes), capturing a plain mutable field or `[Parameter]` directly inside the lambda would freeze its initial value.
+`LiveSet.Blazor` bundles a Roslyn analyzer (`LIVESET001`) modeled on React's `exhaustive-deps`. Because `LiveQuery(() => ...)` builds the reactive pipeline **once** (unless `dependencies:` changes), capturing a plain mutable field or `[Parameter]` directly inside the lambda would freeze its initial value.
 
 - **Preferred fix (zero pipeline rebuilds):** Wrap the parameter or field in `var filter = UseReactiveVar(_filter);` and either reference `filter.Value` inside an expression-backed `table.Where(x => x.Tag == filter.Value)` or pass `filter` as a reactive stream (`stream.Where(filter, (x, f) => ...)`). LiveSet updates the filter dynamically without tearing down joins or subset leases!
 - **Alternative fix (pipeline rebuild on change):** Pass `dependencies: _selectedTab` (or a tuple `dependencies: (_tab, _includeArchived)`), which tears down and recreates the query pipeline whenever the dependency tuple changes.
@@ -493,7 +536,7 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 
 ```csharp
 var runId = _runId;
-var answers = UseLiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
+var answers = LiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
 if (answers.IsLoading) { /* spinner */ }
 ```
 
@@ -502,7 +545,7 @@ if (answers.IsLoading) { /* spinner */ }
 ```csharp
 var runId = _runId;
 var search = UseReactiveVar(_search);
-var answers = UseLiveQuery(
+var answers = LiveQuery(
     () => Answers.Where(a => a.RunId == runId && a.Text.Contains(search.Value)),
     dependencies: runId);
 ```
@@ -525,7 +568,7 @@ To eliminate loading flashes when transitioning from Blazor Static SSR prerender
     protected override void OnInitialized()
     {
         UsePersistedTable(Todos);
-        _todos = UseLiveQuery(Todos, order: LiveOrder.By((Todo t) => t.CreatedAt));
+        _todos = LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.CreatedAt));
     }
 
     protected override async Task OnInitializedAsync()

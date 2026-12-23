@@ -4,7 +4,7 @@ using LiveSet.Blazor.Internal;
 namespace LiveSet.Blazor;
 
 /// <summary>
-/// The live state of a single row watched by key (<c>UseLiveRow</c>), kept up to date on the component's renderer.
+/// The live state of a single row watched by key (<c>LiveRow</c>), kept up to date on the component's renderer.
 /// </summary>
 /// <typeparam name="TRow">The row type.</typeparam>
 public abstract class LiveRow<TRow>

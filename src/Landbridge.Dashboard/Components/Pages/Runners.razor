@@ -5,10 +5,10 @@
 @inject ServerApiClient Api
 
 @{
-    var runners = UseLiveQuery(
+    var runners = LiveQuery(
         () => Db.Runners.Select(RunnerFleetItem.FromRow),
         order: RunnerFleetItem.ByLabelOrder);
-    var activeSessions = UseLiveQuery(
+    var activeSessions = LiveQuery(
         () => Db.Sessions
             .Filter(static s => s.DesiredState == "running")
             .Select(static s => new RunningSessionRef(s.Id, s.RunnerId)));

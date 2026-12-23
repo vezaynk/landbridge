@@ -2023,9 +2023,18 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Contains("'ProjectId'", diagnostics[1].GetMessage(), StringComparison.Ordinal);
     }
 
+    /// <summary>Analyzes the source as written (with the earlier Use… names) and with the current names, which must agree.</summary>
     private static async Task<ImmutableArray<Diagnostic>> GetAnalyzerDiagnosticsAsync(
         string source,
         string filePath = "/src/TestComponent.cs")
+    {
+        var renamed = System.Text.RegularExpressions.Regex.Replace(source, @"\bUseLive(Query|Row|Value)\b", "Live$1");
+        var results = await Task.WhenAll(AnalyzeAsync(source, filePath), AnalyzeAsync(renamed, filePath));
+        Assert.Equal(results[0].Select(static d => d.GetMessage()), results[1].Select(static d => d.GetMessage()));
+        return results[0];
+    }
+
+    private static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(string source, string filePath)
     {
         var syntaxTree = CSharpSyntaxTree.ParseText(
             source,
