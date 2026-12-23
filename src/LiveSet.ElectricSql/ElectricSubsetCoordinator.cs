@@ -27,7 +27,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private readonly IElectricClient _client;
     private readonly ShapeStreamOptions _changesOnlyOptions;
     private readonly JsonTypeInfo<TRow> _typeInfo;
-    private readonly ElectricEnumFormatter _enums;
+    private ElectricEnumFormatter _enums;
     private readonly Func<TRow, TKey> _keySelector;
     private readonly TimeProvider _time;
 
@@ -82,7 +82,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         _client = client;
         _changesOnlyOptions = changesOnlyOptions;
         _typeInfo = typeInfo;
-        _enums = new ElectricEnumFormatter(typeInfo);
+        _enums = new ElectricEnumFormatter(typeInfo, _columnResolver.ToJsonName);
         _keySelector = keySelector;
         _time = time;
     }
@@ -122,6 +122,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         lock (_gate)
         {
             _columnResolver = resolver;
+            _enums = new ElectricEnumFormatter(_typeInfo, resolver.ToJsonName);
         }
     }
 
@@ -207,7 +208,13 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         ArgumentNullException.ThrowIfNull(onSnapshot);
         ArgumentNullException.ThrowIfNull(onError);
 
-        var (alwaysEmpty, isWhereExact, subsetParams) = ElectricSubsetTranslator.TranslateCore(subset, _enums);
+        ElectricEnumFormatter enums;
+        lock (_gate)
+        {
+            enums = _enums;
+        }
+
+        var (alwaysEmpty, isWhereExact, subsetParams) = ElectricSubsetTranslator.TranslateCore(subset, enums);
         if (alwaysEmpty)
         {
             onSnapshot([]);

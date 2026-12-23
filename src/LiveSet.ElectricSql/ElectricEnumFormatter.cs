@@ -8,7 +8,7 @@ namespace LiveSet.ElectricSql;
 /// name (for example with <c>JsonStringEnumConverter</c>) means the column holds names, so the filter must send the name;
 /// sending the number matches nothing on a text column and is an error on a Postgres enum.
 /// </summary>
-internal sealed class ElectricEnumFormatter(JsonTypeInfo rowContract)
+internal sealed class ElectricEnumFormatter(JsonTypeInfo rowContract, Func<string, string> toJsonName)
 {
     public bool TryFormat(string column, Enum value, out string formatted, out bool isName)
     {
@@ -17,9 +17,10 @@ internal sealed class ElectricEnumFormatter(JsonTypeInfo rowContract)
         try
         {
             var options = rowContract.Options;
+            var jsonName = toJsonName(column);
             foreach (var property in rowContract.Properties)
             {
-                if (property.CustomConverter is { } converter && string.Equals(property.Name, column, StringComparison.Ordinal))
+                if (property.CustomConverter is { } converter && string.Equals(property.Name, jsonName, StringComparison.Ordinal))
                 {
                     options = new JsonSerializerOptions(options);
                     options.Converters.Insert(0, converter);

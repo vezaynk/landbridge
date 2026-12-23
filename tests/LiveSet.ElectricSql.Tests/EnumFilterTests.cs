@@ -14,16 +14,23 @@ public sealed partial class EnumFilterTests
     public sealed record Invoice(
         int Id,
         [property: JsonConverter(typeof(JsonStringEnumConverter<Status>))] Status ByName,
-        Status ByNumber);
+        Status ByNumber,
+        [property: JsonConverter(typeof(JsonStringEnumConverter<Status>))] Status Mapped);
 
     [JsonSerializable(typeof(Invoice))]
     public sealed partial class InvoiceJson : JsonSerializerContext;
 
-    private static readonly ElectricEnumFormatter Enums = new(InvoiceJson.Default.Invoice);
+    private static readonly LiveColumnResolver<Invoice> Resolver = new(
+        typeof(Invoice).GetProperties(),
+        new Dictionary<string, string>(StringComparer.Ordinal) { [nameof(Invoice.Mapped)] = "invoice_status" },
+        InvoiceJson.Default.Invoice);
+
+    private static readonly ElectricEnumFormatter Enums = new(InvoiceJson.Default.Invoice, Resolver.ToJsonName);
 
     [Theory]
     [InlineData(nameof(Invoice.ByName), "Paid")]
     [InlineData(nameof(Invoice.ByNumber), "1")]
+    [InlineData("invoice_status", "Paid")]
     public void Equality_sends_the_value_as_the_column_stores_it(string column, string expected)
     {
         var (_, exact, parameters) = ElectricSubsetTranslator.TranslateCore(new LiveSubset(LiveWhereNode.Compare(column, LiveComparisonOperator.Equal, Status.Paid)), Enums);
