@@ -347,7 +347,10 @@ through `MapElectricShapes` (WASM path). The recorded upstream query strings mus
 
 A forged `handle` or `offset` is checked by Electric against the server-built shape: at worst the browser gets a 409
 or 400 for its own shape. `log` comes from the definition because it is part of shape identity in Electric, and a
-`changes_only` shape is only useful with subsets, which are gated separately.
+`changes_only` shape is only useful with subsets, which are gated separately. So an entry that allows subsets and is
+defined with the full log also serves `log=changes_only` when the browser asks for it (in both mismatch modes): the
+same shape without its initial rows, which on-demand and progressive tables stream. An entry defined `changes_only`
+never serves the full log, and is preferred when both kinds are registered for the shape.
 
 ### 6.2 Definition mismatch
 

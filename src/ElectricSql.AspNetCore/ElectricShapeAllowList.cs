@@ -135,7 +135,8 @@ public sealed class ElectricShapeOptions
     /// <summary>
     /// Subset snapshot parameters the browser may send. <see langword="null"/> (the default) rejects them with 403.
     /// A shape that allows subsets must not restrict <c>Columns</c>: subset filters could otherwise read the hidden
-    /// columns by inference.
+    /// columns by inference. Allowing subsets also lets the browser stream the shape with <c>log=changes_only</c>, as
+    /// on-demand and progressive tables do, so the server can use the same definition as the client.
     /// </summary>
     public ElectricSubsetPolicy? Subsets { get; set; }
 }

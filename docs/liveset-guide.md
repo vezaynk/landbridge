@@ -299,6 +299,10 @@ public static readonly LiveIndex<Issue, string> IssuesByStatus = LiveIndex.By((I
 var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 ```
 
+A selection that may be empty needs no cast: with `LiveIndex<Answer, Guid> ByRun` and a `Guid? _runId`, `answers.Where(ByRun.Is(_runId))` matches nothing while `_runId` is `null`.
+
+An index lookup has no `OrderBy` of its own. Pass `order:` and `limit:` to `UseLiveQuery`, or write the filter as an expression, `issues.Where(i => i.Status == activeTab).OrderByDescending(i => i.CreatedAt)`, which uses the same buckets if the index is registered with `.AddIndex(IssuesByStatus)`.
+
 > **Expression vs. delegate indexes & `null` semantics:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. Automatic `Where(r => r.AssigneeId == null)` / `LiveWhereNode.IsNull(...)` routing matches `null`-valued rows in $O(1)$, whereas explicit `index.Is(null)` continues to match nothing (spec §7.4). The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
 
 ### Point Lookups, Single-Row Streams, Optimistic Metadata & DynamicData Escape Hatch
@@ -491,6 +495,16 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 var runId = _runId;
 var answers = UseLiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
 if (answers.IsLoading) { /* spinner */ }
+```
+
+**Using both in one query.** They combine: `dependencies` for the record being viewed, a `ReactiveVar` for what the user adjusts within it. Switching runs shows the spinner; typing in the search box keeps the current rows until the new ones arrive.
+
+```csharp
+var runId = _runId;
+var search = UseReactiveVar(_search);
+var answers = UseLiveQuery(
+    () => Answers.Where(a => a.RunId == runId && a.Text.Contains(search.Value)),
+    dependencies: runId);
 ```
 
 ### Trim- & AOT-Safe Prerender Seeding

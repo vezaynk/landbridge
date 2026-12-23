@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Linq.Expressions;
 using System.Reactive.Disposables;
@@ -381,6 +382,26 @@ public static class LiveQueryExtensions
         ArgumentNullException.ThrowIfNull(selector);
         return source.Transform(selector);
     }
+
+    private const string StreamOrderBy =
+        "This query has no order of its own (it comes from an index lookup, a join or a projection). Pass order: and limit: "
+        + "to UseLiveQuery, or start from an expression: table.Where(row => row.Key == value).OrderBy(...).";
+
+    /// <summary>Not supported: here so that the compiler says what to use instead.</summary>
+    [Obsolete(StreamOrderBy, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static LiveStream<T, TKey> OrderBy<T, TKey, TProp>(this LiveStream<T, TKey> stream, Func<T, TProp> keySelector)
+        where T : notnull
+        where TKey : notnull =>
+        throw new NotSupportedException(StreamOrderBy);
+
+    /// <summary>Not supported: here so that the compiler says what to use instead.</summary>
+    [Obsolete(StreamOrderBy, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static LiveStream<T, TKey> OrderByDescending<T, TKey, TProp>(this LiveStream<T, TKey> stream, Func<T, TProp> keySelector)
+        where T : notnull
+        where TKey : notnull =>
+        throw new NotSupportedException(StreamOrderBy);
 
     /// <summary>Filters a <see cref="LiveStream{T, TKey}"/> by <paramref name="predicate"/>, keeping its tracked sources.</summary>
     public static LiveStream<T, TKey> Where<T, TKey>(this LiveStream<T, TKey> stream, Func<T, bool> predicate)

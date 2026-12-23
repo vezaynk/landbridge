@@ -18,7 +18,8 @@ app.MapElectricShapes("/electric/v1/shape", shapes => shapes
 ```
 
 - The browser can choose only an allowed shape and Electric protocol positions (`offset`, `handle`, `live`, ...).
-  `where`, `params`, `columns`, `replica` and `log` always come from the server's definition.
+  `where`, `params`, `columns`, `replica` and `log` always come from the server's definition. The one exception: on a
+  shape that allows subsets, the browser may ask for `log=changes_only` instead of `full`, as on-demand tables do.
 - By default the browser's own definition parameters must equal the server's (`ShapeDefinitionMismatch.Reject`), which
   is what the .NET client sends when both sides share the definition. Clients that don't send them use
   `ShapeDefinitionMismatch.Ignore` and address a shape by name: `/electric/v1/shape/{name}`.
