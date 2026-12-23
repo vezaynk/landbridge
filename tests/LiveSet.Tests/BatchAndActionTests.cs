@@ -1349,17 +1349,17 @@ public sealed class BatchAndActionTests
                     await ctx.WaitForTxAsync(101L);
                 });
 
-            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("B", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Value: 1)]));
-            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("B", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 101L));
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
 
             gate.TrySetResult();
             await tx.IsPersisted;
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
         }
 
         // 2. Insert {local, 1} and Update of Value + 10 as separate transactions.
@@ -1393,15 +1393,15 @@ public sealed class BatchAndActionTests
 
             var tx1 = table.Insert(new Todo(1, "local", Value: 1));
             var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 201L, 202L));
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             insertGate.TrySetResult();
             updateGate.TrySetResult();
             await Task.WhenAll(tx1.IsPersisted, tx2.IsPersisted);
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 3. Update to {Title: "A1", Value + 10}, then Update of Title to "B".
@@ -1441,22 +1441,22 @@ public sealed class BatchAndActionTests
 
             var tx1 = table.Update(1, r => r with { Title = "A1", Value = r.Value + 10 });
             var tx2 = table.Update(1, r => r with { Title = "B" });
-            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("B", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Value: 1)]));
-            Assert.Equal(("B", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("B", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 301L, 302L));
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
 
             // Finishing only the later handler while the first stays pending must keep {B, 11, true} (not {A1, 21, true}).
             gate2.TrySetResult();
             await tx2.IsPersisted;
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
 
             gate1.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
         }
 
         // 4. Same stacked updates when the later handler is ALREADY inside WaitForTxAsync(402L) before the echo arrives.
@@ -1513,12 +1513,12 @@ public sealed class BatchAndActionTests
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 402L));
             await tx2.IsPersisted;
             Assert.Equal([("B", 11, true)], observedDuringDelivery);
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
 
             source.Default.CompleteTx(401L);
             gate1.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
         }
 
         // 5. Insert {local, 1} then Update Value + 10: exact echo {local, 11}, then finishing Update first keeps {local, 11}.
@@ -1553,15 +1553,15 @@ public sealed class BatchAndActionTests
             var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "local", Value: 11)], 501L, 502L));
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             updateGate.TrySetResult();
             await tx2.IsPersisted;
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             insertGate.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 6. Insert {local, 1} then Update Value + 10 where Update is ALREADY inside WaitForTxAsync(602L) when
@@ -1598,7 +1598,7 @@ public sealed class BatchAndActionTests
             var tx1 = table.Insert(new Todo(1, "local", Value: 1));
             var tx2 = table.Update(1, r => r with { Value = r.Value + 10 });
             await updateWaiting.Task;
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             var observedAfterStaging = new List<(string Title, int Value)>();
             using var sub = table.Connect().Subscribe(cs =>
@@ -1615,16 +1615,16 @@ public sealed class BatchAndActionTests
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 602L));
             await tx2.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
+            Assert.Equal(1, Settled(scope, table).PendingCount);
             Assert.Empty(observedAfterStaging);
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(601L);
             insertGate.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
             Assert.Equal([("server", 11)], observedAfterStaging);
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 7. Insert {local, 1} blocked; Update1 (Title = "A1", Value + 10) then Update2 (Title = "B") both in WaitForTxAsync;
@@ -1676,19 +1676,19 @@ public sealed class BatchAndActionTests
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "B", Done: true, Value: 11)], 703L));
             await tx3.IsPersisted;
-            Assert.Equal(2, table.PendingCount);
-            Assert.Equal(("B", 11, false), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.Equal(("B", 11, false), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
 
             source.Default.CompleteTx(702L);
             await tx2.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("B", 11, false), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("B", 11, false), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
 
             source.Default.CompleteTx(701L);
             insertGate.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.Equal(("B", 11, true), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value, cache.Lookup(1).Value.Done));
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.Equal(("B", 11, true), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value, Settled(scope, cache).Lookup(1).Value.Done));
         }
 
         // 8. Insert {local, 1} blocked; two separate Value + 10 updates both in WaitForTxAsync;
@@ -1740,17 +1740,17 @@ public sealed class BatchAndActionTests
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 21)], 803L));
             await tx3.IsPersisted;
-            Assert.Equal(("local", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 21), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(802L);
             await tx2.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("local", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("local", 21), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(801L);
             insertGate.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(("server", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("server", 21), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 9. Insert {local, 1} blocked; Update (Title = "edited", Value + 10) in WaitForTxAsync(902L);
@@ -1789,13 +1789,13 @@ public sealed class BatchAndActionTests
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 902L));
             await tx2.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("edited", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("edited", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(901L);
             insertGate.TrySetResult();
             await tx1.IsPersisted;
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 10. Delete stacked on a still-pending Insert. OnDelete completes at once, so the
@@ -1820,17 +1820,17 @@ public sealed class BatchAndActionTests
             using var cache = table.Connect().AsObservableCache();
 
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
-            Assert.True(cache.Lookup(1).HasValue);
+            Assert.True(Settled(scope, cache).Lookup(1).HasValue);
 
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             await txIns.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
         }
 
         // 11. Echoed Insert + Update stack ({local, 11} already in synced, PendingCount == 2), followed by Delete:
@@ -1867,22 +1867,22 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
             source.Default.Upsert([new Todo(1, "local", Value: 11)]);
-            Assert.Equal(2, table.PendingCount);
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             events.Clear();
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
             Assert.Equal([ChangeReason.Remove], events);
-            Assert.Equal(2, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             updateGate.TrySetResult();
             await Task.WhenAll(txIns.IsPersisted, txUpd.IsPersisted);
-            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
             Assert.Empty(await table.PendingKeys.FirstAsync());
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
         }
 
         {
@@ -1914,22 +1914,22 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
             source.Default.Upsert([new Todo(1, "local", Value: 11)]);
-            Assert.Equal(2, table.PendingCount);
+            Assert.Equal(2, Settled(scope, table).PendingCount);
 
             var txDel = table.Delete(1);
             await deleteWaiting.Task;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.CompleteTx(1103L);
             await txDel.IsPersisted;
-            Assert.Equal(2, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             updateGate.TrySetResult();
             await Task.WhenAll(txIns.IsPersisted, txUpd.IsPersisted);
-            Assert.Equal(0, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
         }
 
         // 12. Delete completes while OnInsert is blocked; OnInsert then upserts Modified ({local, 1}) and completes ->
@@ -1959,18 +1959,18 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             await txIns.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
             Assert.Empty(await table.PendingKeys.FirstAsync());
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             // Once upstream actually deletes key 1, the tombstone prunes so a subsequent upstream upsert is visible.
             source.Default.Delete([1]);
             source.Default.Upsert([new Todo(1, "recreated", Value: 9)]);
-            Assert.Equal(("recreated", 9), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("recreated", 9), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 12b. Echoed Insert + Update ({local, 11} in synced), then a Delete that completes at once, then the upstream removal:
@@ -2003,23 +2003,23 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
             source.Default.Upsert([new Todo(1, "local", Value: 11)]);
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await table.Delete(1).IsPersisted;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
             source.Default.Delete([1]);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             await txIns.IsPersisted;
             Settle(table);
-            Assert.Equal(1, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue); // the update is still pending: still hidden
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue); // the update is still pending: still hidden
 
             updateGate.TrySetResult();
             await txUpd.IsPersisted;
             Settle(table);
-            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
         }
 
         // 13. Insert inside WaitForTxAsync(1301L), Delete already completed, then upsert {server, 1} with token 1301L ->
@@ -2051,13 +2051,13 @@ public sealed class BatchAndActionTests
             await insertWaiting.Task;
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 1301L));
             await txIns.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
             Assert.Empty(await table.PendingKeys.FirstAsync());
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
         }
 
         // 14. Insert {local, 1} and Update Value + 10 both inside WaitForTxAsync:
@@ -2095,17 +2095,17 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
             await Task.WhenAll(insWaiting.Task, updWaiting.Task);
-            Assert.Equal(("local", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("local", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1401L));
             await txIns.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(1402L);
             await txUpd.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         {
@@ -2143,13 +2143,13 @@ public sealed class BatchAndActionTests
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 1411L));
             await txIns.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1412L));
             await txUpd.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.Equal(("server", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.Equal(("server", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         // 15. Per-field retirement when a fence-satisfied Insert makes synced the base while stacked Updates stay pending:
@@ -2202,22 +2202,22 @@ public sealed class BatchAndActionTests
             var txTitle = table.Update(1, r => r with { Title = "A" });
             var txVal = table.Update(1, r => r with { Value = r.Value + 10 });
             await Task.WhenAll(insWaiting.Task, u1Waiting.Task, u2Waiting.Task);
-            Assert.Equal(("A", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("A", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1501L));
             await txIns.IsPersisted;
-            Assert.Equal(2, table.PendingCount);
-            Assert.Equal(("A", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.Equal(("A", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(1503L);
             await txVal.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("A", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("A", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "A", Value: 11)], 1502L));
             await txTitle.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.Equal(("A", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.Equal(("A", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         {
@@ -2252,17 +2252,17 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txBoth = table.Update(1, r => r with { Title = "edited", Value = r.Value + 10 });
             await Task.WhenAll(insWaiting.Task, updWaiting.Task);
-            Assert.Equal(("edited", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("edited", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1511L));
             await txIns.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("edited", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("edited", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "edited", Value: 11)], 1512L));
             await txBoth.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.Equal(("edited", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.Equal(("edited", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         {
@@ -2313,8 +2313,8 @@ public sealed class BatchAndActionTests
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 1521L));
             await txIns.IsPersisted;
-            Assert.Equal(2, table.PendingCount);
-            Assert.Equal(("A", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.Equal(("A", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(1522L);
             source.Default.CompleteTx(1523L);
@@ -2345,19 +2345,19 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             await txIns.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Upsert([new Todo(1, "local", Value: 1)]);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Delete([1]);
             source.Default.Upsert([new Todo(1, "recreated", Value: 7)]);
-            Assert.Equal(("recreated", 7), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("recreated", 7), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         {
@@ -2387,15 +2387,15 @@ public sealed class BatchAndActionTests
             await insWaiting.Task;
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.CompleteTx(1801L);
             await txIns.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Upsert([new Todo(1, "server", Value: 1)]);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
         }
 
         // 17. Derived-property multi-field update on an insert epoch when only Value is echoed ({server, 11} / {server, 21}):
@@ -2433,21 +2433,21 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txDerived = table.Update(1, r => r with { Value = r.Value + 10, Title = $"n{r.Value + 10}" });
             await Task.WhenAll(insWaiting.Task, updWaiting.Task);
-            Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("n11", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 11)], 1901L));
             await txIns.IsPersisted;
-            Assert.Equal(1, table.PendingCount);
-            Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(1, Settled(scope, table).PendingCount);
+            Assert.Equal(("n11", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             // (c) The echo of Value holds only while synced still shows it: a later server value is the lambda's input
             //     again, and so is a row that came back after the key was removed.
             Settle(table);
             source.Default.Upsert([new Todo(1, "server", Value: 5)]);
-            Assert.Equal(("n15", 15), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("n15", 15), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
             source.Default.Delete([1]);
             source.Default.Upsert([new Todo(1, "other", Value: 1)]);
-            Assert.Equal(("n11", 11), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("n11", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(1902L);
             await txDerived.IsPersisted;
@@ -2498,12 +2498,12 @@ public sealed class BatchAndActionTests
             var txFirst = table.Update(1, r => r with { Value = r.Value + 10 });
             var txDerived = table.Update(1, r => r with { Value = r.Value + 10, Title = $"n{r.Value + 10}" });
             await Task.WhenAll(insWaiting.Task, u1Waiting.Task, u2Waiting.Task);
-            Assert.Equal(("n21", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("n21", 21), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 21)], 1911L));
             await txIns.IsPersisted;
-            Assert.Equal(2, table.PendingCount);
-            Assert.Equal(("n21", 21), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(2, Settled(scope, table).PendingCount);
+            Assert.Equal(("n21", 21), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
             source.Default.CompleteTx(1912L);
             source.Default.CompleteTx(1913L);
@@ -2545,18 +2545,18 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txDel = table.Delete(1);
             await Task.WhenAll(insWaiting.Task, delWaiting.Task);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             await Task.Run(() => source.Default.Upsert([new Todo(1, "server", Value: 1)], 2001L));
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             await Task.Run(() => source.Default.Delete([1], 2002L));
             await Task.WhenAll(txIns.IsPersisted, txDel.IsPersisted);
-            Assert.Equal(0, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Upsert([new Todo(1, "recreated", Value: 9)]);
-            Assert.Equal(("recreated", 9), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("recreated", 9), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
         }
 
         {
@@ -2580,21 +2580,33 @@ public sealed class BatchAndActionTests
             var txIns = table.Insert(new Todo(1, "local", Value: 1));
             var txDel = table.Delete(1);
             await txDel.IsPersisted;
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Upsert([new Todo(1, "server", Value: 1)]);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Delete([1]);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             insertGate.TrySetResult();
             await txIns.IsPersisted;
-            Assert.Equal(0, table.PendingCount);
-            Assert.False(cache.Lookup(1).HasValue);
+            Assert.Equal(0, Settled(scope, table).PendingCount);
+            Assert.False(Settled(scope, cache).Lookup(1).HasValue);
 
             source.Default.Upsert([new Todo(1, "recreated", Value: 7)]);
-            Assert.Equal(("recreated", 7), (cache.Lookup(1).Value.Title, cache.Lookup(1).Value.Value));
+            Assert.Equal(("recreated", 7), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
+        }
+    }
+
+    /// <summary>
+    /// Waits for a thread that is still leaving the scope's gate (one that just completed a transaction, say) and for what
+    /// was delivered meanwhile. A source never waits for the gate, so a push from the test may be applied by that thread.
+    /// </summary>
+    private static T Settled<T>(IServiceScope scope, T value)
+    {
+        using (scope.ServiceProvider.GetRequiredService<LiveScope>().Enter())
+        {
+            return value;
         }
     }
 
@@ -2871,26 +2883,25 @@ public sealed class BatchAndActionTests
         var txUpd = table.Update(1, r => r with { Value = r.Value + 10 });
 
         source.Default.Upsert([new Todo(1, "local", Value: 11)]);
-        Assert.Equal(11, cache.Lookup(1).Value.Value);
+        Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
         // Upstream deletes key 1 while txIns is still pending: txIns + txUpd must remain visible.
         source.Default.Delete([1]);
-        Assert.True(cache.Lookup(1).HasValue);
-        Assert.Equal(11, cache.Lookup(1).Value.Value);
+        Assert.True(Settled(scope, cache).Lookup(1).HasValue);
+        Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
         // Single-property Case 17c: settle txIns, echo txUpd at 11, then push server 5 -> must replay +10 -> 15.
         source.Default.Upsert([new Todo(1, "server", Value: 11)]);
         insertGate.SetResult();
         await txIns.IsPersisted;
-        Settle(table);
-        Assert.Equal(11, cache.Lookup(1).Value.Value);
+        Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
         source.Default.Upsert([new Todo(1, "server", Value: 5)]);
-        Assert.Equal(15, cache.Lookup(1).Value.Value);
+        Assert.Equal(15, Settled(scope, cache).Lookup(1).Value.Value);
 
         source.Default.Delete([1]);
         source.Default.Upsert([new Todo(1, "other", Value: 1)]);
-        Assert.Equal(11, cache.Lookup(1).Value.Value);
+        Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
         updateGate.SetResult();
         await txUpd.IsPersisted;

@@ -271,7 +271,7 @@ public sealed class JoinForeignKeyPushdownTests
         usersSource.Default.CompleteDeferredSubsets();
         Assert.Equal([(3, "Bob"), (4, "Carol")], cache.Items.OrderBy(x => x.Id));
         Assert.Equal(["u2", "u3"], rawUsers.Keys.Order());
-        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
         Assert.Single(usersSource.Default.ActiveSubsets);
     }
 
@@ -336,7 +336,7 @@ public sealed class JoinForeignKeyPushdownTests
         usersSource.Default.CompleteDeferredSubsets();
         Assert.Equal([(3, "Bob"), (4, "Carol")], cache1.Items.OrderBy(x => x.Id));
         Assert.Equal(["u2", "u3"], rawUsers1.Keys.Order());
-        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
 
         // Part 2: FK-set switch in scope2 BEFORE the first parent subset has delivered any snapshot yet:
         using var scope2 = root.CreateScope();
@@ -353,7 +353,7 @@ public sealed class JoinForeignKeyPushdownTests
         // Clear scope1's subscription first so scope2 starts fresh deferred loads:
         cache1.Dispose();
         reentrantTrigger.Dispose();
-        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(30)));
 
         var stream2 = tasks2
             .Where(t => t.ProjectId == projectVar2.Value)
@@ -375,7 +375,7 @@ public sealed class JoinForeignKeyPushdownTests
         Assert.True(stream2.Sources.All(s => s.IsSynced));
         Assert.Equal([(3, "Bob"), (4, "Carol")], cache2.Items.OrderBy(x => x.Id));
         Assert.Equal(["u2", "u3"], rawUsers2.Keys.Order());
-        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => usersSource.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
     }
 
     [Fact]

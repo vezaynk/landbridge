@@ -510,7 +510,7 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 |---|---|
 | `LiveQuery(table, order?, limit?)` | Subscribes to all effective rows of `table` and exposes `Items`, `IsLoading`, `Error`, and `WaitForLoadAsync()`. |
 | `LiveQuery(() => stream, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
-| `LiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when `rowKey` changes. |
+| `LiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when a later call passes another `rowKey` (so call it in `OnParametersSet` if the key is a parameter). |
 | `LiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`). |
 | `UseReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
 | `UsePacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
@@ -580,6 +580,8 @@ To eliminate loading flashes when transitioning from Blazor Static SSR prerender
     }
 }
 ```
+
+A query created in `OnParametersSet` doesn't exist yet in `OnInitializedAsync`: await its `WaitForLoadAsync()` in `OnParametersSetAsync` instead.
 
 During prerendering, `LiveSeedState` serializes synced rows and the connector's resume token (such as ElectricSQL's `handle` + `offset`) into `PersistentComponentState` using your source-generated `JsonTypeInfo<TRow>`. When the interactive circuit or WASM runtime boots, the table displays the seeded rows immediately while staying `IsSynced = false` until its own live source catches up from the resume token (`LiveSet.Fetch` is the exception: a seeded lease reports `IsSynced = true` immediately while the shared pull revalidates in the background).
 

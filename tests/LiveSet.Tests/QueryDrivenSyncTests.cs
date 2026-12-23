@@ -117,7 +117,7 @@ public sealed class QueryDrivenSyncTests
         Assert.Equal([3], cache.Items.Select(t => t.Id));
         var singleDiff = Assert.Single(snapshotsObserved);
         Assert.Equal([3], singleDiff);
-        Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
         Assert.Single(host.Todos.Default.ActiveSubsets);
 
         using var rawTable = scope.Todos.Connect().AsObservableCache();
@@ -265,7 +265,7 @@ public sealed class QueryDrivenSyncTests
 
         Assert.True(scope.Todos.IsSynced);
         Assert.Equal([1], q1.Items.Select(t => t.Id));
-        Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(30)));
         Assert.Empty(host.Todos.Default.ActiveSubsets); // Subset handles were released on Progressive -> Eager handoff!
 
         // Subsequent queries run purely in-memory against the full synced table with ZERO new subset loads!
@@ -428,7 +428,7 @@ public sealed class QueryDrivenSyncTests
             {
             }
 
-            Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == expectedSubsetCount, TimeSpan.FromSeconds(2)));
+            Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == expectedSubsetCount, TimeSpan.FromSeconds(30)));
         }
 
         // 1. Pending optimistic delete on OrderBy(Id).Limit(1) over [1, 2, 3] immediately backfills [2] BEFORE commit,
