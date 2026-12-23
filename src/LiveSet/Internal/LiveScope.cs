@@ -151,7 +151,7 @@ internal sealed class LiveScope
         {
             RunAfterExit(afterExit);
 
-            // Work queued between RunQueued and Exit found the gate taken; pick it up now.
+            // Work queued since RunQueued started found the gate taken; pick it up now.
             DrainIfFree();
         }
     }
@@ -252,44 +252,52 @@ internal sealed class LiveScope
     // Either the enqueuer finds the gate free after the holder left, or the holder sees the work in its last check.
     private void DrainIfFree()
     {
-        while (HasWork && _lock.TryEnter())
+        if (!HasWork || !_lock.TryEnter())
         {
-            _depth++;
-            List<Action>? afterExit;
-            try
-            {
-                RunQueued();
-            }
-            finally
-            {
-                _depth--;
-                afterExit = TakeAfterExit();
-                _lock.Exit();
-            }
+            return;
+        }
 
-            RunAfterExit(afterExit);
+        _depth++;
+        List<Action>? afterExit;
+        try
+        {
+            RunQueued();
+        }
+        finally
+        {
+            _depth--;
+            afterExit = TakeAfterExit();
+            _lock.Exit();
+        }
+
+        RunAfterExit(afterExit);
+
+        // One pass only: under a feed that never pauses there is always more, and this thread has its own work to get
+        // back to. The rest goes to the thread pool, and threads waiting for the gate get their turn in between.
+        if (HasWork)
+        {
+            ScheduleTurn(null);
         }
     }
 
     private bool HasWork => !_queue.IsEmpty || !_deferred.IsEmpty;
 
-    /// <summary>Runs every queued delivery, then deferred work, until both are empty (deferred work may post).</summary>
+    /// <summary>
+    /// Runs the deliveries queued so far, then deferred work until there is none. Deliveries that arrive meanwhile are
+    /// left for the next pass: other threads can post faster than this one runs them, and it would never finish.
+    /// </summary>
     private void RunQueued()
     {
-        do
+        RunDeliveries();
+        while (_deferred.TryDequeue(out var work))
         {
-            RunDeliveries();
-            while (_queue.IsEmpty && _deferred.TryDequeue(out var work))
-            {
-                RunContained(work);
-            }
+            RunContained(work);
         }
-        while (HasWork);
     }
 
     private void RunDeliveries()
     {
-        while (_queue.TryDequeue(out var work))
+        for (var n = _queue.Count; n > 0 && _queue.TryDequeue(out var work); n--)
         {
             RunContained(work);
         }
