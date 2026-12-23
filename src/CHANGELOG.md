@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.4](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.3...nuget-v0.1.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **browser-storage:** keep other tabs' rows when saving to localStorage ([#456](https://github.com/vezaynk/landbridge/issues/456)) ([f29c684](https://github.com/vezaynk/landbridge/commit/f29c68422d91d805fbc897d3b7647a331c92bb5e))
+* client feedback on shape setup, nullable index lookups and ordering ([#458](https://github.com/vezaynk/landbridge/issues/458)) ([5cbe5b6](https://github.com/vezaynk/landbridge/commit/5cbe5b6c3f19958de0dbee3b551c35d14d593140))
+* don't hold a thread at the scope gate while a source keeps posting ([#457](https://github.com/vezaynk/landbridge/issues/457)) ([052de01](https://github.com/vezaynk/landbridge/commit/052de01c228d76d9fa1ec9d659b63552c40b138b))
+
 ## [0.1.3](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.2...nuget-v0.1.3) (2026-12-23)
 
 
