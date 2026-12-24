@@ -12,6 +12,35 @@ public sealed class VisibleFailureTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task FirstLoadThatTimesOut_IsLogged(bool onDemand)
+    {
+        var log = new LogCapture();
+        var services = new ServiceCollection();
+        services.AddLogging(b => b.AddProvider(log).SetMinimumLevel(LogLevel.Debug));
+        services.AddLiveSet().AddTable<Todo, int>(r => r.Id, t =>
+        {
+            t.Fetch(async (_, _) =>
+            {
+                await TimedOutRequest.SendAsync();
+                return (IEnumerable<Todo>)[];
+            });
+            if (onDemand)
+            {
+                t.OnDemand();
+            }
+        });
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        using var rows = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().Query().Subscribe(_ => { });
+
+        var entry = await log.NextAsync();
+        Assert.Equal(LogLevel.Warning, entry.Level);
+        Assert.IsType<TaskCanceledException>(entry.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task FailedFirstLoad_IsLogged(bool onDemand)
     {
         var log = new LogCapture();

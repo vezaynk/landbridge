@@ -40,3 +40,22 @@ internal sealed class LogCapture : ILoggerProvider, ILogger
     {
     }
 }
+
+/// <summary>A request that a real <see cref="HttpClient.Timeout"/> ends: its exception carries a cancelled token.</summary>
+internal static class TimedOutRequest
+{
+    public static async Task SendAsync()
+    {
+        using var http = new HttpClient(new Hangs()) { Timeout = TimeSpan.FromMilliseconds(20) };
+        using var response = await http.GetAsync(new Uri("http://localhost/"));
+    }
+
+    private sealed class Hangs : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("not reached");
+        }
+    }
+}
