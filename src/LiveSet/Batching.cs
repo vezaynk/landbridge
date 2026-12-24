@@ -175,8 +175,8 @@ public interface ILiveTableBatch<TRow, in TKey>
     void Insert(TRow row);
 
     /// <summary>
-    /// Stages an optimistic update. <paramref name="change"/> must be pure, deterministic, and preserve the row key because
-    /// LiveSet may replay it as synced rows change while the transaction is pending.
+    /// Stages an optimistic update. <paramref name="change"/> must be pure and keep the row's key: LiveSet runs it again if
+    /// an earlier change it was made on fails to save.
     /// </summary>
     void Update(TKey key, Func<TRow, TRow> change);
 
@@ -201,8 +201,8 @@ public interface ILiveTransactionBuilder
         where TKey : notnull;
 
     /// <summary>
-    /// Stages an optimistic update on <paramref name="table"/>. <paramref name="change"/> must be pure and deterministic
-    /// because LiveSet may replay it as synced rows change while the transaction is pending.
+    /// Stages an optimistic update on <paramref name="table"/>. <paramref name="change"/> must be pure and keep the row's
+    /// key: LiveSet runs it again if an earlier change it was made on fails to save.
     /// </summary>
     void Update<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey key, Func<TRow, TRow> change)
         where TRow : notnull

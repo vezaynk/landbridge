@@ -229,7 +229,7 @@ public interface ILiveTable<TRow, TKey> where TKey : notnull
     Optional<TRow> Lookup(TKey key);
 
     LiveTransaction Insert(TRow row);
-    LiveTransaction Update(TKey key, Func<TRow, TRow> change);   // must be pure; replayed on recompute (§6.3)
+    LiveTransaction Update(TKey key, Func<TRow, TRow> change);   // must be pure (§6.3)
     LiveTransaction Delete(TKey key);
 }
 
@@ -280,29 +280,41 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
 
 ### 6.3 Overlay rules
 
-TanStack overlays a stored full row; LiveSet replays the pending mutations, so a rollback in the middle of a stack is
-exact.
+TanStack overlays a stored full row; LiveSet overlays what each pending mutation changed, so other columns stay live and
+a rollback in the middle of a stack is exact.
 
-- **Stored intent.** An insert stores its row; an update stores its `change` lambda; a delete stores a tombstone. Each
+- **Stored intent.** An insert stores its row; an update runs its `change` lambda once and stores the properties it
+  changed with their new values (its *patch*), plus the lambda for the rollback below; a delete stores a tombstone. Each
   also records `Modified` at creation time for the handler (§6.2).
 - **Recompute.** The effective row for a key with active transactions is computed from the synced row (or none) by
   applying the active transactions in order (creation time, then sequence number):
   - insert → its row (replacing whatever is there);
-  - update → `change(current)`; skipped if there is no current row (the row was deleted upstream or by an earlier
+  - update → `current` with its patch; skipped if there is no current row (the row was deleted upstream or by an earlier
     tombstone);
   - delete → no row.
 
   A key is recomputed whenever its synced row changes or a transaction on it is added, completes or fails, and the
   result is published only if it differs (row comparer).
 - **Consequence.** Synced changes to columns a pending update doesn't touch become visible immediately (TanStack hides
-  them until the overlay drops). Update lambdas must be pure and cheap; they run on every recompute of their key.
+  them until the overlay drops). A synced row that already contains the update looks the same as one that doesn't, so
+  LiveSet never has to guess which it is: a relative update (`Value + 1`) can't be applied twice. A concurrent change to a
+  column the update did touch stays hidden until the transaction ends. Setting a column to the value it already has is
+  not a change.
+- **Rows a patch can't express.** If setting properties on the row before doesn't give the row after (get-only values,
+  private fields, scalar rows), the update has no patch and every recompute runs `change(current)`.
 - **Example.** Synced `{ Title = "A", Done = false }`; Tx1 sets `Done = true`; Tx2 sets `Title = "B"`; Tx1 fails. The
-  overlay replays only Tx2 over the synced row: `{ Title = "B", Done = false }`.
+  overlay keeps only Tx2 over the synced row: `{ Title = "B", Done = false }`.
 - **Rollback.** When a transaction fails (handler throws, fence times out, the resolved source changes), it is removed, and so is
   every other transaction still in `Pending` state that touches any of its keys (one level, no cascade); when a step of a
   `LiveDraftTransaction` is cascaded this way, the draft coordinator rolls back all sibling steps of that draft across
-  every touched table so a draft never tears partially. Affected keys are then recomputed.
-- **Stacking.** Several transactions on one key coexist; each drops independently when it completes or fails.
+  every touched table so a draft never tears partially. The updates made after it on the same key are made again as if
+  it had never been: each lambda runs on the synced row as it was when that update was made, with the other mutations then
+  pending over it, and that gives its new patch. (The synced row of now may already contain the update.)
+  Affected keys are then recomputed.
+- **Stacking.** Several transactions on one key coexist; each drops independently when it completes or fails. One that
+  completes before an earlier one keeps its values for the columns both changed until the earlier one ends too, so the
+  older value doesn't come back. (Without a patch, that holds for changes that set a value; one that adds to it can't be told from the
+  synced row that has it.)
 
 ### 6.4 Handoff
 
@@ -438,7 +450,7 @@ it once and query with `Where(index.Is(value))` on a table, with a fixed value o
 ```csharp
 static readonly LiveIndex<Todo, Guid> ByProject = LiveIndex.By((Todo t) => t.ProjectId);
 
-todos.Where(ByProject.Is(projectId));   // LiveStream<Todo, Guid>
+todos.Where(ByProject.Is(projectId));   // LiveIndexQuery<Todo, Guid>: Where, OrderBy, Take, Skip
 todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 ```
 
@@ -455,6 +467,8 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
   | Switch a reactive value | ~3.3 ms / ~16 ms | ~0.01 ms / ~0.1 ms |
 
   It does not help a query that matches a large share of the table: the change is that large either way.
+- **Work per change.** Every engine applies a change to the rows it holds (`QueryResult`): a query re-evaluates all its
+  rows only when its own parameters change. An index that doesn't fit a query costs that query nothing.
 - **Lifetime.** Each table builds an index the first time a query on it uses the index, shares it between all such
   queries, and drops it when the last one unsubscribes. Identity is the `LiveIndex` instance, so share one (a
   `static readonly` field) rather than creating one per query.

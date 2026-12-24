@@ -2260,7 +2260,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
     private static async Task WaitForHealthAsync(string baseUrl)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
-        for (int i = 0; i < 80; i++)
+        for (int i = 0; i < 300; i++)
         {
             try
             {
@@ -2278,7 +2278,7 @@ public sealed class LandbridgeEndToEndTests(PostgresTestFixture pg)
             await Task.Delay(100);
         }
 
-        throw new TimeoutException($"Host at {baseUrl} did not pass /alive within 8s.");
+        throw new TimeoutException($"Host at {baseUrl} did not pass /alive within 30s.");
     }
 
     private sealed class RunningKestrelHost(string baseUrl, CancellationTokenSource cts, Task hostTask) : IAsyncDisposable

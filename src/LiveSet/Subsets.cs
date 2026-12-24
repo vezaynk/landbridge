@@ -22,14 +22,16 @@ public sealed class LiveSubsetOptions
 {
     /// <summary>
     /// When <see langword="true"/>, any expression fragment in a table-head <c>Where</c> or <c>OrderBy</c> that cannot be
-    /// translated to <see cref="LiveSubset"/> throws <see cref="LiveSubsetTranslationException"/> instead of broadening
-    /// conservatively to client-side evaluation. Default <see langword="false"/>.
+    /// translated to <see cref="LiveSubset"/>, or a <c>Limit</c> or <c>Offset</c> the source can't apply because of the
+    /// table's key, throws <see cref="LiveSubsetTranslationException"/> instead of broadening conservatively to client-side
+    /// evaluation. Default <see langword="false"/>.
     /// </summary>
     public bool Strict { get; set; }
 
     /// <summary>
     /// Optional diagnostic callback invoked whenever a fragment of a table-head <c>Where</c> or <c>OrderBy</c> expression
-    /// cannot be pushed down and is broadened conservatively for in-memory evaluation. When not set (and
+    /// cannot be pushed down and is broadened conservatively for in-memory evaluation, or a <c>Limit</c> or <c>Offset</c>
+    /// can't because of the table's key. When not set (and
     /// <see cref="Strict"/> is off), each such fragment is logged once as a warning.
     /// </summary>
     public Action<LiveUntranslatedFragment>? OnUntranslated { get; set; }

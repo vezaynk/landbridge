@@ -170,13 +170,14 @@ public static class LiveIndexExtensions
     /// throws <see cref="InvalidOperationException"/> if a delegate-only <see cref="LiveIndex{TRow, TValue}"/> is used on
     /// an <see cref="LiveSyncMode.OnDemand"/> table.
     /// </summary>
-    public static LiveStream<TRow, TKey> Where<TRow, TKey, TValue>(
+    public static LiveIndexQuery<TRow, TKey> Where<TRow, TKey, TValue>(
         this ILiveTable<TRow, TKey> table, LiveIndexMatch<TRow, TValue> match)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(match);
+        var rowComparer = (table as ILiveSubsetTable<TRow, TKey>)?.RowComparer ?? EqualityComparer<TRow>.Default;
         if (table is ILiveSubsetTable<TRow, TKey> subsetTable && subsetTable.SyncMode != LiveSyncMode.Eager)
         {
             if (match.Index.Expression is not { } selectorExpr)
@@ -187,16 +188,19 @@ public static class LiveIndexExtensions
                         $"A delegate-based LiveIndex<{typeof(TRow).Name}, {typeof(TValue).Name}> operates only on in-memory rows and cannot load subsets on an OnDemand table. Declare the index with LiveIndex.By(row => row.Property) or query with table.Where(row => ...) so equality subsets can be pushed down.");
                 }
 
-                return new LiveStream<TRow, TKey>(
+                return new LiveIndexQuery<TRow, TKey>(
                     LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value),
-                    [table]);
+                    [table],
+                    rowComparer);
             }
 
             LiveSubsetTranslator.ValidateIndexSelector(selectorExpr, subsetTable.ColumnResolver, subsetTable.SubsetOptions);
-            return BuildSubsetIndexedStream(table, subsetTable, match, selectorExpr);
+            var loaded = BuildSubsetIndexedStream(table, subsetTable, match, selectorExpr);
+            return new LiveIndexQuery<TRow, TKey>(loaded.Changes, loaded.Sources, rowComparer);
         }
 
-        return new LiveStream<TRow, TKey>(LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value), [table]);
+        return new LiveIndexQuery<TRow, TKey>(
+            LiveIndexHost<TRow, TKey, TValue>.For(table, match.Index, table.Connect).Lookup(match.Value), [table], rowComparer);
     }
 
     private readonly record struct IndexSubsetLease<TValue>(IDisposable? Handle, LiveSubset? Subset, TValue? LookupValue);
@@ -1579,7 +1583,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
             Exception? firstFailure;
             bool publishFailure;
             long batchVersion;
-            List<(WatcherEntry[] Watchers, Dictionary<TKey, TRow>? Snapshot, HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>? deliveries = null;
+            List<(WatcherEntry[] Watchers, Dictionary<TKey, TRow>? Present, HashSet<TKey> Touched, HashSet<TKey>? Updated, HashSet<TKey>? Refreshed)>? deliveries = null;
             List<(MultiWatcherEntry Watcher, List<LiveIndexRowDelta<TRow, TKey>> Deltas)>? multiDeliveries = null;
 
             lock (_dataGate)
@@ -1750,10 +1754,20 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
                     {
                         if (_watchers.TryGetValue(slot, out var list) && list.Count > 0)
                         {
-                            var snapshot = _groups.TryGetValue(slot, out var group) && group.Count > 0
-                                ? new Dictionary<TKey, TRow>(group)
-                                : null;
-                            deliveries.Add((list.ToArray(), snapshot, delta.Touched, delta.Updated, delta.Refreshed));
+                            // Only the rows that changed: copying the group would make every change cost its size.
+                            Dictionary<TKey, TRow>? present = null;
+                            if (_groups.TryGetValue(slot, out var group))
+                            {
+                                foreach (var key in delta.Touched)
+                                {
+                                    if (group.TryGetValue(key, out var row))
+                                    {
+                                        (present ??= [])[key] = row;
+                                    }
+                                }
+                            }
+
+                            deliveries.Add((list.ToArray(), present, delta.Touched, delta.Updated, delta.Refreshed));
                         }
                     }
                 }
@@ -1780,7 +1794,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
             if (deliveries is not null)
             {
-                foreach (var (watchers, snapshot, touched, updated, refreshed) in deliveries)
+                foreach (var (watchers, present, touched, updated, refreshed) in deliveries)
                 {
                     foreach (var entry in watchers)
                     {
@@ -1791,7 +1805,7 @@ internal sealed class LiveIndexHost<TRow, TKey, TValue>
 
                         if (entry.IsActive)
                         {
-                            entry.Callback(entry, batchVersion, snapshot, touched, updated, refreshed);
+                            entry.Callback(entry, batchVersion, present, touched, updated, refreshed);
                         }
                     }
                 }

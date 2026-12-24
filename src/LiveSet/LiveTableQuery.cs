@@ -644,6 +644,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var effectiveOffset = _offset ?? directSubset?.Offset;
         var hasSlice = effectiveLimit is not null || effectiveOffset is > 0;
         var canPushSlice = allOrdersPushable && !whereWasBroadened && (!hasSlice || keyColumn is not null);
+        if (hasSlice && keyColumn is null && allOrdersPushable && !whereWasBroadened)
+        {
+            // Otherwise the rows of the whole table arrive without a word.
+            LiveSubsetTranslator.ReportUntranslated([WithheldSlice(resolver)], options);
+        }
+
         if (canPushSlice && hasSlice && keyColumn is not null)
         {
             var alreadyIncludesKey = false;
@@ -699,6 +705,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         return (new LiveSubset(whereNode, pushOrder, pushLimit, pushOffset), combinedFilter, extraClauses);
     }
+
+    private static LiveUntranslatedFragment WithheldSlice(LiveColumnResolver<TRow> resolver) => new(
+        Expression.Parameter(typeof(int), "Limit/Offset"),
+        KeyPropertySource.WhyNoOrder(typeof(TKey), resolver.EqualityKeyColumn is not null));
 
     private bool TryResolveSingleInMemoryPrimaryOrder(
         ILiveSubsetTable<TRow, TKey>? subsetTable,
@@ -912,9 +922,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         if (effectiveLimit is not null || effectiveOffset is > 0)
         {
-            var keySelector = subsetTable?.KeySelector;
             var rowComparer = subsetTable is not null ? subsetTable.RowComparer : EqualityComparer<TRow>.Default;
-            stream = ApplyWindowOperator(stream, Order, effectiveOffset ?? 0, effectiveLimit, keySelector, rowComparer);
+            stream = ApplyWindowOperator(stream, Order, effectiveOffset ?? 0, effectiveLimit, rowComparer);
         }
 
         return stream;
@@ -947,7 +956,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             var stopped = false;
 
             var all = new Dictionary<TKey, TRow>(keyComparer);
-            var emitted = new Dictionary<TKey, TRow>(keyComparer);
+            var result = new QueryResult<TRow, TKey>(rowComparer);
 
             LiveSubset? latestSubset = _directSubset;
             object?[] latestSnap = [];
@@ -1147,46 +1156,14 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 if (activeKind == EagerUpstreamKind.RegisteredOrderedWindow)
                 {
                     // WatchOrderedWindow already enforces range, residual predicate, ordering, offset, and limit!
-                    var windowTarget = new Dictionary<TKey, TRow>(all, keyComparer);
-                    return DiffSnapshots(emitted, windowTarget, rowComparer);
+                    return result.Show(all);
                 }
 
-                var pred = boundPredicate;
                 var activeDs = latestSubset;
-                var effLimit = _limit ?? activeDs?.Limit;
-                var effOffset = _offset ?? activeDs?.Offset;
-                var hasWin = effLimit is not null || effOffset is > 0;
-                Dictionary<TKey, TRow> target;
-
-                if (!hasWin)
-                {
-                    target = new Dictionary<TKey, TRow>(keyComparer);
-                    foreach (var (k, r) in all)
-                    {
-                        if (pred is null || pred(r))
-                        {
-                            target[k] = r;
-                        }
-                    }
-                }
-                else
-                {
-                    var matching = new List<(TKey Key, TRow Row)>();
-                    foreach (var (k, r) in all)
-                    {
-                        if (pred is null || pred(r))
-                        {
-                            matching.Add((k, r));
-                        }
-                    }
-
-                    var effOrder = Order ?? (activeDs is { OrderBy.Count: > 0 } ds
-                        ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
-                        : null);
-                    target = SliceWindow(matching, effOrder, effOffset ?? 0, effLimit, keyComparer);
-                }
-
-                return DiffSnapshots(emitted, target, rowComparer);
+                var effOrder = Order ?? (activeDs is { OrderBy.Count: > 0 } ds
+                    ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
+                    : null);
+                return result.Reset(all, boundPredicate, effOrder, _offset ?? activeDs?.Offset ?? 0, _limit ?? activeDs?.Limit);
             }
 
             void ApplyParameterUpdate(Action updateUnderGate, bool publishReactiveOrder = false)
@@ -1398,7 +1375,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                         ApplyChangesToDictionary(all, changes);
                                         if (!suppressUpstreamAutoEmit)
                                         {
-                                            var diff = RecomputeFromCandidatesUnderGate();
+                                            var diff = result.CanApply ? result.Apply(changes) : RecomputeFromCandidatesUnderGate();
                                             if (diff is { Count: > 0 })
                                             {
                                                 EnqueueDelivery(diff);
@@ -1577,7 +1554,13 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var stopped = false;
 
         var upstreamRows = new Dictionary<TKey, TRow>(keyComparer);
-        var emitted = new Dictionary<TKey, TRow>(keyComparer);
+        var result = new QueryResult<TRow, TKey>(rowComparer);
+
+        // A snapshot loaded again: its rows arrive as changes, so the result only has to be brought up to date.
+        var noChanges = new ChangeSet<TRow, TKey>();
+
+        // What the result was last evaluated for. A change to the rows alone is then applied without evaluating it again.
+        (Func<TRow, bool>? Filter, LiveSubset Subset, LiveSubset? Direct)? evaluatedFor = null;
 
         IDisposable? rowsSub = null;
         IDisposable? overlaySub = null;
@@ -1647,6 +1630,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             activeRowSourceKind = EagerUpstreamKind.FullTable;
             activeRowSourceIndex = null;
             upstreamRows.Clear();
+            evaluatedFor = null;
 
             var prevSuppress = suppressRowSourceReconcile;
             suppressRowSourceReconcile = true;
@@ -1676,8 +1660,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                             if (!suppressRowSourceReconcile)
                             {
-                                ReconcileUnderGate();
+                                ReconcileUnderGate(changes);
                                 Drain();
+                            }
+                            else
+                            {
+                                evaluatedFor = null;
                             }
                         }
                     },
@@ -1823,6 +1811,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             activeRowSourceKind = desiredKind;
             activeRowSourceIndex = desiredIndex;
             upstreamRows.Clear();
+            evaluatedFor = null;
 
             IObservable<IChangeSet<TRow, TKey>> idxStream;
             if (desiredKind == EagerUpstreamKind.RegisteredIndex)
@@ -1864,8 +1853,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                             if (!suppressRowSourceReconcile)
                             {
-                                ReconcileUnderGate();
+                                ReconcileUnderGate(changes);
                                 Drain();
+                            }
+                            else
+                            {
+                                evaluatedFor = null;
                             }
                         }
                     },
@@ -1890,76 +1883,54 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
 
-        void ReconcileUnderGate()
+        // Given the changes that were just applied to upstreamRows, or null when anything else may have changed.
+        void ReconcileUnderGate(IChangeSet<TRow, TKey>? changes = null)
         {
             if (Volatile.Read(ref stopped) || leasePhase.CurrentLease is not { } active)
             {
+                evaluatedFor = null;
                 return;
             }
 
+            ChangeSet<TRow, TKey>? diff;
             if (activeRowSourceKind == EagerUpstreamKind.RegisteredOrderedWindow)
             {
-                var winTarget = new Dictionary<TKey, TRow>(upstreamRows, keyComparer);
-                var winDiff = DiffSnapshots(emitted, winTarget, rowComparer);
-                if (winDiff is { Count: > 0 })
-                {
-                    EnqueueChanges(winDiff);
-                }
-
-                return;
-            }
-
-            var activeSubset = active.Subset;
-            var activeFilter = active.Filter;
-            var activeDs = active.DirectSubset ?? lastDirectSubset;
-            var currentLimit = _limit ?? activeDs?.Limit;
-            var currentOffset = _offset ?? activeDs?.Offset;
-            var currentHasWindow = currentLimit is not null || currentOffset is > 0;
-
-            Dictionary<TKey, TRow> target;
-            if (!currentHasWindow)
-            {
-                target = new Dictionary<TKey, TRow>(keyComparer);
-                foreach (var (k, row) in upstreamRows)
-                {
-                    if (activeFilter is null || activeFilter(row))
-                    {
-                        target[k] = row;
-                    }
-                }
+                evaluatedFor = null;
+                diff = result.Show(upstreamRows);
             }
             else
             {
-                var retained = (!table.IsEagerSyncedUnderGate && activeSubset.Offset is > 0)
+                var activeSubset = active.Subset;
+                var activeDs = active.DirectSubset ?? lastDirectSubset;
+                var retained = !table.IsEagerSyncedUnderGate && activeSubset.Offset is > 0
                     ? table.GetSubsetRetainedKeysUnderGate(activeSubset)
                     : null;
-                var serverAppliedOffset = retained is not null;
-                var matching = new List<(TKey Key, TRow Row)>();
-                foreach (var (k, row) in upstreamRows)
+                if (changes is not null && retained is null && result.CanApply
+                    && evaluatedFor is { } last
+                    && ReferenceEquals(last.Filter, active.Filter)
+                    && ReferenceEquals(last.Subset, activeSubset)
+                    && ReferenceEquals(last.Direct, activeDs))
                 {
-                    if (retained is not null && !retained.Contains(k))
-                    {
-                        continue;
-                    }
-
-                    if (activeFilter is null || activeFilter(row))
-                    {
-                        matching.Add((k, row));
-                    }
+                    diff = result.Apply(changes);
                 }
+                else
+                {
+                    var effectiveOrder = _explicitOrder
+                        ?? (_orders.Count > 0 ? BuildComparer(_orders) : null)
+                        ?? (activeSubset is { OrderBy.Count: > 0 } activeOrderSubset
+                            ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, activeOrderSubset.OrderBy, resolver, out _))
+                            : (activeDs is { OrderBy.Count: > 0 } ds
+                                ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
+                                : null));
 
-                var effectiveOffset = serverAppliedOffset ? 0 : (currentOffset ?? 0);
-                var effectiveOrder = _explicitOrder
-                    ?? (_orders.Count > 0 ? BuildComparer(_orders) : null)
-                    ?? (activeSubset is { OrderBy.Count: > 0 } activeOrderSubset
-                        ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, activeOrderSubset.OrderBy, resolver, out _))
-                        : (lastDirectSubset is { OrderBy.Count: > 0 } ds
-                            ? new LiveOrder<TRow>((a, b) => LiveSubsetEvaluator.CompareOrder(a, b, ds.OrderBy, resolver, out _))
-                            : null));
-                target = SliceWindow(matching, effectiveOrder, effectiveOffset, currentLimit, keyComparer);
+                    // The rows the server returned for a page with an offset are already the ones after it.
+                    diff = retained is null
+                        ? result.Reset(upstreamRows, active.Filter, effectiveOrder, _offset ?? activeDs?.Offset ?? 0, _limit ?? activeDs?.Limit)
+                        : result.Reset(upstreamRows.Where(r => retained.Contains(r.Key)), active.Filter, effectiveOrder, 0, _limit ?? activeDs?.Limit);
+                    evaluatedFor = retained is null ? (active.Filter, activeSubset, activeDs) : null;
+                }
             }
 
-            var diff = DiffSnapshots(emitted, target, rowComparer);
             if (diff is { Count: > 0 })
             {
                 EnqueueChanges(diff);
@@ -2168,7 +2139,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                     }
 
                                     SyncRowSourceToCurrentLeaseUnderGate();
-                                    ReconcileUnderGate();
+                                    ReconcileUnderGate(noChanges);
                                     Drain();
                                 }
 
@@ -2241,7 +2212,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                                              && ReferenceEquals(activeSame.Current.Handle, box.Handle))
                                     {
                                         SyncRowSourceToCurrentLeaseUnderGate();
-                                        ReconcileUnderGate();
+                                        ReconcileUnderGate(noChanges);
                                     }
                                     else
                                     {
@@ -2315,7 +2286,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
                 leasePhase = new SubsetPipelinePhase.Stopped();
                 upstreamRows.Clear();
-                emitted.Clear();
+                evaluatedFor = null;
             }
 
             p?.Dispose();
@@ -2400,261 +2371,35 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         });
     }
 
-    private static Dictionary<TKey, TRow> SliceWindow(
-        List<(TKey Key, TRow Row)> items,
-        IComparer<TRow>? order,
-        int offset,
-        int? limit,
-        EqualityComparer<TKey> keyComparer)
-    {
-        if (items.Count == 0 || offset >= items.Count)
-        {
-            return new Dictionary<TKey, TRow>(keyComparer);
-        }
-
-        var keyTieBreaker = Comparer<TKey>.Default;
-        items.Sort((a, b) =>
-        {
-            var c = order?.Compare(a.Row, b.Row) ?? 0;
-            if (c != 0)
-            {
-                return c;
-            }
-
-            try
-            {
-                return keyTieBreaker.Compare(a.Key, b.Key);
-            }
-#pragma warning disable CA1031
-            catch (Exception)
-#pragma warning restore CA1031
-            {
-                return 0;
-            }
-        });
-
-        var end = limit is { } max ? Math.Min(items.Count, offset + max) : items.Count;
-        var result = new Dictionary<TKey, TRow>(Math.Max(0, end - offset), keyComparer);
-        for (var i = offset; i < end; i++)
-        {
-            result[items[i].Key] = items[i].Row;
-        }
-
-        return result;
-    }
-
-    private static ChangeSet<TRow, TKey>? DiffSnapshots(
-        Dictionary<TKey, TRow> current,
-        Dictionary<TKey, TRow> target,
-        IEqualityComparer<TRow> rowComparer)
-    {
-        ChangeSet<TRow, TKey>? output = null;
-
-        if (current.Count > 0)
-        {
-            List<TKey>? removed = null;
-            foreach (var key in current.Keys)
-            {
-                if (!target.ContainsKey(key))
-                {
-                    (removed ??= []).Add(key);
-                }
-            }
-
-            if (removed is not null)
-            {
-                output = new ChangeSet<TRow, TKey>();
-                foreach (var key in removed)
-                {
-                    if (current.Remove(key, out var prev))
-                    {
-                        output.Add(new Change<TRow, TKey>(ChangeReason.Remove, key, prev));
-                    }
-                }
-            }
-        }
-
-        foreach (var (key, next) in target)
-        {
-            if (current.TryGetValue(key, out var existing))
-            {
-                if (!rowComparer.Equals(existing, next))
-                {
-                    current[key] = next;
-                    (output ??= new ChangeSet<TRow, TKey>()).Add(
-                        new Change<TRow, TKey>(ChangeReason.Update, key, next, DynamicData.Kernel.Optional.Some(existing)));
-                }
-            }
-            else
-            {
-                current[key] = next;
-                (output ??= new ChangeSet<TRow, TKey>()).Add(new Change<TRow, TKey>(ChangeReason.Add, key, next));
-            }
-        }
-
-        return output;
-    }
-
-    private static IObservable<IChangeSet<TRow, TKey>> ApplyWindowOperator(
+    /// <summary>The first rows of <paramref name="source"/> in <paramref name="order"/>, then by key.</summary>
+    internal static IObservable<IChangeSet<TRow, TKey>> ApplyWindowOperator(
         IObservable<IChangeSet<TRow, TKey>> source,
         IComparer<TRow>? order,
         int offset,
         int? limit,
-        Func<TRow, TKey>? keySelector,
-        IEqualityComparer<TRow> rowComparer)
-    {
-        var keyComparer = EqualityComparer<TKey>.Default;
-
-        // Rows past this many positions are outside the window; null when there is no limit (offset only).
-        long? windowEnd = limit is { } max ? (long)offset + max : null;
-
-        return Observable.Create<IChangeSet<TRow, TKey>>(observer =>
+        IEqualityComparer<TRow> rowComparer) =>
+        Observable.Create<IChangeSet<TRow, TKey>>(observer =>
         {
             var gate = new Lock();
-
-            // Incremental state: every upstream row, kept sorted by (order, key, insertion sequence) so a change
-            // costs O(log n) to place instead of re-sorting the whole input. The sequence makes the order total
-            // even when keys are not comparable, which SortedSet needs to keep rows that tie.
-            var entryComparer = new WindowEntryComparer(order);
-            var entries = new Dictionary<TKey, WindowEntry>(keyComparer);
-            var sorted = new SortedSet<WindowEntry>(entryComparer);
-            var emitted = new Dictionary<TKey, TRow>(keyComparer);
-            long nextSequence = 0;
-
-            // The last row inside a full window. When every changed row sorts after it both before and after the
-            // change, the window's rows are untouched and the batch emits nothing without being sliced.
-            WindowEntry? boundary = null;
-
-            // The SortedSet constructor sorts once and builds a balanced tree in O(n), far cheaper than n inserts.
-            void Rebuild() => sorted = new SortedSet<WindowEntry>(entries.Values, entryComparer);
-
+            var result = new QueryResult<TRow, TKey>(rowComparer);
+            result.Reset([], filter: null, order, offset, limit);
             return source.Subscribe(
                 changes =>
                 {
-                    ChangeSet<TRow, TKey>? diff = null;
+                    ChangeSet<TRow, TKey>? output;
                     lock (gate)
                     {
-                        // A batch that rewrites a large share of the rows (the initial load, a reset) is cheaper to
-                        // apply to the key map and re-sort in one pass than to place row by row.
-                        var rebuild = changes.Count > 32 && changes.Count >= entries.Count / 2;
-                        var windowTouched = rebuild || boundary is null;
-                        foreach (var c in changes)
-                        {
-                            var existed = entries.Remove(c.Key, out var previous);
-                            if (existed)
-                            {
-                                windowTouched = windowTouched || entryComparer.Compare(previous, boundary.GetValueOrDefault()) <= 0;
-
-                                // A comparer that is not deterministic can leave the entry unfindable; fall back
-                                // to re-sorting from the key map rather than letting the set drift.
-                                rebuild = rebuild || !sorted.Remove(previous);
-                            }
-
-                            if (c.Reason == ChangeReason.Remove)
-                            {
-                                continue;
-                            }
-
-                            var next = new WindowEntry(c.Key, c.Current, existed ? previous.Sequence : nextSequence++);
-                            entries[c.Key] = next;
-                            if (!rebuild)
-                            {
-                                sorted.Add(next);
-                            }
-
-                            windowTouched = windowTouched || entryComparer.Compare(next, boundary.GetValueOrDefault()) <= 0;
-                        }
-
-                        if (rebuild)
-                        {
-                            Rebuild();
-                            windowTouched = true;
-                        }
-
-                        if (windowTouched)
-                        {
-                            var target = new Dictionary<TKey, TRow>(keyComparer);
-                            boundary = null;
-                            long position = 0;
-                            foreach (var entry in sorted)
-                            {
-                                if (windowEnd is { } end && position >= end)
-                                {
-                                    break;
-                                }
-
-                                if (position >= offset)
-                                {
-                                    target[entry.Key] = entry.Row;
-                                }
-
-                                position++;
-                                if (windowEnd is { } last && position == last)
-                                {
-                                    boundary = entry;
-                                }
-                            }
-
-                            diff = DiffSnapshots(emitted, target, rowComparer);
-                        }
+                        output = result.Apply(changes);
                     }
 
-                    if (diff is { Count: > 0 })
+                    if (output is { Count: > 0 })
                     {
-                        observer.OnNext(diff);
+                        observer.OnNext(output);
                     }
                 },
                 observer.OnError,
                 observer.OnCompleted);
         });
-    }
-
-    /// <summary>One row held by <see cref="ApplyWindowOperator"/>'s sorted state.</summary>
-    /// <param name="Sequence">Insertion order of the key, kept across updates; the last tie-breaker.</param>
-    private readonly record struct WindowEntry(TKey Key, TRow Row, long Sequence);
-
-    /// <summary>
-    /// Orders <see cref="WindowEntry"/>s by the query order, then by key (as <see cref="SliceWindow"/> does), then by
-    /// <see cref="WindowEntry.Sequence"/> so two distinct rows never compare equal.
-    /// </summary>
-    private sealed class WindowEntryComparer(IComparer<TRow>? order) : IComparer<WindowEntry>
-    {
-        private static readonly Comparer<TKey> KeyTieBreaker = Comparer<TKey>.Default;
-
-        // Comparer<TKey>.Default throws ArgumentException for keys that implement neither comparable interface. The
-        // first throw turns key comparison off for TKey; every earlier attempt also threw (and counted as a tie), so
-        // ordering is stable. Any other exception from a key's CompareTo propagates and errors the query.
-        private static volatile bool KeysComparable = true;
-
-        public int Compare(WindowEntry x, WindowEntry y)
-        {
-            var c = order?.Compare(x.Row, y.Row) ?? 0;
-            if (c != 0)
-            {
-                return c;
-            }
-
-            if (KeysComparable)
-            {
-                try
-                {
-                    c = KeyTieBreaker.Compare(x.Key, y.Key);
-                }
-                catch (ArgumentException)
-                {
-                    KeysComparable = false;
-                    c = 0;
-                }
-
-                if (c != 0)
-                {
-                    return c;
-                }
-            }
-
-            return x.Sequence.CompareTo(y.Sequence);
-        }
-    }
 
     internal sealed record OrderSpec(
         LiveOrderClause? PushdownClause,
