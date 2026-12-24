@@ -55,7 +55,7 @@ public sealed class VisibleFailureTests
     [Fact]
     public async Task DeliberateRollback_IsNotAWarning_ButATimeoutIs()
     {
-        await using var rig = new Rig(t => t.OnUpdate(_ => throw new TaskCanceledException("timeout", new TimeoutException())));
+        await using var rig = new Rig(t => t.OnUpdate(_ => TimedOutRequest.SendAsync()));
         var draft = rig.Transactions.BeginDraft(_ => Task.CompletedTask);
         draft.Mutate(tx => tx.Update(rig.Table, 1, t => t with { Title = "x" }));
         draft.Rollback();

@@ -54,8 +54,8 @@ internal static partial class LiveSetLog
         LiveContextChangedException or
         LivePacedCallDroppedException or
         ObjectDisposedException
-        // Only a cancellation that was asked for: an HttpClient timeout is also an OperationCanceledException.
-        || error is OperationCanceledException { CancellationToken.IsCancellationRequested: true };
+        // Only a cancellation that was asked for. An HttpClient timeout also carries a cancelled token; its cause is a TimeoutException.
+        || error is OperationCanceledException { CancellationToken.IsCancellationRequested: true, InnerException: not TimeoutException };
 
     private static void Queue(Action write) => ThreadPool.UnsafeQueueUserWorkItem(
         static action =>
