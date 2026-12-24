@@ -67,6 +67,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 |---|---|---|---|
 | **`.Shape(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`pg_current_xact_id()`, as `long` or `ulong`). |
 | **`.Fetch(...)`** | `LiveSet.Fetch` | Existing REST, RPC, or GraphQL endpoints with optional polling or SignalR/SSE invalidation. | Direct `ctx.WriteUpsert(row)` / `ctx.WriteDelete(key)` / `ctx.WriteBatch(...)`, or automatic post-mutation `RefetchAsync()`. |
+| **`.Supabase(...)`** | `LiveSet.Supabase` | A [Supabase](https://supabase.com) project, used directly from Blazor WebAssembly or Server with row level security. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)`** | `LiveSet.BrowserStorage` | Client-persisted preferences, offline drafts, or local-first browser data with automatic cross-tab sync. | Built-in local persistence (rolls back automatically on quota/storage failure). |
 | **`.Local(...)`** | `LiveSet` | Ephemeral per-scope UI state (selection, open drawers, wizard state) or custom `ILocalStore<TRow>` persistence. | Built-in synchronous/store persistence. |
 
@@ -517,6 +518,92 @@ When using `.Fetch(...)`, you don't need to re-download an entire collection aft
   Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefetchAsync(table)`.
 - **Outside handlers (e.g., SignalR/WebSocket push listener):**
   Create a writer when you subscribe to the push channel, `var writer = table.BindWriter();`, and call `writer.WriteUpsert(row)`, `writer.WriteDelete(key)`, or `writer.WriteBatch(b => ...)` for each push. The writer is tied to the source the table reads now: once the user or tenant changes, it writes nothing and returns `false`. (`table.WriteUpsert(row)` writes to whatever source is current when it runs, so a late push could put the previous user's row into the next one's shared rows.) Or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
+
+### Supabase (`LiveSet.Supabase`)
+
+```csharp
+builder.Services.AddLiveSet()
+    .AddSupabase(o =>
+    {
+        o.Url = new Uri("https://<project>.supabase.co");
+        o.ApiKey = "sb_publishable_...";   // or the anon key; never a secret key in the browser
+        o.AccessToken = (sp, ct) => sp.GetRequiredService<MySession>().GetAccessTokenAsync(ct);
+    })
+    .AddTable<Todo, Guid>(t => t.Id, t => t
+        .Supabase("todos", AppJson.Default.Todo, o => o.ReadOnlyColumns(x => x.CreatedAt))
+        .OnDemand());
+
+public sealed record Todo(Guid Id, string Title, bool Done, DateTimeOffset CreatedAt);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
+[JsonSerializable(typeof(Todo))]
+internal sealed partial class AppJson : JsonSerializerContext;
+```
+
+The JSON property names are the column names. Inserts, updates and deletes work without handlers.
+
+**Set up each table in Supabase:**
+
+```sql
+alter publication supabase_realtime add table public.todos;
+
+alter table public.todos enable row level security;
+create policy "own todos" on public.todos for all to authenticated
+    using (owner_id = (select auth.uid())) with check (owner_id = (select auth.uid()));
+```
+
+- The table needs a primary key of one column. The default replica identity is enough, so `replica identity full` isn't needed.
+- The user needs a `select` policy as well as the write policies, because a write returns the saved row. The API key's
+  role needs `select` on `.Public()` tables.
+- `AccessToken` is called before every request and on every heartbeat (25 s). Return a cached token and refresh it
+  shortly before it expires. A new token of the same user is passed on to Realtime. When the user changes, return the
+  new token before you announce the change, for example through `AuthenticationStateProvider`.
+
+**What it guarantees:**
+
+- Nothing is lost between the first read and the live changes. After any interruption everything is read again, while
+  the rows stay on screen.
+- An older row never replaces a newer one, whatever order events and responses arrive in.
+- An optimistic row is replaced by the saved row without a gap. A refused write is rolled back and its
+  `SupabaseException` carries the Postgres or PostgREST error code.
+- A query never misses a row because its filter had no exact PostgREST equivalent, or because the project caps responses.
+- Scopes share nothing. When the user changes, the previous user's rows go at once. `o.Public()` shares one read and one
+  subscription for the whole app, and reads with the API key only.
+
+**What it doesn't:**
+
+- *Conflict checks.* An update sends only the columns the lambda changed, and the last write to
+  a column wins.
+- *Changes that Realtime doesn't report.* These are a `TRUNCATE`, and a row that a policy hides from the user after a
+  change (Realtime stays silent then). They show after the next full read. Set `o.ResyncInterval`, or call
+  `await todos.ResyncAsync()` when you know of one.
+- *Mixed batches.* PostgREST can insert many rows, delete many rows, or make the same change to many rows in one
+  request. `Batch` accepts these, all or nothing. Any other batch fails with `NotSupportedException` before anything is
+  sent. For those, write a Postgres function and call it from `OnBatch`:
+
+  ```csharp
+  t.Supabase("todos", AppJson.Default.Todo).OnBatch(async batch =>
+  {
+      var saved = await batch.Services.GetRequiredService<SupabaseRpc>().CallAsync(
+          "save_todos", MyArguments.From(batch.Mutations), AppJson.Default.MyArguments, AppJson.Default.TodoArray,
+          cancellationToken: batch.CancellationToken);
+      batch.ApplyServerRows(saved!, deletedKeys: []);
+  })
+  ```
+
+  An app that replaces `OnInsert`, `OnUpdate` or `OnDelete` also has to set `OnBatch` to save batches of several changes.
+- *Few requests on busy tables.* A change by someone else costs a read by key. Changes that arrive during a read share
+  the next one. Every subscriber hears about every change its user may see, also in `.OnDemand()` mode, so a very busy
+  table is better served by Electric.
+- *Keys made by the database.* An optimistic row needs its key right away. Use client-made keys such as `Guid.CreateVersion7()`.
+- *Read replicas.* Reads must go to the primary database. A replica that lags behind can show a row as it was before a change.
+
+Your own handlers work as with other connectors. When one returns, the row is read again before the optimistic row goes.
+If your API returned the saved row, `ctx.ApplyServerRow(row)` saves that read. In multi-table transactions and paced
+mutations, end the persist callback with `await tx.WaitForTxAsync(todos, SupabaseRefresh.Now)`.
+
+Without `.OnDemand()` the whole table is loaded. If `ReadOnlyColumns` leaves a column out, its value appears once the
+row is saved. Other columns are sent on insert, nulls included, unless the JSON contract ignores them.
 
 ---
 
