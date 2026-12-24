@@ -154,8 +154,9 @@ public sealed record ElectricSubsetPolicy
 }
 ```
 
-`TRow` is only there so call sites pass `ShapeDefinition<TRow>` values and LiveSet delegates unchanged; the proxy
-uses `.Options` and never touches rows.
+`TRow` is only there so call sites can pass the `ShapeDefinition<TRow>` values that LiveSet uses; the proxy uses
+`.Options` and never touches rows. A per-user factory takes a `ClaimsPrincipal` here and a `LiveContext` in LiveSet, so
+share the method that builds the definition (§3.5), not the delegate.
 
 ### 3.3 Proxy options
 
