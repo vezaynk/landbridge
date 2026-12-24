@@ -10,6 +10,7 @@
   <ItemGroup>
     <SupportedPlatform Include="browser" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
+    <InternalsVisibleTo Include="LiveSet.AotCheck" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.JSInterop" Version="10.0.0" />

@@ -84,25 +84,19 @@ public sealed class LiveIndexQuery<TRow, TKey> : LiveStream<TRow, TKey>
     public LiveIndexQuery<TRow, TKey> ThenByDescending<TProp>(Func<TRow, TProp> keySelector, IComparer<TProp>? comparer = null) =>
         With(_order is null ? LiveOrder.ByDescending(keySelector, comparer) : _order.ThenByDescending(keySelector, comparer));
 
-    /// <summary>Limits the query to the first <paramref name="count"/> rows. Without an order, rows are ordered by key.</summary>
-    public LiveIndexQuery<TRow, TKey> Limit(int count)
+    /// <summary>Takes the first <paramref name="count"/> rows. Without an order, rows are ordered by key.</summary>
+    public LiveIndexQuery<TRow, TKey> Take(int count)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
         return new LiveIndexQuery<TRow, TKey>(_matches, Sources, _rowComparer, _order, _offset, count);
     }
 
-    /// <summary>LINQ alias for <see cref="Limit"/>.</summary>
-    public LiveIndexQuery<TRow, TKey> Take(int count) => Limit(count);
-
     /// <summary>Skips the first <paramref name="count"/> rows. Without an order, rows are ordered by key.</summary>
-    public LiveIndexQuery<TRow, TKey> Offset(int count)
+    public LiveIndexQuery<TRow, TKey> Skip(int count)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         return new LiveIndexQuery<TRow, TKey>(_matches, Sources, _rowComparer, _order, count, _limit);
     }
-
-    /// <summary>LINQ alias for <see cref="Offset"/>.</summary>
-    public LiveIndexQuery<TRow, TKey> Skip(int count) => Offset(count);
 
     private LiveIndexQuery<TRow, TKey> With(LiveOrder<TRow> order) => new(_matches, Sources, _rowComparer, order, _offset, _limit);
 }

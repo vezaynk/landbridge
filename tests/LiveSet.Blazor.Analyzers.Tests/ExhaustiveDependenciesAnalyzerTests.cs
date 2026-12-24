@@ -54,7 +54,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         """;
 
     [Fact]
-    public async Task ParameterCapturedInUseLiveQuery_ReportsLIVESET001()
+    public async Task ParameterCapturedInLiveQuery_ReportsLIVESET001()
     {
         const string source = CommonPreamble + """
 
@@ -65,7 +65,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    var rows = UseLiveQuery(() => Todos.Where(t => t.ProjectId == ProjectId));
+                    var rows = LiveQuery(() => Todos.Where(t => t.ProjectId == ProjectId));
                     _ = rows;
                 }
             }
@@ -112,8 +112,8 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _rows = UseLiveQuery(() => Todos.Where(t => t.Done));
-                    _ = UseLiveQuery(() => Todos.Filter(t => {{condition}}){{arguments}});
+                    _rows = LiveQuery(() => Todos.Where(t => t.Done));
+                    _ = LiveQuery(() => Todos.Filter(t => {{condition}}){{arguments}});
                 }
             }
             """;
@@ -145,8 +145,8 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _rows = UseLiveQuery(() => Todos.Where(t => t.Done));
-                    _ = UseLiveQuery(() => {{condition}} ? Todos.Where(t => t.Done) : Todos.Where(t => !t.Done));
+                    _rows = LiveQuery(() => Todos.Where(t => t.Done));
+                    _ = LiveQuery(() => {{condition}} ? Todos.Where(t => t.Done) : Todos.Where(t => !t.Done));
                 }
             }
             """;
@@ -165,11 +165,11 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    var rows = UseLiveQuery(() => Todos.Where(t => t.Done));
+                    var rows = LiveQuery(() => Todos.Where(t => t.Done));
                     foreach (var row in rows) { builder.AddContent(0, row.Title); }
                     var first = rows.FirstOrDefault()?.Id;
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Id == first), dependencies: first);
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() => Todos.Where(t => t.Id == first), dependencies: first);
+                    _ = LiveQuery(() =>
                     {
                         var ids = new HashSet<int>();
                         foreach (var row in rows) { ids.Add(row.Id); }
@@ -183,7 +183,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task MutableFieldLocalAndParameter_InUseLiveQueryAndUseLiveValue_ReportLIVESET001()
+    public async Task MutableFieldLocalAndParameter_InLiveQueryAndLiveValue_ReportLIVESET001()
     {
         const string source = CommonPreamble + """
 
@@ -196,12 +196,12 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 {
                     var minPriority = 2;
 
-                    _ = UseLiveQuery(() => Todos.Where(t =>
+                    _ = LiveQuery(() => Todos.Where(t =>
                         t.Title.Contains(_searchText, StringComparison.Ordinal) &&
                         t.Priority >= minPriority &&
                         t.CategoryId == outerCategory));
 
-                    _ = UseLiveValue(
+                    _ = LiveValue(
                         () => Todos.Connect().Filter(t => t.Priority >= minPriority && t.Title == _searchText).Count(),
                         initial: 0);
                 }
@@ -242,19 +242,19 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                     LiveQuery<Todo> Render(int scanId, int? runId)
                     {
-                        var run = binder.UseReactiveVar(runId);
-                        return binder.UseLiveQuery(() => client.Todos.Where(ByProject.Is(run)), dependencies: scanId);
+                        var run = binder.ReactiveVar(runId);
+                        return binder.LiveQuery(() => client.Todos.Where(ByProject.Is(run)), dependencies: scanId);
                     }
 
                     LiveQuery<Todo> RenderAlias()
                     {
                         var todos = client.Todos;
-                        return binder.UseLiveQuery(() => todos.Where(t => t.CategoryId == category));
+                        return binder.LiveQuery(() => todos.Where(t => t.CategoryId == category));
                     }
 
                     _ = Render(1, null);
                     _ = RenderAlias();
-                    _ = binder.UseLiveQuery(() => answers.Where(t => t.Title == client.User));
+                    _ = binder.LiveQuery(() => answers.Where(t => t.Title == client.User));
                 }
             }
             """;
@@ -282,10 +282,10 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     LiveQuery<Todo> Render(int projectId)
                     {
                         var inner = projectId + 1;
-                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == projectId));
-                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == inner));
-                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == changedLater));
-                        return binder.UseLiveQuery(() => reassigned.Todos.Where(t => t.Done));
+                        _ = binder.LiveQuery(() => client.Todos.Where(t => t.ProjectId == projectId));
+                        _ = binder.LiveQuery(() => client.Todos.Where(t => t.ProjectId == inner));
+                        _ = binder.LiveQuery(() => client.Todos.Where(t => t.ProjectId == changedLater));
+                        return binder.LiveQuery(() => reassigned.Todos.Where(t => t.Done));
                     }
 
                     _ = Render(1);
@@ -294,12 +294,12 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     for (var i = 0; i < 2; i++)
                     {
                         var perPass = i;
-                        _ = binder.UseLiveQuery(() => client.Todos.Where(t => t.ProjectId == perPass));
+                        _ = binder.LiveQuery(() => client.Todos.Where(t => t.ProjectId == perPass));
                     }
 
-                    _ = _binder.UseLiveQuery(() => client.Todos.Where(t => t.Done));
-                    _ = passedIn.UseLiveQuery(() => client.Todos.Where(t => t.Done));
-                    _ = alias.UseLiveQuery(() => client.Todos.Where(t => t.Done));
+                    _ = _binder.LiveQuery(() => client.Todos.Where(t => t.Done));
+                    _ = passedIn.LiveQuery(() => client.Todos.Where(t => t.Done));
+                    _ = alias.LiveQuery(() => client.Todos.Where(t => t.Done));
                 }
             }
             """;
@@ -329,9 +329,9 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     Func<LiveStream<Todo, int>> make = () => client.Todos.Where(t => t.Priority == priority);
                     var changes = client.Todos.Where(t => t.ProjectId == project);
 
-                    _ = binder.UseLiveQuery(() => stream);
-                    _ = binder.UseLiveQuery(() => make());
-                    _ = binder.UseLiveQuery(() => changes.Changes);
+                    _ = binder.LiveQuery(() => stream);
+                    _ = binder.LiveQuery(() => make());
+                    _ = binder.LiveQuery(() => changes.Changes);
                     category = 2;
                     priority = 2;
                     project = 2;
@@ -356,13 +356,13 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     var projectId = 7;
                     var threshold = 3;
 
-                    _ = binder.UseLiveQuery(() => todos.Connect().Filter(t => t.ProjectId == projectId));
-                    _ = binder.UseLiveQuery(() => todos.Connect().Filter(t => t.ProjectId == projectId), waitFor: [todos]);
-                    _ = binder.UseLiveValue(() => todos.Connect().Filter(t => t.Priority > threshold).Count(), 0);
+                    _ = binder.LiveQuery(() => todos.Connect().Filter(t => t.ProjectId == projectId));
+                    _ = binder.LiveQuery(() => todos.Connect().Filter(t => t.ProjectId == projectId), waitFor: [todos]);
+                    _ = binder.LiveValue(() => todos.Connect().Filter(t => t.Priority > threshold).Count(), 0);
 
                     // Satisfied when passed via dependencies:
-                    _ = binder.UseLiveQuery(() => todos.Connect().Filter(t => t.ProjectId == projectId), dependencies: projectId);
-                    _ = binder.UseLiveValue(() => todos.Connect().Filter(t => t.Priority > threshold).Count(), 0, dependencies: threshold);
+                    _ = binder.LiveQuery(() => todos.Connect().Filter(t => t.ProjectId == projectId), dependencies: projectId);
+                    _ = binder.LiveValue(() => todos.Connect().Filter(t => t.Priority > threshold).Count(), 0, dependencies: threshold);
                 }
             }
             """;
@@ -389,34 +389,34 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     var minPriority = 1;
 
                     // Single expression (with and without explicit 'this.')
-                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == ProjectId), dependencies: ProjectId);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == this.ProjectId), dependencies: ProjectId);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == ProjectId), dependencies: this.ProjectId);
+                    _ = LiveQuery(() => Todos.Where(t => t.ProjectId == ProjectId), dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Where(t => t.ProjectId == this.ProjectId), dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Where(t => t.ProjectId == ProjectId), dependencies: this.ProjectId);
 
                     // ValueTuple & nested ValueTuple
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId && t.Title.Contains(_searchText)),
                         dependencies: (ProjectId, _searchText));
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId && t.Done == ShowDone && t.Priority >= minPriority),
                         dependencies: (ProjectId, (ShowDone, minPriority)));
 
                     // Tuple.Create / ValueTuple.Create
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId && t.Done == ShowDone),
                         dependencies: Tuple.Create(ProjectId, ShowDone));
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId && t.Done == ShowDone),
                         dependencies: ValueTuple.Create(ProjectId, ShowDone));
 
                     // Anonymous object (both implicit projection and explicit property names)
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId && t.Title.Contains(_searchText)),
                         dependencies: new { ProjectId, Search = _searchText });
 
-                    // UseLiveValue with dependencies
-                    _ = UseLiveValue(
+                    // LiveValue with dependencies
+                    _ = LiveValue(
                         () => Todos.Connect().Filter(t => t.ProjectId == ProjectId).Count(),
                         initial: 0,
                         dependencies: ProjectId);
@@ -441,7 +441,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId && (t.Priority >= MinPriority || MinPriority == 0)),
                         dependencies: ProjectId);
                 }
@@ -454,7 +454,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task UseReactiveVar_AndExemptReactiveAndServiceTypes_ProduceZeroDiagnostics()
+    public async Task ReactiveVar_AndExemptReactiveAndServiceTypes_ProduceZeroDiagnostics()
     {
         const string source = CommonPreamble + """
 
@@ -486,17 +486,17 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 public void CheckAll(ISourceCache<Todo, int> cache, IObservableList<int> list, BehaviorSubject<string> subject)
                 {
                     const int LocalConst = 10;
-                    var filter = UseReactiveVar(Filter);
+                    var filter = ReactiveVar(Filter);
                     var order = LiveOrder.By((Todo t) => t.Id);
                     var preconnected = Todos.Query();
                     var rawStream = Todos.Connect();
 
                     // Direct table & row hooks (no factory lambda)
-                    _ = UseLiveQuery(Todos, order: order, limit: DefaultLimit);
-                    _ = UseLiveRow(Todos, 1);
+                    _ = LiveQuery(Todos, order: order, limit: DefaultLimit);
+                    _ = LiveRow(Todos, 1);
 
                     // ReactiveVar, [Inject] services, readonly fields, static/const, nameof, delegates, observables, DynamicData
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         static void TouchExemptValues(EventCallback<int> cb, CancellationToken ct) => _ = (cb, ct);
                         OnBuilt?.Invoke();
@@ -518,11 +518,11 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                             .LeftJoin(Projects.Query(), t => t.ProjectId, (t, p) => (t, p));
                     });
 
-                    _ = UseLiveQuery(() => preconnected.Where(ExternalToggle, (t, flag) => t.Done == flag), order: CustomComparer);
-                    _ = UseLiveQuery(() => ParamTable.Where(subject, (t, s) => StringEq == null || StringEq.Equals(t.Title, s)));
-                    _ = UseLiveQuery(() => rawStream);
-                    _ = UseLiveQuery(() => cache.Connect());
-                    _ = UseLiveValue(() => list.Connect().Count(), 0);
+                    _ = LiveQuery(() => preconnected.Where(ExternalToggle, (t, flag) => t.Done == flag), order: CustomComparer);
+                    _ = LiveQuery(() => ParamTable.Where(subject, (t, s) => StringEq == null || StringEq.Equals(t.Title, s)));
+                    _ = LiveQuery(() => rawStream);
+                    _ = LiveQuery(() => cache.Connect());
+                    _ = LiveValue(() => list.Connect().Count(), 0);
                 }
             }
             """;
@@ -552,7 +552,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     var builds = 0;
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         builds++;
                         var localMin = 1;
@@ -592,39 +592,39 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // 1. Flagged when neither FilterModel nor FilterModel.CategoryId is in dependencies
-                    _ = UseLiveQuery(() => Todos.Where(t => t.CategoryId == FilterModel.CategoryId));
+                    _ = LiveQuery(() => Todos.Where(t => t.CategoryId == FilterModel.CategoryId));
 
                     // 2. Flagged when only a sibling property is in dependencies
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId),
                         dependencies: FilterModel.Search);
 
                     // 3. Satisfied by root object FilterModel
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId),
                         dependencies: FilterModel);
 
                     // 4. Satisfied by exact member path FilterModel.CategoryId
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId),
                         dependencies: FilterModel.CategoryId);
 
                     // 5. Deep path satisfied by intermediate prefix
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == FilterModel.Nested!.TagId),
                         dependencies: FilterModel.Nested);
 
                     // 6. Null-conditional path flagged when untracked, satisfied by root or conditional path
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.CategoryId == OptionalFilter?.CategoryId));
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(() => Todos.Filter(t => t.CategoryId == OptionalFilter?.CategoryId));
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.CategoryId == OptionalFilter?.CategoryId),
                         dependencies: OptionalFilter);
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.CategoryId == OptionalFilter?.CategoryId),
                         dependencies: OptionalFilter?.CategoryId);
 
                     // 7. Capturing whole FilterModel is NOT satisfied by narrower FilterModel.CategoryId
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => MatchesModel(t, FilterModel)),
                         dependencies: FilterModel.CategoryId);
                 }
@@ -672,19 +672,19 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     bool LocalMatches(Todo t) => t.Priority >= minPriority;
 
                     // Pure instance helper (no mutable state read) -> 0 diagnostics
-                    _ = UseLiveQuery(() => Todos.Where(t => IsUrgentPure(t)));
-                    _ = UseLiveQuery(() => Todos.Filter(IsUrgentPure));
+                    _ = LiveQuery(() => Todos.Where(t => IsUrgentPure(t)));
+                    _ = LiveQuery(() => Todos.Filter(IsUrgentPure));
 
                     // Stateful instance helper / method group / outer local function without dependencies -> flagged
-                    _ = UseLiveQuery(() => Todos.Where(t => MatchesProject(t)));
-                    _ = UseLiveQuery(() => Todos.Filter(MatchesProject));
-                    _ = UseLiveQuery(BuildProjectStream);
-                    _ = UseLiveQuery(() => Todos.Filter(LocalMatches));
+                    _ = LiveQuery(() => Todos.Where(t => MatchesProject(t)));
+                    _ = LiveQuery(() => Todos.Filter(MatchesProject));
+                    _ = LiveQuery(BuildProjectStream);
+                    _ = LiveQuery(() => Todos.Filter(LocalMatches));
 
                     // Same helpers WITH matching dependencies -> 0 diagnostics
-                    _ = UseLiveQuery(() => Todos.Filter(MatchesProject), dependencies: ProjectId);
-                    _ = UseLiveQuery(BuildProjectStream, dependencies: ProjectId);
-                    _ = UseLiveQuery(() => Todos.Filter(LocalMatches), dependencies: minPriority);
+                    _ = LiveQuery(() => Todos.Filter(MatchesProject), dependencies: ProjectId);
+                    _ = LiveQuery(BuildProjectStream, dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Filter(LocalMatches), dependencies: minPriority);
                 }
             }
             """;
@@ -713,7 +713,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     {
             #nullable restore
             #line 14 "/app/Pages/TodosPage.razor"
-                        var visible = UseLiveQuery(() => Todos.Where(t => t.Title.Contains(RouteFilter)));
+                        var visible = LiveQuery(() => Todos.Where(t => t.Title.Contains(RouteFilter)));
             #line default
             #line hidden
             #nullable disable
@@ -778,13 +778,13 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // BaseService ([Inject]) is exempt; BaseTenantId, SelectedIds, ActiveIndex are flagged
-                    _ = UseLiveQuery(() => Todos.Where(t =>
+                    _ = LiveQuery(() => Todos.Where(t =>
                         BaseService.Allow(t) &&
                         MutualA(t, 2) &&
                         t.Id == SelectedIds[ActiveIndex]));
 
                     // Satisfied when all three are in dependencies
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => BaseService.Allow(t) && MutualA(t, 2) && t.Id == SelectedIds[ActiveIndex]),
                         dependencies: (BaseTenantId, SelectedIds, ActiveIndex));
                 }
@@ -819,8 +819,8 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             using System;
             public sealed class Unrelated
             {
-                public int UseLiveQuery(Func<int> query) => query();
-                public int Compute(int x) => UseLiveQuery(() => x + 1);
+                public int LiveQuery(Func<int> query) => query();
+                public int Compute(int x) => LiveQuery(() => x + 1);
             }
             """;
 
@@ -856,23 +856,23 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    var search = UseReactiveVar(Search);
+                    var search = ReactiveVar(Search);
 
                     // Subscribing to ReactiveVar (length-1 chain or table Where(Expression<Func<TRow, bool>>) ReactiveVar.Value) stays quiet:
-                    _ = UseLiveQuery(() => Todos.Where(search, static (t, s) => t.Title == s));
-                    _ = UseLiveQuery(() => Todos.Where(_readonlySearch, static (t, s) => t.Title == s));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == search.Value));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == _readonlySearch.Value));
+                    _ = LiveQuery(() => Todos.Where(search, static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Todos.Where(_readonlySearch, static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == search.Value));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == _readonlySearch.Value));
 
                     // Reading .Value synchronously inside a Func<TRow, bool> delegate (Filter / LiveStream.Where) does NOT subscribe -> warns!
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == search.Value));
-                    _ = UseLiveQuery(() => Todos.Select(static t => t).Where(t => t.Title == _readonlySearch.Value));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == search.Value));
+                    _ = LiveQuery(() => Todos.Select(static t => t).Where(t => t.Title == _readonlySearch.Value));
 
                     // Reading table status synchronously inside a row predicate -> warns on IsSynced, PendingCount, and ProjectId!
-                    _ = UseLiveQuery(() => Todos.Where(t => Todos.IsSynced && Todos.PendingCount >= 0 && t.ProjectId == ProjectId));
+                    _ = LiveQuery(() => Todos.Where(t => Todos.IsSynced && Todos.PendingCount >= 0 && t.ProjectId == ProjectId));
 
                     // Exempt leaf (IEqualityComparer<string>) under mutable root Filter -> warns on Filter.Eq!
-                    _ = UseLiveQuery(() => Todos.Where(t => Filter.Eq.Equals(t.Title, "x")));
+                    _ = LiveQuery(() => Todos.Where(t => Filter.Eq.Equals(t.Title, "x")));
                 }
             }
             """;
@@ -924,21 +924,21 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // 1. Cross-file method group & helper call defined in SplitPage.razor.cs
-                    _ = UseLiveQuery(Build);
-                    _ = UseLiveQuery(() => Todos.Filter(Matches));
+                    _ = LiveQuery(Build);
+                    _ = LiveQuery(() => Todos.Filter(Matches));
 
                     // 2. Non-'this' method group receiver
-                    _ = UseLiveQuery(Other.Build);
+                    _ = LiveQuery(Other.Build);
 
                     // 3. Lambda stored in a local variable
                     Func<LiveStream<Todo, int>> factory = () => Todos.Where(t => t.ProjectId == ProjectId);
-                    _ = UseLiveQuery(factory);
+                    _ = LiveQuery(factory);
 
                     // Satisfied when dependencies are supplied:
-                    _ = UseLiveQuery(Build, dependencies: ProjectId);
-                    _ = UseLiveQuery(() => Todos.Filter(Matches), dependencies: ProjectId);
-                    _ = UseLiveQuery(Other.Build, dependencies: Other);
-                    _ = UseLiveQuery(factory, dependencies: ProjectId);
+                    _ = LiveQuery(Build, dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Filter(Matches), dependencies: ProjectId);
+                    _ = LiveQuery(Other.Build, dependencies: Other);
+                    _ = LiveQuery(factory, dependencies: ProjectId);
                 }
             }
             """;
@@ -988,40 +988,40 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // Untracked captures in order / comparer closures -> warn!
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Query(),
                         order: Comparer<Todo>.Create((a, b) => Direction * (a.Id - b.Id)));
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         Todos,
                         order: LiveOrder.By((Todo t) => Direction * t.Id));
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Query(),
                         comparer: new LambdaTodoEq((a, b) => (a.Priority / Bucket) == (b.Priority / Bucket)));
 
                     // Satisfied when Direction / Bucket are in dependencies:
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Query(),
                         order: Comparer<Todo>.Create((a, b) => Direction * (a.Id - b.Id)),
                         dependencies: Direction);
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Query(),
                         comparer: new LambdaTodoEq((a, b) => (a.Priority / Bucket) == (b.Priority / Bucket)),
                         dependencies: Bucket);
 
-                    // 'limit:' already participates in UseLiveQuery's rebuild key -> satisfies MaxRows!
-                    _ = UseLiveQuery(
+                    // 'limit:' already participates in LiveQuery's rebuild key -> satisfies MaxRows!
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.Id <= MaxRows),
                         limit: MaxRows);
 
                     // Single-input computed dependency expressions (ProjectId + 1, OptionalProjectId ?? 0) -> satisfied!
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == ProjectId + 1),
                         dependencies: ProjectId + 1);
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.ProjectId == (OptionalProjectId ?? 0)),
                         dependencies: OptionalProjectId ?? 0);
                 }
@@ -1034,7 +1034,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task ObservableStatusStreams_ReactivePrefixStop_NestedUseReactiveVar_AndWaitForInitialCaptures()
+    public async Task ObservableStatusStreams_ReactivePrefixStop_NestedReactiveVar_AndWaitForInitialCaptures()
     {
         const string source = CommonPreamble + """
 
@@ -1047,35 +1047,35 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    var search = UseReactiveVar(Search);
+                    var search = ReactiveVar(Search);
                     var stream = Todos.Query();
 
                     // 1. Observable status/change streams on tables & LiveStream are live subscriptions -> 0 diagnostics!
-                    _ = UseLiveValue(() => Todos.IsSyncedChanged, false);
-                    _ = UseLiveValue(() => Todos.PendingCountChanged, 0);
-                    _ = UseLiveValue(() => Todos.ErrorChanged, (Exception?)null);
-                    _ = UseLiveValue(() => Todos.PendingKeys, (IReadOnlySet<int>?)null);
-                    _ = UseLiveQuery(() => stream.Changes, waitFor: [Todos]);
+                    _ = LiveValue(() => Todos.IsSyncedChanged, false);
+                    _ = LiveValue(() => Todos.PendingCountChanged, 0);
+                    _ = LiveValue(() => Todos.ErrorChanged, (Exception?)null);
+                    _ = LiveValue(() => Todos.PendingKeys, (IReadOnlySet<int>?)null);
+                    _ = LiveQuery(() => stream.Changes, waitFor: [Todos]);
 
                     // 2. Prefix stop on stable reactive/table instances:
                     // dependencies: search does NOT track search.Value in Filter(...), and dependencies: Todos does NOT track Todos.IsSynced!
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == search.Value), dependencies: search);
-                    _ = UseLiveQuery(() => Todos.Where(t => Todos.IsSynced), dependencies: Todos);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == search.Value), dependencies: search);
+                    _ = LiveQuery(() => Todos.Where(t => Todos.IsSynced), dependencies: Todos);
 
                     // Passing the actual snapshot value path satisfies both:
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == search.Value), dependencies: search.Value);
-                    _ = UseLiveQuery(() => Todos.Where(t => Todos.IsSynced), dependencies: Todos.IsSynced);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == search.Value), dependencies: search.Value);
+                    _ = LiveQuery(() => Todos.Where(t => Todos.IsSynced), dependencies: Todos.IsSynced);
 
-                    // 3. Calling UseReactiveVar INSIDE the factory runs only once -> flags Search!
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == UseReactiveVar(Search).Value));
-                    _ = UseLiveQuery(() => Todos.Where(UseReactiveVar(Search), (t, s) => t.Title == s));
+                    // 3. Calling ReactiveVar INSIDE the factory runs only once -> flags Search!
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ReactiveVar(Search).Value));
+                    _ = LiveQuery(() => Todos.Where(ReactiveVar(Search), (t, s) => t.Title == s));
 
-                    // 4. Untracked captures in waitFor and UseLiveValue initial -> flagged unless in dependencies!
-                    _ = UseLiveQuery(() => Todos.Connect(), waitFor: ProjectId == 0 ? [Todos] : [Todos, Extra]);
-                    _ = UseLiveValue(() => Observable.Never<int>(), ProjectId);
+                    // 4. Untracked captures in waitFor and LiveValue initial -> flagged unless in dependencies!
+                    _ = LiveQuery(() => Todos.Connect(), waitFor: ProjectId == 0 ? [Todos] : [Todos, Extra]);
+                    _ = LiveValue(() => Observable.Never<int>(), ProjectId);
 
-                    _ = UseLiveQuery(() => Todos.Connect(), waitFor: ProjectId == 0 ? [Todos] : [Todos, Extra], dependencies: ProjectId);
-                    _ = UseLiveValue(() => Observable.Never<int>(), ProjectId, dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Connect(), waitFor: ProjectId == 0 ? [Todos] : [Todos, Extra], dependencies: ProjectId);
+                    _ = LiveValue(() => Observable.Never<int>(), ProjectId, dependencies: ProjectId);
                 }
             }
             """;
@@ -1095,7 +1095,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task LocalLiveMembers_LivePropertiesAndFields_RawReactiveVarLocals_UseLiveRowComparer_AndStructPrefixes_AreVerified()
+    public async Task LocalLiveMembers_LivePropertiesAndFields_RawReactiveVarLocals_LiveRowComparer_AndStructPrefixes_AreVerified()
     {
         const string source = CommonPreamble + """
 
@@ -1129,29 +1129,29 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     var s1 = Todos.Where(t => t.ProjectId == ProjectId);
                     LiveStream<Todo, int>? s2 = Todos.Where(t => t.ProjectId == ProjectId);
                     LiveStream<Todo, int>? s3 = Todos.Where(t => t.ProjectId == ProjectId);
-                    _ = UseLiveQuery(() => s1.Changes);
-                    _ = UseLiveQuery(() => s2!.Changes);
-                    _ = UseLiveQuery(() => s3?.Changes ?? Observable.Empty<IChangeSet<Todo, int>>());
+                    _ = LiveQuery(() => s1.Changes);
+                    _ = LiveQuery(() => s2!.Changes);
+                    _ = LiveQuery(() => s3?.Changes ?? Observable.Empty<IChangeSet<Todo, int>>());
 
                     // 2. Computed live properties and one-time initialized live fields are walked.
-                    _ = UseLiveQuery(() => Filtered);
-                    _ = UseLiveValue(() => ProjectStream, 0);
-                    _ = UseLiveQuery(() => _fieldStream!);
+                    _ = LiveQuery(() => Filtered);
+                    _ = LiveValue(() => ProjectStream, 0);
+                    _ = LiveQuery(() => _fieldStream!);
 
-                    // 3. Direct 'new ReactiveVar<T>(Search)' local is NOT a hook and flags Search, while UseReactiveVar(Search) stays quiet.
+                    // 3. Direct 'new ReactiveVar<T>(Search)' local is NOT a hook and flags Search, while ReactiveVar(Search) stays quiet.
                     var created = new ReactiveVar<string>(Search);
-                    _ = UseLiveQuery(() => Todos.Where(created, (t, s) => t.Title == s));
-                    var tracked = UseReactiveVar(Search);
-                    _ = UseLiveQuery(() => Todos.Where(tracked, (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Todos.Where(created, (t, s) => t.Title == s));
+                    var tracked = ReactiveVar(Search);
+                    _ = LiveQuery(() => Todos.Where(tracked, (t, s) => t.Title == s));
 
-                    // 4. UseLiveRow inspects comparer (while rowKey is already in its rebuild key).
-                    _ = UseLiveRow(Todos, ProjectId, comparer: new LambdaTodoEq((a, b) => (a.Priority / Bucket) == (b.Priority / Bucket)));
-                    _ = UseLiveRow(Todos, ProjectId, comparer: new LambdaTodoEq((a, b) => a.ProjectId == ProjectId && b.ProjectId == ProjectId));
+                    // 4. LiveRow inspects comparer (while rowKey is already in its rebuild key).
+                    _ = LiveRow(Todos, ProjectId, comparer: new LambdaTodoEq((a, b) => (a.Priority / Bucket) == (b.Priority / Bucket)));
+                    _ = LiveRow(Todos, ProjectId, comparer: new LambdaTodoEq((a, b) => a.ProjectId == ProjectId && b.ProjectId == ProjectId));
 
                     // 5. Cancellation.IsCancellationRequested still warns under dependencies: Cancellation, while
                     //    Cancellation.CanBeCanceled and OnChanged.HasDelegate are covered by their struct prefixes.
-                    _ = UseLiveQuery(() => Todos.Where(t => !Cancellation.IsCancellationRequested), dependencies: Cancellation);
-                    _ = UseLiveQuery(() => Todos.Where(t => Cancellation.CanBeCanceled || OnChanged.HasDelegate), dependencies: (Cancellation, OnChanged));
+                    _ = LiveQuery(() => Todos.Where(t => !Cancellation.IsCancellationRequested), dependencies: Cancellation);
+                    _ = LiveQuery(() => Todos.Where(t => Cancellation.CanBeCanceled || OnChanged.HasDelegate), dependencies: (Cancellation, OnChanged));
                 }
             }
             """;
@@ -1190,15 +1190,15 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    var reactiveId = UseReactiveVar(ProjectId);
+                    var reactiveId = ReactiveVar(ProjectId);
                     var reactiveMatch = ByProject.Is(reactiveId);
-                    _ = UseLiveQuery(() => Todos.Where(reactiveMatch));
-                    _ = UseLiveQuery(() => Todos.Where(StaticByProject.Is(reactiveId)));
+                    _ = LiveQuery(() => Todos.Where(reactiveMatch));
+                    _ = LiveQuery(() => Todos.Where(StaticByProject.Is(reactiveId)));
 
                     var scalarMatch = ByProject.Is(ProjectId);
-                    _ = UseLiveQuery(() => Todos.Where(scalarMatch), dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Where(scalarMatch), dependencies: ProjectId);
 
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         _ = LiveContext;
                         _ = LiveUser;
@@ -1233,12 +1233,12 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         _ = service;
                         return Todos.Query();
                     });
-                    _ = UseLiveQuery(() => _stream!, dependencies: ProjectId);
+                    _ = LiveQuery(() => _stream!, dependencies: ProjectId);
                 }
             }
             """;
@@ -1286,11 +1286,11 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() => _fromFieldInit);
-                    _ = UseLiveQuery(() => _fromCtor!);
-                    _ = UseLiveQuery(() => _fromOnInit!);
-                    _ = UseLiveQuery(() => _fromOnInitAsync!);
-                    _ = UseLiveQuery(() => AutoPropStream!);
+                    _ = LiveQuery(() => _fromFieldInit);
+                    _ = LiveQuery(() => _fromCtor!);
+                    _ = LiveQuery(() => _fromOnInit!);
+                    _ = LiveQuery(() => _fromOnInitAsync!);
+                    _ = LiveQuery(() => AutoPropStream!);
                 }
             }
             """;
@@ -1364,12 +1364,12 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 {
                     _buildRenderTree = Todos.Where(x => x.ProjectId == Param);
 
-                    _ = UseLiveQuery(() => _onParamsSet!);
-                    _ = UseLiveQuery(() => _onParamsSetAsync!);
-                    _ = UseLiveQuery(() => _setParamsAsync!);
-                    _ = UseLiveQuery(() => _buildRenderTree!);
-                    _ = UseLiveQuery(() => _helperReassigned!);
-                    _ = UseLiveQuery(() => Todos.Where(_updatedReactiveVar, static (t, id) => t.ProjectId == id));
+                    _ = LiveQuery(() => _onParamsSet!);
+                    _ = LiveQuery(() => _onParamsSetAsync!);
+                    _ = LiveQuery(() => _setParamsAsync!);
+                    _ = LiveQuery(() => _buildRenderTree!);
+                    _ = LiveQuery(() => _helperReassigned!);
+                    _ = LiveQuery(() => Todos.Where(_updatedReactiveVar, static (t, id) => t.ProjectId == id));
                 }
             }
             """;
@@ -1413,11 +1413,11 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() => ProtectedStream!);
-                    _ = UseLiveQuery(() => Todos.Where(ProtectedReactiveVar, static (t, id) => t.ProjectId == id));
-                    _ = UseLiveQuery(() => PublicAutoProp!);
-                    _ = UseLiveQuery(() => _outStream!);
-                    _ = UseLiveQuery(() => _refLocalStream!);
+                    _ = LiveQuery(() => ProtectedStream!);
+                    _ = LiveQuery(() => Todos.Where(ProtectedReactiveVar, static (t, id) => t.ProjectId == id));
+                    _ = LiveQuery(() => PublicAutoProp!);
+                    _ = LiveQuery(() => _outStream!);
+                    _ = LiveQuery(() => _refLocalStream!);
                 }
             }
             """;
@@ -1456,17 +1456,17 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                         q = Todos.Query();
                     }
 
-                    _ = UseLiveQuery(() => q);
+                    _ = LiveQuery(() => q);
 
                     // Out-assigned stream local -> stay silent
                     _ = TryBuild(out var outStream);
-                    _ = UseLiveQuery(() => outStream);
+                    _ = LiveQuery(() => outStream);
 
                     // Multi-assigned value local -> reports 'x' unless covered in dependencies
                     int x = 1;
                     x = 2;
-                    _ = UseLiveQuery(() => Todos.Where(r => r.Id == x));
-                    _ = UseLiveQuery(() => Todos.Where(r => r.Id == x), dependencies: x);
+                    _ = LiveQuery(() => Todos.Where(r => r.Id == x));
+                    _ = LiveQuery(() => Todos.Where(r => r.Id == x), dependencies: x);
                 }
             }
             """;
@@ -1500,12 +1500,12 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 public void Run(Func<LiveStream<Todo, int>> delegateParam)
                 {
-                    _ = UseLiveQuery(() => BuildVirtual());
-                    _ = UseLiveQuery(BuildVirtual);
-                    _ = UseLiveQuery(() => _factoryService.Create());
-                    _ = UseLiveQuery(() => ExternalFactory());
-                    _ = UseLiveQuery(() => delegateParam());
-                    _ = UseLiveQuery(() => _builders[0]());
+                    _ = LiveQuery(() => BuildVirtual());
+                    _ = LiveQuery(BuildVirtual);
+                    _ = LiveQuery(() => _factoryService.Create());
+                    _ = LiveQuery(() => ExternalFactory());
+                    _ = LiveQuery(() => delegateParam());
+                    _ = LiveQuery(() => _builders[0]());
                 }
             }
             """;
@@ -1534,7 +1534,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() => Todos.Where(t =>
+                    _ = LiveQuery(() => Todos.Where(t =>
                         t.Priority >= GetOnlyAuto &&
                         t.Priority <= InitOnlyNonParam &&
                         t.ProjectId == RouteQueryFilter &&
@@ -1563,10 +1563,10 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Priority < ConstantCap));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == EffectiveProject));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == EffectiveProject), dependencies: EffectiveProject);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.ProjectId == EffectiveProject), dependencies: ProjectId);
+                    _ = LiveQuery(() => Todos.Where(t => t.Priority < ConstantCap));
+                    _ = LiveQuery(() => Todos.Where(t => t.ProjectId == EffectiveProject));
+                    _ = LiveQuery(() => Todos.Where(t => t.ProjectId == EffectiveProject), dependencies: EffectiveProject);
+                    _ = LiveQuery(() => Todos.Where(t => t.ProjectId == EffectiveProject), dependencies: ProjectId);
                 }
             }
             """;
@@ -1578,7 +1578,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task QueryComprehensionRangeVariables_EagerUseReactiveVar_AndLocalAliases_WorkCleanly()
+    public async Task QueryComprehensionRangeVariables_EagerReactiveVar_AndLocalAliases_WorkCleanly()
     {
         const string source = CommonPreamble + """
 
@@ -1597,35 +1597,35 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 [Parameter] public int MinPriority { get; set; }
                 [Parameter] public string Search { get; set; } = "";
 
-                private ReactiveVar<string> MakeSearchVar() => UseReactiveVar(Search);
+                private ReactiveVar<string> MakeSearchVar() => ReactiveVar(Search);
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    // 1. Eager UseReactiveVar (and render-site helper wrapping UseReactiveVar) exempts its input; inside factory warns
-                    var match = ByProject.Is(UseReactiveVar(ProjectId));
-                    _ = UseLiveQuery(() => Db.Todos.Where(match));
+                    // 1. Eager ReactiveVar (and render-site helper wrapping ReactiveVar) exempts its input; inside factory warns
+                    var match = ByProject.Is(ReactiveVar(ProjectId));
+                    _ = LiveQuery(() => Db.Todos.Where(match));
                     var search = MakeSearchVar();
-                    _ = UseLiveQuery(() => Db.Todos.Where(search, static (t, s) => t.Title == s));
-                    _ = UseLiveQuery(() => Db.Todos.Where(MakeSearchVar(), static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Db.Todos.Where(search, static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Db.Todos.Where(MakeSearchVar(), static (t, s) => t.Title == s));
 
                     // 2. Single-assigned local aliases cover both directions in dependencies
                     var dep = ProjectId;
-                    _ = UseLiveQuery(() => Db.Todos.Where(t => t.ProjectId == ProjectId), dependencies: dep);
-                    _ = UseLiveQuery(() => Db.Todos.Where(t => t.ProjectId == dep), dependencies: ProjectId);
+                    _ = LiveQuery(() => Db.Todos.Where(t => t.ProjectId == ProjectId), dependencies: dep);
+                    _ = LiveQuery(() => Db.Todos.Where(t => t.ProjectId == dep), dependencies: ProjectId);
 
                     // 3. Single-assigned local aliases to [Inject] roots stay exempt, while snapshot reads (including via inner local alias) report
                     var todos = Db.Todos;
                     var svc = Svc;
-                    _ = UseLiveQuery(() => todos.Where(t => svc.Allow(t)));
-                    _ = UseLiveQuery(() => todos.Where(t => todos.IsSynced));
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() => todos.Where(t => svc.Allow(t)));
+                    _ = LiveQuery(() => todos.Where(t => todos.IsSynced));
+                    _ = LiveQuery(() =>
                     {
                         var innerAlias = search;
                         return Db.Todos.Filter(t => t.Title == innerAlias.Value);
                     });
 
                     // 4. Query comprehension range and 'let' variables are exempt, outer captures report
-                    _ = UseLiveValue(
+                    _ = LiveValue(
                         () => from x in Observable.Return(1)
                               let doubled = x * 2
                               where doubled >= MinPriority
@@ -1641,7 +1641,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     }
 
     [Fact]
-    public async Task CastedReceivers_AndRenderSiteUseReactiveVarPropertyGetters_HandleCleanly()
+    public async Task CastedReceivers_AndRenderSiteReactiveVarPropertyGetters_HandleCleanly()
     {
         const string source = CommonPreamble + """
 
@@ -1657,38 +1657,38 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 [Parameter] public FilterState FilterModel { get; set; } = new();
                 [Parameter] public object BoxedFilter { get; set; } = new FilterState();
 
-                private ReactiveVar<string> SearchVar => UseReactiveVar(Search);
-                private ReactiveVar<string> SearchVarWithSetter { get => UseReactiveVar(Search); set { } }
+                private ReactiveVar<string> SearchVar => ReactiveVar(Search);
+                private ReactiveVar<string> SearchVarWithSetter { get => ReactiveVar(Search); set { } }
                 private Func<LiveStream<Todo, int>> Factory => () => Todos.Where(t => t.ProjectId == ProjectId);
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // 1. Casted 'this' base access and casted table snapshot reads report
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == ((ProbeBase)this).Search));
-                    _ = UseLiveQuery(() => Todos.Where(t => ((ILiveTable<Todo, int>)Todos).IsSynced));
-                    _ = UseLiveQuery(() => Todos.Where(t => (Todos as ILiveTable<Todo, int>)!.IsSynced));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == ((ProbeBase)this).Search));
+                    _ = LiveQuery(() => Todos.Where(t => ((ILiveTable<Todo, int>)Todos).IsSynced));
+                    _ = LiveQuery(() => Todos.Where(t => (Todos as ILiveTable<Todo, int>)!.IsSynced));
 
                     // 2. Casted member chain extracts full path and is satisfied by narrow dependencies: FilterModel.CategoryId
-                    _ = UseLiveQuery(() => Todos.Where(t => t.CategoryId == ((FilterState)FilterModel).CategoryId));
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(() => Todos.Where(t => t.CategoryId == ((FilterState)FilterModel).CategoryId));
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == ((FilterState)FilterModel).CategoryId),
                         dependencies: FilterModel.CategoryId);
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.CategoryId == (FilterModel as FilterState)?.CategoryId),
                         dependencies: FilterModel.CategoryId);
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == ((FilterState)BoxedFilter).CategoryId),
                         dependencies: ((FilterState)BoxedFilter).CategoryId);
 
-                    // 3. Render-site UseReactiveVar property getters stay quiet; reading inside factory or lambda-returning getter warns
+                    // 3. Render-site ReactiveVar property getters stay quiet; reading inside factory or lambda-returning getter warns
                     var viaProperty = SearchVar;
                     var viaSettableProperty = SearchVarWithSetter;
-                    _ = UseLiveQuery(() => Todos.Where(viaProperty, static (t, s) => t.Title == s));
-                    _ = UseLiveQuery(() => Todos.Where(viaSettableProperty, static (t, s) => t.Title == s));
-                    _ = UseLiveQuery(() => Todos.Where(SearchVar, static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Todos.Where(viaProperty, static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Todos.Where(viaSettableProperty, static (t, s) => t.Title == s));
+                    _ = LiveQuery(() => Todos.Where(SearchVar, static (t, s) => t.Title == s));
 
                     var factory = Factory;
-                    _ = UseLiveQuery(factory);
+                    _ = LiveQuery(factory);
                 }
             }
             """;
@@ -1722,17 +1722,17 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)));
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Priority == ((OptionalFilter?.Nested)?.TagId ?? 0)));
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Priority == (Node?.Next?.Next?.TagId ?? 0)));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Priority == ((OptionalFilter?.Nested)?.TagId ?? 0)));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Priority == (Node?.Next?.Next?.TagId ?? 0)));
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)),
                         dependencies: OptionalFilter?.Nested?.TagId);
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.Priority == ((OptionalFilter?.Nested)?.TagId ?? 0)),
                         dependencies: (OptionalFilter?.Nested)?.TagId);
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)),
                         dependencies: OptionalFilter);
                 }
@@ -1783,11 +1783,11 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    _ = UseLiveQuery(() => _thisQuery);
-                    _ = UseLiveQuery(() => _castQuery);
-                    _ = UseLiveQuery(() => AutoThisQuery);
-                    _ = UseLiveQuery(() => Todos.Where(_thisReactive, static (t, id) => t.ProjectId == id));
-                    _ = UseLiveQuery(() => _oneTimeThisQuery);
+                    _ = LiveQuery(() => _thisQuery);
+                    _ = LiveQuery(() => _castQuery);
+                    _ = LiveQuery(() => AutoThisQuery);
+                    _ = LiveQuery(() => Todos.Where(_thisReactive, static (t, id) => t.ProjectId == id));
+                    _ = LiveQuery(() => _oneTimeThisQuery);
                 }
             }
             """;
@@ -1812,19 +1812,19 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     var alias = FilterModel;
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId),
                         dependencies: alias.CategoryId);
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.CategoryId == FilterModel.CategoryId && t.Title == FilterModel.Search),
                         dependencies: (alias.CategoryId, alias.Search));
 
                     var nestedAlias = OptionalFilter?.Nested;
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Filter(t => t.Priority == (OptionalFilter?.Nested?.TagId ?? 0)),
                         dependencies: nestedAlias?.TagId);
 
-                    _ = UseLiveQuery(
+                    _ = LiveQuery(
                         () => Todos.Where(t => t.Title == FilterModel.Search),
                         dependencies: alias.CategoryId);
                 }
@@ -1859,47 +1859,47 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // 1. All-'this' conditional/switch receivers report both the 'this' member and condition
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: Flag);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: Search);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: (Flag, Search));
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == (Mode switch { 0 => this, _ => this }).Search), dependencies: Mode);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).ComputedSearch), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: Flag);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).Search), dependencies: (Flag, Search));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == (Mode switch { 0 => this, _ => this }).Search), dependencies: Mode);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : this).ComputedSearch), dependencies: Search);
 
                     // 2. Mixed 'this' + non-'this' receivers report the 'this' member alongside condition and non-'this' arms
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search), dependencies: (Flag, OtherComp));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (MaybeSelf ?? this).Search), dependencies: MaybeSelf);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == (Mode switch { 0 => this, _ => OtherComp }).Search), dependencies: (Mode, OtherComp));
-                    _ = UseLiveQuery(() => Todos.Where(t => (Flag ? this : OtherComp).Matches(t)), dependencies: (Flag, OtherComp));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).ComputedSearch), dependencies: (Flag, OtherComp));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search), dependencies: (Flag, OtherComp, Search));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == Search), dependencies: (Flag ? this : OtherComp).Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search), dependencies: (Flag, OtherComp));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (MaybeSelf ?? this).Search), dependencies: MaybeSelf);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == (Mode switch { 0 => this, _ => OtherComp }).Search), dependencies: (Mode, OtherComp));
+                    _ = LiveQuery(() => Todos.Where(t => (Flag ? this : OtherComp).Matches(t)), dependencies: (Flag, OtherComp));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).ComputedSearch), dependencies: (Flag, OtherComp));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == (Flag ? this : OtherComp).Search), dependencies: (Flag, OtherComp, Search));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == Search), dependencies: (Flag ? this : OtherComp).Search);
 
                     // 3. Mixed non-'this' receivers report condition and each non-'this' arm
-                    _ = UseLiveQuery(() => Todos.Where(t => t.CategoryId == (Flag ? FilterModel : OtherFilter).CategoryId));
+                    _ = LiveQuery(() => Todos.Where(t => t.CategoryId == (Flag ? FilterModel : OtherFilter).CategoryId));
 
                     // 4. Single-assigned outer local 'this' and mixed-'this' aliases expand 'this' members/helpers
                     var self = this;
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: self);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: Search);
-                    _ = UseLiveQuery(() => Todos.Filter(self.Matches));
-                    _ = UseLiveQuery(() => Todos.Filter(self.Matches), dependencies: self);
-                    _ = UseLiveQuery(() => Todos.Where(t => self.Matches(t)), dependencies: self);
-                    _ = UseLiveQuery(() => Todos.Where(t => MatchesViaParam(self, t)), dependencies: self);
-                    _ = UseLiveQuery(() => Todos.Filter(self.Matches), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == self.Search));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: self);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Filter(self.Matches));
+                    _ = LiveQuery(() => Todos.Filter(self.Matches), dependencies: self);
+                    _ = LiveQuery(() => Todos.Where(t => self.Matches(t)), dependencies: self);
+                    _ = LiveQuery(() => Todos.Where(t => MatchesViaParam(self, t)), dependencies: self);
+                    _ = LiveQuery(() => Todos.Filter(self.Matches), dependencies: Search);
 
                     var target = Flag ? this : OtherComp;
                     var maybe = MaybeSelf ?? this;
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: target);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == maybe.Search), dependencies: maybe);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: (Flag, OtherComp));
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: Search);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: (target, Search));
-                    _ = UseLiveQuery(() => Todos.Filter(target.Matches), dependencies: target);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == target.ComputedSearch), dependencies: target);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == target.Search));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: target);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == maybe.Search), dependencies: maybe);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: (Flag, OtherComp));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == target.Search), dependencies: (target, Search));
+                    _ = LiveQuery(() => Todos.Filter(target.Matches), dependencies: target);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == target.ComputedSearch), dependencies: target);
                 }
             }
             """;
@@ -1985,17 +1985,17 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
                     // 1. Factory-local pattern, property pattern, and deconstruction 'this' aliases warn on 'Search'
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         if (this is var inner) { return Todos.Where(t => t.Title == inner.Search); }
                         return Todos.Where(static _ => true);
                     });
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         if (this is { Search: var patSearch }) { return Todos.Where(t => t.Title == patSearch); }
                         return Todos.Where(static _ => true);
                     });
-                    _ = UseLiveQuery(() =>
+                    _ = LiveQuery(() =>
                     {
                         var (inner, _) = (this, 1);
                         return Todos.Where(t => t.Title == inner.Search);
@@ -2004,73 +2004,73 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                     // 2. Render-site pattern and deconstruction 'this' aliases still warn when only the alias is in dependencies
                     if (this is var self)
                     {
-                        _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: self);
-                        _ = UseLiveQuery(() => Todos.Filter(self.Matches), dependencies: self);
-                        _ = UseLiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: Search);
-                        _ = UseLiveQuery(() => Todos.Filter(self.Matches), dependencies: Search);
+                        _ = LiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: self);
+                        _ = LiveQuery(() => Todos.Filter(self.Matches), dependencies: self);
+                        _ = LiveQuery(() => Todos.Where(t => t.Title == self.Search), dependencies: Search);
+                        _ = LiveQuery(() => Todos.Filter(self.Matches), dependencies: Search);
                     }
 
                     var (self2, _) = (this, 1);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self2.Search), dependencies: self2);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == self2.Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == self2.Search), dependencies: self2);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == self2.Search), dependencies: Search);
 
                     // 3. 'this'-returning helper, computed property, and one-time-initialized field
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == GetSelf().Search));
-                    _ = UseLiveQuery(() => Todos.Filter(GetSelf().Matches));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == GetSelf().Search));
+                    _ = LiveQuery(() => Todos.Filter(GetSelf().Matches));
                     var selfFromHelper = GetSelf();
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == selfFromHelper.Search), dependencies: selfFromHelper);
-                    _ = UseLiveQuery(() => Todos.Filter(selfFromHelper.Matches), dependencies: selfFromHelper);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == selfFromHelper.Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == selfFromHelper.Search), dependencies: selfFromHelper);
+                    _ = LiveQuery(() => Todos.Filter(selfFromHelper.Matches), dependencies: selfFromHelper);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == selfFromHelper.Search), dependencies: Search);
 
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == SelfProp.Search), dependencies: SelfProp);
-                    _ = UseLiveQuery(() => Todos.Filter(SelfProp.Matches), dependencies: SelfProp);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == SelfProp.Search), dependencies: Search);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == _selfField.Search), dependencies: _selfField);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == SelfProp.Search), dependencies: SelfProp);
+                    _ = LiveQuery(() => Todos.Filter(SelfProp.Matches), dependencies: SelfProp);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == SelfProp.Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == _selfField.Search), dependencies: _selfField);
 
                     // 4. Collection, out-var, and interface receivers that may inhabit 'this' still warn on 'Search'
                     var arr = new[] { this };
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == arr[0].Search), dependencies: arr);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == arr[0].Search), dependencies: (arr, Search));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == arr[0].Search), dependencies: arr);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == arr[0].Search), dependencies: (arr, Search));
 
                     if (TryGetSelf(out var outSelf))
                     {
-                        _ = UseLiveQuery(() => Todos.Where(t => t.Title == outSelf.Search), dependencies: outSelf);
+                        _ = LiveQuery(() => Todos.Where(t => t.Title == outSelf.Search), dependencies: outSelf);
                     }
 
                     ISearchHost iface = this;
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == iface.Search), dependencies: iface);
-                    _ = UseLiveQuery(() => Todos.Filter(iface.Matches), dependencies: iface);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == iface.Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == iface.Search), dependencies: iface);
+                    _ = LiveQuery(() => Todos.Filter(iface.Matches), dependencies: iface);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == iface.Search), dependencies: Search);
 
                     // 5. Boxed 'object' and System.* interface ('IDisposable') 'this' aliases still warn on 'Search'
                     object boxed = this;
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)boxed).Search), dependencies: boxed);
-                    _ = UseLiveQuery(() => Todos.Filter(((PatternAndHelperThisAliasComponent)boxed).Matches), dependencies: boxed);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)boxed).Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)boxed).Search), dependencies: boxed);
+                    _ = LiveQuery(() => Todos.Filter(((PatternAndHelperThisAliasComponent)boxed).Matches), dependencies: boxed);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)boxed).Search), dependencies: Search);
 
                     IDisposable disp = this;
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)disp).Search), dependencies: disp);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)disp).Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)disp).Search), dependencies: disp);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)disp).Search), dependencies: Search);
 
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)GetSelfObj()).Search));
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)BoxedProp).Search), dependencies: BoxedProp);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)BoxedProp).Search), dependencies: Search);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)_boxedSelfField).Search), dependencies: _boxedSelfField);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)GetSelfObj()).Search));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)BoxedProp).Search), dependencies: BoxedProp);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)BoxedProp).Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)_boxedSelfField).Search), dependencies: _boxedSelfField);
 
                     object[] objArr = [this];
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objArr[0]).Search), dependencies: objArr);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objArr[0]).Search), dependencies: (objArr, Search));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objArr[0]).Search), dependencies: objArr);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objArr[0]).Search), dependencies: (objArr, Search));
 
                     object objFromHelper = GetSelfObj();
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objFromHelper).Search), dependencies: objFromHelper);
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objFromHelper).Search), dependencies: Search);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objFromHelper).Search), dependencies: objFromHelper);
+                    _ = LiveQuery(() => Todos.Filter(t => t.Title == ((PatternAndHelperThisAliasComponent)objFromHelper).Search), dependencies: Search);
 
                     // 6. External [Parameter] component/boxed instances and fresh 'new' instances do NOT warn on 'this.Search'
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == OtherComp.Search), dependencies: OtherComp);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == OtherComp.Search), dependencies: OtherComp);
                     var otherAlias = OtherComp;
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == otherAlias.Search), dependencies: otherAlias);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title == new PatternAndHelperThisAliasComponent().Search));
-                    _ = UseLiveQuery(() => Todos.Filter(t => t.Id == ((FilterState)ExternalBoxedFilter).CategoryId), dependencies: ExternalBoxedFilter);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == otherAlias.Search), dependencies: otherAlias);
+                    _ = LiveQuery(() => Todos.Where(t => t.Title == new PatternAndHelperThisAliasComponent().Search));
+                    _ = LiveQuery(() => Todos.Filter(t => t.Id == ((FilterState)ExternalBoxedFilter).CategoryId), dependencies: ExternalBoxedFilter);
                 }
             }
             """;
@@ -2092,28 +2092,28 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
-                    var minPriority = UseReactiveVar(1);
-                    var includeDone = UseReactiveVar(false);
-                    var dynamicFilter = UseReactiveVar<Expression<Func<Todo, bool>>?>(t => !t.Done);
+                    var minPriority = ReactiveVar(1);
+                    var includeDone = ReactiveVar(false);
+                    var dynamicFilter = ReactiveVar<Expression<Func<Todo, bool>>?>(t => !t.Done);
 
                     // 1. Passing ReactiveVar<Expression<Func<Todo, bool>>?> directly -> clean
-                    _ = UseLiveQuery(() => Todos.Where(dynamicFilter));
+                    _ = LiveQuery(() => Todos.Where(dynamicFilter));
 
                     // 2. Building Expression<Func<Todo, bool>> inside an observable stream while reading ReactiveVar.Value inside the expression tree -> clean
-                    _ = UseLiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                    _ = LiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
                         all => all ? t => t.Priority >= minPriority.Value : t => !t.Done && t.Priority >= minPriority.Value)));
 
                     // 3. Chained LiveTableQuery.Where(IObservable<Expression<Func<Todo, bool>>?>) via single-assigned local -> clean
                     IObservable<Expression<Func<Todo, bool>>?> localPredicates = includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
                         all => all ? null : t => t.Priority >= minPriority.Value);
-                    _ = UseLiveQuery(() => Todos.Where(t => t.Title != "").Where(localPredicates));
+                    _ = LiveQuery(() => Todos.Where(t => t.Title != "").Where(localPredicates));
 
                     // 4. Reading ReactiveVar.Value OUTSIDE the expression tree (eagerly in the Select delegate) -> warns LIVESET001 on minPriority.Value!
-                    _ = UseLiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                    _ = LiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
                         all => minPriority.Value > 0 ? t => t.Done == all : null)));
 
                     // 5. Capturing untracked [Parameter] ProjectId inside the emitted expression tree without dependencies -> warns LIVESET001 on ProjectId!
-                    _ = UseLiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
+                    _ = LiveQuery(() => Todos.Where(includeDone.Select<bool, Expression<Func<Todo, bool>>?>(
                         _ => t => t.ProjectId == ProjectId)));
                 }
             }

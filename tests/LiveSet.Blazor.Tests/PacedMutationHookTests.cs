@@ -22,8 +22,8 @@ public sealed class PacedMutationHookTests
         var later = LivePacingStrategy.Debounce(TimeSpan.FromHours(1));
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
 
-        (LivePacedMutations<string> A, LivePacedMutations<string> B) Persists() => (binder.UsePacedMutations(tx, edit, first, now), binder.PacedMutations(tx, edit, second, now));
-        (LivePacedMutations<string> A, LivePacedMutations<string> B) Strategies() => (binder.UsePacedMutations(tx, edit, first, now), binder.PacedMutations(tx, edit, first, later));
+        (LivePacedMutations<string> A, LivePacedMutations<string> B) Persists() => (binder.PacedMutations(tx, edit, first, now), binder.PacedMutations(tx, edit, second, now));
+        (LivePacedMutations<string> A, LivePacedMutations<string> B) Strategies() => (binder.PacedMutations(tx, edit, first, now), binder.PacedMutations(tx, edit, first, later));
         var persists = Persists();
         var strategies = Strategies();
         Assert.Equal(persists, Persists());
@@ -35,7 +35,7 @@ public sealed class PacedMutationHookTests
     }
 
     [Fact]
-    public async Task UsePacedMutations_IsOnePerCallSite_AndDisposingTheBinderPersistsWhatIsPending()
+    public async Task PacedMutations_IsOnePerCallSite_AndDisposingTheBinderPersistsWhatIsPending()
     {
         var source = new InMemoryLiveSource<Row, int>(r => r.Id);
         source.Default.Reset([new Row(1, "a")]);
@@ -48,7 +48,7 @@ public sealed class PacedMutationHookTests
         var persisted = new List<string>();
 
         var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
-        LivePacedMutations<string> Render() => binder.UsePacedMutations<string>(
+        LivePacedMutations<string> Render() => binder.PacedMutations<string>(
             transactions,
             (title, b) => b.Update(table, 1, r => r with { Title = title }),
             ctx =>
@@ -72,7 +72,7 @@ public sealed class PacedMutationHookTests
     }
 
     [Fact]
-    public async Task UsePacedMutations_FollowsTheLatestRendersCallbacks_AndRestartsOnANewStrategy()
+    public async Task PacedMutations_FollowsTheLatestRendersCallbacks_AndRestartsOnANewStrategy()
     {
         var source = new InMemoryLiveSource<Row, int>(r => r.Id);
         source.Default.Reset([new Row(1, "a"), new Row(2, "b")]);
@@ -85,7 +85,7 @@ public sealed class PacedMutationHookTests
         var persisted = new List<string>();
 
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
-        LivePacedMutations<string> Render(int noteId, TimeSpan wait) => binder.UsePacedMutations<string>(
+        LivePacedMutations<string> Render(int noteId, TimeSpan wait) => binder.PacedMutations<string>(
             transactions,
             (title, b) => b.Update(table, noteId, r => r with { Title = title }),
             ctx =>

@@ -102,7 +102,7 @@ public sealed class ElectricLiveDockerTests
                     TestElectricJsonContext.Default.FakeRunnerRow);
                 await pre.GetValueAsync().WaitAsync(TimeSpan.FromSeconds(15));
                 Assert.Contains(pre.CurrentRows, r => r.Id == preId);
-                await pre.WaitForTxIdAsync(preTxId).WaitAsync(TimeSpan.FromSeconds(5));
+                await pre.WaitForTxAsync(preTxId).WaitAsync(TimeSpan.FromSeconds(5));
             }
 
             await ExecAsync(connStr, $"DELETE FROM runners WHERE id = '{preId}'");

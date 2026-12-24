@@ -1290,13 +1290,13 @@ public sealed class FetchDirectWriteTests
         using var scopeA = provider.CreateScope();
         var tableA = scopeA.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
 
-        // Page 2: OrderBy(Id).Offset(2).Limit(2) -> [3, 4]
-        var page2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        // Page 2: OrderBy(Id).Skip(2).Take(2) -> [3, 4]
+        var page2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
         var page2StatusA = Assert.Single(page2QueryA.Sources);
         using var page2CacheA = page2QueryA.AsObservableCache();
 
-        // Top 2 (Offset 0): OrderBy(Id).Limit(2) -> [1, 2]
-        var top2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+        // Top 2 (Offset 0): OrderBy(Id).Take(2) -> [1, 2]
+        var top2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(2);
         var top2StatusA = Assert.Single(top2QueryA.Sources);
         using var top2CacheA = top2QueryA.AsObservableCache();
 
@@ -1341,7 +1341,7 @@ public sealed class FetchDirectWriteTests
         var pullsBeforeJoin = Volatile.Read(ref offsetPulls);
         using var scopeB = provider.CreateScope();
         var tableB = scopeB.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var page2QueryB = tableB.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var page2QueryB = tableB.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
         var page2StatusB = Assert.Single(page2QueryB.Sources);
         using var page2CacheB = page2QueryB.AsObservableCache();
 
@@ -1459,7 +1459,7 @@ public sealed class FetchDirectWriteTests
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var page2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var page2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
         var page2Status = Assert.Single(page2Query.Sources);
         using var page2Cache = page2Query.AsObservableCache();
 
@@ -1539,7 +1539,7 @@ public sealed class FetchDirectWriteTests
         await using var provider = services.BuildServiceProvider();
         using var scopeA = provider.CreateScope();
         var tableA = scopeA.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var page2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var page2QueryA = tableA.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
         var page2StatusA = Assert.Single(page2QueryA.Sources);
         using var page2CacheA = page2QueryA.AsObservableCache();
 
@@ -1570,7 +1570,7 @@ public sealed class FetchDirectWriteTests
         // Late-joining scope B also replays the restored row immediately.
         using var scopeB = provider.CreateScope();
         var tableB = scopeB.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        var page2QueryB = tableB.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var page2QueryB = tableB.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
         var page2StatusB = Assert.Single(page2QueryB.Sources);
         using var page2CacheB = page2QueryB.AsObservableCache();
         await WaitUntil(() => page2StatusB.IsSynced && page2CacheB.Count == 2);
@@ -1636,11 +1636,11 @@ public sealed class FetchDirectWriteTests
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
 
-            var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+            var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
             var offsetPageStatus = Assert.Single(offsetPageQuery.Sources);
             using var offsetPageCache = offsetPageQuery.AsObservableCache();
 
-            var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+            var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(2);
             var top2Status = Assert.Single(top2Query.Sources);
             using var top2Cache = top2Query.AsObservableCache();
 
@@ -1648,7 +1648,7 @@ public sealed class FetchDirectWriteTests
             Assert.Equal([3], offsetPageCache.Keys.Order());
             Assert.Equal([1, 2], top2Cache.Keys.Order());
 
-            // 1. Optimistic insert with temp client ID -1 reassigned to server ID 4 while viewing Offset(2).Limit(2) with PollInterval = null:
+            // 1. Optimistic insert with temp client ID -1 reassigned to server ID 4 while viewing Offset(2).Take(2) with PollInterval = null:
             // Both o => o.RefreshAfterMutations = true and false await the windowed slot refresh before the transaction completes!
             await table.Insert(new Todo(-1, "r4-created", ProjectId: 1));
             Assert.Equal([3, 4], offsetPageCache.Keys.Order());
@@ -1814,11 +1814,11 @@ public sealed class FetchDirectWriteTests
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
             var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
-            var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+            var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
             var offsetPageStatus = Assert.Single(offsetPageQuery.Sources);
             using var offsetPageCache = offsetPageQuery.AsObservableCache();
 
-            var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+            var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(2);
             var top2Status = Assert.Single(top2Query.Sources);
             using var top2Cache = top2Query.AsObservableCache();
 
@@ -1827,7 +1827,7 @@ public sealed class FetchDirectWriteTests
             Assert.Equal([1, 2], top2Cache.Keys.Order());
             Volatile.Write(ref initialSyncDone, true);
 
-            // 1. Execute insert with server-assigned ID 4 onto OrderBy(Id).Offset(2).Limit(2):
+            // 1. Execute insert with server-assigned ID 4 onto OrderBy(Id).Skip(2).Take(2):
             // the transaction MUST NOT complete until the async offset page refresh has delivered [3, 4], and MUST NOT throw ObjectDisposedException if widened!
             var insertTx = transactions.Execute(
                 tx => tx.Insert(table, new Todo(-1, "r4-via-execute", ProjectId: 1)),
@@ -1897,11 +1897,11 @@ public sealed class FetchDirectWriteTests
         using var scope = provider.CreateScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
 
-        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2);
+        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(2);
         var top2Status = Assert.Single(top2Query.Sources);
         using var top2Cache = top2Query.AsObservableCache();
 
-        var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2);
+        var offsetPageQuery = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2);
         var offsetPageStatus = Assert.Single(offsetPageQuery.Sources);
         using var offsetPageCache = offsetPageQuery.AsObservableCache();
 
@@ -1909,14 +1909,14 @@ public sealed class FetchDirectWriteTests
         Assert.Equal([1, 2], top2Cache.Keys.Order());
         Assert.Equal([3], offsetPageCache.Keys.Order());
 
-        // 1. Table-level WriteUpsert of id 4 while OrderBy(Id).Offset(2).Limit(2) shows [3] (PollInterval = null):
+        // 1. Table-level WriteUpsert of id 4 while OrderBy(Id).Skip(2).Take(2) shows [3] (PollInterval = null):
         var row4 = new Todo(4, "r4-pushed", ProjectId: 1, ServerVersion: 1);
         serverRows[4] = row4;
         table.WriteUpsert(row4);
         await WaitUntil(() => offsetPageCache.Keys.Order().SequenceEqual([3, 4]));
         Assert.Equal("r4-pushed", offsetPageCache.Lookup(4).Value.Title);
 
-        // 2. Table-level WriteDelete(1) on OrderBy(Id).Limit(2) over [1, 2, 3, 4] (PollInterval = null):
+        // 2. Table-level WriteDelete(1) on OrderBy(Id).Take(2) over [1, 2, 3, 4] (PollInterval = null):
         serverRows.TryRemove(1, out _);
         table.WriteDelete(1);
         await WaitUntil(() => top2Cache.Keys.Order().SequenceEqual([2, 3]) && offsetPageCache.Keys.Order().SequenceEqual([4]));
@@ -1974,12 +1974,12 @@ public sealed class FetchDirectWriteTests
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
 
         // Top-2 by ServerVersion: [1(10), 2(20)]
-        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.ServerVersion).ThenBy(r => r.Id).Limit(2);
+        var top2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.ServerVersion).ThenBy(r => r.Id).Take(2);
         var top2Status = Assert.Single(top2Query.Sources);
         using var top2Cache = top2Query.AsObservableCache();
 
-        // Offset(1).Limit(2) by ServerVersion: [2(20), 3(25)]
-        var mid2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.ServerVersion).ThenBy(r => r.Id).Offset(1).Limit(2);
+        // Offset(1).Take(2) by ServerVersion: [2(20), 3(25)]
+        var mid2Query = table.Where(r => r.ProjectId == 1).OrderBy(r => r.ServerVersion).ThenBy(r => r.Id).Skip(1).Take(2);
         var mid2Status = Assert.Single(mid2Query.Sources);
         using var mid2Cache = mid2Query.AsObservableCache();
 
@@ -1996,14 +1996,14 @@ public sealed class FetchDirectWriteTests
         Assert.Equal(pullsBeforeTitleEdit, Volatile.Read(ref pulls));
 
         // 1. Table-level WriteUpsert demotes key 1's pushed sort key (ServerVersion: 10 -> 99) on full Limit(2):
-        // Top-2 refreshes to [2(20), 3(25)], and Offset(1).Limit(2) shifts to [3(25), 4(40)] once server ordering updates!
+        // Top-2 refreshes to [2(20), 3(25)], and Offset(1).Take(2) shifts to [3(25), 4(40)] once server ordering updates!
         // (Note: key 1 wasn't on mid2 [2, 3], so mid2 sees !knownOnPage and refreshes too!)
         serverRows[1] = serverRows[1] with { Title = "p99", ServerVersion = 99 };
         table.WriteUpsert(serverRows[1]);
         await WaitUntil(() => top2Cache.Keys.Order().SequenceEqual([2, 3]) && mid2Cache.Keys.Order().SequenceEqual([3, 4]));
 
-        // 2. Mutation OnUpdate changes key 3's pushed sort key on Offset(1).Limit(2) (ServerVersion: 25 -> 5, moving before Offset 1):
-        // Awaited before the transaction completes: Top-2 becomes [3(5), 2(20)] and Offset(1).Limit(2) shifts to [2(20), 4(40)]!
+        // 2. Mutation OnUpdate changes key 3's pushed sort key on Offset(1).Take(2) (ServerVersion: 25 -> 5, moving before Offset 1):
+        // Awaited before the transaction completes: Top-2 becomes [3(5), 2(20)] and Offset(1).Take(2) shifts to [2(20), 4(40)]!
         await table.Update(3, r => r with { Title = "p5", ServerVersion = 5 });
         Assert.Equal([2, 3], top2Cache.Keys.Order());
         Assert.Equal([2, 4], mid2Cache.Keys.Order());
@@ -2070,7 +2070,7 @@ public sealed class FetchDirectWriteTests
             await using var provider = services.BuildServiceProvider();
             using var scope = provider.CreateScope();
             var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-            using var top2Cache = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(2).AsObservableCache();
+            using var top2Cache = table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(2).AsObservableCache();
 
             var insertTx = table.Insert(new Todo(-1, "new-first-row", ProjectId: 1));
             await Within(handlerWriteCompleted.Task);
@@ -2087,7 +2087,7 @@ public sealed class FetchDirectWriteTests
             Assert.Equal("new-first-row", top2Cache.Lookup(0).Value.Title);
         }
 
-        // 2. Offset(2).Limit(2) insert while first subset fetch is held until after handler write (tested both via OnInsert
+        // 2. Offset(2).Take(2) insert while first subset fetch is held until after handler write (tested both via OnInsert
         //    and via multi-table Execute writing directly to an unsynced Offset > 0 slot):
         foreach (var useCrossTableExecute in new[] { false, true })
         {
@@ -2174,7 +2174,7 @@ public sealed class FetchDirectWriteTests
             using var projectCache = projects.Connect().AsObservableCache();
             await WaitUntil(() => projects.IsSynced);
 
-            using var offsetCache = todos.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Offset(2).Limit(2).AsObservableCache();
+            using var offsetCache = todos.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Skip(2).Take(2).AsObservableCache();
 
             LiveTransaction tx;
             if (!useCrossTableExecute)

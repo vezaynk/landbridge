@@ -1325,13 +1325,6 @@ public interface ILiveTransactions
     LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null);
 
     /// <summary>
-    /// Creates a reusable domain action (TanStack DB's <c>createOptimisticAction</c>) bound to this scope.
-    /// </summary>
-    LiveAction<TInput> CreateAction<TInput>(
-        Action<TInput, ILiveTransactionBuilder> mutate,
-        Func<TInput, LiveTransactionContext, Task>? persist = null);
-
-    /// <summary>
     /// Creates paced optimistic mutations (TanStack DB's <c>createPacedMutations</c>): each call applies
     /// <paramref name="onMutate"/>'s changes at once, and <paramref name="strategy"/> decides when
     /// <paramref name="persist"/> runs (debounce and throttle merge calls into one persist). Dispose the result when done.
@@ -1455,7 +1448,7 @@ public static class LiveBatchExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(mutate);
-        builder.Services.AddScoped(sp => sp.GetRequiredService<ILiveTransactions>().CreateAction(mutate, persist));
+        builder.Services.AddScoped(sp => new LiveAction<TInput>(sp.GetRequiredService<ILiveTransactions>(), mutate, persist));
         return builder;
     }
 
@@ -1572,15 +1565,6 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
     internal LiveScope Scope => _scope;
 
     public IServiceProvider Services => services;
-
-    public LiveAction<TInput> CreateAction<TInput>(
-        Action<TInput, ILiveTransactionBuilder> mutate,
-        Func<TInput, LiveTransactionContext, Task>? persist = null)
-    {
-        ArgumentNullException.ThrowIfNull(mutate);
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return new LiveAction<TInput>(this, mutate, persist);
-    }
 
     public LivePacedMutations<TInput> CreatePacedMutations<TInput>(
         Action<TInput, ILiveTransactionBuilder> onMutate,

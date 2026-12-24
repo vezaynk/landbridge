@@ -86,12 +86,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    /// <summary>The current name of the query method called, also for its earlier <c>Use…</c> name; null for any other method.</summary>
+    /// <summary>The name of the query method called; null for any other method.</summary>
     private static string? QueryMethodName(IMethodSymbol method) => method.Name switch
     {
-        "LiveQuery" or "UseLiveQuery" => "LiveQuery",
-        "LiveRow" or "UseLiveRow" => "LiveRow",
-        "LiveValue" or "UseLiveValue" => "LiveValue",
+        "LiveQuery" or "LiveRow" or "LiveValue" => method.Name,
         _ => null,
     };
 
@@ -231,7 +229,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (operation.ConstantValue.HasValue || operation is INameOfOperation or ITypeOfOperation or ISizeOfOperation) { return; }
 
         if (!insideDeferredFactory &&
-            operation is IInvocationOperation { TargetMethod.Name: "ReactiveVar" or "UseReactiveVar" } reactiveVarCall &&
+            operation is IInvocationOperation { TargetMethod.Name: "ReactiveVar" } reactiveVarCall &&
             state.Known.IsHookHost(reactiveVarCall.TargetMethod.ContainingType))
         {
             return;

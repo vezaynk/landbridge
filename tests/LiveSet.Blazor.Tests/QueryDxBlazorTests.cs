@@ -83,7 +83,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task UseLiveRow_WatchesSingleKey_AndRebindsOnKeyParameterChangeWithoutDroppingHold()
+    public async Task LiveRow_WatchesSingleKey_AndRebindsOnKeyParameterChangeWithoutDroppingHold()
     {
         _todos.Upsert(new Row(1, "first"), new Row(2, "second"));
 
@@ -110,7 +110,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
     }
 
     [Fact]
-    public void UseReactiveVar_UpdatesInlineFromParameterWithoutRebuildingPipeline()
+    public void ReactiveVar_UpdatesInlineFromParameterWithoutRebuildingPipeline()
     {
         _todos.Upsert(new Row(1, "active"), new Row(2, "done", Done: true));
         _todos.SetSynced();
@@ -321,7 +321,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
 
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
-            var showDone = UseReactiveVar(ShowDone);
+            var showDone = ReactiveVar(ShowDone);
             var rows = LiveQuery(
                 () =>
                 {

@@ -68,13 +68,13 @@ internal sealed class SnapshotTracker
     }
 
     // Electric sends 32-bit xids in change headers; widen them relative to the snapshot's 64-bit xid8 values.
-    private static ulong LatestXid8(IReadOnlyList<long> txids, ulong reference)
+    private static ulong LatestXid8(IReadOnlyList<ulong> txids, ulong reference)
     {
         ulong latest = 0;
         var any = false;
         foreach (var xid in txids)
         {
-            var delta = unchecked((int)((ulong)xid - reference));
+            var delta = unchecked((int)(xid - reference));
             var xid8 = unchecked((ulong)((long)reference + delta));
             if (!any || xid8 > latest)
             {

@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -42,7 +41,7 @@ public sealed class LiveSetBuilder
     /// </summary>
     /// <param name="keySelector">
     /// The row's key. Written as <c>r => r.Id</c>, it also tells LiveSet which property that is, which a source needs to
-    /// return just the rows of a <c>Limit</c>. A key of several columns is written as <c>r => (r.A, r.B)</c>. For any other form, or a computed property that is a column, name it with
+    /// return just the rows of a <c>Take</c>. A key of several columns is written as <c>r => (r.A, r.B)</c>. For any other form, or a computed property that is a column, name it with
     /// <see cref="LiveTableBuilder{TRow, TKey}.KeyColumn(Expression{Func{TRow, TKey}})"/>.
     /// </param>
     /// <param name="configure">Sets the table's source and handlers.</param>
@@ -309,10 +308,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
         return this;
     }
 
-    /// <summary>The earlier name of <see cref="PrerenderSeed"/>; both do the same.</summary>
-    [EditorBrowsable(EditorBrowsableState.Never)]
-    public LiveTableBuilder<TRow, TKey> Persist(JsonTypeInfo<TRow> typeInfo) => PrerenderSeed(typeInfo);
-
     /// <summary>
     /// Supplies the <see cref="JsonTypeInfo{T}"/> contract used to resolve property names for query-driven subset pushdown
     /// without enabling prerender seeding.
@@ -344,7 +339,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
 
     /// <summary>
     /// Identifies the primary-key property on <typeparamref name="TRow"/> used for deterministic tie-breaking when pushing
-    /// <c>Limit</c>/<c>Offset</c> slices to a subset loader. Only needed when the table's key selector isn't written as
+    /// <c>Take</c>/<c>Skip</c> slices to a subset loader. Only needed when the table's key selector isn't written as
     /// <c>r => r.Id</c>.
     /// </summary>
     public LiveTableBuilder<TRow, TKey> KeyColumn(Expression<Func<TRow, TKey>> keyProperty)
@@ -363,7 +358,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
     }
 
     /// <summary>
-    /// Sets an explicit connector column name for the table's primary key when pushing <c>Limit</c>/<c>Offset</c> slices
+    /// Sets an explicit connector column name for the table's primary key when pushing <c>Take</c>/<c>Skip</c> slices
     /// to a subset loader. Ignored when <typeparamref name="TKey"/>'s ordering depends on database collation (such as <see cref="string"/>)
     /// unless <see cref="LiveSubsetOptions.TrustSourceOrdering"/> is enabled.
     /// </summary>

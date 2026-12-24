@@ -47,7 +47,7 @@ builder.Services.AddLiveSet()
   default) and still fails whoever is awaiting that refresh. A failure before the first snapshot ends the source.
 - **Seeds.** A prerender seed shows immediately and is revalidated in the background (`RevalidateSeed`).
 - **Query-driven subsets (`.OnDemand()` and `.Progressive()`).** When configured with `.OnDemand()` or `.Progressive()`,
-  table-head `Where` / `OrderBy` / `Limit` / `Offset` queries populate `request.Subset` (`LiveSubset?`; `null` for full
+  table-head `Where` / `OrderBy` / `Take` / `Skip` queries populate `request.Subset` (`LiveSubset?`; `null` for full
   pulls). Identical `(PartitionKey, LiveSubset)` pulls collapse across scopes with reference-counted lifetimes, poll on
   `PollInterval` only while active, and refresh together on `RefreshAsync`.
 - **One poll per partition.** Scopes in the same partition share one pull. The partition is

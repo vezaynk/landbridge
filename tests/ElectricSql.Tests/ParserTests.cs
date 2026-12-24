@@ -39,7 +39,7 @@ public sealed class ParserTests
         Assert.Equal(["a b", "c\\\"d", null], v["tags"]!.AsArray().Select(n => n?.GetValue<string>()));
         Assert.Equal(12.34m, v["price"].Deserialize<decimal>());
         Assert.Equal("NaN", v["ratio"]!.GetValue<string>());
-        Assert.Equal([42L], message.Txids);
+        Assert.Equal([42UL], message.Txids);
     }
 
     [Fact]

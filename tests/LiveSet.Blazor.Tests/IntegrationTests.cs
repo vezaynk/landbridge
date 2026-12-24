@@ -19,7 +19,7 @@ public sealed class IntegrationTests
         var source = new InMemoryLiveSource<Row, int>(r => r.Id, keyForRequest);
         ctx.Services.AddLiveSet()
             .AddBlazor()
-            .AddTable<Row, int>(r => r.Id, t => t.InMemory(source).Persist(TestJson.Default.Row));
+            .AddTable<Row, int>(r => r.Id, t => t.InMemory(source).PrerenderSeed(TestJson.Default.Row));
         return source;
     }
 

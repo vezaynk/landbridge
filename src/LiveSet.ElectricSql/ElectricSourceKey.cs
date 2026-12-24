@@ -24,7 +24,7 @@ namespace LiveSet.ElectricSql;
 /// handler, runtime visibility, backoff callback) appear only as their type or presence; a registration must reuse the
 /// same instances for every user.</para>
 /// </remarks>
-public static class ElectricSourceKey
+internal static class ElectricSourceKey
 {
     private const string Prefix = "electric:v1:";
 

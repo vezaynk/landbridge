@@ -270,8 +270,8 @@ public sealed partial class SubsetTranslationTests
             .Where(r => r.ProjectId == 1)
             .Where(r => !r.Done)
             .OrderByDescending(r => r.Id)
-            .Limit(2)
-            .Offset(1)
+            .Take(2)
+            .Skip(1)
             .AsObservableCache();
 
         var pushed = Assert.Single(source.Default.ActiveSubsets);
@@ -283,7 +283,7 @@ public sealed partial class SubsetTranslationTests
         Assert.Equal([new LiveOrderClause("id", LiveSortDirection.Descending)], pushed.OrderBy);
         Assert.Equal(2, pushed.Limit);
         Assert.Equal(1, pushed.Offset);
-        // ProjectId=1 ids descending: [3, 2, 1] -> Offset(1).Limit(2) -> [2, 1]
+        // ProjectId=1 ids descending: [3, 2, 1] -> Offset(1).Take(2) -> [2, 1]
         Assert.Equal([1, 2], sub1.Items.Select(r => r.Id).Order());
 
         sub1.Dispose();
@@ -294,7 +294,7 @@ public sealed partial class SubsetTranslationTests
         using var sub2 = table
             .Where(r => r.ProjectId == 1 && r.Title.Length == 4) // Title.Length is untranslated -> broadened on server
             .OrderBy(r => r.Id)
-            .Limit(1)
+            .Take(1)
             .AsObservableCache();
 
         var broadenedSubset = Assert.Single(source.Default.ActiveSubsets);
@@ -309,7 +309,7 @@ public sealed partial class SubsetTranslationTests
         using var sub3 = table
             .Where(r => r.ProjectId == 1)
             .OrderBy(r => r.Title)
-            .Limit(2)
+            .Take(2)
             .AsObservableCache();
         var stringOrderSubset = Assert.Single(source.Default.ActiveSubsets);
         Assert.Empty(stringOrderSubset.OrderBy);
@@ -374,8 +374,8 @@ public sealed partial class SubsetTranslationTests
 
         // 1. double OrderBy + Limit(1): NaN sorts before 1.0 in Comparer<double>.Default (opposite of Postgres),
         // so OrderBy and Limit stay client-side and OnDemand picks Id=1 matching Eager!
-        using (var odDouble = odTable.OrderBy(r => r.Score).Limit(1).AsObservableCache())
-        using (var eagerDouble = eagerTable.OrderBy(r => r.Score).Limit(1).AsObservableCache())
+        using (var odDouble = odTable.OrderBy(r => r.Score).Take(1).AsObservableCache())
+        using (var eagerDouble = eagerTable.OrderBy(r => r.Score).Take(1).AsObservableCache())
         {
             var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
             Assert.Empty(pushed.OrderBy);
@@ -385,8 +385,8 @@ public sealed partial class SubsetTranslationTests
         }
 
         // 2. float OrderBy + Limit(1): also withheld from pushdown and picks Id=1!
-        using (var odFloat = odTable.OrderBy(r => r.FloatScore).Limit(1).AsObservableCache())
-        using (var eagerFloat = eagerTable.OrderBy(r => r.FloatScore).Limit(1).AsObservableCache())
+        using (var odFloat = odTable.OrderBy(r => r.FloatScore).Take(1).AsObservableCache())
+        using (var eagerFloat = eagerTable.OrderBy(r => r.FloatScore).Take(1).AsObservableCache())
         {
             var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
             Assert.Empty(pushed.OrderBy);
@@ -395,9 +395,9 @@ public sealed partial class SubsetTranslationTests
             Assert.Equal([1], odFloat.Items.Select(r => r.Id));
         }
 
-        // 3. Nullable double? OrderBy + Offset(1).Limit(1): [null (Id=3), NaN (Id=1), 1.0 (Id=2)] -> Offset(1).Limit(1) picks Id=1!
-        using (var odNullable = odTable.OrderBy(r => r.NullableScore).Offset(1).Limit(1).AsObservableCache())
-        using (var eagerNullable = eagerTable.OrderBy(r => r.NullableScore).Offset(1).Limit(1).AsObservableCache())
+        // 3. Nullable double? OrderBy + Offset(1).Take(1): [null (Id=3), NaN (Id=1), 1.0 (Id=2)] -> Offset(1).Take(1) picks Id=1!
+        using (var odNullable = odTable.OrderBy(r => r.NullableScore).Skip(1).Take(1).AsObservableCache())
+        using (var eagerNullable = eagerTable.OrderBy(r => r.NullableScore).Skip(1).Take(1).AsObservableCache())
         {
             var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
             Assert.Empty(pushed.OrderBy);
@@ -435,9 +435,9 @@ public sealed partial class SubsetTranslationTests
         var odTable = odScope.ServiceProvider.GetRequiredService<ILiveTable<FloatScoreRow, int>>();
         var eagerTable = eagerScope.ServiceProvider.GetRequiredService<ILiveTable<FloatScoreRow, int>>();
 
-        // 1. Score < 3.0 + OrderBy(Id).Limit(1): C# `NaN < 3.0` is false (whereas CompareTo returns -1!), so Limit is withheld and Id=2 wins!
-        using (var odLt = odTable.Where(r => r.Score < 3.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
-        using (var eagerLt = eagerTable.Where(r => r.Score < 3.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        // 1. Score < 3.0 + OrderBy(Id).Take(1): C# `NaN < 3.0` is false (whereas CompareTo returns -1!), so Limit is withheld and Id=2 wins!
+        using (var odLt = odTable.Where(r => r.Score < 3.0).OrderBy(r => r.Id).Take(1).AsObservableCache())
+        using (var eagerLt = eagerTable.Where(r => r.Score < 3.0).OrderBy(r => r.Id).Take(1).AsObservableCache())
         {
             var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
             Assert.Null(pushed.Where);
@@ -446,9 +446,9 @@ public sealed partial class SubsetTranslationTests
             Assert.Equal([2], odLt.Items.Select(r => r.Id));
         }
 
-        // 2. Score > 0.0 + OrderBy(Id).Limit(1): C# `NaN > 0.0` is false (whereas Postgres `'NaN' > 0` is TRUE!), so Id=2 wins!
-        using (var odGt = odTable.Where(r => r.Score > 0.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
-        using (var eagerGt = eagerTable.Where(r => r.Score > 0.0).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        // 2. Score > 0.0 + OrderBy(Id).Take(1): C# `NaN > 0.0` is false (whereas Postgres `'NaN' > 0` is TRUE!), so Id=2 wins!
+        using (var odGt = odTable.Where(r => r.Score > 0.0).OrderBy(r => r.Id).Take(1).AsObservableCache())
+        using (var eagerGt = eagerTable.Where(r => r.Score > 0.0).OrderBy(r => r.Id).Take(1).AsObservableCache())
         {
             var pushed = Assert.Single(odSrc.Default.ActiveSubsets);
             Assert.Null(pushed.Where);
@@ -457,12 +457,12 @@ public sealed partial class SubsetTranslationTests
             Assert.Equal([2], odGt.Items.Select(r => r.Id));
         }
 
-        // 3. Negated relational !(Score < 3.0) and !(FloatScore > 0f) + OrderBy(Id).Limit(1):
+        // 3. Negated relational !(Score < 3.0) and !(FloatScore > 0f) + OrderBy(Id).Take(1):
         // C# `!(NaN < 3.0)` and `!(NaN > 0f)` are BOTH true, so Id=1 wins!
-        using (var odNegLt = odTable.Where(r => !(r.Score < 3.0)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
-        using (var eagerNegLt = eagerTable.Where(r => !(r.Score < 3.0)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
-        using (var odNegGt = odTable.Where(r => !(r.FloatScore > 0f)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
-        using (var eagerNegGt = eagerTable.Where(r => !(r.FloatScore > 0f)).OrderBy(r => r.Id).Limit(1).AsObservableCache())
+        using (var odNegLt = odTable.Where(r => !(r.Score < 3.0)).OrderBy(r => r.Id).Take(1).AsObservableCache())
+        using (var eagerNegLt = eagerTable.Where(r => !(r.Score < 3.0)).OrderBy(r => r.Id).Take(1).AsObservableCache())
+        using (var odNegGt = odTable.Where(r => !(r.FloatScore > 0f)).OrderBy(r => r.Id).Take(1).AsObservableCache())
+        using (var eagerNegGt = eagerTable.Where(r => !(r.FloatScore > 0f)).OrderBy(r => r.Id).Take(1).AsObservableCache())
         {
             Assert.Equal([1], eagerNegLt.Items.Select(r => r.Id));
             Assert.Equal([1], odNegLt.Items.Select(r => r.Id));
@@ -471,8 +471,8 @@ public sealed partial class SubsetTranslationTests
         }
 
         // 4. Nullable double? relational & negated relational:
-        using (var odNullNeg = odTable.Where(r => !(r.NullableScore < 3.0)).OrderBy(r => r.Id).Limit(2).AsObservableCache())
-        using (var eagerNullNeg = eagerTable.Where(r => !(r.NullableScore < 3.0)).OrderBy(r => r.Id).Limit(2).AsObservableCache())
+        using (var odNullNeg = odTable.Where(r => !(r.NullableScore < 3.0)).OrderBy(r => r.Id).Take(2).AsObservableCache())
+        using (var eagerNullNeg = eagerTable.Where(r => !(r.NullableScore < 3.0)).OrderBy(r => r.Id).Take(2).AsObservableCache())
         {
             Assert.Equal([1, 3], eagerNullNeg.Items.Select(r => r.Id));
             Assert.Equal([1, 3], odNullNeg.Items.Select(r => r.Id));

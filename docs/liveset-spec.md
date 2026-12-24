@@ -262,8 +262,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   that table's batch persistence path, multiple mutated built-in local tables commit via two-phase local prepare / save /
   publish, and multi-table mutations over non-local handlers require `persist` (staging multiple mutations on one table
   without `OnBatch` or `persist` likewise throws `InvalidOperationException`).
-  `ILiveTransactions.CreateAction<TInput>(mutate, persist)` (and `AddLiveSet().AddAction(...)`) wraps a reusable domain
-  command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
+  `AddLiveSet().AddAction<TInput>(mutate, persist)` registers a reusable domain command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
 - **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Error` (the handler's exception,
   or `LiveDraftRolledBackException` when a manual draft is rolled back) and an id. It can be awaited, which throws
   `Error`; `AsTask()` is the same wait as a `Task`. Standard
@@ -400,11 +399,11 @@ query operators so `LiveQuery` automatically infers which tables or subset loads
     - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads, also on `LiveTableQuery`) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.
     - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, also on `LiveTableQuery`, automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression, and `table.Where(IObservable<Expression<Func<TRow, bool>>?>)` / `LiveTableQuery.Where(IObservable<Expression<Func<TRow, bool>>?>)` for runtime-built reactive expression trees where `null` matches all rows) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), switches reactive subsets with stale-while-revalidate continuity, and **always** evaluates the full C# predicate in memory as well.
     - Past the table head (on `LiveStream<T, TKey>` and `IObservable<IChangeSet<T, TKey>>`), both `Where(Func<T, bool>)` and `Filter(Func<T, bool>)` remain pure in-memory operators.
-  - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.Filter(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
+  - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.Filter(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Take(n)` (`.Take(n)`), and `.Skip(n)` (`.Skip(n)`).
   - **Direct `LiveSubset` AST queries, `.DynamicColumns(...)`, and `TrustSourceOrdering`:**
     - `table.Query(LiveSubset, filter, order)` and `table.Query(IObservable<LiveSubset>, filter, order)` drive subsets directly from runtime filter builders, SDUI engines, and data grids without requiring compile-time C# `Expression` trees, preserving stale-while-revalidate leasing, optimistic window widening, and reactive `OrderBy` updates (`LiveStream.OrderChanges`).
     - `.DynamicColumns(...)` maps runtime dictionary/field-bag columns (`row.Fields["col"]` / `row.Fields.GetValueOrDefault("col")`, including cast/unboxed forms) for both `LiveSubset` pushdown and in-memory filtering/sorting, while keeping explicit `.Column(...)` overrides authoritative.
-    - `LiveSubsetOptions.TrustSourceOrdering` opts in to pushing `OrderBy` and `Limit`/`Offset` primary-key tie-breakers on `string` and `enum` columns (withheld by default because database collation can differ from ordinal C# comparison).
+    - `LiveSubsetOptions.TrustSourceOrdering` opts in to pushing `OrderBy` and `Take`/`Skip` primary-key tie-breakers on `string` and `enum` columns (withheld by default because database collation can differ from ordinal C# comparison).
   - **Conservative translation rule:** expression translation never narrows. Untranslatable conjuncts inside `&&` are dropped from the pushed-down `LiveSubset.Where` (broadening the server request while the full C# predicate filters in memory); untranslatable disjuncts inside `||` (including De Morgan negations `!(A && Untranslated)`) broaden that branch to unconditional (`null`), with optional diagnostics via `LiveSubsetOptions.OnUntranslated` or hard failure via `.OnDemand(o => o.Strict = true)`. Server `Limit`/`Offset` is pushed down only when every `Where` and `OrderBy` clause translated faithfully without broadening.
   - **Sync modes (`LiveSyncMode`):**
     - `Eager` (default): syncs the full shape/source upfront and evaluates queries in memory.
@@ -489,8 +488,7 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 
 Queries can be created in lifecycle methods and kept in fields (the style the guide leads with), or called while
 rendering, hook style: a binding lasts until the component is disposed or its `dependencies` change, whether or not later
-renders repeat the call. `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` are the earlier names of `LiveQuery`, `LiveRow`
-and `LiveValue`, and forward to them.
+renders repeat the call.
 
 `LiveComponentBase : ComponentBase, IDisposable` provides hooks keyed by call site (`[CallerFilePath]` +
 `[CallerLineNumber]`, plus the expression passed, with an added `key` for loops), carried over from `ElectricComponentBase`. Components
@@ -638,7 +636,7 @@ row, previous row), `IsReset`, `IsUpToDate` and `Version`. The connector subscri
 
 ### 9.2 Fence
 
-`ITxFence<ulong>` delegates to `shape.WaitForTxIdAsync(txid, ct)` with the timeout applied. The fence-ordering rule in
+`ITxFence<ulong>` delegates to `shape.WaitForTxAsync(txid, ct)` with the timeout applied. The fence-ordering rule in
 §5 holds because the shape notifies observers before it resolves txid waits, and waiter continuations run
 asynchronously. The connector must therefore deliver each batch synchronously inside `OnNext`, with no
 `ObserveOn`, scheduler or queue in between (the table posts it to its gate there); a test pins this down (§12.5).

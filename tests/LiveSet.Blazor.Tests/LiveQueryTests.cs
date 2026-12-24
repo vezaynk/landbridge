@@ -460,7 +460,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task UseLiveValue_GatesOnEquality()
+    public async Task LiveValue_GatesOnEquality()
     {
         var subject = new BehaviorSubject<int>(1);
         var cut = _ctx.Render<QueryProbe<Row>>(p => p.Add(x => x.Query, probe =>
@@ -575,7 +575,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         (LiveQuery<Row> A, LiveQuery<Row> B) Queries() => (binder.LiveQuery(_table, comparer: byTitle), binder.LiveQuery(_table, comparer: all));
         (LiveRow<Row> A, LiveRow<Row> B) Rows() => (binder.LiveRow(_table, 1, byTitle), binder.LiveRow(_table, 1, all));
         (LiveValue<int> A, LiveValue<int> B) Values() => (binder.LiveValue(() => never, 1), binder.LiveValue(() => never, 2));
-        (ReactiveVar<Row> A, ReactiveVar<Row> B) Vars(Row row) => (binder.UseReactiveVar(row, byTitle), binder.UseReactiveVar(row, all));
+        (ReactiveVar<Row> A, ReactiveVar<Row> B) Vars(Row row) => (binder.ReactiveVar(row, byTitle), binder.ReactiveVar(row, all));
 
         var (waits, queries, rows, values) = (Waits(), Queries(), Rows(), Values());
         Vars(new Row(1, "a", Note: "old"));
@@ -648,7 +648,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
-    public void UsePacedMutations_ValidatesNullArgumentsOnRerender()
+    public void PacedMutations_ValidatesNullArgumentsOnRerender()
     {
         var services = new ServiceCollection();
         services.AddLiveSet().AddTable<Row, int>(r => r.Id, b => b.Local([new Row(1, "a")]));
@@ -658,10 +658,10 @@ public sealed class LiveQueryTests : IAsyncDisposable
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
 
         var strategy = LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(50));
-        _ = binder.UsePacedMutations<string>(tx, (_, _) => { }, _ => Task.CompletedTask, strategy, key: "p");
+        _ = binder.PacedMutations<string>(tx, (_, _) => { }, _ => Task.CompletedTask, strategy, key: "p");
 
-        Assert.Throws<ArgumentNullException>(() => binder.UsePacedMutations<string>(tx, null!, _ => Task.CompletedTask, strategy, key: "p"));
-        Assert.Throws<ArgumentNullException>(() => binder.UsePacedMutations<string>(tx, (_, _) => { }, null!, strategy, key: "p"));
-        Assert.Throws<ArgumentNullException>(() => binder.UsePacedMutations<string>(tx, (_, _) => { }, _ => Task.CompletedTask, null!, key: "p"));
+        Assert.Throws<ArgumentNullException>(() => binder.PacedMutations<string>(tx, null!, _ => Task.CompletedTask, strategy, key: "p"));
+        Assert.Throws<ArgumentNullException>(() => binder.PacedMutations<string>(tx, (_, _) => { }, null!, strategy, key: "p"));
+        Assert.Throws<ArgumentNullException>(() => binder.PacedMutations<string>(tx, (_, _) => { }, _ => Task.CompletedTask, null!, key: "p"));
     }
 }

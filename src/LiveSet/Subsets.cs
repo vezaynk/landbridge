@@ -22,7 +22,7 @@ public sealed class LiveSubsetOptions
 {
     /// <summary>
     /// When <see langword="true"/>, any expression fragment in a table-head <c>Where</c> or <c>OrderBy</c> that cannot be
-    /// translated to <see cref="LiveSubset"/>, or a <c>Limit</c> or <c>Offset</c> the source can't apply because of the
+    /// translated to <see cref="LiveSubset"/>, or a <c>Take</c> or <c>Skip</c> the source can't apply because of the
     /// table's key, throws <see cref="LiveSubsetTranslationException"/> instead of broadening conservatively to client-side
     /// evaluation. Default <see langword="false"/>.
     /// </summary>
@@ -30,7 +30,7 @@ public sealed class LiveSubsetOptions
 
     /// <summary>
     /// Optional diagnostic callback invoked whenever a fragment of a table-head <c>Where</c> or <c>OrderBy</c> expression
-    /// cannot be pushed down and is broadened conservatively for in-memory evaluation, or a <c>Limit</c> or <c>Offset</c>
+    /// cannot be pushed down and is broadened conservatively for in-memory evaluation, or a <c>Take</c> or <c>Skip</c>
     /// can't because of the table's key. When not set (and
     /// <see cref="Strict"/> is off), each such fragment is logged once as a warning.
     /// </summary>
@@ -51,7 +51,7 @@ public sealed record LiveUntranslatedFragment(Expression Expression, string Reas
 
 /// <summary>
 /// Thrown when <see cref="LiveSubsetOptions.Strict"/> is enabled and a part of a query cannot be pushed down to the sync
-/// source: a fragment of a table-head <c>Where</c> or <c>OrderBy</c>, or a <c>Limit</c>, <c>Offset</c>, <c>Watch</c> or
+/// source: a fragment of a table-head <c>Where</c> or <c>OrderBy</c>, or a <c>Take</c>, <c>Skip</c>, <c>Watch</c> or
 /// join that needs a key the source can use.
 /// </summary>
 public sealed class LiveSubsetTranslationException : NotSupportedException

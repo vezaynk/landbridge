@@ -16,7 +16,7 @@ builder.Services.AddLiveSet()
 ```
 
 ```csharp
-todos.Where(t => !t.Done).OrderBy(t => t.CreatedAt).Limit(50);   // ?and=(done.eq."false")&order=created_at...&limit=50
+todos.Where(t => !t.Done).OrderBy(t => t.CreatedAt).Take(50);   // ?and=(done.eq."false")&order=created_at...&limit=50
 todos.Update(id, t => t with { Done = true });                   // PATCH {"done":true}, shown at once
 ```
 

@@ -84,7 +84,7 @@ public static class LiveQueryExtensions
 
     /// <summary>
     /// Starts a source-tracked query over <paramref name="table"/> driven directly by a pre-built <see cref="LiveSubset"/>
-    /// AST (filtering, ordering, and <c>Limit</c>/<c>Offset</c> slicing), with an optional additional in-memory
+    /// AST (filtering, ordering, and <c>Take</c>/<c>Skip</c> slicing), with an optional additional in-memory
     /// <paramref name="filter"/> and optional explicit sort <paramref name="order"/> override.
     /// </summary>
     public static LiveTableQuery<TRow, TKey> Query<TRow, TKey>(
@@ -661,34 +661,22 @@ public static class LiveQueryExtensions
     }
 
     /// <summary>Starts a query over <paramref name="table"/> limited to <paramref name="count"/> rows.</summary>
-    public static LiveTableQuery<TRow, TKey> Limit<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(table);
-        return table.Query().Limit(count);
-    }
-
-    /// <summary>LINQ alias for <see cref="Limit{TRow, TKey}"/>.</summary>
     public static LiveTableQuery<TRow, TKey> Take<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
         where TRow : notnull
-        where TKey : notnull =>
-        table.Limit(count);
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return table.Query().Take(count);
+    }
 
     /// <summary>Starts a query over <paramref name="table"/> skipping the first <paramref name="count"/> rows.</summary>
-    public static LiveTableQuery<TRow, TKey> Offset<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
+    public static LiveTableQuery<TRow, TKey> Skip<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
-        return table.Query().Offset(count);
+        return table.Query().Skip(count);
     }
-
-    /// <summary>LINQ alias for <see cref="Offset{TRow, TKey}"/>.</summary>
-    public static LiveTableQuery<TRow, TKey> Skip<TRow, TKey>(this ILiveTable<TRow, TKey> table, int count)
-        where TRow : notnull
-        where TKey : notnull =>
-        table.Offset(count);
 
     /// <summary>Projects each row of <paramref name="table"/> into a <see cref="LiveStream{T, TKey}"/>.</summary>
     public static LiveStream<TResult, TKey> Select<TRow, TKey, TResult>(

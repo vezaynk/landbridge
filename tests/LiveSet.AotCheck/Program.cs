@@ -182,7 +182,7 @@ int[] candidateIds = [1, 2, 3];
 var subsetQuery = subsetPulled
     .Where(r => r.GroupId == groupPick.Value && candidateIds.Contains(r.Id) && !string.IsNullOrEmpty(r.Text))
     .OrderByDescending(r => r.Id)
-    .Limit(1);
+    .Take(1);
 var subsetStatus = subsetQuery.Sources[0];
 using (var subsetCache = subsetQuery.AsObservableCache())
 {
@@ -228,7 +228,7 @@ using (var keyedCache = keyedDrafts.Query(
     }
 }
 
-var tieBreakSubset = subsetPulled.OrderBy(r => r.GroupId).Limit(1).TranslateCurrentSubset();
+var tieBreakSubset = subsetPulled.OrderBy(r => r.GroupId).Take(1).TranslateCurrentSubset();
 if (tieBreakSubset.OrderBy.Count != 2 || tieBreakSubset.OrderBy[1].Column != "id" || tieBreakSubset.Limit != 1)
 {
     throw new InvalidOperationException("Primary-key tie-break discovery failed under Native AOT.");

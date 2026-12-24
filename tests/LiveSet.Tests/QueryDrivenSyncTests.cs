@@ -289,23 +289,23 @@ public sealed class QueryDrivenSyncTests
 
         using var scope = host.CreateScope();
 
-        // 1. OrderBy(Id).Limit(1) over [1, 2, 3] shows 1; deleting 1 backfills 2!
-        using var topById = scope.Todos.OrderBy(t => t.Id).Limit(1).AsObservableCache();
+        // 1. OrderBy(Id).Take(1) over [1, 2, 3] shows 1; deleting 1 backfills 2!
+        using var topById = scope.Todos.OrderBy(t => t.Id).Take(1).AsObservableCache();
         Assert.Equal([1], topById.Items.Select(t => t.Id));
 
         host.Todos.Default.Delete(1);
         Assert.Equal([2], topById.Items.Select(t => t.Id));
 
-        // 2. OrderByDescending(Value).Limit(1) over [2(val=8), 3(val=6)] shows 2; demoting 2's Value to 1 backfills 3!
-        using var topByVal = scope.Todos.OrderByDescending(t => t.Value).ThenBy(t => t.Id).Limit(1).AsObservableCache();
+        // 2. OrderByDescending(Value).Take(1) over [2(val=8), 3(val=6)] shows 2; demoting 2's Value to 1 backfills 3!
+        using var topByVal = scope.Todos.OrderByDescending(t => t.Value).ThenBy(t => t.Id).Take(1).AsObservableCache();
         Assert.Equal([2], topByVal.Items.Select(t => t.Id));
 
         host.Todos.Default.Upsert([new Todo(2, "two-demoted", Value: 1)]);
         Assert.Equal([3], topByVal.Items.Select(t => t.Id));
 
-        // 3. Offset(1).Limit(1) ordered by Id over [2, 3] shows [3]; inserting 0 (which sorts BEFORE the Offset page!)
-        // shifts [0, 2, 3] at Offset(1).Limit(1) to [2] — never falsely showing [0]!
-        using var secondPage = scope.Todos.OrderBy(t => t.Id).Offset(1).Limit(1).AsObservableCache();
+        // 3. Offset(1).Take(1) ordered by Id over [2, 3] shows [3]; inserting 0 (which sorts BEFORE the Offset page!)
+        // shifts [0, 2, 3] at Offset(1).Take(1) to [2] — never falsely showing [0]!
+        using var secondPage = scope.Todos.OrderBy(t => t.Id).Skip(1).Take(1).AsObservableCache();
         Assert.Equal([3], secondPage.Items.Select(t => t.Id));
 
         host.Todos.Default.Upsert([new Todo(0, "zero-inserted-before-page", Value: 100)]);
@@ -331,8 +331,8 @@ public sealed class QueryDrivenSyncTests
         using var odScope = onDemandHost.CreateScope();
         using var eagerScope = eagerHost.CreateScope();
 
-        using var odTop1 = odScope.Todos.OrderBy(t => t.Value).Limit(1).AsObservableCache();
-        using var eagerTop1 = eagerScope.Todos.OrderBy(t => t.Value).Limit(1).AsObservableCache();
+        using var odTop1 = odScope.Todos.OrderBy(t => t.Value).Take(1).AsObservableCache();
+        using var eagerTop1 = eagerScope.Todos.OrderBy(t => t.Value).Take(1).AsObservableCache();
         Assert.Equal([1], eagerTop1.Items.Select(t => t.Id));
         Assert.Equal([1], odTop1.Items.Select(t => t.Id));
 
@@ -345,14 +345,14 @@ public sealed class QueryDrivenSyncTests
             pushedTop1.OrderBy);
         Assert.Equal(1, pushedTop1.Limit);
 
-        using var odTop2 = odScope.Todos.OrderBy(t => t.Value).Limit(2).AsObservableCache();
-        using var eagerTop2 = eagerScope.Todos.OrderBy(t => t.Value).Limit(2).AsObservableCache();
+        using var odTop2 = odScope.Todos.OrderBy(t => t.Value).Take(2).AsObservableCache();
+        using var eagerTop2 = eagerScope.Todos.OrderBy(t => t.Value).Take(2).AsObservableCache();
         Assert.Equal(
             eagerTop2.Items.Select(t => t.Id).Order(),
             odTop2.Items.Select(t => t.Id).Order());
         Assert.Equal([1, 2], odTop2.Items.Select(t => t.Id).Order());
 
-        using var odMid1 = odScope.Todos.OrderBy(t => t.Value).Offset(1).Limit(1).AsObservableCache();
+        using var odMid1 = odScope.Todos.OrderBy(t => t.Value).Skip(1).Take(1).AsObservableCache();
         Assert.Equal([2], odMid1.Items.Select(t => t.Id));
 
         // String primary key: DB collation can differ from Comparer<string>.Default, so Limit/Offset is withheld from server pushdown
@@ -368,7 +368,7 @@ public sealed class QueryDrivenSyncTests
         using var strScope = sp.CreateScope();
         var strTable = strScope.ServiceProvider.GetRequiredService<ILiveTable<StringKeyItem, string>>();
 
-        using var strTop1 = strTable.OrderBy(r => r.Score).Limit(1).AsObservableCache();
+        using var strTop1 = strTable.OrderBy(r => r.Score).Take(1).AsObservableCache();
         var strSubset = Assert.Single(strSrc.Default.ActiveSubsets);
         Assert.Null(strSubset.Limit);
         var expectedFirstKey = new[] { "b", "A" }.Order(Comparer<string>.Default).First();
@@ -431,9 +431,9 @@ public sealed class QueryDrivenSyncTests
             Assert.True(SpinWait.SpinUntil(() => host.Todos.Default.ActiveSubsets.Count == expectedSubsetCount, TimeSpan.FromSeconds(30)));
         }
 
-        // 1. Pending optimistic delete on OrderBy(Id).Limit(1) over [1, 2, 3] immediately backfills [2] BEFORE commit,
+        // 1. Pending optimistic delete on OrderBy(Id).Take(1) over [1, 2, 3] immediately backfills [2] BEFORE commit,
         // and rolling back restores [1] and tightens the pushed Limit back to 1.
-        using (var topById = scope.Todos.OrderBy(t => t.Id).Limit(1).AsObservableCache())
+        using (var topById = scope.Todos.OrderBy(t => t.Id).Take(1).AsObservableCache())
         {
             Assert.Equal([1], topById.Items.Select(t => t.Id));
             Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
@@ -465,9 +465,9 @@ public sealed class QueryDrivenSyncTests
             Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
         }
 
-        // 2. Pending optimistic sort-key demotion on OrderByDescending(Value).Limit(1) over [2(val=8), 3(val=6)]
+        // 2. Pending optimistic sort-key demotion on OrderByDescending(Value).Take(1) over [2(val=8), 3(val=6)]
         // immediately backfills [3] while pending, and reverts to [2] on rollback.
-        using (var topByVal = scope.Todos.OrderByDescending(t => t.Value).Limit(1).AsObservableCache())
+        using (var topByVal = scope.Todos.OrderByDescending(t => t.Value).Take(1).AsObservableCache())
         {
             Assert.Equal([2], topByVal.Items.Select(t => t.Id));
 
@@ -483,8 +483,8 @@ public sealed class QueryDrivenSyncTests
             Assert.Equal([2], topByVal.Items.Select(t => t.Id));
         }
 
-        // 3. Pending optimistic insert before Offset(1).Limit(1) over [2, 3] immediately shifts the page from [3] to [2]!
-        using (var secondPage = scope.Todos.OrderBy(t => t.Id).Offset(1).Limit(1).AsObservableCache())
+        // 3. Pending optimistic insert before Offset(1).Take(1) over [2, 3] immediately shifts the page from [3] to [2]!
+        using (var secondPage = scope.Todos.OrderBy(t => t.Id).Skip(1).Take(1).AsObservableCache())
         {
             Assert.Equal([3], secondPage.Items.Select(t => t.Id));
 

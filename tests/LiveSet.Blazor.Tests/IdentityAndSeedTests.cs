@@ -733,7 +733,7 @@ public sealed class StaticOnlySeedPage : LiveComponentBase
 
     private bool _enabled;
 
-    protected override void OnInitialized() => _enabled = UsePersistedTable(Table);
+    protected override void OnInitialized() => _enabled = PrerenderSeed(Table);
 
     protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder) =>
         builder.AddContent(0, $"static-enabled:{_enabled}");
@@ -744,7 +744,7 @@ public sealed class ServerSecretChild : LiveComponentBase
     [Microsoft.AspNetCore.Components.InjectAttribute]
     private ILiveTable<SecretRow, int> Secrets { get; set; } = default!;
 
-    protected override void OnInitialized() => UsePersistedTable(Secrets);
+    protected override void OnInitialized() => PrerenderSeed(Secrets);
 }
 
 public sealed class ServerRowChild : LiveComponentBase
@@ -752,7 +752,7 @@ public sealed class ServerRowChild : LiveComponentBase
     [Microsoft.AspNetCore.Components.InjectAttribute]
     private ILiveTable<Row, int> Table { get; set; } = default!;
 
-    protected override void OnInitialized() => UsePersistedTable(Table);
+    protected override void OnInitialized() => PrerenderSeed(Table);
 }
 
 public sealed class WasmRowChild : LiveComponentBase
@@ -760,7 +760,7 @@ public sealed class WasmRowChild : LiveComponentBase
     [Microsoft.AspNetCore.Components.InjectAttribute]
     private ILiveTable<Row, int> Table { get; set; } = default!;
 
-    protected override void OnInitialized() => UsePersistedTable(Table);
+    protected override void OnInitialized() => PrerenderSeed(Table);
 }
 
 public sealed class AutoRowChild : LiveComponentBase
@@ -770,7 +770,7 @@ public sealed class AutoRowChild : LiveComponentBase
 
     private bool _enabled;
 
-    protected override void OnInitialized() => _enabled = UsePersistedTable(Table);
+    protected override void OnInitialized() => _enabled = PrerenderSeed(Table);
 
     protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder) =>
         builder.AddContent(0, $"auto-enabled:{_enabled}");
