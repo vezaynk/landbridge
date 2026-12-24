@@ -20,8 +20,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     // a single page reaches is exact. Reads that start at a later row can't use it, and are refused if they start beyond it.
     private const string CountRows = "count=estimated";
 
-    /// <summary>A table that changes on every pass is not read forever. The next refresh reads it again.</summary>
-    private const int MaxPasses = 3;
+    private const int KeysPerRead = 30;
 
     public Task<List<PostgrestRead<TRow>>> ReadAllAsync(string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(null, token, cancellationToken);
@@ -40,7 +39,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
             return await ReadSliceAsync(subset, filter.Text, token, cancellationToken).ConfigureAwait(false);
         }
 
-        var rows = await ReadPartsAsync(parts, hasEvents, token, cancellationToken).ConfigureAwait(false);
+        var rows = await ReadPartsAsync(parts, subset.Where!, columns, hasEvents, token, cancellationToken).ConfigureAwait(false);
         if (!isSliced || rows.Count == 0)
         {
             return rows;
@@ -55,7 +54,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     }
 
     private async Task<List<PostgrestRead<TRow>>> ReadPartsAsync(
-        IReadOnlyList<LiveWhereNode?> parts, Func<bool> hasEvents, string? token, CancellationToken cancellationToken)
+        IReadOnlyList<LiveWhereNode?> parts, LiveWhereNode where, LiveColumnResolver<TRow> columns, Func<bool> hasEvents, string? token, CancellationToken cancellationToken)
     {
         if (parts.Count == 1)
         {
@@ -63,15 +62,21 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
         }
 
         // A row can move from a part still to come into one already read, and be in neither answer. Without events to tell,
-        // read until two passes agree. A key can't move.
+        // read once more, and look up by key what only the first pass saw. A key can't move.
         var rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
-        for (var pass = 1; pass < MaxPasses && !AreSplitByKey(parts) && !hasEvents(); pass++)
+        if (!AreSplitByKey(parts) && !hasEvents())
         {
-            var previous = rows;
+            var first = rows;
             rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
-            if (rows.Count == previous.Count && rows.Keys.All(previous.ContainsKey))
+            foreach (var keys in first.Keys.Where(key => !rows.ContainsKey(key)).ToList().Chunk(KeysPerRead))
             {
-                break;
+                foreach (var read in await ReadKeysAsync([.. keys.Select(table.Contract.FormatKey)], token, cancellationToken).ConfigureAwait(false))
+                {
+                    if (LiveSubsetEvaluator.EvaluateNode(read.Row, where, columns))
+                    {
+                        rows[table.KeySelector(read.Row)] = read;
+                    }
+                }
             }
         }
 
