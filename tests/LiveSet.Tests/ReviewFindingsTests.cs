@@ -470,18 +470,22 @@ public sealed class ReviewFindingsTests
     public async Task ReplayThatChangesTheKey_RollsBackTheTransaction()
     {
         var gate = new TaskCompletionSource();
-        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
-        host.Todos.Default.Reset([new Todo(1, "A")]);
-        using var scope = host.CreateScope();
-        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
-        var tx = scope.Todos.Update(1, t => t with { Id = t.Title == "moved" ? 2 : 1, Done = true });
+        var source = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(source).OnUpdate(_ => gate.Task));
+        await using var provider = services.BuildServiceProvider();
+        source.Default.Reset([new FixedTodo(1, "A")]);
+        using var scope = provider.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
+        using var rows = new Recorder<FixedTodo, int>(todos.Connect());
+        var tx = todos.Update(1, t => t.With(id: t.Title == "moved" ? 2 : 1, done: true));
         Assert.True(rows.Items[1].Done);
 
-        host.Todos.Default.Upsert(new Todo(1, "moved"));
+        source.Default.Upsert(new FixedTodo(1, "moved"));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.Equal(new Todo(1, "moved"), rows.Items[1]);
-        Assert.Equal(0, scope.Todos.PendingCount);
+        Assert.Equal(new FixedTodo(1, "moved"), rows.Items[1]);
+        Assert.Equal(0, todos.PendingCount);
     }
 
     // A comparer or key selector that throws while a batch is applied fails that source. The error sticks (a later

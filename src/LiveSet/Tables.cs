@@ -27,8 +27,9 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     LiveTransaction Insert(TRow row);
 
     /// <summary>
-    /// Optimistically applies <paramref name="change"/> and starts persisting it. The lambda must be pure and deterministic:
-    /// LiveSet may replay it as synced rows change while the transaction is pending (spec §6.3). Throws
+    /// Optimistically applies <paramref name="change"/> and starts persisting it. Until the save finishes, the properties it
+    /// changed keep the values it gave them, over whatever row the server sends; the others show the server's. It must be
+    /// pure: LiveSet runs it again if an earlier change it was made on fails to save (spec §6.3). Throws
     /// <see cref="LiveMissingHandlerException"/>, with nothing applied, if the table has no <c>OnUpdate</c> handler, and
     /// <see cref="KeyNotFoundException"/> if the row is missing or not visible.
     /// </summary>

@@ -269,7 +269,7 @@ Use `.JsonContract(AppJson.Default.Todo)` (or `.PrerenderSeed(...)`) and `.Colum
 
 Every mutation applies optimistically right away and rolls back cleanly if persistence throws, a fence times out, or the user's context switches mid-flight.
 
-> **Pure update lambdas:** Pass pure, deterministic transforms to `Update(key, row => row with { ... })`. While a transaction is pending, LiveSet rebases your transform over incoming server batches so unrelated column updates are never clobbered.
+> **Pure update lambdas:** Pass pure, deterministic transforms to `Update(key, row => row with { ... })`. Until the save finishes, the fields your update changed keep the values it gave them, and every other field shows what the server sends. LiveSet runs the lambda again only if an earlier change it was made on fails to save.
 
 ### Single-table batches & cross-table transactions
 
