@@ -67,6 +67,65 @@ public sealed class PendingUpdateTests
         Assert.Equal(6, rig.Row.Value);
     }
 
+    /// <summary>What the server changed between the two updates stays: the later one was made on it.</summary>
+    [Fact]
+    public async Task StackedUpdates_TheEarlierOneFails_TheServersChangesInBetweenStay()
+    {
+        using var rig = new Rig<Todo>(t => t.Id, new Todo(1, "A", Value: 1));
+        var first = rig.Table.Update(1, t => t with { Value = t.Value + 10 });
+        rig.Source.Default.Upsert(new Todo(1, "B", Value: 1));
+        var second = rig.Table.Update(1, t => t with { Title = t.Title + "!" });
+        Assert.Equal(new Todo(1, "B!", Value: 11), rig.Row);
+
+        await rig.Fail(0, first);
+        Assert.Equal(new Todo(1, "B!", Value: 1), rig.Row);
+        await rig.Finish(1, second);
+    }
+
+    /// <summary>The save failed for the client only: the server has the value the later update was made on.</summary>
+    [Fact]
+    public async Task StackedUpdates_TheEarlierOneFailsAfterTheServerStoredIt_TheLaterOneStillCounts()
+    {
+        using var rig = new Rig<Todo>(t => t.Id, new Todo(1, "row", Value: 1));
+        var first = rig.Table.Update(1, t => t with { Value = t.Value + 10 });
+        rig.Source.Default.Upsert(new Todo(1, "row", Value: 11));
+        var second = rig.Table.Update(1, t => t with { Value = t.Value + 5 });
+        Assert.Equal(16, rig.Row.Value);
+
+        await rig.Fail(0, first);
+        Assert.Equal(16, rig.Row.Value);
+        await rig.Finish(1, second);
+    }
+
+    /// <summary>The server already has the later update when the earlier one fails, so it can't be made on that row again.</summary>
+    [Fact]
+    public async Task StackedUpdates_TheEarlierOneFailsAfterTheLaterOneIsStored_TheLaterOneCountsOnce()
+    {
+        using var rig = new Rig<Todo>(t => t.Id, new Todo(1, "row", Value: 1));
+        var first = rig.Table.Update(1, t => t with { Value = t.Value + 10 });
+        var second = rig.Table.Update(1, t => t with { Value = t.Value + 5 });
+        rig.Source.Default.Upsert(new Todo(1, "row", Value: 6));
+
+        await rig.Fail(0, first);
+        Assert.Equal(6, rig.Row.Value);
+        await rig.Finish(1, second);
+    }
+
+    [Fact]
+    public async Task StackedUpdatesOfARowWithoutSetters_TheLaterOneFinishesFirst_ItsValueStays()
+    {
+        using var rig = new Rig<FixedTodo>(t => t.Id, new FixedTodo(1, "row", Value: 1));
+        var first = rig.Table.Update(1, t => t.With(title: "first"));
+        var second = rig.Table.Update(1, t => t.With(title: "second"));
+
+        rig.Source.Default.Upsert(new FixedTodo(1, "second", Value: 1));
+        await rig.Finish(1, second);
+        Assert.Equal(new FixedTodo(1, "second", Value: 1), rig.Row);
+
+        await rig.Finish(0, first);
+        Assert.Equal(new FixedTodo(1, "second", Value: 1), rig.Row);
+    }
+
     /// <summary>The earlier, still pending update must not come back on top of the newer value.</summary>
     [Fact]
     public async Task StackedUpdates_TheLaterOneFinishesFirst_ItsValueStays()

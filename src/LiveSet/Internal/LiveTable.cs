@@ -1301,8 +1301,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                 var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
                 {
-                    Before = rawBefore,
                     Patch = patch,
+                    IsRepeatable = internalKind == MutationKind.Update && patch is null && IsRepeatable(op.Change!, visibleBefore.Value),
+                    MadeOn = internalKind == MutationKind.Update ? CaptureStackUnderGate(op.Key) : null,
                     SupersedesPendingInsert = supersedesInsert,
                 };
                 AddTransaction(entry);
@@ -1712,8 +1713,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var supersedesInsert = kind == MutationKind.Delete && HasUncompletedInsertUnderGate(key);
             entry = new TxEntry(transaction, key, kind, row, change)
             {
-                Before = original.HasValue ? Optional.Some(original.Value.Value) : ComputeSafe(key, out _),
                 Patch = patch,
+                IsRepeatable = kind == MutationKind.Update && patch is null && IsRepeatable(change!, original.Value.Value),
+                MadeOn = kind == MutationKind.Update ? CaptureStackUnderGate(key) : null,
                 SupersedesPendingInsert = supersedesInsert,
             };
             AddTransaction(entry);
@@ -2115,6 +2117,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var entryFenceSatisfied = fenceSatisfied || entry.DirectWriteProbe?.Invoke() == true;
             entry.DirectWriteProbe = null;
             entry.IsCompletedOverlay = true;
+            entry.MadeOn = null;
             if (entryFenceSatisfied &&
                 entry.Kind == MutationKind.Delete &&
                 attachment is not null &&
@@ -2153,16 +2156,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         foreach (var entry in entries)
         {
             keys.Add(entry.Key);
-            if (_transactions.TryGetValue(entry.Key, out var list) && list.IndexOf(entry) is >= 0 and var index)
+            if (_transactions.TryGetValue(entry.Key, out var list) && list.Remove(entry))
             {
-                list.RemoveAt(index);
-                RebaseUpdatesUnderGate(list, index, entry.Before);
                 touched.Add(entry.Key);
             }
         }
 
         foreach (var key in touched)
         {
+            RemakeUpdatesUnderGate(key, transaction);
             PruneCompletedOverlays(key);
         }
 
@@ -2171,32 +2173,67 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     }
 
     /// <summary>
-    /// Runs the updates that were made on top of a mutation that is gone once more, on the row as it was before it, so
-    /// that nothing of it is left in their values.
+    /// Makes the updates that were made on top of a failed transaction again, each on the row it would have been given
+    /// without it: the synced row of that moment with the other mutations then pending. The synced row of now may already
+    /// contain the update.
     /// </summary>
-    private void RebaseUpdatesUnderGate(List<TxEntry> list, int from, Optional<TRow> before)
+    private void RemakeUpdatesUnderGate(TKey key, LiveTransaction failed)
     {
-        for (var i = from; i < list.Count && before.HasValue && list[i].Kind == MutationKind.Update; i++)
+        if (!_transactions.TryGetValue(key, out var list))
         {
-            var entry = list[i];
-            TRow after;
+            return;
+        }
+
+        foreach (var entry in list)
+        {
+            if (entry.MadeOn is not { } stack || !Array.Exists(stack.Layers, l => ReferenceEquals(l.Entry.Transaction, failed)))
+            {
+                continue;
+            }
+
+            stack = new MadeOnStack(stack.Synced, Array.FindAll(stack.Layers, l => !ReferenceEquals(l.Entry.Transaction, failed)));
+            entry.MadeOn = stack;
             try
             {
-                after = entry.Change!(before.Value);
-                if (!_keyComparer.Equals(_options.KeySelector(after), entry.Key))
+                var overlay = new Overlay(this, stack.Synced);
+                foreach (var layer in stack.Layers)
                 {
-                    return;
+                    overlay.Add(layer);
+                }
+
+                if (overlay.Row.HasValue)
+                {
+                    var after = entry.Change!(overlay.Row.Value);
+                    if (_keyComparer.Equals(_options.KeySelector(after), entry.Key))
+                    {
+                        entry.Patch = RowPatch.TryCapture(_options, overlay.Row.Value, after);
+                    }
                 }
             }
             catch (Exception)
             {
                 // The change can't be made without the one that failed. Its own save decides what becomes of it.
-                return;
             }
+        }
+    }
 
-            entry.Before = before;
-            entry.Patch = RowPatch.TryCapture(_options, before.Value, after);
-            before = Optional.Some(after);
+    /// <summary>What an update about to be made on <paramref name="key"/> is made on, or <see langword="null"/> if nothing pending is part of it.</summary>
+    private MadeOnStack? CaptureStackUnderGate(TKey key) =>
+        _transactions.TryGetValue(key, out var list)
+            ? new MadeOnStack(SyncedRowUnderGate(key), [.. Enumerable.Range(0, list.Count).Select(i => LayerUnderGate(list, i))])
+            : null;
+
+    /// <summary>Whether running a change twice gives the same as once, as setting a value does and adding to it doesn't.</summary>
+    private bool IsRepeatable(Func<TRow, TRow> change, TRow row)
+    {
+        try
+        {
+            var once = change(row);
+            return _options.Comparer.Equals(once, change(once));
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 
@@ -2208,14 +2245,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
 
         var hasPrecedingActiveReplace = false;
-        HashSet<PropertyInfo>? held = null;
+        var pending = default(PendingChanges);
         var write = 0;
         for (var i = 0; i < list.Count; i++)
         {
             var entry = list[i];
             if (entry.IsCompletedOverlay)
             {
-                if (hasPrecedingActiveReplace || HasActiveTombstoneUnderGate(list, i) || entry.Patch?.Overlaps(held) == true)
+                if (hasPrecedingActiveReplace || HasActiveTombstoneUnderGate(list, i) || pending.WouldShowThrough(entry))
                 {
                     list[write++] = entry;
                 }
@@ -2227,7 +2264,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     hasPrecedingActiveReplace = true;
                 }
 
-                entry.Patch?.AddTo(ref held);
+                pending.Add(entry);
                 list[write++] = entry;
             }
         }
@@ -2527,84 +2564,115 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     // ---- overlay ------------------------------------------------------------------------------------------------
 
-    /// <summary>The effective row before visibility: synced row with the key's transactions replayed (spec §6.3).</summary>
+    /// <summary>The effective row before visibility: the synced row with the key's transactions over it (spec §6.3).</summary>
     private Optional<TRow> ComputeRaw(TKey key, out bool optimistic)
     {
-        optimistic = false;
-        var sourceAttachment = _resolved is not null ? _attachment : null;
-        var row = sourceAttachment is not null && sourceAttachment.Rows.TryGetValue(key, out var synced)
+        var overlay = new Overlay(this, SyncedRowUnderGate(key));
+        if (_transactions.TryGetValue(key, out var list))
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                overlay.Add(LayerUnderGate(list, i));
+            }
+        }
+
+        optimistic = overlay.IsOptimistic;
+        return overlay.Row;
+    }
+
+    private Optional<TRow> SyncedRowUnderGate(TKey key) =>
+        _resolved is not null && _attachment is { } attachment && attachment.Rows.TryGetValue(key, out var synced)
             ? Optional.Some(synced)
             : Optional<TRow>.None;
-        if (!_transactions.TryGetValue(key, out var list))
+
+    private OverlayLayer LayerUnderGate(List<TxEntry> list, int index)
+    {
+        var entry = list[index];
+        var settled = entry.IsCompletedOverlay ||
+                      _retiringTransactions.Contains(entry.Transaction) ||
+                      IsEntryFenceSatisfiedUnderGate(entry);
+        return new OverlayLayer(entry, settled, HasActiveTombstoneUnderGate(list, index));
+    }
+
+    /// <summary>A mutation over a row, and how far along it is.</summary>
+    /// <param name="Entry">The mutation.</param>
+    /// <param name="Settled">Whether it is saved, so that the synced row has it.</param>
+    /// <param name="RetainTombstone">Whether a delete still hides the row, although it is saved.</param>
+    private readonly record struct OverlayLayer(TxEntry Entry, bool Settled, bool RetainTombstone);
+
+    /// <summary>What an update was made on: the synced row of that moment and the mutations then over it.</summary>
+    private sealed record MadeOnStack(Optional<TRow> Synced, OverlayLayer[] Layers);
+
+    /// <summary>What the updates still being saved have changed.</summary>
+    private struct PendingChanges
+    {
+        private HashSet<PropertyInfo>? _properties;
+        private bool _hasUnknown;
+
+        public readonly HashSet<PropertyInfo>? Properties => _hasUnknown ? null : _properties;
+
+        public void Add(TxEntry entry)
         {
-            return row;
+            if (entry.Kind == MutationKind.Update)
+            {
+                entry.Patch?.AddTo(ref _properties);
+                _hasUnknown |= entry.Patch is null;
+            }
         }
 
-        var replacedSyncedRow = false;
-        HashSet<PropertyInfo>? held = null;
-        for (var i = 0; i < list.Count; i++)
+        /// <summary>
+        /// Whether they would hide a later update that is saved already. One that adds to a value rather than set it can't
+        /// be put on top again if its row has no patch: the synced row has it.
+        /// </summary>
+        public readonly bool WouldShowThrough(TxEntry saved) =>
+            saved.Kind == MutationKind.Update
+            && (saved.Patch is { } patch
+                ? _hasUnknown || patch.Overlaps(_properties)
+                : saved.IsRepeatable && (_hasUnknown || _properties is not null));
+    }
+
+    /// <summary>Puts mutations over a row, in the order they were made.</summary>
+    private struct Overlay(LiveTable<TRow, TKey> table, Optional<TRow> synced)
+    {
+        private bool _replacedSyncedRow;
+        private PendingChanges _pending;
+
+        public Optional<TRow> Row { get; private set; } = synced;
+
+        public bool IsOptimistic { get; private set; }
+
+        public void Add(OverlayLayer layer)
         {
-            var entry = list[i];
-            var settled = entry.IsCompletedOverlay ||
-                          _retiringTransactions.Contains(entry.Transaction) ||
-                          IsEntryFenceSatisfiedUnderGate(entry);
-            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
-            if (settled && !replacedSyncedRow && !retainTombstone)
+            var (entry, settled, retainTombstone) = layer;
+            var isSynced = settled && !_replacedSyncedRow && !retainTombstone;
+            if (isSynced && !_pending.WouldShowThrough(entry))
             {
-                // Saved, so the synced row has it. But an earlier change of the same fields that is still being saved
-                // would show through, although this one was made after it.
-                if (row.HasValue && entry.Patch is { } saved && saved.Overlaps(held))
+                return;
+            }
+
+            if (entry.Kind == MutationKind.Update)
+            {
+                if (!Row.HasValue)
                 {
-                    row = Optional.Some(saved.Apply(row.Value, held));
+                    return;
                 }
 
-                continue;
+                Row = entry.Patch is { } patch
+                    ? patch.Apply(Row.Value, isSynced ? _pending.Properties : null)
+                    : table.Replay(entry, Row.Value);
+                if (!settled)
+                {
+                    _pending.Add(entry);
+                }
             }
-
-            switch (entry.Kind)
+            else
             {
-                case MutationKind.Insert:
-                    row = Optional.Some(entry.Row!);
-                    replacedSyncedRow = true;
-                    if (!settled)
-                    {
-                        optimistic = true;
-                    }
-
-                    break;
-                case MutationKind.Update:
-                    if (row.HasValue)
-                    {
-                        if (entry.Patch is { } patch)
-                        {
-                            row = Optional.Some(patch.Apply(row.Value));
-                        }
-                        else
-                        {
-                            row = Optional.Some(Replay(entry, row.Value));
-                        }
-
-                        if (!settled)
-                        {
-                            optimistic = true;
-                            entry.Patch?.AddTo(ref held);
-                        }
-                    }
-
-                    break;
-                default:
-                    row = Optional<TRow>.None;
-                    replacedSyncedRow = true;
-                    if (!settled)
-                    {
-                        optimistic = true;
-                    }
-
-                    break;
+                Row = entry.Kind == MutationKind.Insert ? Optional.Some(entry.Row!) : Optional<TRow>.None;
+                _replacedSyncedRow = true;
             }
-        }
 
-        return row;
+            IsOptimistic |= !settled;
+        }
     }
 
     /// <summary>For a row whose changes can't be told from its properties: runs the change on the current row.</summary>
@@ -3841,8 +3909,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public Func<TRow, TRow>? Change { get; } = change;
 
-        /// <summary>The row the mutation was made on, if there was one, even one this context may not see.</summary>
-        public Optional<TRow> Before { get; set; }
+        /// <summary>What a pending update was made on, to make it again if part of that fails.</summary>
+        public MadeOnStack? MadeOn { get; set; }
+
+        /// <summary>For an update without a patch: running it on a row that has it changes nothing.</summary>
+        public bool IsRepeatable { get; init; }
 
         /// <summary>What an update changed. <see langword="null"/> when properties can't tell: it is run again instead.</summary>
         public RowPatch<TRow>? Patch { get; set; }

@@ -305,12 +305,14 @@ a rollback in the middle of a stack is exact.
 - **Rollback.** When a transaction fails (handler throws, fence times out, the resolved source changes), it is removed, and so is
   every other transaction still in `Pending` state that touches any of its keys (one level, no cascade); when a step of a
   `LiveDraftTransaction` is cascaded this way, the draft coordinator rolls back all sibling steps of that draft across
-  every touched table so a draft never tears partially. The updates made after it on the same key, up to the next insert or
-  delete, are made again: their lambdas run on the row the failed one was given, and that gives their new patches.
+  every touched table so a draft never tears partially. The updates made after it on the same key are made again as if
+  it had never been: each lambda runs on the synced row as it was when that update was made, with the other mutations then
+  pending over it, and that gives its new patch. (The synced row of now may already contain the update.)
   Affected keys are then recomputed.
 - **Stacking.** Several transactions on one key coexist; each drops independently when it completes or fails. One that
   completes before an earlier one keeps its values for the columns both changed until the earlier one ends too, so the
-  older value doesn't come back.
+  older value doesn't come back. (Without a patch, that holds for changes that set a value; one that adds to it can't be told from the
+  synced row that has it.)
 
 ### 6.4 Handoff
 

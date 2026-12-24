@@ -102,7 +102,12 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
 
         public DateTimeOffset Deadline { get; init; }
 
-        /// <summary>The row the mutation was made on, and for an update the row it made of it.</summary>
+        /// <summary>The server's row and the mutations over it when this one was made, with whether each was saved.</summary>
+        public Todo? SyncedThen { get; set; }
+
+        public List<(ModelTx Tx, bool Saved)> StackThen { get; set; } = [];
+
+        /// <summary>For an update, the row it was made on and the row it made of it.</summary>
         public Todo? Before { get; set; }
 
         public Todo? After { get; set; }
@@ -406,6 +411,8 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             var effectiveBefore = Effective(key).Row;
             var expectRejection = kind == Kind.Insert ? !IsVisible(row!) : effectiveBefore is not { } current || !IsVisible(current);
             model.Before = effectiveBefore;
+            model.SyncedThen = _host.Todos[_user].Rows.GetValueOrDefault(key);
+            model.StackThen = [.. _active.Where(t => t.Key == key).OrderBy(t => t.Order).Select(t => (t, t.IsCompletedOverlay))];
             _nextPlan = model;
             if (expectRejection)
             {
@@ -604,20 +611,18 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             PruneCompletedOverlays(tx.Key);
         }
 
-        /// <summary>A failed mutation never happened: the updates made after it are made again on the row it was given.</summary>
+        /// <summary>A failed mutation never happened: later updates are what they would have been without it.</summary>
         private void Remove(ModelTx tx)
         {
             _active.Remove(tx);
-            var row = tx.Before;
-            foreach (var later in _active.Where(t => t.Key == tx.Key && t.Order > tx.Order).OrderBy(t => t.Order).TakeWhile(t => t.Kind == Kind.Update))
+            foreach (var later in _active.Where(t => t.Kind == Kind.Update && !t.IsCompletedOverlay && t.StackThen.Exists(s => s.Tx == tx)).OrderBy(t => t.Order))
             {
-                if (row is null)
+                later.StackThen.RemoveAll(s => s.Tx == tx);
+                if (Effective(later.SyncedThen, later.StackThen).Row is { } row)
                 {
-                    break;
+                    later.Before = row;
+                    later.After = later.Change!(row);
                 }
-
-                later.Before = row;
-                later.After = row = later.Change!(row);
             }
         }
 
@@ -720,18 +725,21 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         };
 
         /// <summary>§6.3 from scratch: the synced row, then every active mutation in the order they were made.</summary>
-        private (Todo? Row, bool Optimistic) Effective(int key)
+        private (Todo? Row, bool Optimistic) Effective(int key) => Effective(
+            _host.Todos[_user].Rows.GetValueOrDefault(key),
+            [.. _active.Where(t => t.Key == key).OrderBy(t => t.Order).Select(t => (t, t.IsCompletedOverlay))]);
+
+        private static (Todo? Row, bool Optimistic) Effective(Todo? row, List<(ModelTx Tx, bool Saved)> stack)
         {
-            var row = _host.Todos[_user].Rows.TryGetValue(key, out var synced) ? synced : null;
             var optimistic = false;
             var replacedSyncedRow = false;
             var pendingFields = new HashSet<string>();
-            var list = _active.Where(t => t.Key == key).OrderBy(t => t.Order).ToList();
+            var list = stack.ConvertAll(s => s.Tx);
             for (var i = 0; i < list.Count; i++)
             {
-                var tx = list[i];
+                var (tx, saved) = stack[i];
                 var fields = Changed(tx);
-                if (tx.IsCompletedOverlay && !replacedSyncedRow && !HasActiveTombstone(list, i))
+                if (saved && !replacedSyncedRow && !HasActiveTombstone(list, i))
                 {
                     if (tx.Kind != Kind.Update)
                     {
@@ -761,7 +769,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                         foreach (var field in fields.ToList())
                         {
                             row = SetTodoProp(row, field, GetTodoProp(tx.After!, field));
-                            if (!tx.IsCompletedOverlay)
+                            if (!saved)
                             {
                                 pendingFields.Add(field);
                             }
@@ -770,7 +778,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                         break;
                 }
 
-                optimistic |= !tx.IsCompletedOverlay;
+                optimistic |= !saved;
             }
 
             return (row, optimistic);
