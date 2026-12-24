@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.6](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.5...nuget-v0.1.6) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **liveset:** someone else's change to a field you are saving shows once your save finishes, and Value + 1 is no longer added to values that arrive meanwhile.
+
+### Features
+
+* clearer names, with the old ones still working ([#465](https://github.com/vezaynk/landbridge/issues/465)) ([8ccbae1](https://github.com/vezaynk/landbridge/commit/8ccbae1771f5fb0ce37904e162cba955a89359e5))
+* everyday code that didn't compile or misled now works ([#464](https://github.com/vezaynk/landbridge/issues/464)) ([ac86043](https://github.com/vezaynk/landbridge/commit/ac86043899ff85f9b013704feaa6ea106da7865f))
+* failures that were silent are logged, refused or suggested ([#463](https://github.com/vezaynk/landbridge/issues/463)) ([450c90b](https://github.com/vezaynk/landbridge/commit/450c90b1479ada8419a0bbd7008905b4418de5ba))
+* **liveset-postgrest:** PostgREST connector, and Supabase built on it ([#473](https://github.com/vezaynk/landbridge/issues/473)) ([88afe8d](https://github.com/vezaynk/landbridge/commit/88afe8d4303315bd2150ee856ab0ae847f6fa250))
+* **liveset-supabase:** Supabase connector ([#471](https://github.com/vezaynk/landbridge/issues/471)) ([3a308a5](https://github.com/vezaynk/landbridge/commit/3a308a53c8a704fc6c6d7e35b2863ccb1e22a375))
+* **liveset:** a change costs a query only the rows it touches ([#472](https://github.com/vezaynk/landbridge/issues/472)) ([166bd01](https://github.com/vezaynk/landbridge/commit/166bd017418fbf0451bbffd9a8087b6221398db0))
+* **liveset:** a pending update keeps the values it set until it is saved ([#469](https://github.com/vezaynk/landbridge/issues/469)) ([50b72c0](https://github.com/vezaynk/landbridge/commit/50b72c0a314c786e6fcc215126bcff7e3cbf14a8))
+* **liveset:** keys of several columns ([#478](https://github.com/vezaynk/landbridge/issues/478)) ([d7ca4ae](https://github.com/vezaynk/landbridge/commit/d7ca4ae56980c97de4d9fa0d62afd1d8a0dfd046))
+* **liveset:** read a table's key property from its lambda, and report a Limit the source can't apply ([#470](https://github.com/vezaynk/landbridge/issues/470)) ([e3fb3f3](https://github.com/vezaynk/landbridge/commit/e3fb3f3b06c525089dd32290827dd8e8b4734659))
+
+
+### Bug Fixes
+
+* **electric:** a query opened during a refill waits for the missing rows ([#468](https://github.com/vezaynk/landbridge/issues/468)) ([cf99ee8](https://github.com/vezaynk/landbridge/commit/cf99ee8493443dd3d371166e9b1c827dd935e260))
+* **liveset-postgrest:** a long list of values is read in several requests ([#477](https://github.com/vezaynk/landbridge/issues/477)) ([54975be](https://github.com/vezaynk/landbridge/commit/54975bed33f15db4b45838f03c31f7e4bc51d2dc))
+* **liveset-postgrest:** every session reads with its own token ([#480](https://github.com/vezaynk/landbridge/issues/480)) ([3001fa9](https://github.com/vezaynk/landbridge/commit/3001fa915e05d5140d23f9b382cb44e4775636fb))
+* **liveset.fetch:** Public() on another connector's table names the option to use ([#476](https://github.com/vezaynk/landbridge/issues/476)) ([de6aa5d](https://github.com/vezaynk/landbridge/commit/de6aa5d40748ddc2074e34c9290ca70b182aa34e))
+* **liveset:** the Strict error suggests Filter only for a condition ([#475](https://github.com/vezaynk/landbridge/issues/475)) ([beeee78](https://github.com/vezaynk/landbridge/commit/beeee786b90453fb8210618cabc59d3cd9f5cec7))
+* **preview:** a response isn't lost when the server closes right after it ([#467](https://github.com/vezaynk/landbridge/issues/467)) ([3c66a68](https://github.com/vezaynk/landbridge/commit/3c66a687c07c58ca3e43c572398fb3aae1a0014d))
+
 ## [0.1.5](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.4...nuget-v0.1.5) (2026-12-23)
 
 
