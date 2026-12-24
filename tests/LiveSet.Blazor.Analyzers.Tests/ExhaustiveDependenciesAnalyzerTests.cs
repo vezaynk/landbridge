@@ -19,6 +19,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         #nullable enable
         using System;
         using System.Collections.Generic;
+        using System.Linq;
         using System.Linq.Expressions;
         using System.Reactive.Linq;
         using System.Reactive.Subjects;
@@ -78,6 +79,107 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
             "Live query captures 'ProjectId' without tracking it; wrap it in UseReactiveVar(...) for incremental updates or pass it in 'dependencies' to rebuild when it changes",
             diag.GetMessage());
         Assert.Equal("ProjectId", GetHighlightedText(source, diag));
+    }
+
+    [Theory]
+    [InlineData("_rows.Items.Any(r => r.Id == t.Id)")]
+    [InlineData("_rows!.Any(r => r.Id == t.Id)")]
+    [InlineData("_rows.First().Id == t.Id")]
+    [InlineData("_rows[0].Id == t.Id")]
+    [InlineData("_rows[^1].Id == t.Id")]
+    [InlineData("((IEnumerable<Todo>)_rows).Contains(t)")]
+    [InlineData("new List<Todo>([.. _rows]).Contains(t)")]
+    [InlineData("Among(_rows, t)")]
+    [InlineData("AmongQuery(_rows, t)")]
+    [InlineData("_rows?.Any(r => r.Id == t.Id) == true")]
+    [InlineData("_rows?.First().Id == t.Id")]
+    [InlineData("_rows?[0].Id == t.Id")]
+    [InlineData("_rows is [_, ..]")]
+    [InlineData("_rows is { Count: > 0 }")]
+    [InlineData("_rows is LiveQuery<Todo> q && q.Contains(t)")]
+    [InlineData("_rows is { } q && q.Contains(t)")]
+    [InlineData("(_rows ?? _rows!).Contains(t)")]
+    public async Task ReadingALiveQueryAsAList_IsASnapshot_UnlessItsItemsAreADependency(string condition)
+    {
+        string Source(string arguments) => CommonPreamble + $$"""
+
+            public sealed class Related : LiveComponentBase
+            {
+                [Inject] private ILiveTable<Todo, int> Todos { get; set; } = default!;
+                private LiveQuery<Todo> _rows = default!;
+                private static bool Among(IEnumerable<Todo> rows, Todo todo) => rows.Contains(todo);
+                private static bool AmongQuery(LiveQuery<Todo>? rows, Todo todo) => rows!.Contains(todo);
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _rows = UseLiveQuery(() => Todos.Where(t => t.Done));
+                    _ = UseLiveQuery(() => Todos.Filter(t => {{condition}}){{arguments}});
+                }
+            }
+            """;
+
+        var diagnostic = Assert.Single(await GetAnalyzerDiagnosticsAsync(Source("")));
+        Assert.Contains("'_rows.Items'", diagnostic.GetMessage(), StringComparison.Ordinal);
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(Source(", dependencies: _rows.Items")));
+
+        // The query itself is always the same object, so listing it changes nothing.
+        Assert.Single(await GetAnalyzerDiagnosticsAsync(Source(", dependencies: _rows")));
+    }
+
+    [Theory]
+    [InlineData("_rows == null")]
+    [InlineData("null != _rows")]
+    [InlineData("_rows is null")]
+    [InlineData("_rows is not null")]
+    [InlineData("_rows is { }")]
+    [InlineData("_rows.WaitForLoadAsync() == null")]
+    [InlineData("_rows?.WaitForLoadAsync() == null")]
+    public async Task UsingALiveQueryWithoutItsRows_IsFine(string condition)
+    {
+        var source = CommonPreamble + $$"""
+
+            public sealed class Related : LiveComponentBase
+            {
+                [Inject] private ILiveTable<Todo, int> Todos { get; set; } = default!;
+                private LiveQuery<Todo> _rows = default!;
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _rows = UseLiveQuery(() => Todos.Where(t => t.Done));
+                    _ = UseLiveQuery(() => {{condition}} ? Todos.Where(t => t.Done) : Todos.Where(t => !t.Done));
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
+    }
+
+    [Fact]
+    public async Task EnumeratingALiveQueryInAFactory_IsASnapshot_AndOutsideOneIsFine()
+    {
+        const string source = CommonPreamble + """
+
+            public sealed class Related : LiveComponentBase
+            {
+                [Inject] private ILiveTable<Todo, int> Todos { get; set; } = default!;
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    var rows = UseLiveQuery(() => Todos.Where(t => t.Done));
+                    foreach (var row in rows) { builder.AddContent(0, row.Title); }
+                    var first = rows.FirstOrDefault()?.Id;
+                    _ = UseLiveQuery(() => Todos.Where(t => t.Id == first), dependencies: first);
+                    _ = UseLiveQuery(() =>
+                    {
+                        var ids = new HashSet<int>();
+                        foreach (var row in rows) { ids.Add(row.Id); }
+                        return Todos.Filter(t => ids.Contains(t.Id));
+                    });
+                }
+            }
+            """;
+
+        Assert.Contains("'rows.Items'", Assert.Single(await GetAnalyzerDiagnosticsAsync(source)).GetMessage(), StringComparison.Ordinal);
     }
 
     [Fact]

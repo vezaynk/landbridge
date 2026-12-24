@@ -337,7 +337,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             if (!IsPureWriteOrStatementCounter(operation) &&
                 !IsPrefixOfLargerMemberChain(operation, state, parameterSubstitutions) &&
                 TryExtractMemberChain(operation, rootArgSyntax, scopeMethod, parameterSubstitutions, state, out var chain, out var chainLocation, allowPartialThisReceiver: true) &&
-                !IsReactiveVarValueInWhereExpression(chain, inTableWhereExpr, state) &&
+                !IsReactiveVarValueInWhereExpression(chain = WithItemsIfRead(chain, operation, state), inTableWhereExpr, state) &&
                 !IsExemptChainWithLocalAliases(chain, state, depth: 0) &&
                 !IsSatisfiedByDependencies(chain, state, depth: 0) &&
                 state.ReportedPaths.Add(new CapturePath(chain)))
@@ -372,6 +372,48 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             WalkOperation(child, rootArgSyntax, scopeMethod, insideDeferredFactory, locationOverride, parameterSubstitutions, inlineDepth, state, inTableWhereArg, inTableWhereExpr);
         }
     }
+
+    /// <summary>
+    /// A <c>LiveQuery</c> is a list of its rows, so using one in a factory reads <c>Items</c>, a snapshot, however it is
+    /// written: enumerated, indexed, matched by a pattern or passed on. Only a null check or a call to one of its own
+    /// methods doesn't read the rows.
+    /// </summary>
+    private static ImmutableArray<ISymbol> WithItemsIfRead(ImmutableArray<ISymbol> chain, IOperation operation, WalkState state) =>
+        state.Known.GetLiveQueryItems(operation.Type) is { } items && ReadsRows(operation) ? chain.Add(items) : chain;
+
+    private static bool ReadsRows(IOperation query)
+    {
+        var child = query;
+        var parent = query.Parent;
+        while (parent is IConversionOperation or IParenthesizedOperation)
+        {
+            child = parent;
+            parent = parent.Parent;
+        }
+
+        return parent switch
+        {
+            IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals } => false,
+            IIsPatternOperation match => !IsNullCheck(match.Pattern),
+            IIsTypeOperation => false,
+            IInvocationOperation call when call.Instance == child => call.TargetMethod.Name == "GetEnumerator",
+            IMethodReferenceOperation => false,
+            // query?.Method(): the receiver inside is a placeholder for the query.
+            IConditionalAccessOperation { WhenNotNull: IInvocationOperation { Instance: IConditionalAccessInstanceOperation } call } access
+                when access.Operation == child => call.TargetMethod.Name == "GetEnumerator",
+            _ => true,
+        };
+    }
+
+    /// <summary><c>null</c>, <c>not null</c>, <c>{ }</c> or a type, with nothing named or looked into.</summary>
+    private static bool IsNullCheck(IPatternOperation pattern) => pattern switch
+    {
+        IConstantPatternOperation or ITypePatternOperation => true,
+        INegatedPatternOperation negated => IsNullCheck(negated.Pattern),
+        IRecursivePatternOperation recursive =>
+            recursive.DeclaredSymbol is null && recursive.PropertySubpatterns.IsEmpty && recursive.DeconstructionSubpatterns.IsEmpty,
+        _ => false,
+    };
 
     private static bool ShouldInspectHelperMethod(
         IMethodSymbol method,
@@ -1776,6 +1818,14 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
             "System.IServiceProvider", "Microsoft.Extensions.DependencyInjection.IServiceScope",
             "Microsoft.Extensions.DependencyInjection.AsyncServiceScope",
         ];
+
+        private readonly INamedTypeSymbol? _liveQuery = compilation.GetTypeByMetadataName("LiveSet.Blazor.LiveQuery`1");
+
+        /// <summary>The <c>Items</c> property if <paramref name="type"/> is a <c>LiveQuery</c>, else <see langword="null"/>.</summary>
+        public ISymbol? GetLiveQueryItems(ITypeSymbol? type) =>
+            type is INamedTypeSymbol named && _liveQuery is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, _liveQuery)
+                ? named.GetMembers("Items").FirstOrDefault()
+                : null;
 
         private readonly INamedTypeSymbol? _injectAttribute = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.InjectAttribute");
         private readonly INamedTypeSymbol? _reactiveVar = compilation.GetTypeByMetadataName("LiveSet.ReactiveVar`1")?.OriginalDefinition;

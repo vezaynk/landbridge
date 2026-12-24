@@ -34,7 +34,7 @@ public static class AppTables
                 .Persist(AppJson.Default.Todo)
                 .OnInsert(async ctx =>
                 {
-                    var todo = ctx.Modified!;
+                    var todo = ctx.Row;
                     var api = ctx.Services.GetRequiredService<ITodoApi>();
                     var txid = await api.AddAsync(ctx.User, new AddTodoRequest(todo.Id, todo.Title, todo.ProjectId), ctx.CancellationToken);
                     await ctx.WaitForTxAsync(txid);
@@ -43,7 +43,7 @@ public static class AppTables
                 {
                     // Persist the intent (the done flag), not the whole row.
                     var api = ctx.Services.GetRequiredService<ITodoApi>();
-                    var txid = await api.SetDoneAsync(ctx.User, ctx.Key, ctx.Modified!.Done, ctx.CancellationToken);
+                    var txid = await api.SetDoneAsync(ctx.User, ctx.Key, ctx.Row.Done, ctx.CancellationToken);
                     await ctx.WaitForTxAsync(txid);
                 })
                 .OnDelete(async ctx =>

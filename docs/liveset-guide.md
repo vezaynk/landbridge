@@ -65,7 +65,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 
 | Connector | Package | Best For | Read-Your-Writes Mechanism |
 |---|---|---|---|
-| **`.Shape(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`ulong` from `pg_current_xact_id()`). |
+| **`.Shape(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`pg_current_xact_id()`, as `long` or `ulong`). |
 | **`.Fetch(...)`** | `LiveSet.Fetch` | Existing REST, RPC, or GraphQL endpoints with optional polling or SignalR/SSE invalidation. | Direct `ctx.WriteUpsert(row)` / `ctx.WriteDelete(key)` / `ctx.WriteBatch(...)`, or automatic post-mutation `RefetchAsync()`. |
 | **`.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)`** | `LiveSet.BrowserStorage` | Client-persisted preferences, offline drafts, or local-first browser data with automatic cross-tab sync. | Built-in local persistence (rolls back automatically on quota/storage failure). |
 | **`.Local(...)`** | `LiveSet` | Ephemeral per-scope UI state (selection, open drawers, wizard state) or custom `ILocalStore<TRow>` persistence. | Built-in synchronous/store persistence. |
@@ -331,7 +331,7 @@ If saving fails, the change is rolled back and `IsPersisted` faults. Nothing els
 
 **Why `Update` takes `Func<TRow, TRow>` instead of a replacement row:**
 1. While `tx2` is in flight to your server, a real-time batch may arrive updating `issue.Title`. LiveSet replays your lambda against the newly synced row so `EffectiveRow` has *both* the server's new `Title` and your pending `Priority + 1`.
-2. Inside your `OnUpdate(ctx => ...)` handler, persist the **intent** (e.g., `PATCH /issues/{id}` with `{ priority: ctx.Modified!.Priority }`) rather than overwriting every column of the database row with `ctx.Modified`, because `ctx.Modified` reflects all currently pending optimistic mutations on that key.
+2. Inside your `OnUpdate(ctx => ...)` handler, persist the **intent** (e.g., `PATCH /issues/{id}` with `{ priority: ctx.Row.Priority }`) rather than overwriting every column of the database row with `ctx.Modified`, because `ctx.Modified` reflects all currently pending optimistic mutations on that key.
 
 ### Single-Table Atomic Batches
 
@@ -475,7 +475,7 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 
 @if (_answers?.Error is { } error) { <p>Couldn't load: @error.Message</p> }
 else if (_answers is null or { IsLoading: true }) { <p>Loading…</p> }
-else { @foreach (var answer in _answers.Items) { <AnswerRow Answer="answer" /> } }
+else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 
 @code {
     [Parameter] public Guid RunId { get; set; }
@@ -495,9 +495,28 @@ else { @foreach (var answer in _answers.Items) { <AnswerRow Answer="answer" /> }
 
 - `OnParametersSet` runs often, but the query is only rebuilt when `dependencies` changes. Otherwise the call returns the same query.
 - What the user changes inside the component goes in a `ReactiveVar` field: the rows update without restarting the query.
+- To sort, use `OrderBy` in the query: `LiveQuery(() => Answers.OrderBy(a => a.CreatedAt))`. A join or projection has no `OrderBy`; pass `order: LiveOrder.By((Row r) => r.Title)` there.
+- A query is a list of its rows, so `foreach` and LINQ work on it. Pass `query.Items` to a component that compares parameters by reference: it is a new instance whenever the rows change.
 - Queries re-render the component when their result changes, and end when the component is disposed.
 - Check `Error` before `IsLoading`: a query whose first load fails keeps `IsLoading` set, because it has nothing to show and the source may still recover.
 - The `null` check matters if the component also has an `OnInitializedAsync` that awaits something: Blazor then renders once before `OnParametersSet` runs.
+
+**A query that depends on another query's rows** (the answers of the selected scan) goes in a child component that takes the value as a parameter. When a query's rows change, Blazor renders the component but does not run its `OnParametersSet`, so a field query made there would keep following the old row. The child's `OnParametersSet` does run, because the render passes it the new value:
+
+```razor
+@* ScansPage.razor *@
+@{ var scan = _scans?.FirstOrDefault(s => s.Id == _selectedId) ?? _scans?.FirstOrDefault(); }
+@if (scan is not null) { <RunAnswers RunId="scan.RunId" /> }
+
+@code {
+    private LiveQuery<Scan>? _scans;
+    private Guid? _selectedId;
+
+    protected override void OnInitialized() => _scans = LiveQuery(() => Scans.OrderByDescending(s => s.CreatedAt));
+}
+```
+
+`RunAnswers` is the component above. It follows the selection and a new `RunId` on the selected scan, keeps its query while neither changes, and ends it when the scan is deleted.
 
 **Shorthand: query in the markup.** The same methods can be called while rendering. Every render makes the call again, and LiveSet recognises it by its place in the source and returns the same query. `UseReactiveVar(_search)` does the same for a plain field or parameter.
 
@@ -507,6 +526,8 @@ else { @foreach (var answer in _answers.Items) { <AnswerRow Answer="answer" /> }
     var answers = LiveQuery(() => Answers.Where(a => a.Text.Contains(search.Value)));
 }
 ```
+
+This also works for a query that depends on another query's rows, with the value in `dependencies`. One difference from a child component: a call skipped by an `@if` doesn't end its query. The last one stays subscribed, and an on-demand table keeps its rows synced, until the component is gone or the call runs with new `dependencies`.
 
 It is shorter, with rules of its own (see *Call-site identity* below). The two styles can be mixed in one component.
 
@@ -575,7 +596,7 @@ To eliminate loading flashes when transitioning from Blazor Static SSR prerender
     protected override void OnInitialized()
     {
         UsePersistedTable(Todos);
-        _todos = LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.CreatedAt));
+        _todos = LiveQuery(() => Todos.OrderBy(t => t.CreatedAt));
     }
 
     protected override async Task OnInitializedAsync()
