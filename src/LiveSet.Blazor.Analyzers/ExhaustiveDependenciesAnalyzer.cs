@@ -8,7 +8,7 @@ using Microsoft.CodeAnalysis.Operations;
 namespace LiveSet.Blazor.Analyzers;
 
 /// <summary>
-/// Reports <c>LIVESET001</c> when a <c>LiveQuery</c>, <c>LiveRow</c> or <c>LiveValue</c> argument (or one of their earlier <c>Use…</c> names) captures an untracked
+/// Reports <c>LIVESET001</c> when a <c>LiveQuery</c>, <c>LiveRow</c> or <c>LiveValue</c> argument captures an untracked
 /// non-reactive value without wrapping it in <c>ReactiveVar</c> or listing it in <c>dependencies</c>.
 /// </summary>
 /// <remarks>

@@ -18,7 +18,7 @@ builder.Services.AddLiveSet()
         }));
 ```
 
-- Each distinct shape is one cached stream on the singleton `IElectricClient`. Source keys (`ElectricSourceKey`) contain
+- Each distinct shape is one cached stream on the singleton `IElectricClient`. Source keys contain
   the shape's table, `where`, parameters, columns and other options, never header values. Put the user's identity in
   `where`/params. Each scope's table holds its own rows and subscribes to that stream.
 - Request-dependent shapes reject dynamic `RequestValue`s.
