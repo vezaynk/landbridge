@@ -84,7 +84,7 @@ public sealed class DraftTransactionTests
 
         Assert.True(draft.IsEmpty);
         Assert.Equal(LiveTransactionState.Pending, draft.State);
-        Assert.False(draft.Transaction.IsPersisted.IsCompleted);
+        Assert.False(draft.Transaction.AsTask().IsCompleted);
 
         // Step 1: Insert a new draft todo and increment Project.OpenCount.
         draft.Mutate(tx =>
@@ -128,7 +128,7 @@ public sealed class DraftTransactionTests
         Assert.Throws<InvalidOperationException>(() => draft.Rollback());
 
         allowPersist.SetResult();
-        await AsyncAssert.Within(committedTx.IsPersisted);
+        await AsyncAssert.Within(committedTx.AsTask());
 
         Assert.Equal(LiveTransactionState.Completed, draft.State);
         Assert.Equal(0, todos1.PendingCount);
@@ -139,7 +139,7 @@ public sealed class DraftTransactionTests
     }
 
     [Fact]
-    public async Task BeginDraft_Rollback_And_DisposeWhilePending_RevertAllSteps_AndFaultIsPersistedWithLiveDraftRolledBackException()
+    public async Task BeginDraft_Rollback_And_DisposeWhilePending_RevertAllSteps_AndFaultTransactionWithLiveDraftRolledBackException()
     {
         var todosSource = new InMemoryLiveSource<Todo, int>(t => t.Id);
         var projectsSource = new InMemoryLiveSource<Project, int>(p => p.Id);
@@ -160,7 +160,7 @@ public sealed class DraftTransactionTests
         using var todosCache = todos.Connect().AsObservableCache();
         using var projectsCache = projects.Connect().AsObservableCache();
 
-        // 1. Explicit Rollback() reverts multi-step changes and faults IsPersisted with LiveDraftRolledBackException:
+        // 1. Explicit Rollback() reverts multi-step changes and faults the transaction with LiveDraftRolledBackException:
         var draft1 = txRunner.BeginDraft(_ => Task.CompletedTask);
         draft1.Mutate(tx => tx.Insert(todos, new Todo(2, "step1", ProjectId: 1)));
         draft1.Mutate(tx =>
@@ -180,7 +180,7 @@ public sealed class DraftTransactionTests
         Assert.Equal(0, projects.PendingCount);
         Assert.Equal([new Todo(1, "initial", Done: false, ProjectId: 1)], todosCache.Items);
         Assert.Equal([new Project(1, "Main", OpenCount: 1)], projectsCache.Items);
-        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => draft1.Transaction.IsPersisted);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => draft1.Transaction.AsTask());
         Assert.Throws<InvalidOperationException>(() => draft1.Commit());
 
         // 2. Dispose() while still Pending automatically rolls back uncommitted mutations without throwing from Dispose():
@@ -195,7 +195,7 @@ public sealed class DraftTransactionTests
         Assert.Equal(LiveTransactionState.Failed, disposedTx.State);
         Assert.Equal([new Todo(1, "initial", Done: false, ProjectId: 1)], todosCache.Items);
         Assert.Equal(0, todos.PendingCount);
-        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => disposedTx.IsPersisted);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => disposedTx.AsTask());
     }
 
     [Fact]
@@ -286,8 +286,8 @@ public sealed class DraftTransactionTests
 
         // Fail the earlier Persisting transaction -> spec §6.3 cascades into the Pending draft and aborts ALL tables in the draft!
         failEarlier.SetResult();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => earlierTx.IsPersisted);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => draft.Transaction.IsPersisted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => earlierTx.AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => draft.Transaction.AsTask());
 
         Assert.Equal(LiveTransactionState.Failed, draft.State);
         Assert.Equal(new Todo(1, "shared", Done: false, ProjectId: 1), todosCache.Lookup(1).Value);
@@ -338,7 +338,7 @@ public sealed class DraftTransactionTests
         Assert.Equal([new Project(10, "LocalProj", OpenCount: 1)], projectsCache.Items);
 
         // Verify key 99 left no lingering tombstone: a later insert of key 99 is immediately visible!
-        await todos.Insert(new Todo(99, "reused-id", ProjectId: 10)).IsPersisted;
+        await todos.Insert(new Todo(99, "reused-id", ProjectId: 10));
         Assert.Equal("reused-id", todosCache.Lookup(99).Value.Title);
     }
 
@@ -391,7 +391,7 @@ public sealed class DraftTransactionTests
         Assert.False(todosCache.Lookup(2).HasValue);
         Assert.Equal("original", todosCache.Lookup(1).Value.Title);
         Assert.Equal(1, projectsCache.Lookup(10).Value.OpenCount);
-        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => rollbackDraft.Transaction.IsPersisted);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => rollbackDraft.Transaction.AsTask());
 
         // 2. Subscriber calls Dispose() synchronously during Mutate publish:
         var disposeDraft = txRunner.BeginDraft(_ => Task.CompletedTask);
@@ -415,7 +415,7 @@ public sealed class DraftTransactionTests
         Assert.Equal(0, projects.PendingCount);
         Assert.False(todosCache.Lookup(3).HasValue);
         Assert.Equal(1, projectsCache.Lookup(10).Value.OpenCount);
-        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => disposeDraft.Transaction.IsPersisted);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => disposeDraft.Transaction.AsTask());
 
         // 3. Subscriber calls Commit() synchronously during the first step's multi-table publish:
         var persistedTodoCount = 0;
@@ -461,7 +461,7 @@ public sealed class DraftTransactionTests
             });
         }
 
-        await AsyncAssert.Within(commitDraft.Transaction.IsPersisted);
+        await AsyncAssert.Within(commitDraft.Transaction.AsTask());
         Assert.Equal(LiveTransactionState.Completed, commitDraft.State);
         Assert.Equal(1, persistedTodoCount);
         Assert.Equal(1, persistedProjectCount);
@@ -504,7 +504,7 @@ public sealed class DraftTransactionTests
 
         Assert.IsType<LiveDraftRolledBackException>(sameThreadEx.InnerException);
         Assert.False(cache.Lookup(2).HasValue);
-        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => sameThreadDraft.Transaction.IsPersisted);
+        await Assert.ThrowsAsync<LiveDraftRolledBackException>(() => sameThreadDraft.Transaction.AsTask());
 
         // 2. Cross-thread Dispose() while another thread's Mutate callback is blocked reverts overlays BEFORE Dispose() returns:
         var crossThreadDraft = txRunner.BeginDraft(_ => Task.CompletedTask);

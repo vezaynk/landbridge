@@ -143,7 +143,7 @@ public sealed class ElectricLiveTableIntegrationTests
         Assert.Equal([("v", "idle"), ("v!", "idle")], observed);
 
         electric.Push("shared", Msg.UpdateLabel(key, id, "v!", 500UL));
-        await tx1.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx1.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal([("v", "idle"), ("v!", "idle")], observed);
 
         // 2. Server-normalized echo carrying txid 501UL (server also updates Status to "busy", so row != ExpectedPostImage):
@@ -157,7 +157,7 @@ public sealed class ElectricLiveTableIntegrationTests
         electric.Push(
             "shared",
             $$$"""{"key":"{{{key}}}","headers":{"operation":"update","txids":[501]},"value":{"id":"{{{id}}}","label":"v!!","status":"busy"}}""");
-        await tx2.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx2.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal([("v", "idle"), ("v!", "idle"), ("v!!", "idle"), ("v!!", "busy")], observed);
     }
 
@@ -199,12 +199,12 @@ public sealed class ElectricLiveTableIntegrationTests
 
         // A fenced mutation completes for its own user only.
         var tx = s1.Table.Update(mine, r => r with { Label = "mine-2" });
-        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("mine-2", c1.Lookup(mine).Value.Label);
 
         // An optimistic insert stays in its scope.
         var optimistic = new FakeRunnerRow(Guid.NewGuid(), "pending", "idle", 0);
-        s1.Table.Insert(optimistic);
+        _ = s1.Table.Insert(optimistic);
         Assert.True(s1.Table.Lookup(optimistic.Id).HasValue);
         Assert.False(s2.Table.Lookup(optimistic.Id).HasValue);
 

@@ -93,7 +93,7 @@ public sealed class IdentityTests
 
         scope.Identity.Set(TestIdentity.Principal("bob"));
 
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.AsTask());
         Assert.Equal(LiveTransactionState.Failed, tx.State);
         Assert.Equal([1, 3], rows.Items.Keys.Order());
         Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
@@ -141,7 +141,7 @@ public sealed class IdentityTests
 
         workspace.Value = "beta";
 
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.AsTask());
         Assert.Equal(LiveTransactionState.Failed, tx.State);
         Assert.Equal([1, 3], rows.Items.Keys.Order());
         Assert.Equal(new Todo(1, "Shared"), rows.Items[1]);
@@ -302,7 +302,7 @@ public sealed class SourceOwnershipTests
         Assert.True(scope.Todos.Lookup(1).Value.Done);
 
         gate.SetResult();
-        await AsyncAssert.Within(tx.IsPersisted);
+        await AsyncAssert.Within(tx.AsTask());
         for (var i = 0; i < 100 && host.RefCount(InMemoryLiveSource<Todo, int>.DefaultKey) != 0; i++)
         {
             await Task.Delay(10);

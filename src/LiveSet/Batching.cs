@@ -894,8 +894,8 @@ public sealed class LiveDraftTransaction : IDisposable
         }
     }
 
-    /// <summary>Commits this draft and awaits <see cref="LiveTransaction.IsPersisted"/>.</summary>
-    public Task CommitAsync(Func<LiveTransactionContext, Task>? persist = null) => Commit(persist).IsPersisted;
+    /// <summary>Commits this draft and waits until the change is saved.</summary>
+    public Task CommitAsync(Func<LiveTransactionContext, Task>? persist = null) => Commit(persist).AsTask();
 
     /// <summary>
     /// Explicitly rolls back all optimistic mutations staged in this draft. Idempotent while pending or already rolled back;
@@ -1378,8 +1378,8 @@ public sealed class LiveAction<TInput>
             tx => _mutate(input, tx),
             _persist is null ? null : ctx => _persist(input, ctx));
 
-    /// <summary>Invokes the action and awaits <see cref="LiveTransaction.IsPersisted"/>.</summary>
-    public Task ExecuteAsync(TInput input) => Invoke(input).IsPersisted;
+    /// <summary>Invokes the action and waits until the change is saved.</summary>
+    public Task ExecuteAsync(TInput input) => Invoke(input).AsTask();
 }
 
 /// <summary>Batching, snapshot and action-registration extensions.</summary>
@@ -1820,7 +1820,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
                 ? persist(context)
                 : PersistAllParticipantsDefaultAsync(stagedParticipants, transaction, abortCts.Token)) ?? Task.CompletedTask;
         }
-#pragma warning disable CA1031 // Handler exceptions roll back all participants and fault IsPersisted.
+#pragma warning disable CA1031 // Handler exceptions roll back all participants and fault the transaction.
         catch (Exception ex)
 #pragma warning restore CA1031
         {
@@ -1978,7 +1978,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
                 await context.AwaitPostPersistRefreshesAsync().ConfigureAwait(false);
             }
         }
-#pragma warning disable CA1031 // Handler exceptions roll back all participants and fault IsPersisted.
+#pragma warning disable CA1031 // Handler exceptions roll back all participants and fault the transaction.
         catch (Exception ex)
 #pragma warning restore CA1031
         {

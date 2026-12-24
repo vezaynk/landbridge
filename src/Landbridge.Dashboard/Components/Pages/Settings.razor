@@ -68,7 +68,7 @@
     {
         var clean = string.IsNullOrWhiteSpace(rawValue) ? null : rawValue.Trim();
         var now = DateTimeOffset.UtcNow;
-        var tx = Db.SystemSettings.Lookup(DashboardTables.ClassifierWebhookSettingKey).HasValue
+        var tx = Db.SystemSettings.TryGet(DashboardTables.ClassifierWebhookSettingKey, out _)
             ? Db.SystemSettings.Update(
                 DashboardTables.ClassifierWebhookSettingKey,
                 row => row with { Value = clean, UpdatedAt = now })

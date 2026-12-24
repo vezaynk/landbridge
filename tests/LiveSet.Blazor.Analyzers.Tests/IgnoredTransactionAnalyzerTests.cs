@@ -13,25 +13,52 @@ public sealed class IgnoredTransactionAnalyzerTests
     [InlineData("Transactions.Execute(tx => tx.Delete(Todos, 1));")]
     [InlineData("Maybe?.Delete(1);")]
     [InlineData("System.Action save = () => Todos.Delete(1);")]
+    [InlineData("System.Func<System.Threading.Tasks.Task> save = async () => await System.Threading.Tasks.Task.Yield(); Todos.Delete(1);")]
     public async Task IgnoredTransaction_IsReported(string statement)
     {
-        var diagnostic = Assert.Single(await AnalyzeAsync(statement));
+        var (reported, compiler) = await AnalyzeAsync(statement, async: false);
+        Assert.Empty(compiler);
+        var diagnostic = Assert.Single(reported);
         Assert.Equal(IgnoredTransactionAnalyzer.DiagnosticId, diagnostic.Id);
         Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+    }
+
+    /// <summary>A transaction can be awaited, so the compiler has its own warning there. One is enough.</summary>
+    [Theory]
+    [InlineData("Todos.Insert(new Todo(1));")]
+    [InlineData("Transactions.Execute(tx => tx.Delete(Todos, 1));")]
+    [InlineData("System.Func<System.Threading.Tasks.Task> save = async () => { Todos.Delete(1); await System.Threading.Tasks.Task.Yield(); };")]
+    public async Task InAsyncCode_TheCompilerReportsIt(string statement)
+    {
+        var (reported, compiler) = await AnalyzeAsync(statement, async: true);
+        Assert.Empty(reported);
+        Assert.Equal("CS4014", Assert.Single(compiler).Id);
+    }
+
+    [Fact]
+    public async Task InAsyncCode_AConditionalCallIsStillReported()
+    {
+        var (reported, compiler) = await AnalyzeAsync("Maybe?.Delete(1);", async: true);
+        Assert.Single(reported);
+        Assert.Empty(compiler);
     }
 
     [Theory]
     [InlineData("_ = Todos.Delete(1);")]
     [InlineData("TrackMutation(Todos.Delete(1));")]
     [InlineData("var tx = Todos.Delete(1); System.Console.WriteLine(tx.State);")]
-    [InlineData("await Todos.Delete(1).IsPersisted;")]
-    [InlineData("await Todos.Delete(1).WaitForPersistAsync();")]
-    [InlineData("Transactions.Execute(tx => tx.Delete(Todos, 1)).IsPersisted.GetAwaiter();")]
+    [InlineData("await Todos.Delete(1);")]
+    [InlineData("await Todos.Delete(1).AsTask();")]
+    [InlineData("Transactions.Execute(tx => tx.Delete(Todos, 1)).AsTask().GetAwaiter();")]
     [InlineData("System.Func<LiveTransaction> save = () => Todos.Delete(1);")]
-    public async Task UsedOrDiscardedTransaction_IsNotReported(string statement) =>
-        Assert.Empty(await AnalyzeAsync(statement));
+    public async Task UsedOrDiscardedTransaction_IsNotReported(string statement)
+    {
+        var (reported, compiler) = await AnalyzeAsync(statement, async: true);
+        Assert.Empty(reported);
+        Assert.Empty(compiler);
+    }
 
-    private static async Task<IReadOnlyList<Diagnostic>> AnalyzeAsync(string statement)
+    private static async Task<(IReadOnlyList<Diagnostic> Analyzer, IReadOnlyList<Diagnostic> Compiler)> AnalyzeAsync(string statement, bool async)
     {
         var source = $$"""
             #nullable enable
@@ -44,9 +71,9 @@ public sealed class IgnoredTransactionAnalyzerTests
                 public ILiveTable<Todo, int> Todos { get; set; } = default!;
                 public ILiveTable<Todo, int>? Maybe { get; set; }
                 public ILiveTransactions Transactions { get; set; } = default!;
-                public async System.Threading.Tasks.Task Run()
+                public {{(async ? "async System.Threading.Tasks.Task" : "void")}} Run()
                 {
-                    await System.Threading.Tasks.Task.Yield();
+                    {{(async ? "await System.Threading.Tasks.Task.Yield();" : "")}}
                     {{statement}}
                 }
             }
@@ -56,7 +83,10 @@ public sealed class IgnoredTransactionAnalyzerTests
             [CSharpSyntaxTree.ParseText(source)],
             ExhaustiveDependenciesAnalyzerTests.BuildMetadataReferences(),
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
-        return await compilation.WithAnalyzers([new IgnoredTransactionAnalyzer()]).GetAnalyzerDiagnosticsAsync();
+        var compiler = compilation.GetDiagnostics();
+        Assert.Empty(compiler.Where(d => d.Severity == DiagnosticSeverity.Error));
+        return (
+            await compilation.WithAnalyzers([new IgnoredTransactionAnalyzer()]).GetAnalyzerDiagnosticsAsync(),
+            [.. compiler.Where(d => d.Severity == DiagnosticSeverity.Warning)]);
     }
 }

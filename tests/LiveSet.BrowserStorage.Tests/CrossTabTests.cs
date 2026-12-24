@@ -22,20 +22,20 @@ public sealed class CrossTabTests
         await b.Loaded();
         await browser.Watching(2);
 
-        await a.Table.Insert(new Note(1, "from A")).IsPersisted;
+        await a.Table.Insert(new Note(1, "from A"));
         await browser.Settled();
         // The other tab applies the batch on its scope gate, after the store notification returns.
         await WaitUntil(() => b.Cache.Lookup(1).HasValue && b.Cache.Lookup(1).Value.Text == "from A");
         Assert.Equal("from A", b.Cache.Lookup(1).Value.Text);
 
         // B's next save now includes A's row instead of overwriting it.
-        await b.Table.Insert(new Note(2, "from B")).IsPersisted;
+        await b.Table.Insert(new Note(2, "from B"));
         await browser.Settled();
         await WaitUntil(() => a.Cache.Count == 2);
         Assert.Equal([1, 2], a.Cache.Keys.Order());
         Assert.Equal(["1", "2"], JsonNode.Parse(browser.Local["notes"])!.AsObject().Select(p => p.Key).Order());
 
-        await a.Table.Delete(1).IsPersisted;
+        await a.Table.Delete(1);
         await browser.Settled();
         await WaitUntil(() => b.Cache.Count == 1);
         Assert.Equal([2], b.Cache.Keys);
@@ -55,13 +55,13 @@ public sealed class CrossTabTests
         browser.DropEvents = true;
         for (var id = 1; id <= 5; id++)
         {
-            await a.Table.Insert(new Note(id, "from A")).IsPersisted;
+            await a.Table.Insert(new Note(id, "from A"));
         }
 
         browser.DropEvents = false;
         Assert.Empty(b.Cache.Items);
 
-        await b.Table.Insert(new Note(6, "from B")).IsPersisted;
+        await b.Table.Insert(new Note(6, "from B"));
 
         Assert.Equal(["1", "2", "3", "4", "5", "6"], browser.LocalNames("notes"));
         await WaitUntil(() => a.Cache.Count == 6 && b.Cache.Count == 6);
@@ -84,7 +84,7 @@ public sealed class CrossTabTests
         {
             for (var id = from; id < from + 10; id++)
             {
-                await tab.Table.Insert(new Note(id, "x")).IsPersisted;
+                await tab.Table.Insert(new Note(id, "x"));
             }
         }
 
@@ -96,7 +96,7 @@ public sealed class CrossTabTests
         {
             await Add(a, 1);
             await Add(b, 11);
-            await a.Table.Update(1, n => n with { Text = "edited" }).IsPersisted;
+            await a.Table.Update(1, n => n with { Text = "edited" });
         }
 
         Assert.Equal(20, browser.LocalNames("notes").Length);
@@ -114,9 +114,9 @@ public sealed class CrossTabTests
         await browser.Watching(2);
 
         browser.DropEvents = true;
-        await a.Table.Delete(1).IsPersisted;
+        await a.Table.Delete(1);
         browser.DropEvents = false;
-        await b.Table.Update(2, n => n with { Text = "TWO" }).IsPersisted;
+        await b.Table.Update(2, n => n with { Text = "TWO" });
 
         Assert.Equal(["2"], browser.LocalNames("notes"));
         await WaitUntil(() => b.Cache.Count == 1);
@@ -130,7 +130,7 @@ public sealed class CrossTabTests
         using var a = Tab.Open(browser, t => t.LocalStorage("notes", TestJson.Default.Note));
         await a.Loaded();
 
-        await a.Table.Update(1, n => n with { Text = "ONE" }).IsPersisted;
+        await a.Table.Update(1, n => n with { Text = "ONE" });
 
         Assert.Equal("""{"1":{"Id":1,"Text":"ONE"},"2":{"Id":2,"Text":"two","Size":9007199254740993}}""", browser.Local["notes"]);
     }
@@ -157,10 +157,10 @@ public sealed class CrossTabTests
         else
         {
             browser.LoseNextReply = "write";
-            await Assert.ThrowsAsync<JSException>(() => a.Table.Insert(new Note(1, "landed")).IsPersisted);
+            await Assert.ThrowsAsync<JSException>(() => a.Table.Insert(new Note(1, "landed")).AsTask());
         }
 
-        await a.Table.Insert(new Note(2, "two")).IsPersisted;
+        await a.Table.Insert(new Note(2, "two"));
         Assert.Equal(["1", "2"], browser.LocalNames("notes"));
         await WaitUntil(() => a.Cache.Count == 2);
     }
@@ -190,7 +190,7 @@ public sealed class CrossTabTests
         await a.Loaded();
         browser.Local["notes"] = "not json";
 
-        await a.Table.Insert(new Note(1, "one")).IsPersisted;
+        await a.Table.Insert(new Note(1, "one"));
 
         Assert.Equal("not json", browser.Local["notes.unreadable"]);
         Assert.Equal(["1"], browser.LocalNames("notes"));
@@ -219,9 +219,9 @@ public sealed class CrossTabTests
         await browser.Watching(2);
         Assert.Equal(["one", "two"], b.Cache.Items.OrderBy(n => n.Id).Select(n => n.Text));
 
-        await a.Table.Update(2, n => n with { Text = "TWO" }).IsPersisted;
-        await a.Table.Insert(new Note(3, "three")).IsPersisted;
-        await a.Table.Delete(1).IsPersisted;
+        await a.Table.Update(2, n => n with { Text = "TWO" });
+        await a.Table.Insert(new Note(3, "three"));
+        await a.Table.Delete(1);
         await browser.Settled();
         await WaitUntil(() => b.Cache.Count == 2 && b.Cache.Lookup(2).HasValue && b.Cache.Lookup(2).Value.Text == "TWO");
 
@@ -244,7 +244,7 @@ public sealed class CrossTabTests
 
         browser.FailWrites = true;
         var tx = a.Table.Insert(new Note(1, "lost"));
-        await Assert.ThrowsAsync<JSException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<JSException>(() => tx.AsTask());
         await browser.Settled();
 
         Assert.Empty(a.Cache.Items);
@@ -261,7 +261,7 @@ public sealed class CrossTabTests
         using var a = Tab.Open(browser, t => t.IndexedDB("notes", TestJson.Default.Note));
         await a.Loaded();
 
-        await a.Table.Update(1, n => n with { Text = "OK" }).IsPersisted;
+        await a.Table.Update(1, n => n with { Text = "OK" });
 
         Assert.Equal([1], a.Cache.Keys);
         Assert.Equal("""{"Id":"not a number"}""", browser.Database("notes")["2"]);
@@ -313,7 +313,7 @@ public sealed class CrossTabTests
         using (var a = BigTab.Open(browser))
         {
             await a.Loaded();
-            await a.Table.Insert(row).IsPersisted;
+            await a.Table.Insert(row);
         }
 
         using var reopened = BigTab.Open(browser);
@@ -338,7 +338,7 @@ public sealed class CrossTabTests
         await WaitUntil(() => b.Cache.Count == 1);
 
         Assert.Equal([2], b.Cache.Keys);
-        await b.Table.Update(2, n => n with { Text = "TWO" }).IsPersisted;
+        await b.Table.Update(2, n => n with { Text = "TWO" });
         Assert.Equal("""{"Id":1,"Text":{"rich":true}}""", browser.Database("notes")["1"]);
     }
 
@@ -359,7 +359,7 @@ public sealed class CrossTabTests
             b.Insert(a.Table, new Note(5, "five"));
             b.Delete(a.Table, 5);
             b.Update(a.Table, 1, n => n with { Text = "ONE" });
-        }).IsPersisted;
+        }).AsTask();
 
         Assert.Equal("""{"Id":5,"Text":{"rich":true}}""", browser.Database("notes")["5"]);
         Assert.Contains("ONE", browser.Database("notes")["1"], StringComparison.Ordinal);
@@ -423,7 +423,7 @@ public sealed class CrossTabTests
         browser.Raise(new FakeTab(browser), "storage", "notes", null); // the reload's read fails
         await browser.Settled();
 
-        await a.Table.Insert(new Note(3, "three")).IsPersisted;
+        await a.Table.Insert(new Note(3, "three"));
         var saved = JsonNode.Parse(browser.Local["notes"])!.AsObject();
         Assert.Equal(["1", "2", "3"], saved.Select(p => p.Key).Order());
         Assert.Equal("""{"Id":"not a number"}""", saved["2"]!.ToJsonString());

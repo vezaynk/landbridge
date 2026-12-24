@@ -100,7 +100,7 @@ public sealed class AcceptedWriteTests
                 b.Update(1, t => t with { Title = "ONE" });
             }),
         };
-        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(LiveTransactionState.Completed, tx.State);
         Assert.Equal(rig.Server.Values.OrderBy(t => t.Id), rig.Table.Snapshot().OrderBy(t => t.Id));
@@ -123,7 +123,7 @@ public sealed class AcceptedWriteTests
         using var rig = new Rig(handlerRefreshes: true);
         await WaitUntil(() => rig.Table.IsSynced);
         var tx = rig.Table.Insert(new Todo(3, "three"));
-        await Assert.ThrowsAnyAsync<Exception>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAnyAsync<Exception>(() => tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.False(rig.Table.Lookup(3).HasValue);
     }
 

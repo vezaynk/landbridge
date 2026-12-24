@@ -8,7 +8,7 @@ namespace LiveSet.Tests;
 public sealed class ClearerNamesTests
 {
     [Fact]
-    public async Task WaitForPersistAsync_IsTheSave_AndCancellingLeavesTheSaveAlone()
+    public async Task AsTask_IsTheSave_AndCancellingLeavesTheSaveAlone()
     {
         var save = new TaskCompletionSource();
         await using var provider = Build(t => t.OnUpdate(_ => save.Task));
@@ -17,13 +17,13 @@ public sealed class ClearerNamesTests
         var tx = table.Update(1, t => t with { Title = "new" });
 
         using var cancelled = new CancellationTokenSource();
-        var waiting = tx.WaitForPersistAsync(cancelled.Token);
+        var waiting = tx.AsTask().WaitAsync(cancelled.Token);
         await cancelled.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
-        Assert.False(tx.IsPersisted.IsCompleted);
+        Assert.False(tx.AsTask().IsCompleted);
 
         save.SetResult();
-        await tx.WaitForPersistAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(LiveTransactionState.Completed, tx.State);
     }
 
@@ -38,7 +38,7 @@ public sealed class ClearerNamesTests
         Assert.Equal("ILiveTable<Todo, Int32>: synced, 0 pending", Display(table));
 
         var tx = table.Update(1, t => t with { Title = "new" });
-        await Assert.ThrowsAsync<HttpRequestException>(() => tx.WaitForPersistAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => tx.AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.Equal($"ILiveTable<Todo, Int32>.Update(...) #{tx.Sequence}: Failed (HttpRequestException: 500)", Display(tx));
     }
 

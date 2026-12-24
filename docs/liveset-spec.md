@@ -226,7 +226,7 @@ public interface ILiveTable<TRow, TKey> where TKey : notnull
 {
     IObservable<IChangeSet<TRow, TKey>> Connect();
     IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata();
-    Optional<TRow> Lookup(TKey key);
+    bool TryGet(TKey key, out TRow row);
 
     LiveTransaction Insert(TRow row);
     LiveTransaction Update(TKey key, Func<TRow, TRow> change);   // must be pure (§6.3)
@@ -264,8 +264,9 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   without `OnBatch` or `persist` likewise throws `InvalidOperationException`).
   `ILiveTransactions.CreateAction<TInput>(mutate, persist)` (and `AddLiveSet().AddAction(...)`) wraps a reusable domain
   command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
-- **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `WaitForPersistAsync(ct)`, `Task IsPersisted` (faults with the
-  handler's exception, or `LiveDraftRolledBackException` when a manual draft is rolled back) and an id. Standard
+- **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Error` (the handler's exception,
+  or `LiveDraftRolledBackException` when a manual draft is rolled back) and an id. It can be awaited, which throws
+  `Error`; `AsTask()` is the same wait as a `Task`. Standard
   mutations auto-commit: `Insert`/`Update`/`Delete`, `Batch`, `ILiveTransactions.Execute`, and `LiveAction` apply their
   optimistic changes atomically and enter `Persisting` immediately.
 - **Manual draft transactions (`BeginDraft` / `LiveDraftTransaction`).** `ILiveTransactions.BeginDraft(persist = null)`
@@ -276,7 +277,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   `draft.CommitAsync(persist = null)` transitions all staged steps and `draft.Transaction` to `Persisting`, clears
   intra-draft superseding-delete tombstones, and persists atomically via `persist`, single-table default handlers, or
   two-phase local commit. `draft.Rollback()` (and `draft.Dispose()` while still `Pending`) reverts all steps in reverse
-  sequence order and faults `draft.Transaction.IsPersisted` with `LiveDraftRolledBackException : OperationCanceledException`.
+  sequence order and fails `draft.Transaction` with `LiveDraftRolledBackException : OperationCanceledException`.
 
 ### 6.3 Overlay rules
 
@@ -531,7 +532,7 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   own methods), reported as its `Items`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
   parameters whose scope contains the binder and that are never reassigned are exempt too: they outlive its queries.
 - **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
-  statement; a discard (`_ =`) is silent.
+  statement; a discard (`_ =`) is silent. In `async` code the compiler reports the same (CS4014), so the analyzer doesn't.
 - `LiveQuery<TView>` is an `IReadOnlyList<TView>` of its current rows and exposes the same rows as `Items` (a new instance
   whenever they change), `int Count`, `bool IsLoading` and `Exception? Error`. When
   `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.
@@ -550,7 +551,7 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   back transaction, a table or on-demand query that can't load, the first failed refresh of an outage, a filter fragment
   the source can't run (once per fragment), and a signed-in user ignored because `AddBlazor()` is missing. Deliberate
   rollbacks (a discarded draft, a context switch, a requested cancellation) are `Debug`.
-- `TrackMutation` observes `LiveTransaction.IsPersisted` without `async void`, surfacing the latest fault in
+- `TrackMutation` waits for a `LiveTransaction` without `async void`, surfacing the latest fault in
   `MutationError` (cleared by newer settled mutations or `ClearMutationError()`).
 - `LiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)
   and status streams.

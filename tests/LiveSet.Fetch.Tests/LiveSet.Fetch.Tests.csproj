@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="..\LiveSet.Tests\TableLookup.cs" Link="TableLookup.cs" />
     <Compile Include="..\LiveSet.Tests\LogCapture.cs" Link="LogCapture.cs" />
   </ItemGroup>
   <ItemGroup>

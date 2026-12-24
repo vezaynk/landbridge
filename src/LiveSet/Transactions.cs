@@ -1,6 +1,7 @@
 using DynamicData.Kernel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Claims;
 using Microsoft.Extensions.Logging;
 
@@ -41,7 +42,7 @@ public sealed class LiveTransaction
 
     private string DebuggerDisplay => string.Create(
         CultureInfo.InvariantCulture,
-        $"{Operation ?? "Transaction"} #{Sequence}: {State}{(_persisted.Task.Exception?.InnerException is { } error ? $" ({error.GetType().Name}: {error.Message})" : "")}");
+        $"{Operation ?? "Transaction"} #{Sequence}: {State}{(Error is { } error ? $" ({error.GetType().Name}: {error.Message})" : "")}");
 
     /// <summary>Unique id.</summary>
     public Guid Id { get; } = Guid.NewGuid();
@@ -55,15 +56,23 @@ public sealed class LiveTransaction
     /// <summary>Current state.</summary>
     public LiveTransactionState State => (LiveTransactionState)Volatile.Read(ref _state);
 
-    /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>. A failure is also logged as a warning, for a caller that doesn't look.</summary>
-    public Task IsPersisted => _persisted.Task;
+    /// <summary>
+    /// Why the change was rolled back, or <see langword="null"/>: the handler's exception, <see cref="TimeoutException"/> or
+    /// <see cref="LiveContextChangedException"/>. It is also logged as a warning, for a caller that doesn't look.
+    /// </summary>
+    public Exception? Error => _persisted.Task.Exception?.InnerException;
 
     /// <summary>
-    /// Waits until the change is saved. Throws what the save failed with: the handler's exception,
-    /// <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>. <see cref="IsPersisted"/> is the same
-    /// wait as a task. Cancelling stops the wait, not the save.
+    /// Lets you write <c>await todos.Insert(row)</c>. It completes when the change is saved, and throws <see cref="Error"/>
+    /// if it was rolled back.
     /// </summary>
-    public Task WaitForPersistAsync(CancellationToken cancellationToken = default) => _persisted.Task.WaitAsync(cancellationToken);
+    public TaskAwaiter GetAwaiter() => _persisted.Task.GetAwaiter();
+
+    /// <summary>
+    /// The same wait as a task, for <see cref="Task.WhenAll(Task[])"/> or a timeout:
+    /// <c>await tx.AsTask().WaitAsync(cancellationToken)</c>. Cancelling that stops the wait, not the save.
+    /// </summary>
+    public Task AsTask() => _persisted.Task;
 
     internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
 
@@ -408,7 +417,7 @@ public sealed class LiveContextChangedException : Exception
 }
 
 /// <summary>
-/// Faults <see cref="LiveTransaction.IsPersisted"/> when a <see cref="LiveDraftTransaction"/> is rolled back via
+/// Faults <see cref="LiveTransaction"/> when a <see cref="LiveDraftTransaction"/> is rolled back via
 /// <see cref="LiveDraftTransaction.Rollback"/> or disposed while still <see cref="LiveTransactionState.Pending"/>.
 /// </summary>
 public sealed class LiveDraftRolledBackException : OperationCanceledException

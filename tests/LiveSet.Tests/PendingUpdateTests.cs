@@ -216,13 +216,13 @@ public sealed class PendingUpdateTests
         public async Task Finish(int save, LiveTransaction transaction)
         {
             _saves[save].SetResult();
-            await AsyncAssert.Within(transaction.IsPersisted);
+            await AsyncAssert.Within(transaction.AsTask());
         }
 
         public async Task Fail(int save, LiveTransaction transaction)
         {
             _saves[save].SetException(new InvalidOperationException("save failed"));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => transaction.IsPersisted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => transaction.AsTask());
         }
 
         public void Dispose()

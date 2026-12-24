@@ -152,7 +152,7 @@ public sealed class FetchDirectWriteTests
         var insertTx = table.Insert(new Todo(3, "  created todo  "));
         Assert.True(metaCache.Lookup(3).Value.IsOptimistic);
         allowInsertPersist.SetResult();
-        await insertTx.IsPersisted;
+        await insertTx;
 
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
         Assert.Equal(0, table.PendingCount);
@@ -168,7 +168,7 @@ public sealed class FetchDirectWriteTests
         //    Optimistic Update -> 0 further Connect() events on handoff, and metadata flips IsOptimistic true -> false!
         var nextExpectedVersion = Volatile.Read(ref serverVersion) + 1;
         var exactUpdateTx = table.Update(1, r => r with { Done = true, ServerVersion = nextExpectedVersion });
-        await exactUpdateTx.IsPersisted;
+        await exactUpdateTx;
 
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
         var onlyOptimisticRowUpdate = Assert.Single(rowEvents);
@@ -182,7 +182,7 @@ public sealed class FetchDirectWriteTests
         rowEvents.Clear();
         metaEvents.Clear();
         var serverNormalizedTx = table.Update(1, r => r with { Title = "  renamed  " });
-        await serverNormalizedTx.IsPersisted;
+        await serverNormalizedTx;
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
         Assert.Equal("renamed", cache.Lookup(1).Value.Title);
         Assert.Equal(4, cache.Lookup(1).Value.ServerVersion);
@@ -193,7 +193,7 @@ public sealed class FetchDirectWriteTests
         rowEvents.Clear();
         metaEvents.Clear();
         var deleteTx = table.Delete(2);
-        await deleteTx.IsPersisted;
+        await deleteTx;
 
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
         Assert.False(cache.Lookup(2).HasValue);
@@ -207,7 +207,7 @@ public sealed class FetchDirectWriteTests
             b.Update(1, r => r with { Done = false });
             b.Delete(3);
         });
-        await batchTx.IsPersisted;
+        await batchTx;
 
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
         Assert.Equal([1, 4], cache.Keys.Order());
@@ -287,7 +287,7 @@ public sealed class FetchDirectWriteTests
                 });
             });
 
-        await tx.IsPersisted;
+        await tx;
 
         Assert.Equal(LiveTransactionState.Completed, tx.State);
         Assert.Equal(0, projects.PendingCount);
@@ -608,9 +608,9 @@ public sealed class FetchDirectWriteTests
         await Within(staleSubsetPollStarted.Task);
 
         // Insert row 4 into ProjectId 1, move row 2 out to ProjectId 2, and delete row 1 — all via direct writes!
-        await tableA.Insert(new Todo(4, "p1-created", ProjectId: 1)).IsPersisted;
-        await tableA.Update(2, r => r with { ProjectId = 2 }).IsPersisted;
-        await tableA.Delete(1).IsPersisted;
+        await tableA.Insert(new Todo(4, "p1-created", ProjectId: 1));
+        await tableA.Update(2, r => r with { ProjectId = 2 });
+        await tableA.Delete(1);
 
         Assert.Equal([4], cacheA.Keys.Order());
         Assert.Equal(10, cacheA.Lookup(4).Value.ServerVersion);
@@ -810,7 +810,7 @@ public sealed class FetchDirectWriteTests
         circuit.Scope.ServiceProvider.GetRequiredService<CircuitUser>().Principal =
             new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "grace")], "test"));
 
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.AsTask());
         await WaitUntil(() => circuit.Table.IsSynced && cache.Lookup(1).HasValue && cache.Lookup(1).Value.Title == "owned-by-grace");
 
         // Now let Ada's late HTTP continuation run ctx.WriteUpsert(...) — Grace's partition must remain untouched!
@@ -901,7 +901,7 @@ public sealed class FetchDirectWriteTests
         Assert.False(meta.Lookup(3).HasValue);
 
         allowSecond.SetResult();
-        await batchTx.IsPersisted;
+        await batchTx;
 
         Assert.Equal("saved-2", meta.Lookup(2).Value.Value.Title);
         Assert.False(meta.Lookup(2).Value.IsOptimistic);
@@ -914,7 +914,7 @@ public sealed class FetchDirectWriteTests
             {
                 ctx.WriteDelete(table, 1);
                 return Task.CompletedTask;
-            }).IsPersisted;
+            }).AsTask();
 
         Assert.Equal([2], meta.Keys.Order());
     }
@@ -951,7 +951,7 @@ public sealed class FetchDirectWriteTests
         Assert.True(cache.Lookup(100).HasValue);
 
         finishHandler.SetResult();
-        await tx.IsPersisted;
+        await tx;
         Assert.Equal([100], cache.Keys.Order());
     }
 
@@ -1184,7 +1184,7 @@ public sealed class FetchDirectWriteTests
         Assert.True(todoMeta.Lookup(2).Value.IsOptimistic);
 
         finishBatch.SetResult();
-        await batchTx.IsPersisted;
+        await batchTx;
         Assert.Equal([2, 100], todoMeta.Keys.Order());
         Assert.False(todoMeta.Lookup(2).Value.IsOptimistic);
 
@@ -1216,7 +1216,7 @@ public sealed class FetchDirectWriteTests
         Assert.True(projectMeta.Lookup(1).Value.IsOptimistic);
 
         allowExecStep2.SetResult();
-        await execTx.IsPersisted;
+        await execTx;
         Assert.False(todoMeta.Lookup(-20).HasValue);
         Assert.Equal([2, 100, 201, 202], todoMeta.Keys.Order());
         Assert.Equal("SavedProject", projectMeta.Lookup(1).Value.Value.Name);
@@ -1401,9 +1401,9 @@ public sealed class FetchDirectWriteTests
 
         // Direct writes inside OnInsert / OnUpdate / OnDelete skip automatic post-handler RefreshAsync(),
         // so serverGetSnapshot ("stale-get-replica") does NOT overwrite them and fetchCalls stays 1!
-        await table.Insert(new Todo(2, "created")).IsPersisted;
-        await table.Update(1, r => r with { Title = "authoritative-post-response" }).IsPersisted;
-        await table.Delete(2).IsPersisted;
+        await table.Insert(new Todo(2, "created"));
+        await table.Update(1, r => r with { Title = "authoritative-post-response" });
+        await table.Delete(2);
 
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
         Assert.Equal([1], cache.Keys.Order());
@@ -1422,7 +1422,7 @@ public sealed class FetchDirectWriteTests
 
         // And when a handler does NOT call Write*, automatic post-handler RefreshAsync() still fires as normal!
         useDirectWriteOnUpdate = false;
-        await table.Update(1, r => r with { Title = "refetched-via-get" }).IsPersisted;
+        await table.Update(1, r => r with { Title = "refetched-via-get" });
         Assert.Equal(2, Volatile.Read(ref fetchCalls));
         Assert.Equal("refetched-via-get", cache.Lookup(1).Value.Title);
         Assert.Equal(99, cache.Lookup(1).Value.ServerVersion);
@@ -1649,14 +1649,14 @@ public sealed class FetchDirectWriteTests
             Assert.Equal([1, 2], top2Cache.Keys.Order());
 
             // 1. Optimistic insert with temp client ID -1 reassigned to server ID 4 while viewing Offset(2).Limit(2) with PollInterval = null:
-            // Both o => o.RefreshAfterMutations = true and false await the windowed slot refresh before IsPersisted completes!
-            await table.Insert(new Todo(-1, "r4-created", ProjectId: 1)).IsPersisted;
+            // Both o => o.RefreshAfterMutations = true and false await the windowed slot refresh before the transaction completes!
+            await table.Insert(new Todo(-1, "r4-created", ProjectId: 1));
             Assert.Equal([3, 4], offsetPageCache.Keys.Order());
             Assert.Equal("r4-created", offsetPageCache.Lookup(4).Value.Title);
             Assert.False(offsetPageCache.Lookup(-1).HasValue);
 
-            // 2. Delete row 1 from full Limit(2) window [1, 2] with PollInterval = null: both Limit(2) and Offset(2) refreshes are awaited before IsPersisted completes!
-            await table.Delete(1).IsPersisted;
+            // 2. Delete row 1 from full Limit(2) window [1, 2] with PollInterval = null: both Limit(2) and Offset(2) refreshes are awaited before the transaction completes!
+            await table.Delete(1);
             Assert.Equal([2, 3], top2Cache.Keys.Order());
             Assert.Equal([4], offsetPageCache.Keys.Order());
         }
@@ -1712,7 +1712,7 @@ public sealed class FetchDirectWriteTests
         Assert.True(todoMeta.Lookup(-2).Value.IsOptimistic);
 
         allowBatchStep2.SetResult();
-        await batchTx.IsPersisted;
+        await batchTx;
         Assert.False(todoMeta.Lookup(-2).HasValue);
         Assert.Equal([100, 200], todoMeta.Keys.Order());
 
@@ -1751,18 +1751,18 @@ public sealed class FetchDirectWriteTests
         Assert.True(todoMeta.Lookup(-20).Value.IsOptimistic);
 
         allowExecStep2.SetResult();
-        await execTx.IsPersisted;
+        await execTx;
         Assert.False(todoMeta.Lookup(-20).HasValue);
         Assert.Equal([100, 200, 300, 400], todoMeta.Keys.Order());
     }
 
     [Fact]
-    public async Task OnDemand_MultiTableExecute_AwaitsOffsetPageInsertAndLimitDeleteBackfillBeforeIsPersistedCompletes()
+    public async Task OnDemand_MultiTableExecute_AwaitsOffsetPageInsertAndLimitDeleteBackfillBeforeTransactionCompletes()
     {
         // Exercise Task.Yield() as well as both deterministic interleavings:
         // - mode 0: Task.Yield() fetches (natural thread-pool race between widened overlay subset and tight slot refresh).
         // - mode 1: widened overlay subset (Offset == null) finishes fast and disposes the tight Offset(2)/Limit(2) slot while its refresh is in flight.
-        // - mode 2: tight Offset(2)/Limit(2) slot refresh finishes while widened overlay subset is still in flight, proving IsPersisted awaits the refresh.
+        // - mode 2: tight Offset(2)/Limit(2) slot refresh finishes while widened overlay subset is still in flight, proving the transaction awaits the refresh.
         foreach (var mode in new[] { 0, 1, 2 })
         {
             var initialSyncDone = false;
@@ -1828,7 +1828,7 @@ public sealed class FetchDirectWriteTests
             Volatile.Write(ref initialSyncDone, true);
 
             // 1. Execute insert with server-assigned ID 4 onto OrderBy(Id).Offset(2).Limit(2):
-            // IsPersisted MUST NOT complete until the async offset page refresh has delivered [3, 4], and MUST NOT throw ObjectDisposedException if widened!
+            // the transaction MUST NOT complete until the async offset page refresh has delivered [3, 4], and MUST NOT throw ObjectDisposedException if widened!
             var insertTx = transactions.Execute(
                 tx => tx.Insert(table, new Todo(-1, "r4-via-execute", ProjectId: 1)),
                 ctx =>
@@ -1839,13 +1839,13 @@ public sealed class FetchDirectWriteTests
                     return Task.CompletedTask;
                 });
 
-            await insertTx.IsPersisted;
+            await insertTx;
             Assert.Equal([3, 4], offsetPageCache.Keys.Order());
             Assert.Equal("r4-via-execute", offsetPageCache.Lookup(4).Value.Title);
             Assert.False(offsetPageCache.Lookup(-1).HasValue);
 
             // 2. Execute delete on full Limit(2) window [1, 2]:
-            // IsPersisted MUST NOT complete until Limit(2) has refreshed and backfilled [2, 3] (and Offset(2) shifted to [4])!
+            // the transaction MUST NOT complete until Limit(2) has refreshed and backfilled [2, 3] (and Offset(2) shifted to [4])!
             var deleteTx = transactions.Execute(
                 tx => tx.Delete(table, 1),
                 ctx =>
@@ -1855,7 +1855,7 @@ public sealed class FetchDirectWriteTests
                     return Task.CompletedTask;
                 });
 
-            await deleteTx.IsPersisted;
+            await deleteTx;
             Assert.Equal([2, 3], top2Cache.Keys.Order());
             Assert.Equal([4], offsetPageCache.Keys.Order());
         }
@@ -2003,14 +2003,14 @@ public sealed class FetchDirectWriteTests
         await WaitUntil(() => top2Cache.Keys.Order().SequenceEqual([2, 3]) && mid2Cache.Keys.Order().SequenceEqual([3, 4]));
 
         // 2. Mutation OnUpdate changes key 3's pushed sort key on Offset(1).Limit(2) (ServerVersion: 25 -> 5, moving before Offset 1):
-        // Awaited before IsPersisted completes: Top-2 becomes [3(5), 2(20)] and Offset(1).Limit(2) shifts to [2(20), 4(40)]!
-        await table.Update(3, r => r with { Title = "p5", ServerVersion = 5 }).IsPersisted;
+        // Awaited before the transaction completes: Top-2 becomes [3(5), 2(20)] and Offset(1).Limit(2) shifts to [2(20), 4(40)]!
+        await table.Update(3, r => r with { Title = "p5", ServerVersion = 5 });
         Assert.Equal([2, 3], top2Cache.Keys.Order());
         Assert.Equal([2, 4], mid2Cache.Keys.Order());
     }
 
     [Fact]
-    public async Task OnDemand_PreFirstSnapshotTransactionWrites_OnLimitAndOffsetWindows_AwaitPostWriteRefreshBeforeIsPersistedCompletes()
+    public async Task OnDemand_PreFirstSnapshotTransactionWrites_OnLimitAndOffsetWindows_AwaitPostWriteRefreshBeforeTransactionCompletes()
     {
         // 1. Limit(2) insert while first subset fetch is held until after OnInsert's ctx.WriteUpsert:
         {
@@ -2074,15 +2074,15 @@ public sealed class FetchDirectWriteTests
 
             var insertTx = table.Insert(new Todo(-1, "new-first-row", ProjectId: 1));
             await Within(handlerWriteCompleted.Task);
-            Assert.False(insertTx.IsPersisted.IsCompleted);
+            Assert.False(insertTx.AsTask().IsCompleted);
 
-            // Release the held pre-write first fetch: the slot must schedule a post-write refresh and keep IsPersisted pending!
+            // Release the held pre-write first fetch: the slot must schedule a post-write refresh and keep the transaction pending!
             releasePreWriteFetch.SetResult();
             await Within(postWriteRefreshStarted.Task);
-            Assert.False(insertTx.IsPersisted.IsCompleted);
+            Assert.False(insertTx.AsTask().IsCompleted);
 
             releasePostWriteRefresh.SetResult();
-            await Within(insertTx.IsPersisted);
+            await Within(insertTx.AsTask());
             Assert.Equal([0, 10], top2Cache.Keys.Order());
             Assert.Equal("new-first-row", top2Cache.Lookup(0).Value.Title);
         }
@@ -2199,15 +2199,15 @@ public sealed class FetchDirectWriteTests
             }
 
             await Within(handlerWriteCompleted.Task);
-            Assert.False(tx.IsPersisted.IsCompleted);
+            Assert.False(tx.AsTask().IsCompleted);
 
-            // Release the held pre-write first fetch: follow-up post-write refresh starts, and IsPersisted remains pending!
+            // Release the held pre-write first fetch: follow-up post-write refresh starts, and the transaction remains pending!
             releasePreWriteFetch.SetResult();
             await Within(postWriteRefreshStarted.Task);
-            Assert.False(tx.IsPersisted.IsCompleted);
+            Assert.False(tx.AsTask().IsCompleted);
 
             releasePostWriteRefresh.SetResult();
-            await Within(tx.IsPersisted);
+            await Within(tx.AsTask());
             Assert.Equal([3, 4], offsetCache.Keys.Order());
             Assert.Equal("r4-saved", offsetCache.Lookup(4).Value.Title);
         }
@@ -2315,7 +2315,7 @@ public sealed class FetchDirectWriteTests
 
         var tx1 = pacer.Mutate("draft-1");
         var tx2 = pacer.Mutate("draft-2");
-        await Task.WhenAll(tx1.IsPersisted, tx2.IsPersisted);
+        await Task.WhenAll(tx1.AsTask(), tx2.AsTask());
 
         // Must never bounce back to "draft-1" or "draft-2" after "DRAFT-2" lands:
         Assert.Equal(
@@ -2351,7 +2351,7 @@ public sealed class FetchDirectWriteTests
         var b1 = batchPacer.Mutate(-1);
         var b2 = batchPacer.Mutate(-2);
         var b3 = batchPacer.Mutate(2);
-        await Task.WhenAll(b1.IsPersisted, b2.IsPersisted, b3.IsPersisted);
+        await Task.WhenAll(b1.AsTask(), b2.AsTask(), b3.AsTask());
 
         Assert.False(table.Lookup(-1).HasValue);
         Assert.False(table.Lookup(-2).HasValue);
@@ -2371,7 +2371,7 @@ public sealed class FetchDirectWriteTests
             persist: async ctx => await ctx.RefreshAsync(table),
             strategy: LivePacingStrategy.Queue());
 
-        await refetchPacer.Mutate("optimistic-before-refetch").IsPersisted;
+        await refetchPacer.Mutate("optimistic-before-refetch");
         Assert.Equal("from-refetch", table.Lookup(1).Value.Title);
     }
 

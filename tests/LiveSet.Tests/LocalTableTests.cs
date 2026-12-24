@@ -28,7 +28,7 @@ public sealed class LocalTableTests
         var insert = table.Insert(new Todo(2, "two"));
         var update = table.Update(1, t => t with { Done = true });
         var delete = table.Delete(2);
-        await Task.WhenAll(insert.IsPersisted, update.IsPersisted, delete.IsPersisted);
+        await Task.WhenAll(insert.AsTask(), update.AsTask(), delete.AsTask());
 
         var only = Assert.Single(cache.Items);
         Assert.True(only.Done);
@@ -45,7 +45,7 @@ public sealed class LocalTableTests
         using var cache = Watch(scope.ServiceProvider);
 
         var tx = table.Insert(new Todo(1, "dupe"));
-        await Assert.ThrowsAnyAsync<Exception>(() => tx.IsPersisted);
+        await Assert.ThrowsAnyAsync<Exception>(() => tx.AsTask());
         Assert.Equal("seed", Assert.Single(cache.Items).Title);
     }
 
@@ -58,7 +58,7 @@ public sealed class LocalTableTests
         using var cacheA = Watch(a.ServiceProvider);
         using var cacheB = Watch(b.ServiceProvider);
 
-        await a.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().Insert(new Todo(1, "a")).IsPersisted;
+        await a.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().Insert(new Todo(1, "a"));
 
         Assert.Single(cacheA.Items);
         Assert.Empty(cacheB.Items);
@@ -91,7 +91,7 @@ public sealed class LocalTableTests
         using var cache = Watch(scope.ServiceProvider);
 
         var txs = Enumerable.Range(1, 5).Select(i => table.Insert(new Todo(i, $"t{i}"))).ToList();
-        await Task.WhenAll(txs.Select(t => t.IsPersisted));
+        await Task.WhenAll(txs.Select(t => t.AsTask()));
 
         Assert.Equal([1, 2, 3, 4, 5], store.Saves.Select(s => s.Count));
         Assert.Equal(5, store.Saves[^1].Count);
@@ -111,11 +111,11 @@ public sealed class LocalTableTests
 
         store.FailNextSave = true;
         var tx = table.Update(1, t => t with { Title = "lost" });
-        await Assert.ThrowsAsync<IOException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<IOException>(() => tx.AsTask());
         Assert.Equal("kept", Assert.Single(cache.Items).Title);
 
         // The next successful save starts from the unchanged rows.
-        await table.Insert(new Todo(2, "next")).IsPersisted;
+        await table.Insert(new Todo(2, "next"));
         Assert.Equal(["kept", "next"], store.Saves[^1].Select(t => t.Title).Order());
     }
 
@@ -148,8 +148,8 @@ public sealed class LocalTableTests
         store.FailNextSave = true;
         var first = table.Update(1, t => t with { Done = true });
         var second = table.Update(1, t => t with { Title = "B" });
-        await Assert.ThrowsAsync<IOException>(() => first.IsPersisted);
-        await second.IsPersisted;
+        await Assert.ThrowsAsync<IOException>(() => first.AsTask());
+        await second;
 
         var saved = Assert.Single(store.Saves[^1]);
         Assert.Equal(new Todo(1, "B", Done: false), saved);
@@ -167,7 +167,7 @@ public sealed class LocalTableTests
         }
 
         using var cache = Watch(scope.ServiceProvider);
-        await table.Insert(new Todo(2, "two")).IsPersisted;
+        await table.Insert(new Todo(2, "two"));
         Assert.Equal(2, cache.Count);
     }
 
@@ -313,7 +313,7 @@ public sealed class LocalTableTests
 
         Assert.True(source.Loading.IsCompletedSuccessfully);
         Assert.IsType<IOException>(((ILiveStatus)table).Error);
-        var write = await Assert.ThrowsAsync<InvalidOperationException>(() => table.Insert(new Todo(1, "x")).IsPersisted);
+        var write = await Assert.ThrowsAsync<InvalidOperationException>(() => table.Insert(new Todo(1, "x")).AsTask());
         Assert.IsType<IOException>(write.InnerException);
     }
 
@@ -328,9 +328,9 @@ public sealed class LocalTableTests
         using var cache = Watch(scope.ServiceProvider);
         store.CompleteLoad([new Todo(1, "one"), new Todo(2, "two")]);
 
-        await table.Insert(new Todo(3, "three")).IsPersisted;
-        await table.Update(1, t => t with { Done = true }).IsPersisted;
-        await table.Delete(2).IsPersisted;
+        await table.Insert(new Todo(3, "three"));
+        await table.Update(1, t => t with { Done = true });
+        await table.Delete(2);
 
         Assert.Equal(3, store.Saves.Count);
         Assert.Equal([1, 2, 3], store.Saves[0].Select(t => t.Id).Order());
@@ -352,10 +352,10 @@ public sealed class LocalTableTests
         await WaitUntil(() => cache.Count == 1);
 
         store.FailNextSave = true;
-        await Assert.ThrowsAsync<IOException>(() => table.Update(1, t => t with { Title = "lost" }).IsPersisted);
+        await Assert.ThrowsAsync<IOException>(() => table.Update(1, t => t with { Title = "lost" }).AsTask());
         Assert.Equal("one", Assert.Single(cache.Items).Title);
 
-        await table.Insert(new Todo(2, "two")).IsPersisted;
+        await table.Insert(new Todo(2, "two"));
         var saved = Assert.Single(store.Saves);
         Assert.Equal("one", saved.Single(t => t.Id == 1).Title);
         Assert.Equal([1, 2], saved.Select(t => t.Id).Order());
@@ -374,8 +374,8 @@ public sealed class LocalTableTests
 
         // Nobody subscribes. The first write attaches and loads; the source then stays for the scope, so the next write
         // does not create another one (which would replay every row) or load the store again.
-        await table.Update(1, t => t with { Done = true }).IsPersisted;
-        await table.Update(1, t => t with { Title = "uno" }).IsPersisted;
+        await table.Update(1, t => t with { Done = true });
+        await table.Update(1, t => t with { Title = "uno" });
 
         Assert.Equal(1, source.CreateCount);
         Assert.Equal(1, store.Loads);

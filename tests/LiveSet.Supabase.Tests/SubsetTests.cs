@@ -163,10 +163,10 @@ public sealed class SubsetTests
         using var one = new Screen<Todo>(app.Todos.Where(t => t.ProjectId == 1));
         using var two = new Screen<Todo>(app.Todos.Where(t => t.ProjectId == 2));
         await Eventually(() => one.Keys is [1]);
-        await app.Todos.Update(1, t => t with { ProjectId = 2 }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Update(1, t => t with { ProjectId = 2 }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Empty(one.Keys);
         Assert.Equal([1], two.Keys);
-        await app.Todos.Insert(new Todo(2, "b", 1)).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Insert(new Todo(2, "b", 1)).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         await Settle();
         Assert.Equal([2], one.Keys);
         Assert.Equal(["b"], one.History(2).Select(r => r?.Title).Distinct());

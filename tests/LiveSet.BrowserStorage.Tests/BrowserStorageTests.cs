@@ -25,9 +25,9 @@ public sealed class BrowserStorageTests
         using (var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note)))
         {
             await app.Loaded();
-            await app.Table.Insert(new Note(1, "one")).IsPersisted;
-            await app.Table.Insert(new Note(2, "two")).IsPersisted;
-            await app.Table.Delete(1).IsPersisted;
+            await app.Table.Insert(new Note(1, "one"));
+            await app.Table.Insert(new Note(2, "two"));
+            await app.Table.Delete(1);
         }
 
         using var stored = JsonDocument.Parse(js.Local["notes"]);
@@ -62,7 +62,7 @@ public sealed class BrowserStorageTests
         Assert.Null(((ILiveStatus)app.Table).Error);
         Assert.Equal(stored, js.Local["notes.unreadable"]);
 
-        await app.Table.Insert(new Note(1, "new")).IsPersisted;
+        await app.Table.Insert(new Note(1, "new"));
         Assert.Equal(stored, js.Local["notes.unreadable"]);
     }
 
@@ -76,7 +76,7 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Equal("good", Assert.Single(app.Cache.Items).Text);
 
-        await app.Table.Insert(new Note(3, "three")).IsPersisted;
+        await app.Table.Insert(new Note(3, "three"));
 
         using var saved = JsonDocument.Parse(js.Local["notes"]);
         Assert.Equal("good", saved.RootElement.GetProperty("1").GetProperty("Text").GetString());
@@ -98,7 +98,7 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Empty(app.Cache.Items);
 
-        await app.Table.Insert(new Note(4, "four")).IsPersisted;
+        await app.Table.Insert(new Note(4, "four"));
 
         using var original = JsonDocument.Parse(stored);
         using var saved = JsonDocument.Parse(js.Local["notes"]);
@@ -124,7 +124,7 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Equal("a", Assert.Single(app.Cache.Items).Text);
 
-        await app.Table.Insert(new Note(4, "d")).IsPersisted;
+        await app.Table.Insert(new Note(4, "d"));
 
         using var original = JsonDocument.Parse(stored);
         using var saved = JsonDocument.Parse(js.Local["notes"]);
@@ -145,7 +145,7 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Equal("good", Assert.Single(app.Cache.Items).Text);
 
-        await app.Table.Insert(new Note(2, "two")).IsPersisted;
+        await app.Table.Insert(new Note(2, "two"));
 
         using var saved = JsonDocument.Parse(js.Local["notes"]);
         Assert.Equal("""{"Id":5}""", saved.RootElement.GetProperty("x").GetRawText());
@@ -165,7 +165,7 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Equal(loaded, app.Cache.Lookup(1).Value.Text);
 
-        await app.Table.Insert(new Note(4, "four")).IsPersisted;
+        await app.Table.Insert(new Note(4, "four"));
 
         using var saved = JsonDocument.Parse(js.Local["notes"]);
         Assert.Equal(loaded, saved.RootElement.GetProperty("1").GetProperty("Text").GetString());
@@ -181,7 +181,7 @@ public sealed class BrowserStorageTests
         await app.Loaded();
         Assert.Equal("keep", Assert.Single(app.Cache.Items).Text);
 
-        await app.Table.Insert(new Note(3, "three")).IsPersisted;
+        await app.Table.Insert(new Note(3, "three"));
 
         using var saved = JsonDocument.Parse(js.Local["notes"]);
         Assert.Equal("keep", saved.RootElement.GetProperty("1").GetProperty("Text").GetString());
@@ -195,10 +195,10 @@ public sealed class BrowserStorageTests
         var js = new FakeStorage();
         using var app = App<OpaqueKey>.Start(js, n => new OpaqueKey(n.Id), t => t.LocalStorage("notes", TestJson.Default.Note));
         await app.Loaded();
-        await app.Table.Insert(new Note(1, "one")).IsPersisted;
+        await app.Table.Insert(new Note(1, "one"));
 
         var clash = app.Table.Insert(new Note(2, "two"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => clash.IsPersisted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => clash.AsTask());
         Assert.Equal("one", Assert.Single(app.Cache.Items).Text);
         Assert.Contains("\"one\"", js.Local["notes"], StringComparison.Ordinal);
     }
@@ -209,8 +209,8 @@ public sealed class BrowserStorageTests
         var js = new FakeStorage();
         using var app = App<OpaqueKey>.Start(js, n => new OpaqueKey(n.Id), t => t.LocalStorage("notes", TestJson.Default.Note, key => $"k{key.Value}"));
         await app.Loaded();
-        await app.Table.Insert(new Note(1, "one")).IsPersisted;
-        await app.Table.Insert(new Note(2, "two")).IsPersisted;
+        await app.Table.Insert(new Note(1, "one"));
+        await app.Table.Insert(new Note(2, "two"));
 
         using var saved = JsonDocument.Parse(js.Local["notes"]);
         Assert.Equal(["k1", "k2"], saved.RootElement.EnumerateObject().Select(p => p.Name).Order());
@@ -222,7 +222,7 @@ public sealed class BrowserStorageTests
         var js = new FakeStorage();
         using var app = App.Start(js, t => t.SessionStorage("notes", TestJson.Default.Note));
         await app.Loaded();
-        await app.Table.Insert(new Note(1, "one")).IsPersisted;
+        await app.Table.Insert(new Note(1, "one"));
         Assert.True(js.Session.ContainsKey("notes"));
         Assert.False(js.Local.ContainsKey("notes"));
     }
@@ -233,11 +233,11 @@ public sealed class BrowserStorageTests
         var js = new FakeStorage();
         using var app = App.Start(js, t => t.LocalStorage("notes", TestJson.Default.Note));
         await app.Loaded();
-        await app.Table.Insert(new Note(1, "kept")).IsPersisted;
+        await app.Table.Insert(new Note(1, "kept"));
 
         js.FailWrites = true;
         var tx = app.Table.Update(1, n => n with { Text = "lost" });
-        await Assert.ThrowsAsync<JSException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<JSException>(() => tx.AsTask());
         Assert.Equal("kept", Assert.Single(app.Cache.Items).Text);
         Assert.Contains("kept", js.Local["notes"], StringComparison.Ordinal);
     }
@@ -255,7 +255,7 @@ public sealed class BrowserStorageTests
             b.Insert(new Note(2, "two"));
             b.Insert(new Note(3, "three"));
             b.Update(2, n => n with { Text = "TWO" });
-        }).IsPersisted;
+        }).AsTask();
 
         Assert.Equal(1, js.WriteCount);
         Assert.Equal(["one", "three", "TWO"], app.Cache.Items.Select(n => n.Text).Order());
@@ -267,7 +267,7 @@ public sealed class BrowserStorageTests
             b.Delete(2);
             b.Update(3, n => n with { Text = "THREE" });
         });
-        await Assert.ThrowsAsync<JSException>(() => failed.IsPersisted);
+        await Assert.ThrowsAsync<JSException>(() => failed.AsTask());
         Assert.Equal(1, js.WriteCount);
         Assert.Equal(["one", "three", "TWO"], app.Cache.Items.Select(n => n.Text).Order());
     }

@@ -76,9 +76,9 @@ public sealed class PostgrestTests
         using var rows = table.Connect().AsObservableCache();
         await Eventually(() => rows.Count == 20);
         var tag = new Guid(3, 0, 0, new byte[8]);
-        await table.Update((2, tag), t => t with { Note = "mine" }).IsPersisted;
-        await table.Delete((1, tag)).IsPersisted;
-        await table.Insert(new TodoTag(9, tag)).IsPersisted;
+        await table.Update((2, tag), t => t with { Note = "mine" });
+        await table.Delete((1, tag));
+        await table.Insert(new TodoTag(9, tag));
         Assert.Equal("mine", Assert.Single(rows.Items, r => r.Note is not null).Note);
         Assert.False(rows.Lookup((1, tag)).HasValue);
         Assert.Equal(20, rows.Count);
@@ -404,7 +404,7 @@ public sealed class PostgrestTests
         Assert.Contains("AddPostgrest", table.Error!.Message);
     }
 
-    private static Task Saved(LiveTransaction transaction) => transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+    private static Task Saved(LiveTransaction transaction) => transaction.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
 
     private static void Fill(App app, int count) =>
         app.Server.Set("todos", [.. Enumerable.Range(1, count).Select(i => Row(i, "t" + i, 1))]);

@@ -16,6 +16,7 @@
     <Using Include="LiveSet.Postgrest.Tests" />
     <Using Include="LiveSet.Supabase.Tests" />
     <Compile Include="..\LiveSet.Supabase.Tests\FakeSupabase.cs;..\LiveSet.Supabase.Tests\FakeFilter.cs;..\LiveSet.Supabase.Tests\RandomFilters.cs" LinkBase="Shared" />
+    <Compile Include="..\LiveSet.Tests\TableLookup.cs" Link="TableLookup.cs" />
     <Compile Include="..\LiveSet.Tests\LogCapture.cs" Link="LogCapture.cs" />
   </ItemGroup>
   <ItemGroup>

@@ -57,7 +57,7 @@ public sealed class SupabaseAuthTests
         // A refreshed token is used from the next request on.
         await client.Auth.RefreshSession();
         Assert.Equal(2, auth.Tokens);
-        await documents.Update(1, d => d with { Title = "mine" }).IsPersisted;
+        await documents.Update(1, d => d with { Title = "mine" });
         Assert.Equal(client.Auth.CurrentSession!.AccessToken, server.Requests.Last(r => r.Method == "PATCH").Bearer);
 
         // Nobody else is signed in by this.

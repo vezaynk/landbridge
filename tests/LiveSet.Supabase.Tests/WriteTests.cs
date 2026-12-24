@@ -40,7 +40,7 @@ public sealed class WriteTests
         await post.Run();
         await Settle();
         await post.Release();
-        await transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await transaction.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("Milk", screen[1]!.Title);
         app.Server.SendEvents();
         await Settle();
@@ -61,13 +61,13 @@ public sealed class WriteTests
         app.Server.Set("todos", Row(1, "one", note: "x"));
         using var screen = await OpenAsync(app);
         var transaction = app.Todos.Update(1, t => t with { Done = true, Note = null });
-        await transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await transaction.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         var request = app.Server.Requests.Single(r => r.Method == "PATCH");
         Assert.Equal("""{"done":true,"note":null}""", request.Body!.ToJsonString());
         Assert.Equal(new Todo(1, "one", 0, true, null, Version: 2), screen[1]);
 
         // Nothing to save, nothing to send.
-        await app.Todos.Update(1, t => t with { }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Update(1, t => t with { }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Single(app.Server.Requests, r => r.Method == "PATCH");
     }
 
@@ -78,7 +78,7 @@ public sealed class WriteTests
         app.Server.Set("todos", Row(1, "one"));
         using var screen = await OpenAsync(app);
         app.Server.HoldEvents = true;
-        await app.Todos.Delete(1).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Delete(1).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         app.Server.SendEvents();
         await Settle();
         Assert.Equal(["one", null], screen.History(1).Select(r => r?.Title));
@@ -94,7 +94,7 @@ public sealed class WriteTests
 
         // Someone else's commit, ours on top of it, and only then both events.
         app.Server.Update("todos", 1, r => r["title"] = "theirs");
-        await app.Todos.Update(1, t => t with { Title = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Update(1, t => t with { Title = "ours" }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         app.Server.SendEvents(1);
         await Settle();
         app.Server.SendEvents();
@@ -113,8 +113,8 @@ public sealed class WriteTests
         var read = app.Server.Hold(r => r.IsRead && !r.ReadsKeys);
         var resync = app.Todos.RefreshAsync();
         await read.Run();
-        await app.Todos.Update(1, t => t with { Title = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
-        await app.Todos.Insert(new Todo(2, "new")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Update(1, t => t with { Title = "ours" }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Insert(new Todo(2, "new")).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         await read.Release();
         await resync;
         await Settle();
@@ -141,9 +141,9 @@ public sealed class WriteTests
         var confirm = app.Server.Hold(r => r.ReadsKeys);
         await patch.Release();
         await confirm.Arrived;
-        Assert.False(transaction.IsPersisted.IsCompleted);
+        Assert.False(transaction.AsTask().IsCompleted);
         await confirm.Release();
-        await transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await transaction.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "ours", "newer"], screen.History(1).Select(r => r!.Title).Distinct());
     }
 
@@ -154,7 +154,7 @@ public sealed class WriteTests
         app.Server.Set("todos", Row(1, "one"));
         using var screen = await OpenAsync(app);
         app.Server.Intercept = r => r.IsRead ? null : FakeSupabase.Error(HttpStatusCode.Forbidden, "42501", "new row violates row-level security policy");
-        var error = await Assert.ThrowsAsync<SupabaseException>(() => app.Todos.Insert(new Todo(9, "no")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<SupabaseException>(() => app.Todos.Insert(new Todo(9, "no")).AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(("42501", HttpStatusCode.Forbidden), (error.Code, error.StatusCode!.Value));
         await Eventually(() => screen[9] is null);
     }
@@ -166,7 +166,7 @@ public sealed class WriteTests
         app.Server.Set("todos", Row(1, "one"), Row(2, "two"));
         using var screen = await OpenAsync(app);
         app.Server.Delete("todos", 1, isReported: false);
-        var error = await Assert.ThrowsAsync<SupabaseException>(() => app.Todos.Update(1, t => t with { Title = "x" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<SupabaseException>(() => app.Todos.Update(1, t => t with { Title = "x" }).AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Contains("changed nothing", error.Message);
 
         // And the missed delete is noticed.
@@ -174,7 +174,7 @@ public sealed class WriteTests
 
         // PostgREST answers a delete that a policy blocks with success and no rows.
         app.Server.Intercept = r => r.Method == "DELETE" ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") } : null;
-        error = await Assert.ThrowsAsync<SupabaseException>(() => app.Todos.Delete(2).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10)));
+        error = await Assert.ThrowsAsync<SupabaseException>(() => app.Todos.Delete(2).AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Contains("policy", error.Message);
         await Eventually(() => screen.Keys is [2]);
     }
@@ -195,7 +195,7 @@ public sealed class WriteTests
             app.Server.Insert("todos", Row(1, "saved"));
             throw new HttpRequestException("The response ended prematurely.");
         };
-        await Assert.ThrowsAsync<HttpRequestException>(() => app.Todos.Insert(new Todo(1, "saved")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => app.Todos.Insert(new Todo(1, "saved")).AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         await Eventually(() => screen[1]?.Title == "saved");
     }
 
@@ -210,7 +210,7 @@ public sealed class WriteTests
         }));
         app.Server.Set("todos", Row(1, "one"));
         using var screen = await OpenAsync(app);
-        await app.Todos.Update(1, t => t with { Title = "two" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Update(1, t => t with { Title = "two" }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "two", "two!"], screen.History(1).Select(r => r!.Title));
         Assert.Single(app.Server.Requests, r => r.ReadsKeys);
     }
@@ -238,7 +238,7 @@ public sealed class WriteTests
         await resync;
         Assert.Equal("two", screen[1]!.Title);
         await read.Release();
-        await update.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await update.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "two", "two!"], screen.History(1).Select(r => r!.Title).Distinct());
     }
 
@@ -253,7 +253,7 @@ public sealed class WriteTests
             return Task.CompletedTask;
         }));
         using var screen = await OpenAsync(app);
-        await app.Todos.Insert(new Todo(1, "one")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Insert(new Todo(1, "one")).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         await Settle();
         Assert.Equal(["one", "one!"], screen.History(1).Select(r => r!.Title).Distinct());
         Assert.Equal("one!", screen[1]!.Title);
@@ -273,7 +273,7 @@ public sealed class WriteTests
         }));
         app.Server.Set("todos", Row(1, "one"));
         using var screen = await OpenAsync(app);
-        await app.Todos.Update(1, t => t with { Title = "two" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Update(1, t => t with { Title = "two" }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("two", screen[1]!.Title);
 
         app.Server.Intercept = null;
@@ -291,7 +291,7 @@ public sealed class WriteTests
         {
             b.Insert(new Todo(4, "four"));
             b.Insert(new Todo(5, "five", Note: "n"));
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(2, Assert.IsType<JsonArray>(app.Server.Requests.Single(r => r.Method == "POST").Body).Count);
         Assert.Equal(5, screen.Rows.Count);
 
@@ -299,7 +299,7 @@ public sealed class WriteTests
         {
             b.Update(1, t => t with { Done = true });
             b.Update(2, t => t with { Done = true });
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("""(id.in.("1","2"))""", app.Server.Requests.Single(r => r.Method == "PATCH").Filter);
         Assert.Equal((2, 2), (screen[1]!.Version, screen[2]!.Version));
 
@@ -310,7 +310,7 @@ public sealed class WriteTests
         {
             b.Delete(1);
             b.Delete(2);
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Single(app.Server.Requests, r => r.Method == "DELETE");
         Assert.Equal([3, 4, 5], screen.Keys);
         Assert.DoesNotContain(app.Server.Requests, r => r.ReadsKeys);
@@ -328,7 +328,7 @@ public sealed class WriteTests
             b => { b.Update(1, t => t with { Title = "x" }); b.Update(2, t => t with { Title = "y" }); },
         ])
         {
-            var error = await Assert.ThrowsAsync<NotSupportedException>(() => app.Todos.Batch(edit).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10)));
+            var error = await Assert.ThrowsAsync<NotSupportedException>(() => app.Todos.Batch(edit).AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.Contains("Postgres function", error.Message);
         }
 
@@ -355,7 +355,7 @@ public sealed class WriteTests
         {
             b.Update(1, t => t with { Title = "a" });
             b.Update(2, t => t with { Title = "b" });
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.All(screen.Rows, r => Assert.Equal(("renamed", 2), (r.Title, r.Version)));
         Assert.DoesNotContain(app.Server.Requests, r => r.ReadsKeys);
     }
@@ -373,7 +373,7 @@ public sealed class WriteTests
             {
                 batch.WriteUpsert(screen.Rows.Single() with { Title = "server's" });
                 return Task.CompletedTask;
-            }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+            }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "mine", "server's"], screen.History(1).Select(r => r!.Title));
         Assert.DoesNotContain(app.Server.Requests, r => r.ReadsKeys);
     }
@@ -392,7 +392,7 @@ public sealed class WriteTests
                 app.Server.HoldEvents = true;
                 app.Server.Update("todos", 1, r => r["title"] = "TWO");
                 await tx.RefreshAsync(app.Todos);
-            }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+            }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "two", "TWO"], screen.History(1).Select(r => r!.Title));
     }
 
@@ -418,7 +418,7 @@ public sealed class WriteTests
                     b.Delete(2);
                 });
                 return Task.CompletedTask;
-            }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+            }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "mine", "server's"], screen.History(1).Select(r => r!.Title));
         Assert.Equal([1], screen.Keys);
         Assert.DoesNotContain(app.Server.Requests, r => r.ReadsKeys);

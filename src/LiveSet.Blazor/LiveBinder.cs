@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using DynamicData;
 using LiveSet.Blazor.Internal;
@@ -54,6 +55,9 @@ public sealed partial class LiveBinder : IDisposable
     /// <summary>Active subscriptions (query, row, value and status bindings). For diagnostics and tests.</summary>
     public int ActiveBindings => _slots.Count + _statuses.Count;
 
+    internal const string QueryNeedsLambda =
+        "Pass a lambda, so that the query is built once and not on every render: LiveQuery(() => Todos.Where(...)).";
+
     /// <summary>The error from the most recent faulted mutation passed to <see cref="TrackMutation"/>, or <see langword="null"/>.</summary>
     public Exception? MutationError { get; private set; }
 
@@ -101,6 +105,53 @@ public sealed partial class LiveBinder : IDisposable
                 return new LiveQueryBinding<TRow, TKey>(table.Connect, [table], order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
             });
     }
+
+    /// <summary>
+    /// Binds all visible rows of a table, for symmetry with a query: <c>LiveQuery(() =&gt; Todos)</c> is
+    /// <c>LiveQuery(Todos)</c>.
+    /// </summary>
+    public LiveQuery<TRow> LiveQuery<TRow, TKey>(
+        Func<ILiveTable<TRow, TKey>> query,
+        IComparer<TRow>? order = null,
+        int? limit = null,
+        object? dependencies = null,
+        IEqualityComparer<TRow>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(query))] string? callerQuery = null,
+        [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
+        [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        return LiveQuery(
+            () =>
+            {
+                var source = query() ?? throw new InvalidOperationException("The query factory returned null.");
+                return order is null && limit is { } max && source is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager }
+                    ? source.Take(max)
+                    : source.Query();
+            },
+            order, limit, dependencies, comparer, key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer);
+    }
+
+    /// <summary>Not available: pass a lambda, <c>LiveQuery(() =&gt; query)</c>.</summary>
+    [Obsolete(QueryNeedsLambda, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public LiveQuery<TRow> LiveQuery<TRow, TKey>(
+        IObservable<IChangeSet<TRow, TKey>> query,
+        IComparer<TRow>? order = null,
+        int? limit = null,
+        object? dependencies = null,
+        IEqualityComparer<TRow>? comparer = null,
+        string? key = null)
+        where TRow : notnull
+        where TKey : notnull =>
+        throw new NotSupportedException(QueryNeedsLambda);
 
     /// <summary>
     /// Binds a source-tracked <see cref="LiveStream{T, TKey}"/> query (built with <c>Where</c>, <c>Select</c>,
@@ -340,7 +391,7 @@ public sealed partial class LiveBinder : IDisposable
     }
 
     /// <summary>
-    /// Observes <paramref name="transaction"/>'s <see cref="LiveTransaction.IsPersisted"/> without <c>async void</c>:
+    /// Waits for <paramref name="transaction"/> without <c>async void</c>:
     /// clears <see cref="MutationError"/> now, and if persistence faults, sets <see cref="MutationError"/>, invokes
     /// <paramref name="onError"/> (if provided), and triggers a component re-render.
     /// </summary>
@@ -350,13 +401,13 @@ public sealed partial class LiveBinder : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         var seq = ++_mutationSeq;
         MutationError = null;
-        if (transaction.IsPersisted.IsCompletedSuccessfully)
+        if (transaction.State == LiveTransactionState.Completed)
         {
             _settledMutationSeq = seq;
             return;
         }
 
-        _ = ObserveMutationAsync(transaction.IsPersisted, seq, onError);
+        _ = ObserveMutationAsync(transaction.AsTask(), seq, onError);
     }
 
     /// <summary>

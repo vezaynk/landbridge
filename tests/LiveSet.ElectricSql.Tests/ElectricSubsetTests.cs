@@ -257,7 +257,7 @@ public sealed class ElectricSubsetTests
         var tx = t1.Update(busy1, r => r with { Label = "worker-1-renamed" });
         Assert.Equal("worker-1-renamed", c1.Lookup(busy1).Value.Label);
         liveLog.Append(Msg.UpdateLabel($"r/{busy1}", busy1, "worker-1-renamed", 777UL));
-        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(LiveTransactionState.Completed, tx.State);
         Assert.Equal("worker-1-renamed", c1.Lookup(busy1).Value.Label);
         Assert.Equal(4, c1.Lookup(busy1).Value.ActiveCount);
@@ -661,7 +661,7 @@ public sealed class ElectricSubsetTests
         }
 
         liveLog.Append(Msg.Delete($"r/{idLow}", idLow, 950UL));
-        await pendingDelete.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await pendingDelete.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(LiveTransactionState.Completed, pendingDelete.State);
         Assert.Equal([idHigh], top1.Items.Select(r => r.Id));
     }

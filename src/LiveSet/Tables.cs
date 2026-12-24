@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using DynamicData;
 using DynamicData.Kernel;
 
@@ -17,8 +18,11 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     /// <summary>Effective rows with whether each is optimistic. A handoff to an equal synced row flips the flag only.</summary>
     IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata();
 
-    /// <summary>The effective row, or none if missing or not visible.</summary>
-    Optional<TRow> Lookup(TKey key);
+    /// <summary>
+    /// Gets the row with <paramref name="key"/> as it is shown now, with unsaved changes. Returns <see langword="false"/> if
+    /// the table has no such row, or hasn't loaded it.
+    /// </summary>
+    bool TryGet(TKey key, [MaybeNullWhen(false)] out TRow row);
 
     /// <summary>
     /// Optimistically inserts <paramref name="row"/> and starts persisting it with the table's <c>OnInsert</c> handler.

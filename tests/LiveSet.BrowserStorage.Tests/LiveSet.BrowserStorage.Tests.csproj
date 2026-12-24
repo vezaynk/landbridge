@@ -15,4 +15,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\LiveSet.BrowserStorage\LiveSet.BrowserStorage.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\LiveSet.Tests\TableLookup.cs" Link="TableLookup.cs" />
+  </ItemGroup>
 </Project>

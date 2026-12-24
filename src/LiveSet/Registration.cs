@@ -288,13 +288,22 @@ public sealed class LiveTableBuilder<TRow, TKey>
     }
 
     /// <summary>
-    /// Lets a Blazor component carry the table's prerendered rows over to the interactive page (spec §8.3), written with
-    /// this JSON contract. The component opts in with its own <c>PrerenderSeed(table)</c>. It saves nothing else: to keep
+    /// Lets a Blazor component carry the table's prerendered rows over to the interactive page (spec §8.3). The component opts in with its own <c>PrerenderSeed(table)</c>. It saves nothing else: to keep
     /// rows in the browser or in memory, use <c>BrowserStorage</c> or <c>Local</c>.
     /// </summary>
-    public LiveTableBuilder<TRow, TKey> PrerenderSeed(JsonTypeInfo<TRow> typeInfo)
+    /// <param name="typeInfo">
+    /// How the rows are written. Leave it out if the table has a JSON contract already, from its connector or
+    /// <see cref="JsonContract"/>.
+    /// </param>
+    public LiveTableBuilder<TRow, TKey> PrerenderSeed(JsonTypeInfo<TRow>? typeInfo = null)
     {
-        ArgumentNullException.ThrowIfNull(typeInfo);
+        if (typeInfo is null)
+        {
+            return AfterConfigure(static configured => configured.Options.PersistTypeInfo ??= configured.Options.RowTypeInfo
+                ?? throw new InvalidOperationException(
+                    $"PrerenderSeed() on the LiveSet table for {typeof(TRow).Name} needs the row's JSON contract, and the table has none. Pass it: PrerenderSeed(AppJson.Default.{typeof(TRow).Name})."));
+        }
+
         Options.PersistTypeInfo = typeInfo;
         Options.RowTypeInfo ??= typeInfo;
         return this;

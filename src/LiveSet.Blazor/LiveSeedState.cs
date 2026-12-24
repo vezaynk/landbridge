@@ -32,7 +32,7 @@ namespace LiveSet.Blazor;
 /// current user and the table hasn't connected yet; it then shows the rows at once with <c>IsSynced = false</c> and
 /// resumes from the token. Otherwise the seed is ignored and the table syncs normally.</item>
 /// </list>
-/// <para>Rows are serialized through the table's <c>LiveTableBuilder.PrerenderSeed(JsonTypeInfo)</c> contract (or the one
+/// <para>Rows are serialized through the JSON contract the table's <c>LiveTableBuilder.PrerenderSeed</c> uses (or the one
 /// passed here); nothing uses reflection-based JSON. Tables without a contract are skipped. Each table is restored once
 /// per scope and written at most once per store. On Blazor Server no seeding is needed, but enabling it is harmless.</para>
 /// </remarks>

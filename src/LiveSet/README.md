@@ -172,7 +172,7 @@ using var subscription = todos
     });
 
 // Point reads & single-key streams:
-Optional<Todo> current = todos.Lookup(todoId);
+if (todos.TryGet(todoId, out var current)) { /* ... */ }
 IReadOnlyList<Todo> allVisible = todos.Snapshot();
 IObservable<Optional<Todo>> watched = todos.Watch(todoId);
 ```

@@ -151,7 +151,7 @@ public sealed class FetchSubsetTests
 
         // Optimistic Insert + ctx.RefreshAsync() refreshes active subset and settles transaction!
         var tx = table.Insert(new Todo(2, "created", ProjectId: 1));
-        await tx.IsPersisted;
+        await tx;
         Assert.Equal(LiveTransactionState.Completed, tx.State);
         Assert.Equal([1, 2], cache.Items.Select(r => r.Id).Order());
 

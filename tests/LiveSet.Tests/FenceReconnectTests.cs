@@ -29,7 +29,7 @@ public sealed class FenceReconnectTests
         var tx = table.Update(1, row => row with { Title = "b" });
         await WaitUntil(() => source.Creates.Count == 2);
         source.Default.Upsert([new Todo(1, "b")], 99L);
-        await tx.IsPersisted;
+        await tx;
         Assert.Equal(2, source.Creates.Count);
         Assert.Null(((ILiveStatus)table).Error);
         Assert.Equal("b", cache.Lookup(1).Value.Title);
@@ -55,7 +55,7 @@ public sealed class FenceReconnectTests
         var creates = source.Creates.Count;
 
         var tx = table.Update(1, row => row with { Title = "b" });
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => tx.AsTask());
         Assert.Equal("down", error.Message);
         Assert.Equal(creates + 1, source.Creates.Count);
         await Task.Delay(50);
@@ -95,9 +95,9 @@ public sealed class FenceReconnectTests
         source.Default.Recover();
 
         Volatile.Write(ref block, true);
-        var first = Task.Run(() => table.Update(1, row => row with { Title = "b" }).IsPersisted);
+        var first = Task.Run(() => table.Update(1, row => row with { Title = "b" }).AsTask());
         Assert.True(createEntered.Wait(TimeSpan.FromSeconds(10)));
-        var second = Task.Run(() => table.Update(1, row => row with { Title = "c" }).IsPersisted);
+        var second = Task.Run(() => table.Update(1, row => row with { Title = "c" }).AsTask());
         await Task.Delay(100);
         Assert.Single(source.Creates); // the second wait joins the reconnect in flight instead of starting another
 

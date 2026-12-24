@@ -375,7 +375,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             {
                 Count("identity-failed");
                 Assert.Equal(LiveTransactionState.Failed, tx.Transaction!.State);
-                Assert.IsType<LiveContextChangedException>(tx.Transaction.IsPersisted.Exception?.InnerException);
+                Assert.IsType<LiveContextChangedException>(tx.Transaction.AsTask().Exception?.InnerException);
             }
         }
 
@@ -494,7 +494,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 tx.Gate!.SetException(new FuzzFailure());
             }
 
-            await AsyncAssert.Settled(tx.Transaction!.IsPersisted);
+            await AsyncAssert.Settled(tx.Transaction!.AsTask());
             Assert.Equal(succeed ? LiveTransactionState.Completed : LiveTransactionState.Failed, tx.Transaction.State);
             Settle(tx);
         }
@@ -548,7 +548,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
                 sync.CompleteTx(tx.Token);
             }
 
-            await AsyncAssert.Settled(tx.Transaction!.IsPersisted);
+            await AsyncAssert.Settled(tx.Transaction!.AsTask());
             Assert.Equal(LiveTransactionState.Completed, tx.Transaction.State);
             Settle(tx);
         }
@@ -574,9 +574,9 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
             Record($"advance {by.TotalSeconds}s -> timeouts {string.Join(", ", expired.Select(t => $"#{t.Order}"))}");
             foreach (var tx in expired)
             {
-                await AsyncAssert.Settled(tx.Transaction!.IsPersisted);
+                await AsyncAssert.Settled(tx.Transaction!.AsTask());
                 Assert.Equal(LiveTransactionState.Failed, tx.Transaction.State);
-                Assert.IsType<TimeoutException>(tx.Transaction.IsPersisted.Exception?.InnerException);
+                Assert.IsType<TimeoutException>(tx.Transaction.AsTask().Exception?.InnerException);
                 Settle(tx);
             }
 
@@ -589,7 +589,7 @@ public sealed class OracleFuzzTests(ITestOutputHelper output)
         /// <summary>Model of completion and rollback: retain completed overlays only behind an active insert/delete.</summary>
         private void Settle(ModelTx tx)
         {
-            Count(tx.Transaction!.State == LiveTransactionState.Failed ? (tx.Transaction.IsPersisted.Exception?.InnerException is TimeoutException ? "timeout" : "failed") : "completed");
+            Count(tx.Transaction!.State == LiveTransactionState.Failed ? (tx.Transaction.AsTask().Exception?.InnerException is TimeoutException ? "timeout" : "failed") : "completed");
             if (tx.Transaction!.State == LiveTransactionState.Completed)
             {
                 tx.IsCompletedOverlay = true;

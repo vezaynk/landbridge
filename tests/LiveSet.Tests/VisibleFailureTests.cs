@@ -16,7 +16,7 @@ public sealed class VisibleFailureTests
             throw new HttpRequestException("500");
         }));
 
-        rig.Table.Update(1, t => t with { Title = "typed" });
+        _ = rig.Table.Update(1, t => t with { Title = "typed" });
 
         var entry = await rig.Log.NextAsync();
         Assert.Equal(LogLevel.Warning, entry.Level);
@@ -29,7 +29,7 @@ public sealed class VisibleFailureTests
     public async Task FailedMultiTableTransaction_IsLoggedOnce()
     {
         await using var rig = new Rig();
-        rig.Transactions.Execute(tx => tx.Update(rig.Table, 1, t => t with { Title = "x" }), _ => throw new HttpRequestException("500"));
+        _ = rig.Transactions.Execute(tx => tx.Update(rig.Table, 1, t => t with { Title = "x" }), _ => throw new HttpRequestException("500"));
 
         Assert.Contains("ILiveTransactions.Execute(...)", (await rig.Log.NextAsync()).Message, StringComparison.Ordinal);
         await rig.Log.AssertNoMoreAsync();
@@ -43,9 +43,9 @@ public sealed class VisibleFailureTests
             (title, tx) => tx.Update(rig.Table, 1, t => t with { Title = title }),
             _ => throw new HttpRequestException("500"),
             LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(20)));
-        paced.Mutate("a");
-        paced.Mutate("ab");
-        paced.Mutate("abc");
+        _ = paced.Mutate("a");
+        _ = paced.Mutate("ab");
+        _ = paced.Mutate("abc");
         paced.Dispose();
 
         Assert.Contains("LivePacedMutations.Mutate(...)", (await rig.Log.NextAsync()).Message, StringComparison.Ordinal);
@@ -61,7 +61,7 @@ public sealed class VisibleFailureTests
         draft.Rollback();
         Assert.Equal(LogLevel.Debug, (await rig.Log.NextAsync()).Level);
 
-        rig.Table.Update(1, t => t with { Title = "typed" });
+        _ = rig.Table.Update(1, t => t with { Title = "typed" });
         Assert.Equal(LogLevel.Warning, (await rig.Log.NextAsync()).Level);
     }
 
@@ -137,7 +137,7 @@ public sealed class VisibleFailureTests
         Assert.Equal("one", rig.Table.Lookup(1).Value.Title);
 
         // The guard ends with the callback, including one that threw.
-        await rig.Table.Update(1, t => t with { Title = "after" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(30));
+        await rig.Table.Update(1, t => t with { Title = "after" }).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(1, saved);
     }
 
@@ -162,11 +162,11 @@ public sealed class VisibleFailureTests
                 _ = rig.Table.Lookup(1);
                 tx.Update(rig.Table, 1, t => t with { Done = true });
             },
-            async _ => await rig.Table.Update(2, t => t with { Done = true }).IsPersisted);
+            async _ => await rig.Table.Update(2, t => t with { Done = true }).AsTask());
 
-        await transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(30));
+        await transaction.AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.NotNull(nested);
-        await nested.IsPersisted.WaitAsync(TimeSpan.FromSeconds(30));
+        await nested.AsTask().WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     [Fact]
@@ -174,7 +174,7 @@ public sealed class VisibleFailureTests
     {
         await using var rig = new Rig(t => t.OnUpdate(_ => throw new HttpRequestException("500")));
         rig.Log.Throw = true;
-        await Assert.ThrowsAsync<HttpRequestException>(() => rig.Table.Update(1, t => t with { Title = "x" }).IsPersisted);
+        await Assert.ThrowsAsync<HttpRequestException>(() => rig.Table.Update(1, t => t with { Title = "x" }).AsTask());
         await rig.Log.NextAsync();
     }
 

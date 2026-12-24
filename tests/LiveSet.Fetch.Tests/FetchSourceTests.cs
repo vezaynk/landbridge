@@ -161,12 +161,12 @@ public sealed class FetchSourceTests
         Assert.True(cache.Lookup(1).Value.Done);
 
         await Task.Delay(25);
-        Assert.False(tx.IsPersisted.IsCompleted);
+        Assert.False(tx.AsTask().IsCompleted);
         changes.Clear();
 
         releaseStalePoll.SetResult();
 
-        await Within(tx.IsPersisted);
+        await Within(tx.AsTask());
         Assert.Equal(3, Volatile.Read(ref fetchCall));
         Assert.True(cache.Lookup(1).Value.Done);
         Assert.Empty(changes);
@@ -345,7 +345,7 @@ public sealed class FetchSourceTests
         Assert.False(table.IsSynced);
 
         shouldFail = false;
-        await Within(table.Insert(new Todo(10, "inserted-after-recovery")).IsPersisted);
+        await Within(table.Insert(new Todo(10, "inserted-after-recovery")).AsTask());
         Assert.Null(table.Error);
         Assert.True(table.IsSynced);
         Assert.Equal("inserted-after-recovery", Assert.Single(cache.Items).Title);
@@ -394,11 +394,11 @@ public sealed class FetchSourceTests
 
         var tx = table.Update(1, row => row with { Title = "b" });
         await Within(sawOptimistic.Task);
-        Assert.False(tx.IsPersisted.IsCompleted);
+        Assert.False(tx.AsTask().IsCompleted);
         Assert.Equal("b", cache.Lookup(1).Value.Title);
 
         release.SetResult();
-        await Within(tx.IsPersisted);
+        await Within(tx.AsTask());
         Assert.Equal(2, Volatile.Read(ref calls));
         Assert.Equal("b", cache.Lookup(1).Value.Title);
         Assert.Equal(0, table.PendingCount);
@@ -439,7 +439,7 @@ public sealed class FetchSourceTests
         using var cache = table.Connect().AsObservableCache();
         await WaitUntil(() => table.IsSynced);
 
-        await Within(table.Update(1, row => row with { Title = "b" }).IsPersisted);
+        await Within(table.Update(1, row => row with { Title = "b" }).AsTask());
         await Task.Delay(50);
         Assert.Equal(1, Volatile.Read(ref calls));
         Assert.Equal("a", cache.Lookup(1).Value.Title);
@@ -807,12 +807,12 @@ public sealed class FetchSourceTests
 
         var tx1 = table.Update(1, r => r with { Title = "first" });
         var tx2 = table.Update(1, r => r with { Title = "second" });
-        await Within(tx1.IsPersisted);
+        await Within(tx1.AsTask());
         // tx2's optimistic overlay must still be visible on top of tx1's refetched state.
         Assert.Equal("second", cache.Lookup(1).Value.Title);
 
         serverGate.SetResult();
-        await Within(tx2.IsPersisted);
+        await Within(tx2.AsTask());
         Assert.Equal("second", cache.Lookup(1).Value.Title);
     }
 

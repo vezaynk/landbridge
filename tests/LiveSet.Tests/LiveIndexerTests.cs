@@ -846,13 +846,13 @@ public sealed class LiveIndexerTests
                             var txB = oracle.Update(id, r => r with { Title = nextTitle, CreatedTicks = nextTicks, Done = !r.Done });
                             if (failNextPersist)
                             {
-                                await Assert.ThrowsAsync<InvalidOperationException>(() => txA.IsPersisted);
-                                await Assert.ThrowsAsync<InvalidOperationException>(() => txB.IsPersisted);
+                                await Assert.ThrowsAsync<InvalidOperationException>(() => txA.AsTask());
+                                await Assert.ThrowsAsync<InvalidOperationException>(() => txB.AsTask());
                             }
                             else
                             {
-                                await txA.IsPersisted;
-                                await txB.IsPersisted;
+                                await txA;
+                                await txB;
                                 var settled = indexed.Lookup(id).Value;
                                 indexedSource.Default.Upsert(settled);
                                 oracleSource.Default.Upsert(settled);
@@ -865,13 +865,13 @@ public sealed class LiveIndexerTests
                             var txB = oracle.Insert(row);
                             if (failNextPersist)
                             {
-                                await Assert.ThrowsAsync<InvalidOperationException>(() => txA.IsPersisted);
-                                await Assert.ThrowsAsync<InvalidOperationException>(() => txB.IsPersisted);
+                                await Assert.ThrowsAsync<InvalidOperationException>(() => txA.AsTask());
+                                await Assert.ThrowsAsync<InvalidOperationException>(() => txB.AsTask());
                             }
                             else
                             {
-                                await txA.IsPersisted;
-                                await txB.IsPersisted;
+                                await txA;
+                                await txB;
                                 indexedSource.Default.Upsert(row);
                                 oracleSource.Default.Upsert(row);
                             }
