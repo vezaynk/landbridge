@@ -20,12 +20,13 @@ public sealed class SupabaseAuthTests
     public async Task SignInWithSupabasesClientIsFollowed()
     {
         var auth = new FakeAuth();
+        var stored = new StoredSession();
         var server = new FakeSupabase();
         server.Set("documents", Doc(1, "ada"), Doc(2, "bob"));
         var url = new Uri("https://test.supabase.co");
 
         var services = new ServiceCollection();
-        services.AddScoped(_ => new SupabaseClient(url.ToString().TrimEnd('/'), ApiKey, new global::Supabase.SupabaseOptions { HttpClient = new HttpClient(auth) }));
+        services.AddScoped(_ => new SupabaseClient(url.ToString().TrimEnd('/'), ApiKey, new global::Supabase.SupabaseOptions { HttpClient = new HttpClient(auth), SessionHandler = stored }));
         services.AddScoped<AuthenticationStateProvider, SupabaseAuthenticationState>();
         services.AddLiveSet()
             .AddBlazor()
@@ -65,6 +66,17 @@ public sealed class SupabaseAuthTests
         await Eventually(() => others.IsSynced);
         Assert.Empty(otherRows.Items);
 
+        // After a reload, the stored session is restored.
+        await using (var reloaded = provider.CreateAsyncScope())
+        {
+            var again = reloaded.ServiceProvider.GetRequiredService<ILiveTable<Document, int>>();
+            using var againRows = again.Connect().AsObservableCache();
+            await Eventually(() => again.IsSynced);
+            Assert.Empty(againRows.Items);
+            await reloaded.ServiceProvider.GetRequiredService<SupabaseClient>().InitializeAsync();
+            await Eventually(() => againRows.Keys.Order().SequenceEqual([1, 3]));
+        }
+
         await client.Auth.SignOut();
         await Eventually(() => rows.Count == 0);
         await client.Auth.SignIn("bob", "password");
@@ -72,6 +84,17 @@ public sealed class SupabaseAuthTests
     }
 
     private static JsonObject Doc(int id, string owner) => new() { ["id"] = id, ["title"] = "t" + id, ["owner"] = owner };
+
+    private sealed class StoredSession : IGotrueSessionPersistence<Session>
+    {
+        private Session? _session;
+
+        public void SaveSession(Session session) => _session = session;
+
+        public void DestroySession() => _session = null;
+
+        public Session? LoadSession() => _session;
+    }
 
     /// <summary>Supabase Auth, as far as signing in and out goes. The email is the user.</summary>
     private sealed class FakeAuth : HttpMessageHandler

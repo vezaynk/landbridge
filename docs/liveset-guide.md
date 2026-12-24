@@ -609,6 +609,8 @@ builder.Services.AddLiveSet()
 ```
 
 ```csharp
+using System.Security.Claims;
+using Microsoft.AspNetCore.Components.Authorization;
 using Supabase.Gotrue;
 using Supabase.Gotrue.Interfaces;
 
@@ -648,7 +650,8 @@ public sealed class SupabaseAuthenticationState : AuthenticationStateProvider, I
 ```
 
 `await supabase.Auth.SignIn(email, password)` then shows the user's rows, and `SignOut()` removes them. The client refreshes
-the token itself. To stay signed in after a reload, give it a `SessionHandler` and restore the session before the first render.
+the token itself. To stay signed in after a reload, set `SupabaseOptions.SessionHandler` to something that stores the session, and call
+`await supabase.InitializeAsync()` before the first render: that loads the stored session and refreshes it.
 
 **Row level security needs no counterpart in LiveSet.** Postgres applies the policies to every read, write and live
 change, however complex they are, and LiveSet shows what it gets. (The one exception: Realtime tells every subscriber the
