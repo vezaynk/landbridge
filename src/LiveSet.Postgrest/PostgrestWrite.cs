@@ -124,7 +124,7 @@ internal static class PostgrestWrites
         where TRow : notnull
         where TKey : notnull
     {
-        var filter = "and=" + Uri.EscapeDataString($"({PostgrestFilter.Keys(table.Contract.KeyColumn, [.. keys.Select(table.Contract.FormatKey)])})");
+        var filter = "and=" + Uri.EscapeDataString($"({PostgrestFilter.Keys(table.Contract.KeyColumns, [.. keys.Select(table.Contract.FormatKey)])})");
         return filter.Length <= MaxFilterCharacters
             ? filter
             : throw new NotSupportedException(

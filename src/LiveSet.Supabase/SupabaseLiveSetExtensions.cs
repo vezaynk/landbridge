@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization.Metadata;
@@ -45,13 +46,14 @@ public static class SupabaseLiveSetExtensions
     /// <summary>
     /// Reads the table through PostgREST, keeps it current with Realtime, and saves inserts, updates and deletes through
     /// PostgREST unless the table sets its own handlers. The JSON property names are the column names. Needs
-    /// <see cref="AddSupabase"/>, a single-column primary key, and the table in the <c>supabase_realtime</c> publication.
+    /// <see cref="AddSupabase"/>, a primary key, and the table in the <c>supabase_realtime</c> publication. The primary key is
+    /// the table's key: <c>t =&gt; t.Id</c>, or <c>t =&gt; (t.A, t.B)</c> for several columns.
     /// </summary>
     /// <param name="builder">The table.</param>
     /// <param name="table">The name of the table in the database.</param>
     /// <param name="rowInfo">The row's JSON contract, from a source-generated context.</param>
     /// <param name="configure">The schema, columns the database fills in, sharing and paging. Optional.</param>
-    public static LiveTableBuilder<TRow, TKey> Supabase<TRow, TKey>(
+    public static LiveTableBuilder<TRow, TKey> Supabase<TRow, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
         string table,
         JsonTypeInfo<TRow> rowInfo,
@@ -67,6 +69,7 @@ public static class SupabaseLiveSetExtensions
         options.Validate();
         builder.JsonContract(rowInfo);
         SupabaseSourceSettings<TRow, TKey>? settings = null;
+        var createKey = PostgrestTable<TRow, TKey>.KeyFactory(typeof(TKey));
         var shares = new ConditionalWeakTable<LiveSetContainer, LiveSourceShare<TRow, TKey>>();
         Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory = services =>
         {
@@ -85,7 +88,7 @@ public static class SupabaseLiveSetExtensions
             if (ReferenceEquals(configured.Options.SourceFactory, factory))
             {
                 settings = new SupabaseSourceSettings<TRow, TKey>(
-                    PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, options.Schema, options.PageSize, options.ReadOnlyProperties),
+                    PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties),
                     options.ResyncInterval,
                     options.IsPublic,
                     configured.Options.SyncMode,

@@ -42,7 +42,7 @@ public sealed class LiveSetBuilder
     /// </summary>
     /// <param name="keySelector">
     /// The row's key. Written as <c>r => r.Id</c>, it also tells LiveSet which property that is, which a source needs to
-    /// return just the rows of a <c>Limit</c>. For any other form, or a computed property that is a column, name it with
+    /// return just the rows of a <c>Limit</c>. A key of several columns is written as <c>r => (r.A, r.B)</c>. For any other form, or a computed property that is a column, name it with
     /// <see cref="LiveTableBuilder{TRow, TKey}.KeyColumn(Expression{Func{TRow, TKey}})"/>.
     /// </param>
     /// <param name="configure">Sets the table's source and handlers.</param>
@@ -99,6 +99,7 @@ public sealed class LiveSetBuilder
             .. allPublicProps.Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
         ];
         builder.Options.DiscoveredKeyProperty = KeyPropertySource.Find(typeof(TRow), builder.Options.QueryProperties, typeof(TKey), keySource);
+        builder.Options.DiscoveredKeyParts = KeyPropertySource.FindParts(typeof(TRow), builder.Options.QueryProperties, typeof(TKey), keySource);
         configure(builder);
         builder.RunAfterConfigure();
         if (builder.Options.SourceFactory is null)
@@ -641,6 +642,9 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     internal PropertyInfo? DiscoveredKeyProperty { get; set; }
 
+    /// <summary>The properties of a key of several columns.</summary>
+    internal PropertyInfo[] DiscoveredKeyParts { get; set; } = [];
+
     internal PropertyInfo? ExplicitKeyProperty { get; set; }
 
     internal string? ExplicitKeyColumn { get; set; }
@@ -718,40 +722,40 @@ public sealed class LiveTableOptions<TRow, TKey>
     private LiveColumnResolver<TRow> CreateColumnResolver(JsonTypeInfo<TRow>? typeInfo)
     {
         var resolver = new LiveColumnResolver<TRow>(QueryProperties, ColumnMappings, typeInfo, DynamicColumnGetter);
-        resolver.EqualityKeyColumn = EqualityKeyColumnFor(resolver);
+        resolver.EqualityKeyColumns = EqualityKeyColumnsFor(resolver);
         return resolver;
     }
 
-    internal string? GetKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
+    /// <summary>The key's columns if the source orders them as .NET orders the keys, and none otherwise.</summary>
+    internal IReadOnlyList<string> GetKeyColumns(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
     {
-        if (!LiveSubsetTranslator.IsPushableOrderType(typeof(TKey), SubsetOptions.TrustSourceOrdering))
-        {
-            return null;
-        }
-
-        return GetEqualityKeyColumn(fallbackTypeInfo);
+        var columns = GetEqualityKeyColumns(fallbackTypeInfo);
+        IEnumerable<Type> types = columns.Count > 1 ? DiscoveredKeyParts.Select(static p => p.PropertyType) : [typeof(TKey)];
+        return types.All(t => LiveSubsetTranslator.IsPushableOrderType(t, SubsetOptions.TrustSourceOrdering)) ? columns : [];
     }
 
-    internal string? GetEqualityKeyColumn(JsonTypeInfo<TRow>? fallbackTypeInfo = null) =>
-        GetColumnResolver(fallbackTypeInfo).EqualityKeyColumn;
+    internal IReadOnlyList<string> GetEqualityKeyColumns(JsonTypeInfo<TRow>? fallbackTypeInfo = null) =>
+        GetColumnResolver(fallbackTypeInfo).EqualityKeyColumns;
 
-    private string? EqualityKeyColumnFor(LiveColumnResolver<TRow> resolver)
+    private string[] EqualityKeyColumnsFor(LiveColumnResolver<TRow> resolver)
     {
         if (KeyPropertySource.IsFloatingPoint(typeof(TKey)))
         {
-            return null;
+            return [];
         }
 
         if (ExplicitKeyColumn is not null)
         {
-            return ExplicitKeyColumn;
+            return [ExplicitKeyColumn];
         }
 
         if ((ExplicitKeyProperty ?? DiscoveredKeyProperty) is { } keyProp)
         {
-            return resolver.ResolveProperty(keyProp);
+            return [resolver.ResolveProperty(keyProp)];
         }
 
-        return null;
+        return Array.Exists(DiscoveredKeyParts, static p => KeyPropertySource.IsFloatingPoint(p.PropertyType))
+            ? []
+            : [.. DiscoveredKeyParts.Select(resolver.ResolveProperty)];
     }
 }

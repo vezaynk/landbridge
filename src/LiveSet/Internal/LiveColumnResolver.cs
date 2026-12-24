@@ -54,10 +54,13 @@ internal sealed class LiveColumnResolver<TRow>
     }
 
     /// <summary>
-    /// The column holding the table's key, compared by equality (<see langword="null"/> when it is unknown or is a
-    /// floating-point type). Sources can use it to page through rows in a stable order.
+    /// The column holding the table's key, compared by equality (<see langword="null"/> when it is unknown, is a
+    /// floating-point type or is more than one column). Sources can use it to page through rows in a stable order.
     /// </summary>
-    public string? EqualityKeyColumn { get; internal set; }
+    public string? EqualityKeyColumn => EqualityKeyColumns is [var column] ? column : null;
+
+    /// <summary>The columns of the table's key, in the key's order. Empty when they are unknown.</summary>
+    public IReadOnlyList<string> EqualityKeyColumns { get; internal set; } = [];
 
     public string ResolveProperty(PropertyInfo property)
     {

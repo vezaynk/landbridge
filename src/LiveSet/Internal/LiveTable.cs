@@ -25,9 +25,11 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 
     LiveColumnResolver<TRow> ColumnResolver { get; }
 
-    string? KeyColumn { get; }
+    /// <summary>The key's columns if the source orders them as .NET does. Empty otherwise.</summary>
+    IReadOnlyList<string> KeyColumns { get; }
 
-    string? EqualityKeyColumn { get; }
+    /// <summary>The key's columns. Empty when they are unknown.</summary>
+    IReadOnlyList<string> EqualityKeyColumns { get; }
 
     bool HasRegisteredIndexes { get; }
 
@@ -117,10 +119,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private readonly List<TableSubsetLease> _subsetLeases = [];
     private readonly List<Action<int>> _overlayCountListeners = [];
     private LiveColumnResolver<TRow>? _columnResolver;
-    private string? _keyColumn;
-    private bool _keyColumnResolved;
-    private string? _equalityKeyColumn;
-    private bool _equalityKeyColumnResolved;
+    private IReadOnlyList<string>? _keyColumns;
+    private IReadOnlyList<string>? _equalityKeyColumns;
     private Dictionary<string, List<IRegisteredTableIndex<TRow, TKey>>>? _registeredIndexesByColumn;
     private bool _registeredIndexesResolved;
     private int _lastNotifiedOverlayCount;
@@ -253,33 +253,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     public LiveColumnResolver<TRow> ColumnResolver =>
         _columnResolver ??= _options.GetColumnResolver(_registration.Factory.RowTypeInfo);
 
-    string? ILiveSubsetTable<TRow, TKey>.KeyColumn
-    {
-        get
-        {
-            if (!_keyColumnResolved)
-            {
-                _keyColumn = _options.GetKeyColumn(_registration.Factory.RowTypeInfo);
-                _keyColumnResolved = true;
-            }
+    IReadOnlyList<string> ILiveSubsetTable<TRow, TKey>.KeyColumns =>
+        _keyColumns ??= _options.GetKeyColumns(_registration.Factory.RowTypeInfo);
 
-            return _keyColumn;
-        }
-    }
-
-    string? ILiveSubsetTable<TRow, TKey>.EqualityKeyColumn
-    {
-        get
-        {
-            if (!_equalityKeyColumnResolved)
-            {
-                _equalityKeyColumn = _options.GetEqualityKeyColumn(_registration.Factory.RowTypeInfo);
-                _equalityKeyColumnResolved = true;
-            }
-
-            return _equalityKeyColumn;
-        }
-    }
+    IReadOnlyList<string> ILiveSubsetTable<TRow, TKey>.EqualityKeyColumns =>
+        _equalityKeyColumns ??= _options.GetEqualityKeyColumns(_registration.Factory.RowTypeInfo);
 
     bool ILiveSubsetTable<TRow, TKey>.HasRegisteredIndexes =>
         _options.RegisteredIndexes is { Count: > 0 };

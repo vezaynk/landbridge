@@ -21,7 +21,7 @@ todos.Update(id, t => t with { Done = true });                   // PATCH {"done
 ```
 
 Name JSON properties after the columns, for example with `JsonKnownNamingPolicy.SnakeCaseLower`. The table needs a
-primary key of one column.
+primary key. For several columns, write the key as a tuple: `t => (t.TodoId, t.TagId)`.
 
 ## What to expect
 

@@ -345,7 +345,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         lock (_gate)
         {
             return _full is { IsLoaded: true }
-                ? new LiveSeed<TRow>(string.Empty, null, [.. AllRows().Select(row => new LiveSeedRow<TRow>(_settings.Table.Contract.FormatKey(_settings.Table.KeySelector(row)), row))])
+                ? new LiveSeed<TRow>(string.Empty, null, [.. AllRows().Select(row => new LiveSeedRow<TRow>(string.Join('/', _settings.Table.Contract.FormatKey(_settings.Table.KeySelector(row))), row))])
                 : null;
         }
     }
@@ -1190,7 +1190,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         while (true)
         {
             var keys = new List<TKey>();
-            var texts = new List<string>();
+            var texts = new List<string[]>();
             int epoch;
             var start = PostgrestClock.Next();
             lock (_gate)
@@ -1205,7 +1205,13 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                             var text = _settings.Table.Contract.FormatKey(key);
                             keys.Add(key);
                             texts.Add(text);
-                            characters += text.Length;
+                            characters += text.Sum(static part => part.Length);
+                            if (text.Length > 1)
+                            {
+                                // A key of several columns is written with their names, encoded.
+                                characters += _settings.Table.Contract.KeyColumns.Sum(static column => column.Length + 20);
+                            }
+
                             if (keys.Count == KeysPerRead || characters >= KeyCharactersPerRead)
                             {
                                 break;

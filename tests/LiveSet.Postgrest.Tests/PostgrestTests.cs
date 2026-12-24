@@ -14,11 +14,14 @@ internal sealed record Todo(int Id, string? Title, int ProjectId = 0, bool Done 
 
 internal sealed record Document(int Id, string Title, string? Owner);
 
+internal sealed record TodoTag(int TodoId, Guid TagId, string? Note = null, int Version = 1);
+
 internal sealed record RenameArguments(int Id, string Title);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(Todo))]
 [JsonSerializable(typeof(Document))]
+[JsonSerializable(typeof(TodoTag))]
 [JsonSerializable(typeof(FilterRow))]
 [JsonSerializable(typeof(RenameArguments))]
 [JsonSerializable(typeof(Todo[]))]
@@ -60,6 +63,28 @@ public sealed class PostgrestTests
         using var page = app.Todos.Where(t => ids.Contains(t.Id)).OrderByDescending(t => t.Id).Offset(1).Limit(3).AsObservableCache();
         await Eventually(() => page.Keys.Order().SequenceEqual([2497, 2498, 2499]));
         Assert.All(app.Server.Requests, r => Assert.Equal(1, r.Query["and"].Split("in.(").Length - 1));
+    }
+
+    [Fact]
+    public async Task AKeyOfSeveralColumns_IsReadAndSaved()
+    {
+        await using var app = new App();
+        app.Server.KeyColumns["todo_tags"] = ["todo_id", "tag_id"];
+        app.Server.Set("todo_tags", [.. Enumerable.Range(0, 20).Select(i => new JsonObject
+        {
+            ["todo_id"] = i / 5, ["tag_id"] = new Guid(i % 5, 0, 0, new byte[8]).ToString(), ["note"] = null, ["version"] = 1,
+        })]);
+        app.Server.MaxRows = 3;
+        var table = app.Tags;
+        using var rows = table.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 20);
+        var tag = new Guid(3, 0, 0, new byte[8]);
+        await table.Update((2, tag), t => t with { Note = "mine" }).IsPersisted;
+        await table.Delete((1, tag)).IsPersisted;
+        await table.Insert(new TodoTag(9, tag)).IsPersisted;
+        Assert.Equal("mine", Assert.Single(rows.Items, r => r.Note is not null).Note);
+        Assert.False(rows.Lookup((1, tag)).HasValue);
+        Assert.Equal(20, rows.Count);
     }
 
     /// <summary>No event tells of a row that moves from a part still to be read into one that already was.</summary>
@@ -267,8 +292,8 @@ public sealed class PostgrestTests
     public async Task MissingSettingsAreNamed()
     {
         var error = Assert.Throws<InvalidOperationException>(() =>
-            new ServiceCollection().AddLiveSet().AddTable<Todo, (int, int)>(t => (t.Id, t.ProjectId), t => t.Postgrest("todos", TestJson.Default.Todo)));
-        Assert.Contains("one column", error.Message);
+            new ServiceCollection().AddLiveSet().AddTable<Todo, (int, int)>(t => (t.Id, t.ProjectId + 1), t => t.Postgrest("todos", TestJson.Default.Todo)));
+        Assert.Contains("made of columns", error.Message);
 
         var services = new ServiceCollection();
         services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Postgrest("todos", TestJson.Default.Todo));
@@ -338,7 +363,9 @@ public sealed class PostgrestTests
                 {
                     t.Postgrest("documents", TestJson.Default.Document);
                     documents?.Invoke(t);
-                });
+                })
+                .AddTable<TodoTag, (int TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), t => t
+                    .Postgrest("todo_tags", TestJson.Default.TodoTag, o => o.ReadOnlyColumns(x => x.Version)));
             _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
             _scope = _provider.CreateAsyncScope();
         }
@@ -350,6 +377,9 @@ public sealed class PostgrestTests
         public SignedIn User => _scope.ServiceProvider.GetRequiredService<SignedIn>();
 
         public ILiveTable<Todo, int> Todos => _scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        public ILiveTable<TodoTag, (int TodoId, Guid TagId)> Tags =>
+            _scope.ServiceProvider.GetRequiredService<ILiveTable<TodoTag, (int TodoId, Guid TagId)>>();
 
         public ILiveTable<Document, int> Documents => _scope.ServiceProvider.GetRequiredService<ILiveTable<Document, int>>();
 

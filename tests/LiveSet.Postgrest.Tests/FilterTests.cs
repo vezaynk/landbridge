@@ -98,8 +98,19 @@ public sealed class FilterTests
     [Fact]
     public void OrdersNullsAsDotNetDoes_WithTheKeyLast()
     {
-        Assert.Equal("rank.desc.nullslast,name.asc.nullsfirst,id.asc", PostgrestFilter.Order([new("rank", LiveSortDirection.Descending), new("name")], "id"));
-        Assert.Equal("id.desc.nullslast", PostgrestFilter.Order([new("id", LiveSortDirection.Descending)], "id"));
+        Assert.Equal("rank.desc.nullslast,name.asc.nullsfirst,id.asc", PostgrestFilter.Order([new("rank", LiveSortDirection.Descending), new("name")], ["id"]));
+        Assert.Equal("id.desc.nullslast", PostgrestFilter.Order([new("id", LiveSortDirection.Descending)], ["id"]));
+        Assert.Equal("b.desc.nullslast,a.asc,c.asc", PostgrestFilter.Order([new("b", LiveSortDirection.Descending)], ["a", "b", "c"]));
+    }
+
+    [Fact]
+    public void WritesKeysOfSeveralColumns()
+    {
+        Assert.Equal("a.eq.\"1\",b.eq.\"x,\"", PostgrestFilter.Keys(["a", "b"], [["1", "x,"]]));
+        Assert.Equal("or(and(a.eq.\"1\",b.eq.\"x\"),and(a.eq.\"2\",b.eq.\"y\"))", PostgrestFilter.Keys(["a", "b"], [["1", "x"], ["2", "y"]]));
+        Assert.Equal("a.gt.\"1\"", PostgrestFilter.After(["a"], ["1"]));
+        Assert.Equal(
+            "or(a.gt.\"1\",and(a.eq.\"1\",b.gt.\"2\"),and(a.eq.\"1\",b.eq.\"2\",c.gt.\"3\"))", PostgrestFilter.After(["a", "b", "c"], ["1", "2", "3"]));
     }
 
     [Fact]

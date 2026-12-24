@@ -33,7 +33,7 @@ create policy "own todos" on public.todos for all to authenticated
     using (owner_id = (select auth.uid())) with check (owner_id = (select auth.uid()));
 ```
 
-It needs a primary key of one column. The default replica identity is enough.
+It needs a primary key. For several columns, write the key as a tuple: `t => (t.TodoId, t.TagId)`. The default replica identity is enough.
 
 ## What to expect
 

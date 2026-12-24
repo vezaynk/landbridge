@@ -22,8 +22,8 @@ public sealed class ConfigurationTests
     public void AKeyThatIsNoColumnIsRefused()
     {
         var error = Assert.Throws<InvalidOperationException>(() =>
-            new ServiceCollection().AddLiveSet().AddTable<Todo, (int, int)>(t => (t.Id, t.ProjectId), t => t.Supabase("todos", TestJson.Default.Todo)));
-        Assert.Contains("one column", error.Message);
+            new ServiceCollection().AddLiveSet().AddTable<Todo, (int, int)>(t => (t.Id, t.ProjectId + 1), t => t.Supabase("todos", TestJson.Default.Todo)));
+        Assert.Contains("made of columns", error.Message);
     }
 
     [Fact]
