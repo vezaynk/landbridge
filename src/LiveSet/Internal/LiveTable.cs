@@ -5108,6 +5108,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         {
                             if (entry.RetainedKeys.Remove(delKey))
                             {
+                                entry.IsMissingRows |= entry.IsWindowed;
                                 possiblyEvicted.Add(delKey);
                             }
                         }
@@ -5126,6 +5127,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             }
                             else if (entry.RetainedKeys.Remove(key))
                             {
+                                entry.IsMissingRows = true;
                                 possiblyEvicted.Add(key);
                             }
                         }
@@ -5142,6 +5144,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                             if (upsertsByKey.TryGetValue(retainedKey, out var updatedRow))
                             {
+                                entry.IsMissingRows |= entry.Subset.Where is not null
+                                    && !LiveSubsetEvaluator.EvaluateNode(updatedRow, entry.Subset.Where, resolver);
                                 candidates[retainedKey] = updatedRow;
                             }
                             else if (Rows.TryGetValue(retainedKey, out var existingRow))
@@ -5493,6 +5497,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             existing.Leases.Add(lease);
             lease.BoundEntry = existing;
+            if (existing.HasLoaded && existing.IsMissingRows)
+            {
+                // What is left would pass for the whole result. The source knows whether the rest is on its way.
+                SubscribeSubsetUnderGate(attachment, existing, lease, loader);
+                return;
+            }
+
             switch (existing.State)
             {
                 case SubsetEntryState.Loaded loaded:
@@ -5516,7 +5527,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         lease.BoundEntry = entry;
         attachment.ActiveSubsets[lease.Subset] = entry;
         PublishStatusContained();
+        SubscribeSubsetUnderGate(attachment, entry, lease, loader);
+    }
 
+    private void SubscribeSubsetUnderGate(
+        Attachment attachment,
+        ActiveSubsetEntry entry,
+        TableSubsetLease lease,
+        ILiveSubsetLoader<TRow, TKey> loader)
+    {
         try
         {
             (loader as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(ColumnResolver);
@@ -5524,22 +5543,29 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 lease.Subset,
                 rows => _scope.Post(() => OnSubsetSnapshot(attachment, entry, rows)),
                 err => _scope.Post(() => OnSubsetError(attachment, entry, err)));
-            if (entry.IsReleased || attachment.IsDisposed || attachment.IsEagerSynced)
+            var unneeded = handle;
+            if (!entry.IsReleased && !attachment.IsDisposed && !attachment.IsEagerSynced)
+            {
+                unneeded = entry.UpstreamHandle;
+                entry.UpstreamHandle = handle;
+            }
+
+            if (unneeded is not null)
             {
                 _scope.AfterExit(() =>
                 {
                     try
                     {
-                        handle.Dispose();
+                        unneeded.Dispose();
                     }
                     catch (Exception)
                     {
                     }
                 });
             }
-            else
+
+            if (ReferenceEquals(entry.UpstreamHandle, handle))
             {
-                entry.UpstreamHandle = handle;
                 ApplyPreSyncSubsetRowsUnderGate(attachment, entry, loader);
             }
         }
@@ -5921,11 +5947,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public bool IsReleased => State is SubsetEntryState.Released;
 
+        public bool IsWindowed => Subset.Limit is not null || Subset.Offset is > 0;
+
+        /// <summary>A row went that only the server can replace, so what is retained is not the window until the next snapshot.</summary>
+        public bool IsMissingRows { get; set; }
+
         public void MarkLoaded()
         {
             if (State is not SubsetEntryState.Released)
             {
                 State = new SubsetEntryState.Loaded();
+                IsMissingRows = false;
             }
         }
 

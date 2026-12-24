@@ -667,10 +667,14 @@ public sealed class ElectricSubsetTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task OnDemand_AQueryOpenedWhileASharedSubsetRefills_WaitsForTheRefill(bool mustRefetch)
+    [InlineData("deleted", false)]
+    [InlineData("deleted", true)]
+    [InlineData("no longer matches", false)]
+    [InlineData("no longer matches", true)]
+    [InlineData("must-refetch", false)]
+    public async Task OnDemand_AQueryOpenedWhileASharedSubsetRefills_WaitsForTheRefill(string change, bool sameTable)
     {
+        var mustRefetch = change == "must-refetch";
         var first = new FakeRunnerRow(Guid.NewGuid(), "first", "busy", 9);
         var second = new FakeRunnerRow(Guid.NewGuid(), "second", "busy", 5);
         List<FakeRunnerRow> rows = [first, second];
@@ -715,8 +719,8 @@ public sealed class ElectricSubsetTests
 
             try
             {
-                // The client pauses its poll for a snapshot: only the one that is still open gets the refetch.
-                await (handle == "h-refill-2" ? Task.Delay(Timeout.Infinite, ctx.RequestAborted) : refetch.Task.WaitAsync(ctx.RequestAborted));
+                // Whoever still polls the old shape is told to refetch, however late the poll comes.
+                await (ctx.Request.Query["handle"] == "h-refill-2" ? Task.Delay(Timeout.Infinite, ctx.RequestAborted) : refetch.Task.WaitAsync(ctx.RequestAborted));
             }
             catch (OperationCanceledException)
             {
@@ -746,13 +750,17 @@ public sealed class ElectricSubsetTests
         {
             refetch.SetResult();
         }
+        else if (change == "no longer matches")
+        {
+            liveLog.Append(Msg.UpdateStatus($"r/{first.Id}", first.Id, "idle", 950UL));
+        }
         else
         {
             liveLog.Append(Msg.Delete($"r/{first.Id}", first.Id, 950UL));
         }
 
         await refilling.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        var query = Top(scopeB);
+        var query = Top(sameTable ? scopeA : scopeB);
         var status = Assert.Single(query.Sources);
         using var b = query.AsObservableCache();
         Assert.False(status.IsSynced, "A window with a row missing was reported as loaded.");

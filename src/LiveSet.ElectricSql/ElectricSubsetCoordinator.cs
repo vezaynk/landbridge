@@ -1207,6 +1207,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                     if (slot.IsWindowed)
                     {
+                        slot.IsMissingRows |= slot.ElectricKeys.Contains(key) && !MatchesSlotWhereLocked(slot, row);
                         _dirtySlots.Add(slot);
                     }
                     else if (MatchesSlotWhereLocked(slot, row))
