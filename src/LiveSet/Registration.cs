@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Reactive.Linq;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,12 +40,20 @@ public sealed class LiveSetBuilder
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>); use the named overload to register multiple tables
     /// sharing the same row and key types. <c>configure</c> must set a source.
     /// </summary>
+    /// <param name="keySelector">
+    /// The row's key. Written as <c>r => r.Id</c>, it also tells LiveSet which property that is, which a source needs to
+    /// return just the rows of a <c>Limit</c>. For any other form, or a computed property that is a column, name it with
+    /// <see cref="LiveTableBuilder{TRow, TKey}.KeyColumn(Expression{Func{TRow, TKey}})"/>.
+    /// </param>
+    /// <param name="configure">Sets the table's source and handlers.</param>
+    /// <param name="keySource">Filled in by the compiler.</param>
     public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         Func<TRow, TKey> keySelector,
-        Action<LiveTableBuilder<TRow, TKey>> configure)
+        Action<LiveTableBuilder<TRow, TKey>> configure,
+        [CallerArgumentExpression(nameof(keySelector))] string? keySource = null)
         where TRow : notnull
         where TKey : notnull =>
-        AddTableCore(name: null, keySelector, configure);
+        AddTableCore(name: null, keySelector, configure, keySource);
 
     /// <summary>
     /// Registers a named (keyed) table under <paramref name="name"/>: keyed scoped <see cref="ILiveTable{TRow, TKey}"/>
@@ -52,21 +61,27 @@ public sealed class LiveSetBuilder
     /// <see cref="LiveTableOptions{TRow, TKey}"/> singleton, allowing multiple tables to share the same
     /// (<typeparamref name="TRow"/>, <typeparamref name="TKey"/>) row contract.
     /// </summary>
+    /// <param name="name">The name to register the table under.</param>
+    /// <param name="keySelector"><inheritdoc cref="AddTable{TRow, TKey}(Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}}, string)" path="/param[@name='keySelector']"/></param>
+    /// <param name="configure">Sets the table's source and handlers.</param>
+    /// <param name="keySource">Filled in by the compiler.</param>
     public LiveSetBuilder AddTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         string name,
         Func<TRow, TKey> keySelector,
-        Action<LiveTableBuilder<TRow, TKey>> configure)
+        Action<LiveTableBuilder<TRow, TKey>> configure,
+        [CallerArgumentExpression(nameof(keySelector))] string? keySource = null)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        return AddTableCore(name, keySelector, configure);
+        return AddTableCore(name, keySelector, configure, keySource);
     }
 
     private LiveSetBuilder AddTableCore<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicConstructors)] TRow, TKey>(
         string? name,
         Func<TRow, TKey> keySelector,
-        Action<LiveTableBuilder<TRow, TKey>> configure)
+        Action<LiveTableBuilder<TRow, TKey>> configure,
+        string? keySource)
         where TRow : notnull
         where TKey : notnull
     {
@@ -83,7 +98,7 @@ public sealed class LiveSetBuilder
         [
             .. allPublicProps.Where(static p => p.CanRead && p.GetIndexParameters().Length == 0),
         ];
-        builder.Options.DiscoveredKeyProperty = KeyPropertyProbe.TryDiscover(builder.Options.QueryProperties, keySelector);
+        builder.Options.DiscoveredKeyProperty = KeyPropertySource.Find(typeof(TRow), builder.Options.QueryProperties, typeof(TKey), keySource);
         configure(builder);
         builder.RunAfterConfigure();
         if (builder.Options.SourceFactory is null)
@@ -302,7 +317,8 @@ public sealed class LiveTableBuilder<TRow, TKey>
 
     /// <summary>
     /// Identifies the primary-key property on <typeparamref name="TRow"/> used for deterministic tie-breaking when pushing
-    /// <c>Limit</c>/<c>Offset</c> slices to a subset loader. Normally discovered automatically from the table's key selector.
+    /// <c>Limit</c>/<c>Offset</c> slices to a subset loader. Only needed when the table's key selector isn't written as
+    /// <c>r => r.Id</c>.
     /// </summary>
     public LiveTableBuilder<TRow, TKey> KeyColumn(Expression<Func<TRow, TKey>> keyProperty)
     {
@@ -589,7 +605,7 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     internal LiveTableOptions(Func<TRow, TKey> keySelector) => KeySelector = keySelector;
 
-    /// <summary>Optional keyed service name when registered via <see cref="LiveSetBuilder.AddTable{TRow, TKey}(string, Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}})"/>.</summary>
+    /// <summary>Optional keyed service name when registered via <see cref="LiveSetBuilder.AddTable{TRow, TKey}(string, Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}}, string)"/>.</summary>
     public string? TableName { get; internal set; }
 
     /// <summary>Extracts the key from a row.</summary>
@@ -721,8 +737,7 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     private string? EqualityKeyColumnFor(LiveColumnResolver<TRow> resolver)
     {
-        var keyType = Nullable.GetUnderlyingType(typeof(TKey)) ?? typeof(TKey);
-        if (keyType == typeof(float) || keyType == typeof(double))
+        if (KeyPropertySource.IsFloatingPoint(typeof(TKey)))
         {
             return null;
         }

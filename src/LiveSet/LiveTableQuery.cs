@@ -644,6 +644,12 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         var effectiveOffset = _offset ?? directSubset?.Offset;
         var hasSlice = effectiveLimit is not null || effectiveOffset is > 0;
         var canPushSlice = allOrdersPushable && !whereWasBroadened && (!hasSlice || keyColumn is not null);
+        if (hasSlice && keyColumn is null && allOrdersPushable && !whereWasBroadened)
+        {
+            // Otherwise the rows of the whole table arrive without a word.
+            LiveSubsetTranslator.ReportUntranslated([WithheldSlice(resolver)], options);
+        }
+
         if (canPushSlice && hasSlice && keyColumn is not null)
         {
             var alreadyIncludesKey = false;
@@ -699,6 +705,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         return (new LiveSubset(whereNode, pushOrder, pushLimit, pushOffset), combinedFilter, extraClauses);
     }
+
+    private static LiveUntranslatedFragment WithheldSlice(LiveColumnResolver<TRow> resolver) => new(
+        Expression.Parameter(typeof(int), "Limit/Offset"),
+        KeyPropertySource.WhyNoOrder(typeof(TKey), resolver.EqualityKeyColumn is not null));
 
     private bool TryResolveSingleInMemoryPrimaryOrder(
         ILiveSubsetTable<TRow, TKey>? subsetTable,

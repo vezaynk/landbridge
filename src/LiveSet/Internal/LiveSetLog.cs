@@ -82,7 +82,7 @@ internal static partial class LiveSetLog
     [LoggerMessage(EventId = 3, Level = LogLevel.Warning, Message = "{Table} could not load or sync its rows.")]
     private static partial void TableError(ILogger logger, string table, Exception error);
 
-    [LoggerMessage(EventId = 4, Level = LogLevel.Warning, Message = "Part of a query on {Table} can't run at the source, so more rows than it matches are loaded and filtered in memory: {Fragment} ({Reason}). If that is intended, use Filter(...) or set OnUntranslated.")]
+    [LoggerMessage(EventId = 4, Level = LogLevel.Warning, Message = "Part of a query on {Table} can't run at the source, so more rows than it matches are loaded and filtered in memory: {Fragment} ({Reason}). If that is intended, set OnUntranslated, or use Filter(...) for a condition.")]
     private static partial void Untranslated(ILogger logger, string table, string fragment, string reason);
 
     [LoggerMessage(EventId = 5, Level = LogLevel.Warning, Message = "Refreshing {Table} failed; its last rows stay on screen.")]

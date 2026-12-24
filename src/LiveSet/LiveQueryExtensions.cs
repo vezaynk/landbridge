@@ -330,6 +330,9 @@ public static class LiveQueryExtensions
             return subsetTable.Query(subset);
         }
 
+        LiveSubsetTranslator.ReportUntranslated(
+            [new LiveUntranslatedFragment(Expression.Parameter(typeof(TKey), "Watch(key)"), KeyPropertySource.WhyNoLookup(typeof(TKey)))],
+            subsetTable.SubsetOptions);
         return subsetTable.Query();
     }
 
@@ -1644,7 +1647,7 @@ public static class LiveQueryExtensions
             LiveSubsetTranslator.ReportUntranslated(
                 [new LiveUntranslatedFragment(
                     Expression.Constant(typeof(TRight).Name),
-                    $"Primary key of '{typeof(TRight).Name}' cannot be pushed down as an IN (...) subset.")],
+                    $"Primary key of '{typeof(TRight).Name}' cannot be pushed down as an IN (...) subset: {KeyPropertySource.WhyNoLookup(typeof(TRightKey))}")],
                 rightSubset.SubsetOptions);
             var fallbackRight = rightSubset.Query();
             return new LiveStream<TResult, TLeftKey>(

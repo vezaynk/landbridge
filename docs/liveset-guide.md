@@ -136,7 +136,7 @@ builder.Services.AddLiveSet()
     1. Explicit `.Column(x => x.UpdatedAt, "updated_at")` mapping.
     2. `[JsonPropertyName]` metadata from `.JsonContract(AppJson.Default.Issue)` or `.PrerenderSeed(AppJson.Default.Issue)` (or the connector's own `JsonTypeInfo<TRow>`, such as `ShapeDefinition.TypeInfo`).
     3. Exact C# property name.
-  - `.KeyColumn(x => x.Id)` or `.KeyColumn("id")` overrides automatic primary-key discovery for deterministic `Limit`/`Offset` tie-breaking.
+  - The key's column comes from `AddTable`'s key when you write it as `x => x.Id`. For any other form (a method, a `Func` variable), name it with `.KeyColumn(x => x.Id)` or `.KeyColumn("id")`. Without it, `Watch(key)`, `<LiveRow>` and joins to the table load the whole table, and a `Limit` loads every matching row. Each is logged as a warning.
 - **Dynamic Dictionary Columns (`.DynamicColumns`):**
   - For extensible or schema-driven entities carrying runtime fields in a dictionary, register `.DynamicColumns(row => row.Attributes)` (or `.DynamicColumns((row, col) => (found, value))`). Both server subset pushdown and LiveSet's in-memory 3-valued SQL `LiveSubset` evaluator will resolve unknown column names through your accessor.
 - **Custom Row Equality (`.Comparer`):**
