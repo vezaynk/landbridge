@@ -41,6 +41,7 @@ directly (`ElectricSql.Blazor` was retired; §11).
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql`, `Microsoft.JSInterop` (10.0) | Electric connector, `ITxFence<ulong>`, DI registration, `BrowserVisibility` (WebAssembly) |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB (§9.6) |
 | `LiveSet.Fetch` | `LiveSet` | Pull snapshots from an async delegate, polling, refetch after mutations (§9.7) |
+| `LiveSet.Supabase` | `LiveSet`, `Microsoft.Extensions.Http` (10.0) | PostgREST snapshots, subsets and writes, Realtime `postgres_changes` (§9.8) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
 implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/Package.props`
@@ -847,6 +848,53 @@ Each written key is stamped with
 initial pull) never clobber newer direct writes, while pulls started after the write supersede and prune the per-key
 stamp. Because direct writes update the partition's shared snapshot, on `.Public()` tables they update the process-wide
 public snapshot and must only be fed authoritative server responses.
+
+### 9.8 Supabase connector (`LiveSet.Supabase`)
+
+`.Supabase(table, rowInfo, configure)` reads and writes through PostgREST and hears about changes through Realtime's
+`postgres_changes`. Unlike Electric, the two share no position: a Realtime event carries a commit timestamp but no
+transaction id or LSN, a PostgREST response carries neither, and Realtime doesn't guarantee delivery.
+
+**Order.** Rows are therefore only ever taken from PostgREST, and an event is a notice that a row changed. A response
+shows a row at some moment between sending the request and receiving the answer. Each held row keeps that interval, on
+one process-wide counter:
+
+- A response replaces the held row if it was sent after the held one had been answered, and is ignored if it was
+  answered before the held one was sent.
+- If the two overlap, equal rows confirm each other. Different rows can't be ordered, so the held one stays and the
+  key is read again.
+- An event equal to the held row confirms it as of its arrival. Any other event makes the connector read the key again,
+  and only a read sent after the event arrived settles it. So a late event never puts an older row back, and the echo
+  of an own write costs nothing.
+
+Reads by key are batched (up to 100 keys) with one request under way at a time.
+
+**No gap.** Nothing is read until the server confirms the subscription with its `system` message, which comes after the
+join reply. The server repeats that message whenever it subscribed anew, and each one means that changes may have been
+missed, so everything is read again. The same goes for a reconnect, a rejoin, a delete without a key, and changed token
+claims. If Realtime isn't confirmed within `RealtimeGracePeriod` (10 s), the rows are read anyway, and again once it is.
+Rows stay visible throughout.
+
+**Subsets.** A filtered subscription would report neither a row that leaves the filter nor any delete properly, so each
+table has one unfiltered subscription. Its events are matched against the active subsets in memory. A row that enters is
+read, a row that leaves or is deleted goes, and a limited subset is read again when one of its rows, or a row that would
+belong to it, changes. A subset with an offset is read again on every event. The translator widens what it can't express
+exactly, and then the page is cut in memory from all matches.
+
+**Pages.** Whole tables and unlimited subsets are paged by key (`key > last`), not by offset, so concurrent inserts and
+deletes shift nothing. A short page isn't the end, because a project may cap responses below `PageSize`. The count that
+PostgREST returns with the page, or an empty page, is.
+
+**Handoff.** Writes ask for `return=representation`. The returned row enters the synced rows through
+`ExecuteDirectSourceWrite`, the mechanism behind Fetch's direct writes, so the optimistic row is retired in the same
+turn. If the response can't be ordered against what is held, the optimistic row waits for the read that settles it. If
+that read fails, the accepted row is kept and read again later. Reads of a key wait while a write to it is under way.
+
+**Users.** Every scope has its own session, socket and rows. The JWT's `iss`, `sub` and `role` decide whether a new token
+is the same user. If not, the rows are dropped at once, requests under way are ignored, waiting writes fail with
+`LiveContextChangedException`, and the socket is replaced. `.Public()` tables are read with the API key only and shared
+through `LiveSourceSharing.ByKey`. Writes to them still use the user's token, so their response isn't shared: the row is
+read again with the API key.
 
 ## 10. Non-goals for v1
 

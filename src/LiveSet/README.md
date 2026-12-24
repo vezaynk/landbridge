@@ -20,6 +20,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 | **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `ReactiveVar` / `PacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
 | **`LiveSet.ElectricSql`** | [ElectricSQL](https://electric-sql.com) shape connector (`.Shape(...)`), Postgres `txid` read-your-writes fence (`ITxFence<ulong>`), SQL subset pushdown, and WASM tab-visibility pausing. |
 | **`LiveSet.Fetch`** | Pull/polling connector (`.Fetch(...)`) with per-user/tenant partition sharing, post-mutation revalidation, and zero-flicker direct writes (`WriteUpsert` / `WriteDelete` / `WriteBatch`). |
+| **`LiveSet.Supabase`** | [Supabase](https://supabase.com) connector (`.Supabase(...)`): PostgREST snapshots and writes, Realtime changes, query subset pushdown, and row level security per user. |
 | **`LiveSet.BrowserStorage`** | Local tables persisted in browser `localStorage`, `sessionStorage`, or `IndexedDB` with automatic cross-tab sync. |
 | **`ElectricSql`** | Standalone AOT-clean .NET client for ElectricSQL v1 HTTP Shapes (`/v1/shape` + `live_sse`). |
 | **`ElectricSql.AspNetCore`** | ASP.NET Core authorizing shape proxy (`MapElectricShapes`) so browsers never hold the Electric secret. |
@@ -27,7 +28,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 ```bash
 dotnet add package LiveSet
 dotnet add package LiveSet.Blazor        # optional: Blazor hooks + analyzer
-dotnet add package LiveSet.ElectricSql   # or LiveSet.Fetch / LiveSet.BrowserStorage
+dotnet add package LiveSet.ElectricSql   # or LiveSet.Supabase / LiveSet.Fetch / LiveSet.BrowserStorage
 ```
 
 ---
