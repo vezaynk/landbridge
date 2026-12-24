@@ -90,7 +90,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         _settings = settings;
         _seed = seed?.Rows;
         _columns = settings.Table.Columns;
-        _reader = new PostgrestReader<TRow, TKey>(session.Rest, settings.Table);
+        _reader = new PostgrestReader<TRow, TKey>(session.Rest, settings.Table, hasEvents: true);
         Batches = Observable.Create<SyncBatch<TRow, TKey>>(Subscribe);
     }
 

@@ -62,6 +62,29 @@ public sealed class PostgrestTests
         Assert.All(app.Server.Requests, r => Assert.Equal(1, r.Query["and"].Split("in.(").Length - 1));
     }
 
+    /// <summary>No event tells of a row that moves from a part still to be read into one that already was.</summary>
+    [Fact]
+    public async Task ARowThatMovesBetweenThePartsOfALongListIsNotMissed()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.Set("todos", [.. Enumerable.Range(1, 1200).Select(i => Row(i, "t" + i, i))]);
+        var first = app.Server.Hold(r => r.IsRead);
+        int[] projects = [.. Enumerable.Range(1, 1000)];
+        using var some = app.Todos.Where(t => projects.Contains(t.ProjectId)).AsObservableCache();
+        await first.Run();
+        app.Server.Update("todos", 1000, r => r["project_id"] = 1);
+        await first.Release();
+        await Eventually(() => some.Count == 1000);
+        Assert.Equal(1, some.Lookup(1000).Value.ProjectId);
+
+        // A key can't move, so a list of keys is read once.
+        app.Server.Requests.Clear();
+        int[] ids = [.. Enumerable.Range(1, 1000)];
+        using var byKey = app.Todos.Where(t => ids.Contains(t.Id)).AsObservableCache();
+        await Eventually(() => byKey.Count == 1000);
+        Assert.Equal(app.Server.Requests.Count, app.Server.Requests.Select(r => r.Url).Distinct().Count());
+    }
+
     [Fact]
     public async Task AWholeTableIsReadInPages_AndPolled()
     {

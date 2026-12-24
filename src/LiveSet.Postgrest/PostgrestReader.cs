@@ -12,13 +12,17 @@ internal readonly record struct PostgrestRead<TRow>(TRow Row, long Start, long E
 /// (<c>db-max-rows</c>, 1000 on Supabase) without saying so, so a short page proves nothing. A read ends with a page that holds as many rows as the
 /// server counted, or an empty one.
 /// </summary>
-internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, PostgrestTable<TRow, TKey> table)
+/// <param name="hasEvents">Whether the caller hears of rows that change during a read, and so notices one that a read in parts missed.</param>
+internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, PostgrestTable<TRow, TKey> table, bool hasEvents = false)
     where TRow : notnull
     where TKey : notnull
 {
     // Exact up to the server's cap. Above it, an estimate that may be too low, but never as low as the cap: so a count that
     // a single page reaches is exact. Reads that start at a later row can't use it, and are refused if they start beyond it.
     private const string CountRows = "count=estimated";
+
+    /// <summary>A table that changes on every pass is not read forever. The next refresh reads it again.</summary>
+    private const int MaxPasses = 3;
 
     public Task<List<PostgrestRead<TRow>>> ReadAllAsync(string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(null, token, cancellationToken);
@@ -57,7 +61,26 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
             return await ReadMatchesAsync(PostgrestFilter.Render(parts[0], table.Contract.RowInfo).Text, token, cancellationToken).ConfigureAwait(false);
         }
 
-        // A row that changes meanwhile can match two parts. The later answer is the newer row.
+        // A row can move from a part still to come into one already read, and be in neither answer. Without events to tell,
+        // read until two passes agree. A key can't move.
+        var rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
+        for (var pass = 1; pass < MaxPasses && !hasEvents && !AreSplitByKey(parts); pass++)
+        {
+            var previous = rows;
+            rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
+            if (rows.Count == previous.Count && rows.Keys.All(previous.ContainsKey))
+            {
+                break;
+            }
+        }
+
+        return [.. rows.Values];
+    }
+
+    private async Task<Dictionary<TKey, PostgrestRead<TRow>>> ReadPassAsync(
+        IReadOnlyList<LiveWhereNode?> parts, string? token, CancellationToken cancellationToken)
+    {
+        // A row that moves the other way is in two answers. The later one is the newer row.
         var rows = new Dictionary<TKey, PostgrestRead<TRow>>();
         foreach (var part in parts)
         {
@@ -68,7 +91,15 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
             }
         }
 
-        return [.. rows.Values];
+        return rows;
+    }
+
+    /// <summary>Whether the parts differ only in their keys.</summary>
+    private bool AreSplitByKey(IReadOnlyList<LiveWhereNode?> parts)
+    {
+        var first = ((LiveWhereAnd)parts[0]!).Clauses;
+        return parts.All(part => ((LiveWhereAnd)part!).Clauses.Zip(first).All(pair =>
+            ReferenceEquals(pair.First, pair.Second) || pair.First is LiveWhereIn list && list.Column == table.Contract.KeyColumn));
     }
 
     /// <summary>
