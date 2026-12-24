@@ -1361,7 +1361,7 @@ public sealed class FetchDirectWriteTests
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t => t
-                // Note: refetchAfterMutations left at default TRUE!
+                // Note: RefreshAfterMutations left at default TRUE!
                 .Fetch((_, _) =>
                 {
                     Interlocked.Increment(ref fetchCalls);

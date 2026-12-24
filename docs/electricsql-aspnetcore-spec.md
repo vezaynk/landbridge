@@ -114,8 +114,8 @@ public sealed class ElectricShapeAllowList
 
     /// <summary>
     /// Adds a per-user shape on <paramref name="table"/>, named after it. <paramref name="factory"/> receives
-    /// <c>HttpContext.User</c> on every request for that table; pass the same delegate as LiveSet's
-    /// <c>.Shape(Func&lt;ClaimsPrincipal, ShapeDefinition&lt;TRow&gt;&gt;)</c>. Throw
+    /// <c>HttpContext.User</c> on every request for that table; build the same definition
+    /// as LiveSet's <c>.Electric(context => ...)</c> does from <c>context.User</c>. Throw
     /// <see cref="UnauthorizedAccessException"/> to deny the user (403). Validated per request; a definition for
     /// another table is a 500.
     /// </summary>
@@ -241,7 +241,7 @@ public enum ShapeDefinitionMismatch
 
 ### 3.5 Alignment with LiveSet
 
-- **Same shape.** LiveSet's `.Shape(context => TodosFor(UserId(context.User)))` and the proxy's
+- **Same shape.** LiveSet's `.Electric(context => TodosFor(UserId(context.User)))` and the proxy's
   `.Add("todos", user => TodosFor(UserId(user)))` build the same definition from the caller's principal. LiveSet reads
   the scope's context; the proxy still reads the HTTP `ClaimsPrincipal`. On Blazor Server the circuit evaluates
   LiveSet's factory and syncs directly; on WASM the tab evaluates it (sending its parameters, which the proxy checks,
