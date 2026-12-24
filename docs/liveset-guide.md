@@ -175,6 +175,28 @@ What happens under the hood:
    - Set `o.Strict = true` to throw `LiveSubsetTranslationException` whenever a `Where` or `OrderBy` fragment cannot be pushed down.
    - String and `enum` `OrderBy` clauses default to client-side sorting because database collations can differ from .NET ordinal/culture sorting; set `o.TrustSourceOrdering = true` to push string/enum `ORDER BY` and `LIMIT`/`OFFSET` slices to your source.
 
+### What Runs on the Server, and What in Memory
+
+This matters on `.OnDemand()` tables, and on `.Progressive()` ones until they are synced. The result is the same either way. What changes is how many rows are loaded.
+
+| Part of the query | On the server | In memory |
+|---|---|---|
+| `==`, `!=`, `null` checks, `list.Contains(i.Col)` | Mapped columns against a value | `NaN` and infinity |
+| `<`, `<=`, `>`, `>=` | Numbers, dates and times, `Guid`, `bool` | `string`, `char`, `enum`, `float`, `double` |
+| `StartsWith`, `EndsWith`, `Contains`, `Equals` on text | With a `StringComparison` that is fixed in the code | With one that varies at run time |
+| Column compared with column, your own methods, computed values | | Always |
+| `OrderBy` / `ThenBy` a column | Numbers, dates and times, `Guid`, `bool`. `string` and `enum` with `TrustSourceOrdering` | `string` and `enum` otherwise. `float`, `double`, `char`, computed values and custom comparers always |
+| `Filter(...)` | | Always |
+| `Limit` / `Offset` | If all of the query's `Where` and `OrderBy` run there, there is no `Filter(...)`, and the key column is known and can be ordered | Otherwise |
+
+What this means for the rows that are loaded:
+
+- **`Where(a && b)`** with only `a` translatable loads the rows that match `a`.
+- **`Where(a || b)`** with only `a` translatable loads the whole table: `b` might match any row.
+- **A `Limit` that stays in memory** loads every row that matches the `Where`. This is the expensive one: a page of 20 can load the table.
+
+A connector may widen a condition further when its server compares differently. To see what a query asks for, call `query.TranslateCurrentSubset()`. To be told about parts that stay in memory, use the warnings, `OnUntranslated` or `Strict` described above.
+
 ### Client-Only `Filter`
 
 Use `table.Filter(...)` when you intentionally want an arbitrary C# delegate evaluated strictly in memory without altering the server `LiveSubset` cache key:
@@ -266,6 +288,29 @@ Register client-side secondary indexes directly on `LiveTableBuilder<TRow, TKey>
 
 Multiple distinct indexers can coexist on the same property (for example `.AddIndex(i => i.Title, LiveIndexer.Prefix).AddIndex(i => i.Title, LiveIndexer.Trigram)`), and LiveSet's cost-based planner automatically picks the highest-selectivity matching index (`ExactPoint` > `ExactMultiPoint` > `ExactRangeOrPrefix` > `Candidate`).
 
+#### Is an index worth it?
+
+Without an index, opening a query or changing its parameter tests every row, and each changed row is tested by every live
+query. With one, both cost only the rows that match. A query that no index fits runs as if there were none, so an index
+never slows other queries down. It has its own costs, while at least one query uses it:
+
+- One entry in memory per row (see the table for the exceptions).
+- One update per changed row, even when no query shows that row.
+- The first query that uses it builds it from the whole table, which costs more than one plain scan.
+
+So add one for a value that many live queries look up (one per list row or detail panel), or whose parameter changes
+often (tabs, search as you type) on a table of thousands of rows. Skip it for one query with a fixed filter, for a filter
+that matches most of the table, and for small tables. On an `.OnDemand()` table an index covers only the
+rows that are loaded, so it rarely pays.
+
+| Indexer | Choose it for | Costs to weigh |
+|---|---|---|
+| **Hash** | Foreign keys, status, any `==` or `IN`. The cheapest one. | No ranges, no order. |
+| **Ordered** | Ranges, and the first page of a long sorted list. | Each change costs `O(log N)`. A page far down the list still walks past every row before it. |
+| **Elements** | "Has this tag". | One entry per element, so a row with 10 tags has 10. |
+| **Prefix** | Autocomplete from the start of a text. | Doesn't find text in the middle. |
+| **Trigram** | "Contains" search in short texts such as titles. | By far the largest: up to one entry per character, rewritten when the text changes. No help below 3 characters. Avoid it for long texts in WebAssembly. |
+
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Issue, Guid>(i => i.Id, table => table
@@ -301,7 +346,13 @@ var tabIssues = issues.Where(IssuesByStatus.Is(activeTab));
 
 A selection that may be empty needs no cast: with `LiveIndex<Answer, Guid> ByRun` and a `Guid? _runId`, `answers.Where(ByRun.Is(_runId))` matches nothing while `_runId` is `null`.
 
-An index lookup has no `OrderBy` of its own. Pass `order:` and `limit:` to `LiveQuery`, or write the filter as an expression, `issues.Where(i => i.Status == activeTab).OrderByDescending(i => i.CreatedAt)`, which uses the same buckets if the index is registered with `.AddIndex(IssuesByStatus)`.
+An index lookup can be filtered further, ordered and cut to a page, all in memory from the rows it matches:
+
+```csharp
+var newest = issues.Where(IssuesByStatus.Is(activeTab)).OrderByDescending(i => i.CreatedAt).Take(20);
+```
+
+On an `.OnDemand()` table this loads every row with that value. Write the filter as an expression, `issues.Where(i => i.Status == activeTab.Value).OrderByDescending(i => i.CreatedAt).Take(20)`, to let the server cut the page.
 
 > **Expression vs. delegate indexes & `null` semantics:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. Automatic `Where(r => r.AssigneeId == null)` / `LiveWhereNode.IsNull(...)` routing matches `null`-valued rows in $O(1)$, whereas explicit `index.Is(null)` continues to match nothing (spec §7.4). The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
 
