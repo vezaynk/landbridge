@@ -142,7 +142,7 @@ public static class FetchLiveSetExtensions
         ArgumentNullException.ThrowIfNull(builder);
         if (!ShareModes.TryGetValue(builder, out var mode))
         {
-            throw new InvalidOperationException("Public() applies to a Fetch table. Call Fetch() first.");
+            throw new InvalidOperationException("Public() applies to a Fetch or Postgrest table, and is called after Fetch(...) or Postgrest(...). Other connectors have their own option, such as Supabase(..., o => o.Public()).");
         }
 
         mode.IsPublic = true;
