@@ -37,7 +37,11 @@
         <button disabled="@(!RendererInfo.IsInteractive || string.IsNullOrWhiteSpace(_newTitle))" @onclick="Add">Add</button>
     </div>
 
-    @if (_todos!.IsLoading)
+    @if (_todos!.IsLoading && _todos.Error is not null)
+    {
+        @* Shown above. IsLoading stays set when the first load fails. *@
+    }
+    else if (_todos.IsLoading)
     {
         <p>Loading…</p>
     }

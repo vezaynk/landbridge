@@ -90,6 +90,15 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
     [InlineData("((IEnumerable<Todo>)_rows).Contains(t)")]
     [InlineData("new List<Todo>([.. _rows]).Contains(t)")]
     [InlineData("Among(_rows, t)")]
+    [InlineData("AmongQuery(_rows, t)")]
+    [InlineData("_rows?.Any(r => r.Id == t.Id) == true")]
+    [InlineData("_rows?.First().Id == t.Id")]
+    [InlineData("_rows?[0].Id == t.Id")]
+    [InlineData("_rows is [_, ..]")]
+    [InlineData("_rows is { Count: > 0 }")]
+    [InlineData("_rows is LiveQuery<Todo> q && q.Contains(t)")]
+    [InlineData("_rows is { } q && q.Contains(t)")]
+    [InlineData("(_rows ?? _rows!).Contains(t)")]
     public async Task ReadingALiveQueryAsAList_IsASnapshot_UnlessItsItemsAreADependency(string condition)
     {
         string Source(string arguments) => CommonPreamble + $$"""
@@ -99,6 +108,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
                 [Inject] private ILiveTable<Todo, int> Todos { get; set; } = default!;
                 private LiveQuery<Todo> _rows = default!;
                 private static bool Among(IEnumerable<Todo> rows, Todo todo) => rows.Contains(todo);
+                private static bool AmongQuery(LiveQuery<Todo>? rows, Todo todo) => rows!.Contains(todo);
 
                 protected override void BuildRenderTree(RenderTreeBuilder builder)
                 {
@@ -114,6 +124,34 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
 
         // The query itself is always the same object, so listing it changes nothing.
         Assert.Single(await GetAnalyzerDiagnosticsAsync(Source(", dependencies: _rows")));
+    }
+
+    [Theory]
+    [InlineData("_rows == null")]
+    [InlineData("null != _rows")]
+    [InlineData("_rows is null")]
+    [InlineData("_rows is not null")]
+    [InlineData("_rows is { }")]
+    [InlineData("_rows.WaitForLoadAsync() == null")]
+    [InlineData("_rows?.WaitForLoadAsync() == null")]
+    public async Task UsingALiveQueryWithoutItsRows_IsFine(string condition)
+    {
+        var source = CommonPreamble + $$"""
+
+            public sealed class Related : LiveComponentBase
+            {
+                [Inject] private ILiveTable<Todo, int> Todos { get; set; } = default!;
+                private LiveQuery<Todo> _rows = default!;
+
+                protected override void BuildRenderTree(RenderTreeBuilder builder)
+                {
+                    _rows = UseLiveQuery(() => Todos.Where(t => t.Done));
+                    _ = UseLiveQuery(() => {{condition}} ? Todos.Where(t => t.Done) : Todos.Where(t => !t.Done));
+                }
+            }
+            """;
+
+        Assert.Empty(await GetAnalyzerDiagnosticsAsync(source));
     }
 
     [Fact]
