@@ -154,7 +154,7 @@ public sealed class PreviewTcpGateway : IHostedService, IAsyncDisposable
 
             // Forward the already-read HTTP request head bytes unchanged, then byte-splice bidirectionally.
             await ws.SendAsync(headBytes, WebSocketMessageType.Binary, endOfMessage: true, ct);
-            await SpliceStreamsAsync(browser, ws, ct);
+            await TunnelSplice.RunAsync(SpliceEnd.Of(browser), SpliceEnd.Of(ws), ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -266,57 +266,6 @@ public sealed class PreviewTcpGateway : IHostedService, IAsyncDisposable
             await s.WriteAsync(h, token);
             await s.WriteAsync(b, token);
             await s.FlushAsync(token);
-        }
-    }
-
-    private static async Task SpliceStreamsAsync(Stream browser, WebSocket ws, CancellationToken ct)
-    {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var token = linked.Token;
-
-        var b2w = Task.Run(async () =>
-        {
-            var buf = new byte[32 * 1024];
-            while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
-            {
-                int n = await browser.ReadAsync(buf, token);
-                if (n <= 0)
-                {
-                    break;
-                }
-
-                await ws.SendAsync(buf.AsMemory(0, n), WebSocketMessageType.Binary, endOfMessage: true, token);
-            }
-        }, CancellationToken.None);
-
-        var w2b = Task.Run(async () =>
-        {
-            var buf = new byte[32 * 1024];
-            while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
-            {
-                var res = await ws.ReceiveAsync(buf, token);
-                if (res.MessageType == WebSocketMessageType.Close)
-                {
-                    break;
-                }
-
-                if (res.Count > 0)
-                {
-                    await browser.WriteAsync(buf.AsMemory(0, res.Count), token);
-                    await browser.FlushAsync(token);
-                }
-            }
-        }, CancellationToken.None);
-
-        await Task.WhenAny(b2w, w2b);
-        await linked.CancelAsync();
-        try
-        {
-            await Task.WhenAll(b2w, w2b);
-        }
-        catch
-        {
-            // Normal close
         }
     }
 
