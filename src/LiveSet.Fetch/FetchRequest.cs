@@ -10,7 +10,7 @@ namespace LiveSet.Fetch;
 /// </summary>
 /// <param name="Services">
 /// A service scope owned by the pull, which outlives the circuit that started it. It does not carry that circuit's
-/// authentication state, cookies or HTTP context.
+/// authentication state, cookies or HTTP context. A <c>.Postgrest(...)</c> table isn't shared, so it gets the circuit's own.
 /// </param>
 /// <param name="Context">
 /// The partition's context. A <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> table gets an anonymous context

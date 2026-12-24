@@ -13,9 +13,9 @@ public sealed class PostgrestOptions
     /// before every request, so return a cached token and refresh it when it is about to expire. Not called for reads of
     /// a <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> table.
     /// <para>
-    /// Scopes with the same user share their reads, so a read doesn't run in the services of the scope that wants the
-    /// rows. Take the token from <see cref="FetchRequest.User"/>, <see cref="FetchRequest.Context"/> or a singleton, not
-    /// from a scoped service.
+    /// Every scope reads and writes with its own token, so the token can come from a scoped service of
+    /// <see cref="FetchRequest.Services"/>. When the user changes, return the new user's token before the app announces the
+    /// change.
     /// </para>
     /// </summary>
     public Func<FetchRequest, CancellationToken, ValueTask<string?>>? AccessToken { get; set; }
