@@ -12,8 +12,7 @@ internal readonly record struct PostgrestRead<TRow>(TRow Row, long Start, long E
 /// (<c>db-max-rows</c>, 1000 on Supabase) without saying so, so a short page proves nothing. A read ends with a page that holds as many rows as the
 /// server counted, or an empty one.
 /// </summary>
-/// <param name="hasEvents">Whether the caller hears of rows that change during a read, and so notices one that a read in parts missed.</param>
-internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, PostgrestTable<TRow, TKey> table, bool hasEvents = false)
+internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, PostgrestTable<TRow, TKey> table)
     where TRow : notnull
     where TKey : notnull
 {
@@ -30,8 +29,9 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     public Task<List<PostgrestRead<TRow>>> ReadKeysAsync(IReadOnlyList<string> keys, string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(PostgrestFilter.Keys(table.Contract.KeyColumn, keys), token, cancellationToken);
 
+    /// <param name="hasEvents">Whether the caller hears of rows that change meanwhile, and so notices one that a read in parts missed.</param>
     public async Task<IReadOnlyList<PostgrestRead<TRow>>> ReadSubsetAsync(
-        LiveSubset subset, LiveColumnResolver<TRow> columns, string? token, CancellationToken cancellationToken)
+        LiveSubset subset, LiveColumnResolver<TRow> columns, bool hasEvents, string? token, CancellationToken cancellationToken)
     {
         var parts = PostgrestFilter.Split(subset.Where, table.Contract.RowInfo);
         var isSliced = subset.Limit is not null || subset.Offset is not null;
@@ -40,7 +40,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
             return await ReadSliceAsync(subset, filter.Text, token, cancellationToken).ConfigureAwait(false);
         }
 
-        var rows = await ReadPartsAsync(parts, token, cancellationToken).ConfigureAwait(false);
+        var rows = await ReadPartsAsync(parts, hasEvents, token, cancellationToken).ConfigureAwait(false);
         if (!isSliced || rows.Count == 0)
         {
             return rows;
@@ -54,7 +54,8 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
         return [.. LiveSubsetEvaluator.Evaluate(rows.Select(static r => r.Row), subset, columns, byKey).Select(row => new PostgrestRead<TRow>(row, start, end))];
     }
 
-    private async Task<List<PostgrestRead<TRow>>> ReadPartsAsync(IReadOnlyList<LiveWhereNode?> parts, string? token, CancellationToken cancellationToken)
+    private async Task<List<PostgrestRead<TRow>>> ReadPartsAsync(
+        IReadOnlyList<LiveWhereNode?> parts, bool hasEvents, string? token, CancellationToken cancellationToken)
     {
         if (parts.Count == 1)
         {

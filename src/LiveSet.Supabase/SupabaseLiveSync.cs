@@ -90,7 +90,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         _settings = settings;
         _seed = seed?.Rows;
         _columns = settings.Table.Columns;
-        _reader = new PostgrestReader<TRow, TKey>(session.Rest, settings.Table, hasEvents: true);
+        _reader = new PostgrestReader<TRow, TKey>(session.Rest, settings.Table);
         Batches = Observable.Create<SyncBatch<TRow, TKey>>(Subscribe);
     }
 
@@ -917,6 +917,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         {
             int epoch;
             LiveColumnResolver<TRow> columns;
+            bool isLive;
             var start = PostgrestClock.Next();
             lock (_gate)
             {
@@ -929,6 +930,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                 load.IsWanted = false;
                 epoch = _epoch;
                 columns = _columns;
+                isLive = _isLive;
                 _reads++;
             }
 
@@ -938,7 +940,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                 var token = await _session.GetTokenAsync(cancellationToken).ConfigureAwait(false);
                 UseToken(token);
                 var rows = load.Subset is { } subset
-                    ? await _reader.ReadSubsetAsync(subset, columns, token.Value, cancellationToken).ConfigureAwait(false)
+                    ? await _reader.ReadSubsetAsync(subset, columns, isLive, token.Value, cancellationToken).ConfigureAwait(false)
                     : await _reader.ReadAllAsync(token.Value, cancellationToken).ConfigureAwait(false);
                 var end = PostgrestClock.Next();
                 Update(() =>
