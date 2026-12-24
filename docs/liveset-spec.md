@@ -914,7 +914,7 @@ read again with the API key.
 ### 9.9 PostgREST connector (`LiveSet.Postgrest`)
 
 `.Postgrest(table, rowInfo, configure, fetch)` is a `.Fetch(...)` table with a delegate that turns `FetchRequest.Subset`
-into a PostgREST query, and with default handlers. Partitions, polling, `Public()`, seeds and direct writes are Fetch's.
+into a PostgREST query, and with default handlers. Polling, `Public()`, seeds and direct writes are Fetch's. Partitions are not: every scope reads with its own token, because a policy can use any claim. A `Public()` table still shares one read, made without a token.
 
 Its internals are what `LiveSet.Supabase` is built on: the filter writer (widens what PostgREST can't express, never
 narrows it), the reader (pages by key, and past the server's row cap), the row contract, the write requests and RPC.

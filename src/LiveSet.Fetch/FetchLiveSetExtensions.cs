@@ -43,7 +43,9 @@ public static class FetchLiveSetExtensions
     /// Pulls snapshots from <paramref name="fetch"/> (for example <c>HttpClient.GetFromJsonAsync</c>). Each pull is the
     /// whole table; the table diffs it. Scopes in the same partition (<see cref="LiveContext.PartitionKey"/>: matching
     /// ordered authenticated identities and context values) share one pull; <see cref="Public{TRow, TKey}"/> is one pull
-    /// for everyone.
+    /// for everyone. A partition is who the user is, not every claim: if the server decides which rows to return by another
+    /// claim (a role, an organization, a second factor), add it with <c>WithContext</c>, or two sessions of one user share
+    /// rows that only one of them may see.
     /// </summary>
     /// <param name="builder">The table.</param>
     /// <param name="fetch">
@@ -81,9 +83,7 @@ public static class FetchLiveSetExtensions
             var containerKey = (object?)sp.GetService<LiveSetContainer>()
                 ?? (object?)sp.GetService<IServiceScopeFactory>()
                 ?? sp;
-            var state = states.GetValue(containerKey, _ => new FetchContainerState<TRow, TKey>(
-                LiveSourceSharing.ByKey<TRow, TKey>(seedIsSynced: syncMode != LiveSyncMode.OnDemand),
-                new FetchPartitions(time)));
+            var state = mode is { IsPerScope: true, IsPublic: false } ? NewState() : states.GetValue(containerKey, _ => NewState());
             return state.Sharing.Share(new FetchLiveSource<TRow, TKey>(
                 sp,
                 builder.Options.KeySelector,
@@ -94,6 +94,10 @@ public static class FetchLiveSetExtensions
                 state.Partitions,
                 syncMode,
                 builder.Options.GetColumnResolver()));
+
+            FetchContainerState<TRow, TKey> NewState() => new(
+                LiveSourceSharing.ByKey<TRow, TKey>(seedIsSynced: syncMode != LiveSyncMode.OnDemand),
+                new FetchPartitions(time));
         };
         builder.Source(factory);
         if (refetchAfterMutations)
@@ -147,6 +151,15 @@ public static class FetchLiveSetExtensions
 
         mode.IsPublic = true;
         return builder;
+    }
+
+    /// <summary>Makes every scope pull for itself, unless the table is <see cref="Public{TRow, TKey}"/>.</summary>
+    internal static void PerScope(object builder)
+    {
+        if (ShareModes.TryGetValue(builder, out var mode))
+        {
+            mode.IsPerScope = true;
+        }
     }
 
     /// <summary>Whether everyone shares the table's rows. Ask once the table is configured.</summary>

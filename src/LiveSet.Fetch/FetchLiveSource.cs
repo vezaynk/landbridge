@@ -97,8 +97,8 @@ internal sealed class FetchLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     public LiveSource<TRow, TKey> Create(LiveSourceRef source, LiveSeed<TRow>? seed)
     {
         ArgumentNullException.ThrowIfNull(source);
-        // The pull outlives the circuit that started it: a sibling scope, disposed with the shared sync.
-        AsyncServiceScope? owned = _services.GetService<IServiceScopeFactory>() is { } scopeFactory
+        // A shared pull outlives the circuit that started it: a sibling scope, disposed with the shared sync.
+        AsyncServiceScope? owned = _mode is { IsPerScope: true, IsPublic: false } ? null : _services.GetService<IServiceScopeFactory>() is { } scopeFactory
             ? scopeFactory.CreateAsyncScope()
             : null;
         try
@@ -340,10 +340,15 @@ internal sealed class FetchPartitions(TimeProvider time)
     }
 }
 
-/// <summary>Set by <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> before any scope resolves the table.</summary>
+/// <summary>Who shares a pull. Set before any scope resolves the table; <see cref="IsPublic"/> wins.</summary>
 internal sealed class FetchShareMode
 {
     public bool IsPublic { get; set; }
+
+    /// <summary>
+    /// Every scope pulls for itself, with its own services. For a server that decides by more than who the user is.
+    /// </summary>
+    public bool IsPerScope { get; set; }
 }
 
 internal readonly record struct FetchDirectWriteChange<TRow, TKey>(TKey Key, bool HasRow, TRow? Row)

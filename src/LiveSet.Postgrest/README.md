@@ -8,7 +8,7 @@ builder.Services.AddLiveSet()
     .AddPostgrest(o =>
     {
         o.Url = new Uri("https://api.example.com/");
-        o.AccessToken = (request, ct) => tokens.GetAsync(request.User, ct);
+        o.AccessToken = (request, ct) => request.Services.GetRequiredService<MySession>().GetAccessTokenAsync(ct);
     })
     .AddTable<Todo, Guid>(t => t.Id, t => t
         .Postgrest("todos", AppJson.Default.Todo, fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)))
@@ -32,8 +32,8 @@ primary key. For several columns, write the key as a tuple: `t => (t.TodoId, t.T
 - PostgREST doesn't report changes, so other people's appear with the next poll or `RefreshAsync()`. For live changes, use
   [LiveSet.Supabase](https://www.nuget.org/packages/LiveSet.Supabase), which is built on this package, or
   [LiveSet.ElectricSql](https://www.nuget.org/packages/LiveSet.ElectricSql).
-- It is a `LiveSet.Fetch` table: scopes with the same user share their reads, and `.Public()`, `RefreshAsync()` and
-  direct writes work on it.
+- It is a `LiveSet.Fetch` table: `.Public()`, `RefreshAsync()` and direct writes work on it. Unlike other Fetch tables,
+  every scope reads its own rows with its own token, because a policy can read any claim. `.Public()` shares one read.
 - A batch must be all inserts, all deletes, or the same change to every row. For anything else, call a Postgres function
   from `OnBatch` with `PostgrestRpc`.
 

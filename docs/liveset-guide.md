@@ -527,7 +527,7 @@ builder.Services.AddLiveSet()
     .AddPostgrest(o =>
     {
         o.Url = new Uri("https://api.example.com/");
-        o.AccessToken = (request, ct) => tokens.GetAsync(request.User, ct);   // optional
+        o.AccessToken = (request, ct) => request.Services.GetRequiredService<MySession>().GetAccessTokenAsync(ct);   // optional
     })
     .AddTable<Todo, Guid>(t => t.Id, t => t
         .Postgrest("todos", AppJson.Default.Todo, o => o.ReadOnlyColumns(x => x.CreatedAt), fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)))
@@ -541,8 +541,9 @@ table needs a primary key, which may be several columns:
 
 - **Changes by others** appear with the next pull, because PostgREST doesn't report them: use `PollEvery`, or
   `RefreshAsync()` when you hear of a change some other way. For live changes, use Supabase or Electric.
-- **`AccessToken`** runs for every request. Scopes with the same user share their reads, so a read doesn't run in the
-  services of the scope that wants the rows: take the token from `request.User`, `request.Context` or a singleton.
+- **`AccessToken`** runs for every request, in the services of the scope that makes it. Unlike other `.Fetch(...)` tables,
+  scopes never share their rows, not even for the same user, because a row level security policy can read any claim of the
+  token. If those claims change, call `RefreshAsync()`.
 - **`.Public()`** after `.Postgrest(...)` shares one read between everyone and makes it without a token. Writes still
   carry the user's token, and the table is then read again instead of showing the row that the write returned.
 - **Batches and functions** work as described for Supabase below, with `PostgrestRpc` in place of `SupabaseRpc` and
@@ -912,7 +913,7 @@ builder.Services.AddLiveSet()
    - Each connected table calls its connector's `Resolve(new LiveSourceRequest(context))`.
    - If the returned `LiveSourceRef.Key` is unchanged (e.g., a `.Public()` table or a claims refresh that didn't change the user's ID), **nothing resets or flickers**.
    - If `LiveSourceRef.Key` changed, LiveSet aborts any in-flight optimistic transactions with `LiveContextChangedException`, detaches the old source, clears the old tenant's rows, and attaches the new source.
-3. **`LiveContext.PartitionKey` isolation:** Connectors like `LiveSet.Fetch` share upstream polls across scopes with identical `LiveContext.PartitionKey` (which encodes all authenticated identities, auth schemes, issuers, tenant claims, and escaped `WithContext` values — failing closed to a private pull if an authenticated identity has neither `NameIdentifier`/`sub` nor `Name`). Use `.Public()` on `.Fetch(...)` only for unauthenticated world-readable data.
+3. **`LiveContext.PartitionKey` isolation:** Connectors like `LiveSet.Fetch` share upstream polls across scopes with identical `LiveContext.PartitionKey` (which encodes all authenticated identities, auth schemes, issuers, tenant claims, and escaped `WithContext` values — failing closed to a private pull if an authenticated identity has neither `NameIdentifier`/`sub` nor `Name`). Other claims don't count: if your API decides which rows to return by a role, an organization or a second factor, add it with `WithContext`, or two sessions of one user share rows that only one may see. `.Postgrest(...)` and `.Supabase(...)` tables share nothing between scopes. Use `.Public()` on `.Fetch(...)` only for unauthenticated world-readable data.
 
 ---
 

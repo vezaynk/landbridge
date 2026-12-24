@@ -294,6 +294,61 @@ public sealed class PostgrestTests
         Assert.All(app.Server.Requests, r => Assert.Null(r.ApiKey));
     }
 
+    /// <summary>A policy can read any claim, so two sessions of one user may see different rows.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionsOfOneUserReadWithTheirOwnToken(bool isOnDemand)
+    {
+        await using var app = new App(documents: t =>
+        {
+            if (isOnDemand)
+            {
+                t.OnDemand();
+            }
+        });
+        app.Server.Set("documents", Doc(1, "any", "ada"), Doc(2, "second factor only", "ada"));
+        app.Server.Intercept = r =>
+        {
+            if (r.Bearer == Jwt.For("ada", extra: SecondFactor))
+            {
+                return null;
+            }
+
+            var answer = FakeSupabase.Rows([Doc(1, "any", "ada")]);
+            answer.Content.Headers.TryAddWithoutValidation("Content-Range", "0-0/1");
+            return answer;
+        };
+        app.User.SignIn("ada");
+        using var rows = app.Documents.Where(d => d.Id > 0).AsObservableCache();
+        await Eventually(() => rows.Keys.SequenceEqual([1]));
+
+        await using var other = app.NewScope();
+        other.ServiceProvider.GetRequiredService<SignedIn>().SignIn("ada", hasSecondFactor: true);
+        var documents = other.ServiceProvider.GetRequiredService<ILiveTable<Document, int>>();
+        using var otherRows = documents.Where(d => d.Id > 0).AsObservableCache();
+        await Eventually(() => otherRows.Keys.Order().SequenceEqual([1, 2]));
+
+        await app.Documents.RefreshAsync();
+        await documents.RefreshAsync();
+        Assert.Equal([1], rows.Keys);
+        Assert.Equal([1, 2], otherRows.Keys.Order());
+    }
+
+    [Fact]
+    public async Task APublicTableIsReadOnceForEveryone()
+    {
+        await using var app = new App(todos: t => t.Public());
+        Fill(app, 3);
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 3);
+        await using var other = app.NewScope();
+        other.ServiceProvider.GetRequiredService<SignedIn>().SignIn("bob");
+        using var otherRows = other.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().Connect().AsObservableCache();
+        await Eventually(() => otherRows.Count == 3);
+        Assert.Single(app.Server.Requests);
+    }
+
     /// <summary>Everyone shares the rows, so none may enter that only the writer may see.</summary>
     [Fact]
     public async Task APublicTableIsReadWithoutAToken_AndNeverShowsWhatOnlyTheWriterMaySee()
@@ -368,13 +423,22 @@ public sealed class PostgrestTests
         }
     }
 
+    private const string SecondFactor = ",\"aal\":\"aal2\"";
+
+    /// <summary>The user of one scope, and the token of their session.</summary>
     private sealed class SignedIn : ILiveUser
     {
         private readonly BehaviorSubject<ClaimsPrincipal> _user = new(new ClaimsPrincipal(new ClaimsIdentity()));
 
         public IObservable<ClaimsPrincipal> User => _user;
 
-        public void SignIn(string name) => _user.OnNext(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, name)], "test")));
+        public string? Token { get; private set; }
+
+        public void SignIn(string name, bool hasSecondFactor = false)
+        {
+            Token = Jwt.For(name, extra: hasSecondFactor ? SecondFactor : "");
+            _user.OnNext(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, name)], "test")));
+        }
     }
 
     private sealed class App : IAsyncDisposable
@@ -396,8 +460,7 @@ public sealed class PostgrestTests
                 .AddPostgrest(o =>
                 {
                     o.Url = new Uri("https://test.example/rest/v1");
-                    o.AccessToken = (request, _) => ValueTask.FromResult(
-                        request.User.FindFirst(ClaimTypes.NameIdentifier) is { } id ? Jwt.For(id.Value) : null);
+                    o.AccessToken = (request, _) => ValueTask.FromResult(request.Services.GetRequiredService<SignedIn>().Token);
                 })
                 .AddTable<Todo, int>(t => t.Id, t =>
                 {
@@ -421,6 +484,8 @@ public sealed class PostgrestTests
         public FakeSupabase Server { get; } = new();
 
         public FakeTimeProvider Time { get; } = new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+
+        public AsyncServiceScope NewScope() => _provider.CreateAsyncScope();
 
         public SignedIn User => _scope.ServiceProvider.GetRequiredService<SignedIn>();
 

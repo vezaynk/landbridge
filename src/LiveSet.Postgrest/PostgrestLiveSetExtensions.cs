@@ -23,7 +23,7 @@ public static class PostgrestLiveSetExtensions
     ///     .AddPostgrest(o =&gt;
     ///     {
     ///         o.Url = new Uri("https://api.example.com/");
-    ///         o.AccessToken = (request, ct) =&gt; tokens.GetAsync(request.User, ct);
+    ///         o.AccessToken = (request, ct) =&gt; request.Services.GetRequiredService&lt;MySession&gt;().GetAccessTokenAsync(ct);
     ///     })
     ///     .AddTable&lt;Todo, Guid&gt;(t =&gt; t.Id, t =&gt; t.Postgrest("todos", AppJson.Default.Todo).OnDemand());
     /// </code></example>
@@ -50,7 +50,8 @@ public static class PostgrestLiveSetExtensions
     /// <summary>
     /// Reads the table through PostgREST, and saves inserts, updates and deletes through it unless the table sets its own
     /// handlers. It is a <c>.Fetch(...)</c> table: PostgREST doesn't report changes, so other people's appear with the
-    /// next pull (<c>PollEvery</c>, <c>RefreshAsync</c>), and Fetch's <c>Public()</c> and direct writes work on it. The
+    /// next pull (<c>PollEvery</c>, <c>RefreshAsync</c>), and Fetch's <c>Public()</c> and direct writes work on it. Unlike
+    /// other Fetch tables, every scope reads for itself with its own token, unless the table is <c>Public()</c>. The
     /// JSON property names are the column names. Needs <see cref="AddPostgrest"/> and a primary key,
     /// which is the table's key: <c>t =&gt; t.Id</c>, or <c>t =&gt; (t.A, t.B)</c> for several columns.
     /// </summary>
@@ -107,6 +108,9 @@ public static class PostgrestLiveSetExtensions
                 return rows.Select(static r => r.Row);
             },
             fetch);
+
+        // A policy can read any claim of the token, so nobody else's rows are safe to show, not even the same user's.
+        FetchLiveSetExtensions.PerScope(builder);
         source = builder.Options.SourceFactory;
         return builder;
     }
