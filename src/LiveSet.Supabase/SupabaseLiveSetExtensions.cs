@@ -2,7 +2,6 @@ using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization.Metadata;
-using DynamicData.Kernel;
 using LiveSet;
 using LiveSet.Postgrest;
 using Microsoft.Extensions.DependencyInjection;
@@ -73,11 +72,11 @@ public static class SupabaseLiveSetExtensions
         var shares = new ConditionalWeakTable<LiveSetContainer, LiveSourceShare<TRow, TKey>>();
         Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory = services =>
         {
-            SupabaseSession? session = options.IsPublic ? services.GetService<PublicSupabaseSession>() : services.GetService<SupabaseSession>();
+            SupabaseSession? session = builder.Options.IsPublic ? services.GetService<PublicSupabaseSession>() : services.GetService<SupabaseSession>();
             var source = new SupabaseLiveSourceFactory<TRow, TKey>(
                 session ?? throw new InvalidOperationException("Set the Supabase project first: services.AddLiveSet().AddSupabase(o => { o.Url = ...; o.ApiKey = ...; })."),
                 settings!);
-            return options.IsPublic
+            return builder.Options.IsPublic
                 ? shares.GetValue(services.GetRequiredService<LiveSetContainer>(), static _ => LiveSourceSharing.ByKey<TRow, TKey>()).Share(source)
                 : source;
         };
@@ -86,83 +85,13 @@ public static class SupabaseLiveSetExtensions
         {
             settings = new SupabaseSourceSettings<TRow, TKey>(
                 PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties),
-                options.ResyncInterval,
-                options.IsPublic,
+                options.PollInterval,
+                builder.Options.IsPublic,
                 configured.Options.SyncMode,
                 configured.Options.Comparer);
             SetHandlers(configured);
         });
         return builder;
-    }
-
-    /// <summary>
-    /// Reads the table again and completes when the rows have been applied. Realtime doesn't report everything: use this
-    /// after a <c>TRUNCATE</c>, or after a change to what the user's policies let them see. The persist callback of a
-    /// multi-table transaction or a paced mutation waits for <see cref="SupabaseRefresh.Now"/> instead, which also keeps
-    /// its optimistic rows until then.
-    /// </summary>
-    public static Task ResyncAsync<TRow, TKey>(this ILiveTable<TRow, TKey> table, CancellationToken cancellationToken = default)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(table);
-        return table is LiveTable<TRow, TKey> live
-            ? live.WaitForTokenAsync(SupabaseRefresh.Now, cancellationToken)
-            : throw new NotSupportedException($"The table implementation '{table.GetType().Name}' does not read from Supabase.");
-    }
-
-    /// <summary>
-    /// Shows the row your handler got back from the server in place of the optimistic one, without another request.
-    /// Without this call, the row is read again when the handler returns.
-    /// </summary>
-    public static void ApplyServerRow<TRow, TKey>(this MutationContext<TRow, TKey> context, TRow row)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(context);
-        ArgumentNullException.ThrowIfNull(row);
-        var target = SupabaseWrites.Target<TRow, TKey>(context.Fence);
-        context.AddDirectWriteRefresh(SupabaseWrites.Apply(
-            context.Participant,
-            [context.Transaction],
-            context.Context,
-            Optional.Some(context.Key),
-            target,
-            context.RegisterFenceProbe,
-            SupabaseWrites.FromHandler<TRow, TKey>(context, [new(target.KeySelector(row), true, row)]),
-            context.CancellationToken));
-        context.HasDirectSourceWrite = true;
-    }
-
-    /// <summary>
-    /// Shows the rows your batch handler got back from the server in place of the optimistic ones. Without this call,
-    /// the batch's rows are read again when the handler returns.
-    /// </summary>
-    /// <param name="context">The batch.</param>
-    /// <param name="rows">The saved rows.</param>
-    /// <param name="deletedKeys">The keys of the rows that were deleted.</param>
-    public static void ApplyServerRows<TRow, TKey>(
-        this BatchMutationContext<TRow, TKey> context, IEnumerable<TRow> rows, IEnumerable<TKey>? deletedKeys = null)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        ArgumentNullException.ThrowIfNull(context);
-        ArgumentNullException.ThrowIfNull(rows);
-        var target = SupabaseWrites.Target<TRow, TKey>(context.Fence);
-        context.AddDirectWriteRefresh(SupabaseWrites.Apply(
-            context.Participant,
-            context.AllTransactions,
-            context.Context,
-            Optional<TKey>.None,
-            target,
-            context.RegisterFenceProbe,
-            SupabaseWrites.FromHandler<TRow, TKey>(context,
-            [
-                .. rows.Select(row => new SupabaseWrite<TRow, TKey>(target.KeySelector(row), true, row)),
-                .. (deletedKeys ?? []).Select(static key => new SupabaseWrite<TRow, TKey>(key, false, default)),
-            ]),
-            context.CancellationToken));
-        context.HasDirectSourceWrite = true;
     }
 
     private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder)

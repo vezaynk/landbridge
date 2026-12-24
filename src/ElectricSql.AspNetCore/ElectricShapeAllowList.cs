@@ -10,7 +10,7 @@ namespace ElectricSql.AspNetCore;
 /// entries for the requested table are evaluated.
 /// </summary>
 /// <remarks>
-/// Pass the same definitions and delegates the app uses elsewhere (for example in LiveSet's <c>.Shape(...)</c>), so
+/// Pass the same definitions and delegates the app uses elsewhere (for example in LiveSet's <c>.Electric(...)</c>), so
 /// the browser and the server build the same shape for a user.
 /// </remarks>
 public sealed class ElectricShapeAllowList

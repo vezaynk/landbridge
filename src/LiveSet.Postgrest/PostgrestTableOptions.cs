@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using LiveSet.Fetch;
 
 namespace LiveSet.Postgrest;
 
@@ -21,6 +22,37 @@ public sealed class PostgrestTableOptions<TRow>
     /// has them all. Default 1000.
     /// </summary>
     public int PageSize { get; set; } = 1000;
+
+    /// <inheritdoc cref="LiveFetchOptions.PollInterval"/>
+    /// <remarks>PostgREST doesn't report changes by others, so this is how they appear by themselves.</remarks>
+    public TimeSpan? PollInterval
+    {
+        get => Fetch.PollInterval;
+        set => Fetch.PollInterval = value;
+    }
+
+    /// <inheritdoc cref="LiveFetchOptions.KeepStaleOnPollError"/>
+    public bool KeepStaleOnPollError
+    {
+        get => Fetch.KeepStaleOnPollError;
+        set => Fetch.KeepStaleOnPollError = value;
+    }
+
+    /// <inheritdoc cref="LiveFetchOptions.OnPollError"/>
+    public Action<Exception>? OnPollError
+    {
+        get => Fetch.OnPollError;
+        set => Fetch.OnPollError = value;
+    }
+
+    /// <inheritdoc cref="LiveFetchOptions.RevalidateSeed"/>
+    public bool RevalidateSeed
+    {
+        get => Fetch.RevalidateSeed;
+        set => Fetch.RevalidateSeed = value;
+    }
+
+    internal LiveFetchOptions Fetch { get; } = new();
 
     internal IReadOnlySet<string> ReadOnlyProperties => _readOnlyProperties;
 

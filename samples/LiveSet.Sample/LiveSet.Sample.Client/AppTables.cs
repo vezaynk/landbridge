@@ -27,10 +27,10 @@ public static class AppTables
         services.AddLiveSet()
             .AddBlazor()
             .AddTable<Project, Guid>(p => p.Id, t => t
-                .Shape(Projects)
+                .Electric(Projects)
                 .PrerenderSeed(AppJson.Default.Project))
             .AddTable<Todo, Guid>(t => t.Id, t => t
-                .Shape(context => TodosFor(UserId(context.User)))
+                .Electric(context => TodosFor(UserId(context.User)))
                 .PrerenderSeed(AppJson.Default.Todo)
                 .OnInsert(async ctx =>
                 {

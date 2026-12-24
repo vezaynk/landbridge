@@ -652,11 +652,11 @@ should not await the fence.
 
 ### 9.3 Shapes and visibility
 
-Each table is registered with one of two `.Shape(...)` overloads; the same registration runs on both hosts.
+Each table is registered with one of two `.Electric(...)` overloads; the same registration runs on both hosts.
 
 ```csharp
-.Shape(ShapeDefinition<Project> shape)                                  // fixed: same shape in every scope
-.Shape(Func<LiveContext, ShapeDefinition<Todo>> shapeFactory)            // request-dependent
+.Electric(ShapeDefinition<Project> shape)                                  // fixed: same shape in every scope
+.Electric(Func<LiveContext, ShapeDefinition<Todo>> shapeFactory)            // request-dependent
 ```
 
 - **Blazor Server.** The trusted server evaluates `shapeFactory(context)` from the circuit's context stream (§4.4) and
@@ -708,9 +708,9 @@ Each table is registered with one of two `.Shape(...)` overloads; the same regis
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Project, Guid>(project => project.Id, t => t
-        .Shape(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
+        .Electric(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
     .AddTable<Todo, Guid>(todo => todo.Id, t => t
-        .Shape(context => ShapeDefinition.ForTable(
+        .Electric(context => ShapeDefinition.ForTable(
             "todos", where: "owner_id = $1", whereParams: [context.User.GetUserId().ToString()], AppJson.Default.Todo))
         .OnUpdate(async ctx =>
         {
@@ -821,8 +821,9 @@ LiveSet's.
 ### 9.7 Pull connector (`LiveSet.Fetch`)
 
 `.Fetch(fetch, configure)` pulls the whole table from an async delegate. Each pull is a reset; the table diffs it.
-Handlers refetch after they return unless the table is built with `refetchAfterMutations: false`, so the optimistic
-row is dropped only once the pulled rows are applied. `RefetchAsync` and `RefreshAsync` wait on `FetchRefresh.Now`:
+Handlers refetch after they return unless `RefreshAfterMutations` is `false`, so the optimistic
+row is dropped only once the pulled rows are applied. `RefreshAsync` waits on a `LiveRefresh`, which any
+connector supports by implementing `ITxFence<LiveRefresh>`:
 the pull that satisfies it starts after the token, and an in-flight pull does not. A failure before the first snapshot
 ends the source (`Error`). After that, `KeepStaleOnPollError` (the default) keeps the rows and the loop, and still
 fails whoever is awaiting that pull. A prerender seed is shown immediately and revalidated (`RevalidateSeed`). Scopes
@@ -849,20 +850,24 @@ holding its own seed keeps it (with `KeepStaleOnPollError`), and only the tables
 keeps running. Each table still keeps its own rows. The key is `table.SourceKey`. Local and IndexedDB are not shared.
 In `.OnDemand()` and `.Progressive()` modes, `FetchRequest.Subset` carries the normalized `LiveSubset` (`null` for full
 pulls); identical `(PartitionKey, LiveSubset)` pulls are reference-counted and shared across scopes, polled on
-`PollInterval` only while active, and refreshed together on `RefetchAsync` / `RefreshAsync`.
+`PollInterval` only while active, and refreshed together on `RefreshAsync`.
 When an API or GraphQL mutation returns the authoritative row(s) directly (or when applying a push event or single-node
-fetch), `WriteUpsert`, `WriteDelete` and `WriteBatch` (`ILiveFetchWriteBatch<TRow, in TKey>`, mirroring TanStack DB's
+fetch), `WriteUpsert`, `WriteDelete` and `WriteBatch` (`ILiveWriteBatch<in TRow, in TKey>`, mirroring TanStack DB's
 `writeUpsert` / `writeDelete` / `writeBatch`) on `MutationContext`, `BatchMutationContext`, `LiveTransactionContext`,
-`LivePacedContext` (plus `RefetchAsync(table)`) and
+`LivePacedContext` and
 `ILiveTable` apply an incremental `SyncBatch(IsReset: false)` to the partition's shared `.Fetch` store (and active subset
 caches in `.OnDemand()` / `.Progressive()`), retiring the transaction's optimistic overlay in the same `LiveScope` turn
-and automatically skipping the post-handler `RefetchAsync()` even when `refetchAfterMutations` is left at its default
+and automatically skipping the post-handler pull even when `RefreshAfterMutations` is left at its default
 `true` (so zero extra `GET` round-trips run). The `WriteBatch` staging callback runs synchronously outside internal locks.
 Each written key is stamped with
-`FetchRefresh.NextStart()` so in-flight pulls started before the write (`pullStart < writeSeq`, including an in-flight
+`LiveRefresh.NextStart()` so in-flight pulls started before the write (`pullStart < writeSeq`, including an in-flight
 initial pull) never clobber newer direct writes, while pulls started after the write supersede and prune the per-key
 stamp. Because direct writes update the partition's shared snapshot, on `.Public()` tables they update the process-wide
 public snapshot and must only be fed authoritative server responses.
+
+These methods live in the core package. A connector takes part by implementing the internal
+`ILiveWriteTarget<TRow, TKey>` on its fence; any other source gets an error that says what to use instead.
+`.Public()` and `RefreshAsync` are shared the same way.
 
 ### 9.8 Supabase connector (`LiveSet.Supabase`)
 
@@ -909,11 +914,13 @@ that read fails, the accepted row is kept and read again later. Reads of a key w
 is the same user. If not, the rows are dropped at once, requests under way are ignored, waiting writes fail with
 `LiveContextChangedException`, and the socket is replaced. `.Public()` tables are read with the API key only and shared
 through `LiveSourceSharing.ByKey`. Writes to them still use the user's token, so their response isn't shared: the row is
-read again with the API key.
+read again with the API key. A row written with `WriteUpsert` in a handler or `persist` callback counts as a response to
+a request sent when that callback started, by the user it started for. A row from anywhere else has neither, so its key is
+read again.
 
 ### 9.9 PostgREST connector (`LiveSet.Postgrest`)
 
-`.Postgrest(table, rowInfo, configure, fetch)` is a `.Fetch(...)` table with a delegate that turns `FetchRequest.Subset`
+`.Postgrest(table, rowInfo, configure)` is a `.Fetch(...)` table with a delegate that turns `FetchRequest.Subset`
 into a PostgREST query, and with default handlers. Polling, `Public()`, seeds and direct writes are Fetch's. Partitions are not: every scope reads with its own token, because a policy can use any claim. A `Public()` table still shares one read, made without a token.
 
 Its internals are what `LiveSet.Supabase` is built on: the filter writer (widens what PostgREST can't express, never

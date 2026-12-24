@@ -13,7 +13,7 @@ namespace LiveSet.Fetch;
 /// authentication state, cookies or HTTP context. A <c>.Postgrest(...)</c> table that isn't <c>Public()</c> isn't shared, so it gets the circuit's own.
 /// </param>
 /// <param name="Context">
-/// The partition's context. A <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> table gets an anonymous context
+/// The partition's context. A <see cref="LiveTableBuilder{TRow, TKey}.Public"/> table gets an anonymous context
 /// with no values, since its one pull is shared by everyone.
 /// </param>
 public sealed record FetchRequest(IServiceProvider Services, LiveContext Context)

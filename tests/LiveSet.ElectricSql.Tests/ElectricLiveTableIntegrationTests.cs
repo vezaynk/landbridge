@@ -29,7 +29,7 @@ public sealed class ElectricLiveTableIntegrationTests
         await using var electric = await PerUserElectric.StartAsync();
         var a = electric.Add("shared", "alpha");
         await using var client = electric.CreateClient();
-        await using var sp = BuildServices(client, t => t.Shape(Runners));
+        await using var sp = BuildServices(client, t => t.Electric(Runners));
 
         await using var scope1 = sp.CreateAsyncScope();
         var t1 = scope1.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
@@ -58,7 +58,7 @@ public sealed class ElectricLiveTableIntegrationTests
         electric.Add("u1", "mine");
         electric.Add("u2", "theirs");
         await using var client = electric.CreateClient();
-        await using var sp = BuildServices(client, t => t.Shape(OwnedBy));
+        await using var sp = BuildServices(client, t => t.Electric(OwnedBy));
 
         await using var tab1 = Scope(sp, "u1");
         await using var tab2 = Scope(sp, "u1");
@@ -80,7 +80,7 @@ public sealed class ElectricLiveTableIntegrationTests
         await using var electric = await PerUserElectric.StartAsync();
         var a = electric.Add("shared", "alpha");
         await using var client = electric.CreateClient();
-        await using var sp = BuildServices(client, t => t.Shape(Runners));
+        await using var sp = BuildServices(client, t => t.Electric(Runners));
 
         await using (var scope = sp.CreateAsyncScope())
         {
@@ -112,7 +112,7 @@ public sealed class ElectricLiveTableIntegrationTests
         await using var sp = BuildServices(
             client,
             t => t
-                .Shape(Runners)
+                .Electric(Runners)
                 .OnUpdate(ctx =>
                 {
                     var wait = ctx.WaitForTxAsync(nextTxId);
@@ -171,7 +171,7 @@ public sealed class ElectricLiveTableIntegrationTests
         ulong nextTxId = 1000;
         var insertHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var sp = BuildServices(client, t => t
-            .Shape(OwnedBy)
+            .Electric(OwnedBy)
             .OnInsert(_ => insertHandler.Task) // keeps the insert pending (optimistic) until the test ends
             .OnDelete(_ => Task.CompletedTask)
             .OnUpdate(async ctx =>

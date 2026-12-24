@@ -64,7 +64,7 @@ public sealed class LiveSource<TRow, TKey> : IAsyncDisposable
 }
 
 /// <summary>
-/// Creates sources for one table registration. Connectors implement this (the Electric connector's <c>.Shape(...)</c>);
+/// Creates sources for one table registration. Connectors implement this (the Electric connector's <c>.Electric(...)</c>);
 /// tests use <see cref="Testing.InMemoryLiveSource{TRow, TKey}"/>.
 /// </summary>
 public interface ILiveSourceFactory<TRow, TKey>

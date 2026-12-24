@@ -62,7 +62,7 @@ public sealed class UserTests
 
         // A read made as ada is still under way when bob signs in.
         var late = app.Server.Hold(r => r.User == "ada");
-        var resync = app.Documents.ResyncAsync();
+        var resync = app.Documents.RefreshAsync();
         await late.Run();
         var bobs = app.Server.Hold(r => r.User == "bob");
         Switch("bob");
@@ -158,7 +158,7 @@ public sealed class UserTests
     [Fact]
     public async Task APublicTableIsReadOnceForEveryone_AndOnlyWithTheApiKey()
     {
-        await using var app = WithDocuments(o => o.Public());
+        await using var app = WithDocuments(table: t => t.Public());
         app.Server.Set("documents", new System.Text.Json.Nodes.JsonObject { ["id"] = 3, ["title"] = "public", ["owner"] = null });
         app.Server.Intercept = null;
         app.User.SignIn("ada");

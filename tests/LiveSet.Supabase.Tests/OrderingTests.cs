@@ -306,12 +306,12 @@ public sealed class OrderingTests
     [Fact]
     public async Task ResyncReadsWhatRealtimeDoesNotReport()
     {
-        await using var app = WithTodos(options: o => o.ResyncInterval = TimeSpan.FromMinutes(5));
+        await using var app = WithTodos(options: o => o.PollInterval = TimeSpan.FromMinutes(5));
         app.Server.Set("todos", Row(1, "one"), Row(2, "two"));
         using var screen = new Screen<Todo>(app.Todos.Connect());
         await Eventually(() => app.Todos.IsSynced);
         app.Server.Delete("todos", 1, isReported: false);
-        await app.Todos.ResyncAsync();
+        await app.Todos.RefreshAsync();
         Assert.Equal([2], screen.Keys);
 
         app.Server.Delete("todos", 2, isReported: false);

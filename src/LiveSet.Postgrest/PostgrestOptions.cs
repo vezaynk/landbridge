@@ -1,5 +1,3 @@
-using LiveSet.Fetch;
-
 namespace LiveSet.Postgrest;
 
 /// <summary>The PostgREST API every <c>.Postgrest(...)</c> table uses, and how requests to it are signed.</summary>
@@ -11,14 +9,14 @@ public sealed class PostgrestOptions
     /// <summary>
     /// Returns the access token (a JWT) for a request, or <see langword="null"/> for PostgREST's anonymous role. Called
     /// before every request, so return a cached token and refresh it when it is about to expire. Not called for reads of
-    /// a <see cref="FetchLiveSetExtensions.Public{TRow, TKey}"/> table.
+    /// a <see cref="LiveTableBuilder{TRow, TKey}.Public"/> table.
     /// <para>
-    /// Every scope reads and writes with its own token, so the token can come from a scoped service of
-    /// <see cref="FetchRequest.Services"/>. When the user changes, return the new user's token before the app announces the
+    /// Every scope reads and writes with its own token, so the token can come from a scoped service: the
+    /// <see cref="IServiceProvider"/> is the scope's. When the user changes, return the new user's token before the app announces the
     /// change.
     /// </para>
     /// </summary>
-    public Func<FetchRequest, CancellationToken, ValueTask<string?>>? AccessToken { get; set; }
+    public Func<IServiceProvider, CancellationToken, ValueTask<string?>>? AccessToken { get; set; }
 
     internal Uri RequireUrl() => Url is not { IsAbsoluteUri: true } url
         ? throw new InvalidOperationException("PostgrestOptions.Url is not set. Set it in AddPostgrest(o => o.Url = new Uri(\"https://api.example.com/\")).")

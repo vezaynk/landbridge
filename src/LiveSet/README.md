@@ -18,7 +18,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 |---|---|
 | **`LiveSet`** | Core tables, incremental queries & joins, `LiveSubset` AST, `LiveIndex`, `ReactiveVar<T>`, optimistic transactions, paced mutations, and `.Local()` tables. |
 | **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `ReactiveVar` / `PacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
-| **`LiveSet.ElectricSql`** | [ElectricSQL](https://electric-sql.com) shape connector (`.Shape(...)`), Postgres `txid` read-your-writes fence (`ITxFence<ulong>`), SQL subset pushdown, and WASM tab-visibility pausing. |
+| **`LiveSet.ElectricSql`** | [ElectricSQL](https://electric-sql.com) shape connector (`.Electric(...)`), Postgres `txid` read-your-writes fence (`ITxFence<ulong>`), SQL subset pushdown, and WASM tab-visibility pausing. |
 | **`LiveSet.Fetch`** | Pull/polling connector (`.Fetch(...)`) with per-user/tenant partition sharing, post-mutation revalidation, and zero-flicker direct writes (`WriteUpsert` / `WriteDelete` / `WriteBatch`). |
 | **`LiveSet.Postgrest`** | [PostgREST](https://postgrest.org) connector (`.Postgrest(...)`): a `.Fetch(...)` table whose filters, order and pages run on the server, and that saves without handlers. |
 | **`LiveSet.Supabase`** | [Supabase](https://supabase.com) connector (`.Supabase(...)`): PostgREST snapshots and writes, Realtime changes, query subset pushdown, and row level security per user. |
@@ -56,7 +56,7 @@ builder.Services.AddLiveSet()
     .AddTable<Todo, Guid>(t => t.Id, table => table
         .Fetch(
             (req, ct) => req.Services.GetRequiredService<ApiClient>().GetTodosAsync(ct),
-            o => o.PollEvery(TimeSpan.FromSeconds(30)))
+            o => o.PollInterval = TimeSpan.FromSeconds(30))
         .OnInsert(async ctx =>
         {
             var saved = await ctx.Services.GetRequiredService<ApiClient>()
@@ -79,14 +79,14 @@ builder.Services.AddLiveSet()
     .AddTable<DraftFilter, string>(d => d.Id, table => table.Local());
 ```
 
-With **ElectricSQL** (`LiveSet.ElectricSql`), register `AddElectricSql(...)` and configure `.Shape(...)`; persistence handlers send mutations to your API and await the Postgres `txid` on the shape stream so the optimistic overlay retires on the exact frame the replicated row lands:
+With **ElectricSQL** (`LiveSet.ElectricSql`), register `AddElectricSql(...)` and configure `.Electric(...)`; persistence handlers send mutations to your API and await the Postgres `txid` on the shape stream so the optimistic overlay retires on the exact frame the replicated row lands:
 
 ```csharp
 builder.Services.AddElectricSql(o => o.BaseUri = new Uri("https://app.example.com/electric"));
 builder.Services.AddLiveSet()
     .AddBlazor()
     .AddTable<Todo, Guid>(t => t.Id, table => table
-        .Shape(ctx => ShapeDefinition.ForTable(
+        .Electric(ctx => ShapeDefinition.ForTable(
             "todos",
             where: "owner_id = $1",
             whereParams: [ctx.User.FindFirst("sub")!.Value],
@@ -338,7 +338,7 @@ using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(
         var latest = ctx.MutationsFor(todos)[^1];
         var saved = await api.RenameTodoAsync(latest.Key, latest.Row.Title, ctx.CancellationToken);
 
-        // LiveSet.Fetch direct write (or await ctx.RefetchAsync(todos)):
+        // LiveSet.Fetch direct write (or await ctx.RefreshAsync(todos)):
         ctx.WriteUpsert(todos, saved);
         // On LiveSet.ElectricSql (.Shape) tables, await the Postgres txid instead:
         // await ctx.WaitForTxAsync(todos, saved.TxId);

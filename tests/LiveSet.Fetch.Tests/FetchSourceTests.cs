@@ -29,7 +29,7 @@ public sealed class FetchSourceTests
                     ct.ThrowIfCancellationRequested();
                     return serverRows.ToArray();
                 },
-                o => o.PollEvery(TimeSpan.FromSeconds(10))));
+                o => o.PollInterval = TimeSpan.FromSeconds(10)));
 
         using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
@@ -72,7 +72,7 @@ public sealed class FetchSourceTests
                     Interlocked.Increment(ref calls);
                     return Task.FromResult<IEnumerable<Todo>>([new Todo(1, $"v{calls}")]);
                 },
-                o => o.PollEvery(TimeSpan.FromSeconds(5))));
+                o => o.PollInterval = TimeSpan.FromSeconds(5)));
 
         using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
@@ -99,7 +99,7 @@ public sealed class FetchSourceTests
     }
 
     [Fact]
-    public async Task Fetch_MutationRefetchAsync_WaitsForFetchStartedAfterTheWrite_NotTheStaleInFlightFetch()
+    public async Task Fetch_MutationRefreshAsync_WaitsForFetchStartedAfterTheWrite_NotTheStaleInFlightFetch()
     {
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var stalePollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -129,8 +129,11 @@ public sealed class FetchSourceTests
                             return serverTodos.ToArray();
                         }
                     },
-                    o => o.PollEvery(TimeSpan.FromSeconds(5)),
-                    refetchAfterMutations: false)
+                    o =>
+                    {
+                        o.PollInterval = TimeSpan.FromSeconds(5);
+                        o.RefreshAfterMutations = false;
+                    })
                 .OnUpdate(async ctx =>
                 {
                     lock (serverTodos)
@@ -138,7 +141,7 @@ public sealed class FetchSourceTests
                         serverTodos[0] = ctx.Modified!;
                     }
 
-                    await ctx.RefetchAsync();
+                    await ctx.RefreshAsync();
                 }));
 
         using var root = services.BuildServiceProvider();
@@ -274,7 +277,7 @@ public sealed class FetchSourceTests
                 },
                 o =>
                 {
-                    o.PollEvery(TimeSpan.FromSeconds(5));
+                    o.PollInterval = TimeSpan.FromSeconds(5);
                     o.OnPollError = pollErrors.Add;
                 }));
 
@@ -300,7 +303,7 @@ public sealed class FetchSourceTests
     }
 
     [Fact]
-    public async Task Fetch_InitialFailure_MutationRefetchAsyncReconnects()
+    public async Task Fetch_InitialFailure_MutationRefreshAsyncReconnects()
     {
         var shouldFail = true;
         var serverRows = new List<Todo>();
@@ -322,7 +325,7 @@ public sealed class FetchSourceTests
                             return serverRows.ToArray();
                         }
                     },
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .OnInsert(async ctx =>
                 {
                     lock (serverRows)
@@ -330,7 +333,7 @@ public sealed class FetchSourceTests
                         serverRows.Add(ctx.Modified!);
                     }
 
-                    await ctx.RefetchAsync();
+                    await ctx.RefreshAsync();
                 }));
 
         using var root = services.BuildServiceProvider();
@@ -419,7 +422,7 @@ public sealed class FetchSourceTests
                             return Task.FromResult<IEnumerable<Todo>>(server.ToArray());
                         }
                     },
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .OnUpdate(ctx =>
                 {
                     lock (server)

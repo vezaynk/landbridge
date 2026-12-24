@@ -50,7 +50,7 @@ public sealed class FetchSubsetTests
 
                     return Task.FromResult(result);
                 },
-                o => o.PollEvery(TimeSpan.FromSeconds(10))));
+                o => o.PollInterval = TimeSpan.FromSeconds(10)));
 
         await using var provider = services.BuildServiceProvider();
 
@@ -110,7 +110,7 @@ public sealed class FetchSubsetTests
     }
 
     [Fact]
-    public async Task OnDemand_MutationRefetchAsync_AndTableRefreshAsync_RefreshActiveSubsets()
+    public async Task OnDemand_MutationAndTableRefreshAsync_RefreshActiveSubsets()
     {
         var serverRows = new ConcurrentDictionary<int, Todo>
         {
@@ -131,13 +131,13 @@ public sealed class FetchSubsetTests
 
                     return Task.FromResult<IEnumerable<Todo>>(items.ToList());
                 },
-                refetchAfterMutations: false)
+                o => o.RefreshAfterMutations = false)
             .Public()
             .OnInsert(async ctx =>
             {
                 var row = ctx.Modified!;
                 serverRows[row.Id] = row;
-                await ctx.RefetchAsync();
+                await ctx.RefreshAsync();
             }));
 
         await using var provider = services.BuildServiceProvider();
@@ -149,7 +149,7 @@ public sealed class FetchSubsetTests
         using var cache = stream.AsObservableCache();
         await WaitUntil(() => status.IsSynced && cache.Count == 1);
 
-        // Optimistic Insert + ctx.RefetchAsync() refreshes active subset and settles transaction!
+        // Optimistic Insert + ctx.RefreshAsync() refreshes active subset and settles transaction!
         var tx = table.Insert(new Todo(2, "created", ProjectId: 1));
         await tx.IsPersisted;
         Assert.Equal(LiveTransactionState.Completed, tx.State);

@@ -30,9 +30,10 @@ internal static class TxFence
             }
         }
 
-        throw new InvalidOperationException((token as IFenceToken)?.DescribeMissingFence(table) ??
-            $"{table} can't wait for a {typeof(TTxToken).Name}: its source has no ITxFence for it. WaitForTxAsync is for sources " +
-            "that report transaction ids (an Electric shape: the Postgres txid). On a Fetch table, call WriteUpsert(row) or RefetchAsync().");
+        throw new InvalidOperationException(token is LiveRefresh
+            ? $"{table} can't be read again. RefreshAsync is for Fetch, Postgrest and Supabase tables; an Electric table is always live, so wait for a write with WaitForTxAsync(txid)."
+            : $"{table} can't wait for a {typeof(TTxToken).Name}: its source has no ITxFence for it. WaitForTxAsync is for sources " +
+            "that report transaction ids (an Electric shape: the Postgres txid). On a Fetch, Postgrest or Supabase table, call WriteUpsert(row) or RefreshAsync().");
     }
 
     private static Resolved Create<T>(ITxFence<T> fence, ITxFenceDeliveryProbe<T>? probe, T token) => new(
@@ -54,11 +55,4 @@ internal static class TxFence
 
     /// <summary>A wait for one token, and whether that token is arriving or has arrived (if the source can tell).</summary>
     public readonly record struct Resolved(Func<TimeSpan, CancellationToken, Task> WaitAsync, Func<bool>? IsDeliveringOrSeen);
-}
-
-/// <summary>A connector's own token, which can say what is wrong when a table of another kind is asked to wait for it.</summary>
-internal interface IFenceToken
-{
-    /// <summary>The error for <paramref name="table"/>, whose source doesn't know this token.</summary>
-    string DescribeMissingFence(string table);
 }

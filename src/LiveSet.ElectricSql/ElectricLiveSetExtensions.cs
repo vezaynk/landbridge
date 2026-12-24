@@ -13,8 +13,8 @@ public static class ElectricLiveSetExtensions
     /// one stream and one materialized shape between every scope that reads it. Resolves <see cref="IElectricClient"/>
     /// (and <see cref="TimeProvider"/>, if registered) from the scope.
     /// </summary>
-    /// <example><code>t.Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project))</code></example>
-    public static LiveTableBuilder<TRow, TKey> Shape<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, ShapeDefinition<TRow> shape)
+    /// <example><code>t.Electric(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project))</code></example>
+    public static LiveTableBuilder<TRow, TKey> Electric<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, ShapeDefinition<TRow> shape)
         where TRow : notnull
         where TKey : notnull
     {
@@ -30,7 +30,7 @@ public static class ElectricLiveSetExtensions
             builder.JsonContract(shape.TypeInfo);
         }
 
-        return builder.Source(sp => new ElectricLiveSourceFactory<TRow, TKey>(
+        return Configure(builder, sp => new ElectricLiveSourceFactory<TRow, TKey>(
             RequireClient<TRow>(sp),
             keySelector,
             shape,
@@ -38,9 +38,22 @@ public static class ElectricLiveSetExtensions
             builder.Options.SyncMode));
     }
 
+    private static LiveTableBuilder<TRow, TKey> Configure<TRow, TKey>(
+        LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory)
+        where TRow : notnull
+        where TKey : notnull =>
+        builder.Source(factory).AfterConfigure(static configured =>
+        {
+            if (configured.Options.IsPublic)
+            {
+                throw new InvalidOperationException(
+                    $"The LiveSet table for {typeof(TRow).Name} can't be Public(): everyone whose shape is the same shares its rows already. Use a shape that doesn't depend on the user.");
+            }
+        });
+
     private static IElectricClient RequireClient<TRow>(IServiceProvider services) =>
         services.GetService<IElectricClient>() ?? throw new InvalidOperationException(
-            $"The {typeof(TRow).Name} table uses Shape(...), which needs the Electric client. Register it: services.AddElectricSql(o => o.BaseUri = ...).");
+            $"The {typeof(TRow).Name} table uses Electric(...), which needs the Electric client. Register it: services.AddElectricSql(o => o.BaseUri = ...).");
 
     /// <summary>
     /// Syncs the table from a shape computed from the context (spec §9.3). Scopes whose contexts map to equal shapes share
@@ -48,8 +61,8 @@ public static class ElectricLiveSetExtensions
     /// (for lists, <c>= ANY($n)</c> with <see cref="PgArray.Literal(IEnumerable{string?})"/>). Dynamic
     /// <see cref="RequestValue"/>s are rejected when the factory runs.
     /// </summary>
-    /// <example><code>t.Shape(context =&gt; ShapeDefinition.ForTable("todos", "owner_id = $1", [context.User.FindFirstValue("sub")!], AppJson.Default.Todo))</code></example>
-    public static LiveTableBuilder<TRow, TKey> Shape<TRow, TKey>(
+    /// <example><code>t.Electric(context =&gt; ShapeDefinition.ForTable("todos", "owner_id = $1", [context.User.FindFirstValue("sub")!], AppJson.Default.Todo))</code></example>
+    public static LiveTableBuilder<TRow, TKey> Electric<TRow, TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
         Func<LiveContext, ShapeDefinition<TRow>> shapeFactory)
         where TRow : notnull
@@ -58,7 +71,7 @@ public static class ElectricLiveSetExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(shapeFactory);
         var keySelector = builder.Options.KeySelector;
-        return builder.Source(sp => new ElectricLiveSourceFactory<TRow, TKey>(
+        return Configure(builder, sp => new ElectricLiveSourceFactory<TRow, TKey>(
             RequireClient<TRow>(sp),
             keySelector,
             shapeFactory,

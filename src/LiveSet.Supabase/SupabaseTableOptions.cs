@@ -25,24 +25,11 @@ public sealed class SupabaseTableOptions<TRow>
 
     /// <summary>
     /// Reads everything again this often, or <see langword="null"/> (the default) for never. Realtime doesn't report a
-    /// <c>TRUNCATE</c>, nor a row that a policy hides from the user after a change; a periodic resync picks those up.
+    /// <c>TRUNCATE</c>, nor a row that a policy hides from the user after a change; polling picks those up.
     /// </summary>
-    public TimeSpan? ResyncInterval { get; set; }
-
-    internal bool IsPublic { get; private set; }
+    public TimeSpan? PollInterval { get; set; }
 
     internal IReadOnlySet<string> ReadOnlyProperties => _readOnlyProperties;
-
-    /// <summary>
-    /// Reads the table with the API key only and shares its rows and its subscription between every scope of the app.
-    /// Only for rows that anyone may read: a signed-in user's token is never used to read them. Without it, every
-    /// scope reads its own rows as its own user and nothing is shared.
-    /// </summary>
-    public SupabaseTableOptions<TRow> Public()
-    {
-        IsPublic = true;
-        return this;
-    }
 
     /// <summary>
     /// Leaves these columns out of inserts and updates, because the database fills them in (a default, a trigger, a
@@ -59,9 +46,9 @@ public sealed class SupabaseTableOptions<TRow>
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(Schema);
         ArgumentOutOfRangeException.ThrowIfLessThan(PageSize, 1);
-        if (ResyncInterval is { } interval)
+        if (PollInterval is { } interval)
         {
-            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero, nameof(ResyncInterval));
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero, nameof(PollInterval));
         }
     }
 }

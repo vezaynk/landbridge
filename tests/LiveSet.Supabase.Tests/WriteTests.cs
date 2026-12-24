@@ -111,7 +111,7 @@ public sealed class WriteTests
         using var screen = await OpenAsync(app);
         app.Server.HoldEvents = true;
         var read = app.Server.Hold(r => r.IsRead && !r.ReadsKeys);
-        var resync = app.Todos.ResyncAsync();
+        var resync = app.Todos.RefreshAsync();
         await read.Run();
         await app.Todos.Update(1, t => t with { Title = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
         await app.Todos.Insert(new Todo(2, "new")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
@@ -137,7 +137,7 @@ public sealed class WriteTests
         var transaction = app.Todos.Update(1, t => t with { Title = "ours" });
         await patch.Run();
         app.Server.Update("todos", 1, r => r["title"] = "newer", isReported: false);
-        await app.Todos.ResyncAsync();
+        await app.Todos.RefreshAsync();
         var confirm = app.Server.Hold(r => r.ReadsKeys);
         await patch.Release();
         await confirm.Arrived;
@@ -229,7 +229,7 @@ public sealed class WriteTests
         using var screen = await OpenAsync(app);
         app.Server.Update("todos", 1, r => r["title"] = "theirs", isReported: false);
         var older = app.Server.Hold(r => !r.ReadsKeys);
-        var resync = app.Todos.ResyncAsync();
+        var resync = app.Todos.RefreshAsync();
         await older.Run();
         var read = app.Server.Hold(r => r.ReadsKeys);
         var update = app.Todos.Update(1, t => t with { Title = "two" });
@@ -249,7 +249,7 @@ public sealed class WriteTests
         await using var _ = app = WithTodos(t => t.OnInsert(ctx =>
         {
             app.Server.Insert("todos", Row(ctx.Key, ctx.Row.Title + "!"));
-            ctx.ApplyServerRow(ctx.Row with { Title = ctx.Row.Title + "!" });
+            ctx.WriteUpsert(ctx.Row with { Title = ctx.Row.Title + "!" });
             return Task.CompletedTask;
         }));
         using var screen = await OpenAsync(app);
@@ -343,7 +343,7 @@ public sealed class WriteTests
         {
             var rows = await batch.Services.GetRequiredService<SupabaseRpc>().CallAsync(
                 "rename", new RenameArguments([.. batch.Mutations.Select(m => m.Key)], "renamed"), TestJson.Default.RenameArguments, TestJson.Default.TodoArray, cancellationToken: batch.CancellationToken);
-            batch.ApplyServerRows(rows!);
+            batch.WriteBatch(b => b.UpsertRange(rows!));
         }));
         app.Server.Set("todos", Row(1, "one"), Row(2, "two"));
         using var screen = await OpenAsync(app);
@@ -373,8 +373,50 @@ public sealed class WriteTests
             {
                 app.Server.HoldEvents = true;
                 app.Server.Update("todos", 1, r => r["title"] = "TWO");
-                await tx.WaitForTxAsync(app.Todos, SupabaseRefresh.Now);
+                await tx.RefreshAsync(app.Todos);
             }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(["one", "two", "TWO"], screen.History(1).Select(r => r!.Title));
+    }
+
+    [Fact]
+    public async Task AMultiTableTransactionShowsTheRowsItsServerReturned()
+    {
+        await using var app = WithTodos();
+        app.Server.Set("todos", Row(1, "one"), Row(2, "two"));
+        using var screen = await OpenAsync(app);
+        app.Server.Requests.Clear();
+        app.Server.HoldEvents = true;
+        await app.Scope.ServiceProvider.GetRequiredService<ILiveTransactions>().Execute(
+            tx =>
+            {
+                tx.Update(app.Todos, 1, t => t with { Title = "mine" });
+                tx.Delete(app.Todos, 2);
+            },
+            tx =>
+            {
+                tx.WriteBatch(app.Todos, b =>
+                {
+                    b.Upsert(screen.Rows.Single(r => r.Id == 1) with { Title = "server's" });
+                    b.Delete(2);
+                });
+                return Task.CompletedTask;
+            }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(["one", "mine", "server's"], screen.History(1).Select(r => r!.Title));
+        Assert.Equal([1], screen.Keys);
+        Assert.DoesNotContain(app.Server.Requests, r => r.ReadsKeys);
+    }
+
+    /// <summary>Nothing says whose row it is or how old, so the server is asked.</summary>
+    [Fact]
+    public async Task ARowPushedFromOutsideAHandlerIsReadAgain()
+    {
+        await using var app = WithTodos();
+        app.Server.Set("todos", Row(1, "one"));
+        using var screen = await OpenAsync(app);
+        app.Server.HoldEvents = true;
+        app.Server.Update("todos", 1, r => r["title"] = "current");
+        app.Todos.WriteUpsert(screen.Rows.Single() with { Title = "stale" });
+        await Eventually(() => screen.Rows.Single().Title == "current");
+        Assert.Equal(["one", "current"], screen.History(1).Select(r => r!.Title));
     }
 }

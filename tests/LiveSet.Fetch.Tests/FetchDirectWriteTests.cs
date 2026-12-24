@@ -43,7 +43,7 @@ public sealed class FetchDirectWriteTests
                             return serverStore.Values.OrderBy(r => r.Id).ToArray();
                         }
                     },
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .OnInsert(async ctx =>
                 {
                     await allowInsertPersist.Task;
@@ -230,7 +230,7 @@ public sealed class FetchDirectWriteTests
                     Interlocked.Increment(ref projectFetches);
                     return Task.FromResult<IEnumerable<Project>>([new Project(1, "Alpha", Revision: 1)]);
                 },
-                refetchAfterMutations: false))
+                o => o.RefreshAfterMutations = false))
             .AddTable<Todo, int>(r => r.Id, t => t.Fetch(
                 (_, _) =>
                 {
@@ -241,7 +241,7 @@ public sealed class FetchDirectWriteTests
                         new Todo(11, "obsolete", ProjectId: 1, Done: false, ServerVersion: 1),
                     ]);
                 },
-                refetchAfterMutations: false));
+                o => o.RefreshAfterMutations = false));
 
         await using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
@@ -337,7 +337,7 @@ public sealed class FetchDirectWriteTests
                     await Task.Yield();
                     return serverSnapshot.ToArray();
                 },
-                o => o.PollEvery(TimeSpan.FromSeconds(10))));
+                o => o.PollInterval = TimeSpan.FromSeconds(10)));
 
         await using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();
@@ -566,8 +566,11 @@ public sealed class FetchDirectWriteTests
 
                         return filtered.OrderBy(r => r.Id).ToArray();
                     },
-                    o => o.PollEvery(TimeSpan.FromSeconds(10)),
-                    refetchAfterMutations: false)
+                    o =>
+                    {
+                        o.PollInterval = TimeSpan.FromSeconds(10);
+                        o.RefreshAfterMutations = false;
+                    })
                 .Public()
                 .OnInsert(ctx =>
                 {
@@ -652,7 +655,7 @@ public sealed class FetchDirectWriteTests
                         fullPullStarted.TrySetResult();
                         return fullPullGate.Task;
                     },
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .Public());
 
         await using var provider = services.BuildServiceProvider();
@@ -754,10 +757,10 @@ public sealed class FetchDirectWriteTests
             var localTable = s.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
 
             var ex1 = Assert.Throws<InvalidOperationException>(() => inMemTable.WriteUpsert(new Todo(1, "x")));
-            Assert.Contains("LiveSet.Fetch", ex1.Message, StringComparison.Ordinal);
+            Assert.Contains("doesn't take rows from the app", ex1.Message, StringComparison.Ordinal);
 
             var ex2 = Assert.Throws<InvalidOperationException>(() => localTable.WriteDelete(1));
-            Assert.Contains("LiveSet.Fetch", ex2.Message, StringComparison.Ordinal);
+            Assert.Contains("doesn't take rows from the app", ex2.Message, StringComparison.Ordinal);
         }
 
         // 2. Unresolved or faulted context on a request-dependent .Fetch table throws InvalidOperationException.
@@ -787,7 +790,7 @@ public sealed class FetchDirectWriteTests
                         var uid = req.User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "anon";
                         return Task.FromResult<IEnumerable<Todo>>([new Todo(1, $"owned-by-{uid}")]);
                     },
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .OnUpdate(async ctx =>
                 {
                     handlerEntered.TrySetResult();
@@ -863,7 +866,7 @@ public sealed class FetchDirectWriteTests
             .AddTable<Todo, int>(t => t.Id, t => t
                 .Fetch(
                     (_, _) => Task.FromResult<IEnumerable<Todo>>([new Todo(1, "init-1"), new Todo(2, "init-2"), new Todo(3, "init-3")]),
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .Public()
                 .OnBatch(async ctx =>
                 {
@@ -925,7 +928,7 @@ public sealed class FetchDirectWriteTests
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t => t
-                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([]), refetchAfterMutations: false)
+                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([]), o => o.RefreshAfterMutations = false)
                 .Public()
                 .OnInsert(async ctx =>
                 {
@@ -1039,18 +1042,18 @@ public sealed class FetchDirectWriteTests
             time: TimeProvider.System,
             seed: null);
 
-        var hypotheticalWriteSeq = FetchRefresh.NextStart();
+        var hypotheticalWriteSeq = LiveRefresh.NextStart();
         using var sub = sync.Subscribe(new NoopBatchObserver());
         await WaitUntil(() => sync.HasSyncedOnce);
 
         // Refresh so _lastCompleted advances strictly past hypotheticalWriteSeq without any direct write having occurred.
-        await sync.WaitForTxAsync(FetchRefresh.Now, TimeSpan.FromSeconds(5));
+        await sync.WaitForTxAsync(new LiveRefresh(), TimeSpan.FromSeconds(5));
         Assert.False(sync.IsDirectWriteDeliveredOrSeen(hypotheticalWriteSeq));
 
-        var realWriteSeq = FetchRefresh.NextStart();
+        var realWriteSeq = LiveRefresh.NextStart();
         sync.ApplyDirectWrite(
             realWriteSeq,
-            [new FetchDirectWriteChange<Todo, int>(2, true, new Todo(2, "direct"))],
+            [new LiveWrite<Todo, int>(2, true, new Todo(2, "direct"))],
             new Dictionary<int, (bool HasRow, Todo? Row)> { [2] = (true, new Todo(2, "direct")) });
         Assert.True(sync.IsDirectWriteDeliveredOrSeen(realWriteSeq));
 
@@ -1143,10 +1146,10 @@ public sealed class FetchDirectWriteTests
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Project, int>(p => p.Id, t => t
-                .Fetch((_, _) => Task.FromResult<IEnumerable<Project>>([new Project(1, "Initial")]), refetchAfterMutations: false)
+                .Fetch((_, _) => Task.FromResult<IEnumerable<Project>>([new Project(1, "Initial")]), o => o.RefreshAfterMutations = false)
                 .Public())
             .AddTable<Todo, int>(t => t.Id, t => t
-                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([new Todo(2, "existing")]), refetchAfterMutations: false)
+                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([new Todo(2, "existing")]), o => o.RefreshAfterMutations = false)
                 .Public()
                 .OnBatch(async ctx =>
                 {
@@ -1280,7 +1283,7 @@ public sealed class FetchDirectWriteTests
 
                         return q.ToArray();
                     },
-                    o => o.PollEvery(TimeSpan.FromSeconds(10)))
+                    o => o.PollInterval = TimeSpan.FromSeconds(10))
                 .Public());
 
         await using var provider = services.BuildServiceProvider();
@@ -1396,7 +1399,7 @@ public sealed class FetchDirectWriteTests
         await WaitUntil(() => table.IsSynced);
         Assert.Equal(1, Volatile.Read(ref fetchCalls));
 
-        // Direct writes inside OnInsert / OnUpdate / OnDelete skip automatic post-handler RefetchAsync(),
+        // Direct writes inside OnInsert / OnUpdate / OnDelete skip automatic post-handler RefreshAsync(),
         // so serverGetSnapshot ("stale-get-replica") does NOT overwrite them and fetchCalls stays 1!
         await table.Insert(new Todo(2, "created")).IsPersisted;
         await table.Update(1, r => r with { Title = "authoritative-post-response" }).IsPersisted;
@@ -1417,7 +1420,7 @@ public sealed class FetchDirectWriteTests
         Assert.True(backgroundLookupSucceeded);
         Assert.Equal("via-write-batch", cache.Lookup(1).Value.Title);
 
-        // And when a handler does NOT call Write*, automatic post-handler RefetchAsync() still fires as normal!
+        // And when a handler does NOT call Write*, automatic post-handler RefreshAsync() still fires as normal!
         useDirectWriteOnUpdate = false;
         await table.Update(1, r => r with { Title = "refetched-via-get" }).IsPersisted;
         Assert.Equal(2, Volatile.Read(ref fetchCalls));
@@ -1530,7 +1533,7 @@ public sealed class FetchDirectWriteTests
 
                         return stalePage.ToArray();
                     },
-                    o => o.PollEvery(TimeSpan.FromSeconds(10)))
+                    o => o.PollInterval = TimeSpan.FromSeconds(10))
                 .Public());
 
         await using var provider = services.BuildServiceProvider();
@@ -1612,7 +1615,7 @@ public sealed class FetchDirectWriteTests
                             return Task.FromResult<IEnumerable<Todo>>(q.ToArray());
                         },
                         // PollInterval intentionally left null!
-                        refetchAfterMutations: refetchAfterMutations)
+                        o => o.RefreshAfterMutations = refetchAfterMutations)
                     .Public()
                     .OnInsert(ctx =>
                     {
@@ -1646,7 +1649,7 @@ public sealed class FetchDirectWriteTests
             Assert.Equal([1, 2], top2Cache.Keys.Order());
 
             // 1. Optimistic insert with temp client ID -1 reassigned to server ID 4 while viewing Offset(2).Limit(2) with PollInterval = null:
-            // Both refetchAfterMutations: true and false await the windowed slot refresh before IsPersisted completes!
+            // Both o => o.RefreshAfterMutations = true and false await the windowed slot refresh before IsPersisted completes!
             await table.Insert(new Todo(-1, "r4-created", ProjectId: 1)).IsPersisted;
             Assert.Equal([3, 4], offsetPageCache.Keys.Order());
             Assert.Equal("r4-created", offsetPageCache.Lookup(4).Value.Title);
@@ -1668,7 +1671,7 @@ public sealed class FetchDirectWriteTests
         var services = new ServiceCollection();
         services.AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t => t
-                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([]), refetchAfterMutations: false)
+                .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([]), o => o.RefreshAfterMutations = false)
                 .Public()
                 .OnBatch(async ctx =>
                 {
@@ -1803,7 +1806,7 @@ public sealed class FetchDirectWriteTests
                             return q.ToArray();
                         },
                         // PollInterval intentionally left null!
-                        refetchAfterMutations: false)
+                        o => o.RefreshAfterMutations = false)
                     .Public());
 
             await using var provider = services.BuildServiceProvider();
@@ -1957,7 +1960,7 @@ public sealed class FetchDirectWriteTests
                         return Task.FromResult<IEnumerable<Todo>>(q.ToArray());
                     },
                     // PollInterval intentionally left null!
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .Public()
                 .OnUpdate(ctx =>
                 {
@@ -2052,7 +2055,7 @@ public sealed class FetchDirectWriteTests
                                 .Take(subset.Limit ?? int.MaxValue)
                                 .ToArray();
                         },
-                        refetchAfterMutations: false)
+                        o => o.RefreshAfterMutations = false)
                     .Public()
                     .OnInsert(async ctx =>
                     {
@@ -2105,7 +2108,7 @@ public sealed class FetchDirectWriteTests
             var services = new ServiceCollection();
             services.AddLiveSet()
                 .AddTable<Project, int>(p => p.Id, t => t
-                    .Fetch((_, _) => Task.FromResult<IEnumerable<Project>>([new Project(1, "P1")]), refetchAfterMutations: false)
+                    .Fetch((_, _) => Task.FromResult<IEnumerable<Project>>([new Project(1, "P1")]), o => o.RefreshAfterMutations = false)
                     .Public())
                 .AddTable<Todo, int>(t => t.Id, t => t
                     .OnDemand()
@@ -2151,7 +2154,7 @@ public sealed class FetchDirectWriteTests
 
                             return fresh.ToArray();
                         },
-                        refetchAfterMutations: false)
+                        o => o.RefreshAfterMutations = false)
                     .Public()
                     .OnInsert(async ctx =>
                     {
@@ -2277,7 +2280,7 @@ public sealed class FetchDirectWriteTests
                             return Task.FromResult<IEnumerable<Todo>>(serverRows.ToArray());
                         }
                     },
-                    refetchAfterMutations: false)
+                    o => o.RefreshAfterMutations = false)
                 .Public());
 
         await using var provider = services.BuildServiceProvider();
@@ -2356,7 +2359,7 @@ public sealed class FetchDirectWriteTests
         Assert.Equal("assigned-101", table.Lookup(101).Value.Title);
         Assert.Equal("assigned-102", table.Lookup(102).Value.Title);
 
-        // 3. RefetchAsync on LivePacedContext:
+        // 3. RefreshAsync on LivePacedContext:
         lock (serverRows)
         {
             serverRows.Clear();
@@ -2365,7 +2368,7 @@ public sealed class FetchDirectWriteTests
 
         using var refetchPacer = transactions.CreatePacedMutations<string>(
             onMutate: (title, tx) => tx.Update(table, 1, r => r with { Title = title }),
-            persist: async ctx => await ctx.RefetchAsync(table),
+            persist: async ctx => await ctx.RefreshAsync(table),
             strategy: LivePacingStrategy.Queue());
 
         await refetchPacer.Mutate("optimistic-before-refetch").IsPersisted;
@@ -2440,7 +2443,7 @@ public sealed class FetchDirectWriteTests
                         return projectsStore.Values.OrderBy(x => x.Id).ToArray();
                     }
                 },
-                refetchAfterMutations: false))
+                o => o.RefreshAfterMutations = false))
             .AddTable<Todo, int>(t => t.Id, t => t.Fetch(
                 async (_, _) =>
                 {
@@ -2451,7 +2454,7 @@ public sealed class FetchDirectWriteTests
                         return todosStore.Values.OrderBy(x => x.Id).ToArray();
                     }
                 },
-                refetchAfterMutations: false));
+                o => o.RefreshAfterMutations = false));
 
         await using var root = services.BuildServiceProvider();
         using var scope = root.CreateScope();

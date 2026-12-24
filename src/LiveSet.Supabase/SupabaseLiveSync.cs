@@ -10,15 +10,12 @@ namespace LiveSet.Supabase;
 /// <summary>What one <see cref="SupabaseLiveSync{TRow, TKey}"/> reads and how.</summary>
 internal sealed record SupabaseSourceSettings<TRow, TKey>(
     PostgrestTable<TRow, TKey> Table,
-    TimeSpan? ResyncInterval,
+    TimeSpan? PollInterval,
     bool IsPublic,
     LiveSyncMode Mode,
     IEqualityComparer<TRow> Comparer)
     where TRow : notnull
     where TKey : notnull;
-
-/// <summary>A row the API returned (or the key of one it no longer has), and when it was asked.</summary>
-internal readonly record struct SupabaseWrite<TRow, TKey>(TKey Key, bool Exists, TRow? Row);
 
 /// <summary>
 /// One table's rows, kept current from two channels that carry no common position: PostgREST responses and Realtime
@@ -35,7 +32,7 @@ internal readonly record struct SupabaseWrite<TRow, TKey>(TKey Key, bool Exists,
 /// </summary>
 internal sealed class SupabaseLiveSync<TRow, TKey>
     : ILiveSync<TRow, TKey>, ILiveSubsetLoader<TRow, TKey>, IColumnAwareSubsetLoader<TRow>,
-      ITxFence<SupabaseRefresh>, ITxFenceDeliveryProbe<SupabaseRefresh>, IRealtimeSink
+      ITxFence<LiveRefresh>, ITxFenceDeliveryProbe<LiveRefresh>, ILiveWriteTarget<TRow, TKey>, IRealtimeSink
     where TRow : notnull
     where TKey : notnull
 {
@@ -139,9 +136,9 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         }
     }
 
-    private sealed class RefreshWait(SupabaseRefresh token)
+    private sealed class RefreshWait(LiveRefresh token)
     {
-        public SupabaseRefresh Token => token;
+        public LiveRefresh Token => token;
 
         public int Remaining { get; set; }
 
@@ -229,7 +226,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                     }
 
                     _grace = _session.Time.CreateTimer(_ => EndGrace(), null, _session.Options.RealtimeGracePeriod, Timeout.InfiniteTimeSpan);
-                    if (_settings.ResyncInterval is { } interval)
+                    if (_settings.PollInterval is { } interval)
                     {
                         _resync = _session.Time.CreateTimer(_ => ReadEverything(), null, interval, interval);
                     }
@@ -400,7 +397,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
 
     // ---- fences -----------------------------------------------------------------------------------------------------
 
-    public Task WaitForTxAsync(SupabaseRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default)
+    public Task WaitForTxAsync(LiveRefresh token, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(token);
         var wait = new RefreshWait(token);
@@ -424,7 +421,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
 
             if (wait.Remaining == 0)
             {
-                token.Delivered = true;
+                token.IsDelivered = true;
                 return Task.CompletedTask;
             }
         }
@@ -433,7 +430,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         return wait.Done.Task.WaitAsync(timeout, _session.Time, cancellationToken);
     }
 
-    public bool IsDeliveringOrSeen(SupabaseRefresh token) => token.Delivered;
+    public bool IsDeliveringOrSeen(LiveRefresh token) => token.IsDelivered;
 
     // ---- writes -----------------------------------------------------------------------------------------------------
 
@@ -445,6 +442,17 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
 
     /// <summary>Rows are shared with everyone, so only what the API key alone can read may enter them.</summary>
     public bool IsPublic => _settings.IsPublic;
+
+    public object? BeginHandler() => new SupabaseWriteStart(PostgrestClock.Next(), Subject);
+
+    /// <summary>
+    /// A handler's rows are shown if they are newer than what is held. Rows from elsewhere say neither when they were
+    /// read nor by whom, so they are read again.
+    /// </summary>
+    public ILiveDirectWrite Prepare(IReadOnlyList<LiveWrite<TRow, TKey>> writes, object? origin, bool isAwaited) =>
+        new SupabaseDirectWrite<TRow, TKey>(this, origin is SupabaseWriteStart start
+            ? new(writes, true, start.Subject, start.At, PostgrestClock.Next(), null)
+            : SupabaseWrites.Sent<TRow, TKey>.Unread(null, null, writes));
 
     /// <summary>
     /// Holds back re-reads of <paramref name="keys"/> while a write to them is under way: its echo usually arrives before
@@ -488,7 +496,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
     /// <param name="start">When the request was sent.</param>
     /// <param name="end">When it was answered.</param>
     /// <param name="ticket">Done when the rows, or newer ones, have been delivered.</param>
-    public void ApplyWrite(string? subject, IReadOnlyList<SupabaseWrite<TRow, TKey>> writes, long start, long end, Ticket ticket)
+    public void ApplyWrite(string? subject, IReadOnlyList<LiveWrite<TRow, TKey>> writes, long start, long end, Ticket ticket)
     {
         Update(() =>
         {
@@ -528,7 +536,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
     /// Shows a write the server accepted although reading it back failed. The key stays marked, so the next read that
     /// succeeds replaces it.
     /// </summary>
-    public void KeepAccepted(string? subject, IReadOnlyList<SupabaseWrite<TRow, TKey>> writes) => Update(() =>
+    public void KeepAccepted(string? subject, IReadOnlyList<LiveWrite<TRow, TKey>> writes) => Update(() =>
     {
         ThrowIfAnotherUser(subject);
         foreach (var write in writes)
@@ -1517,7 +1525,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
 
                 foreach (var wait in refreshed)
                 {
-                    wait.Token.Delivered = true;
+                    wait.Token.IsDelivered = true;
                 }
             });
             Broadcast(batch);

@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using DynamicData.Kernel;
 using LiveSet;
@@ -16,9 +15,6 @@ internal sealed record SupabaseWriteStart(long At, string? Subject);
 /// </summary>
 internal static class SupabaseWrites
 {
-    // Set while a handler runs, for the ApplyServerRow it may call.
-    private static readonly ConditionalWeakTable<object, SupabaseWriteStart> Starts = [];
-
     // ---- handlers ---------------------------------------------------------------------------------------------------
 
     public static async Task InsertAsync<TRow, TKey>(MutationContext<TRow, TKey> context)
@@ -88,7 +84,7 @@ internal static class SupabaseWrites
     {
         var target = Target<TRow, TKey>(context.Fence);
         var start = new SupabaseWriteStart(PostgrestClock.Next(), target.Subject);
-        Starts.Add(context, start);
+        context.WriteOrigin = start;
         using var writing = target.BeginWrite([context.Key]);
         await (handler(context) ?? Task.CompletedTask).ConfigureAwait(false);
         if (!context.HasDirectSourceWrite)
@@ -104,7 +100,7 @@ internal static class SupabaseWrites
     {
         var target = Target<TRow, TKey>(context.Fence);
         var start = new SupabaseWriteStart(PostgrestClock.Next(), target.Subject);
-        Starts.Add(context, start);
+        context.WriteOrigin = start;
         var last = context.Mutations.GroupBy(static m => m.Key).Select(static g => g.Last()).ToList();
         using var writing = target.BeginWrite([.. last.Select(static m => m.Key)]);
         await (handler(context) ?? Task.CompletedTask).ConfigureAwait(false);
@@ -125,11 +121,11 @@ internal static class SupabaseWrites
     /// <param name="End">When it was answered.</param>
     /// <param name="Writing">Ends the hold on re-reads of its keys.</param>
     internal sealed record Sent<TRow, TKey>(
-        IReadOnlyList<SupabaseWrite<TRow, TKey>> Writes, bool IsRead, string? Subject, long Start, long End, IDisposable? Writing)
+        IReadOnlyList<LiveWrite<TRow, TKey>> Writes, bool IsRead, string? Subject, long Start, long End, IDisposable? Writing)
         where TRow : notnull
         where TKey : notnull
     {
-        public static Sent<TRow, TKey> Unread(string? subject, IDisposable? writing, IReadOnlyList<SupabaseWrite<TRow, TKey>> accepted) =>
+        public static Sent<TRow, TKey> Unread(string? subject, IDisposable? writing, IReadOnlyList<LiveWrite<TRow, TKey>> accepted) =>
             new(accepted, false, subject, 0, 0, writing);
     }
 
@@ -140,7 +136,7 @@ internal static class SupabaseWrites
         SendAsync(
             target, services, PostgrestWrites.Insert(target.Table, rows),
             static returned => returned.Count > 0 ? returned : null,
-            () => [.. rows.Select(row => new SupabaseWrite<TRow, TKey>(target.KeySelector(row), true, row))],
+            () => [.. rows.Select(row => new LiveWrite<TRow, TKey>(target.KeySelector(row), true, row))],
             cancellationToken);
 
     private static async Task<Sent<TRow, TKey>> SendUpdateAsync<TRow, TKey>(
@@ -176,15 +172,15 @@ internal static class SupabaseWrites
 
             // Rows that aren't returned were gone already, or may not be deleted. A read tells.
             returned => returned.Count < keys.Length ? null : [.. returned.Select(static w => w with { Exists = false, Row = default })],
-            () => [.. keys.Select(static key => new SupabaseWrite<TRow, TKey>(key, false, default))],
+            () => [.. keys.Select(static key => new LiveWrite<TRow, TKey>(key, false, default))],
             cancellationToken);
 
     private static async Task<Sent<TRow, TKey>> SendAsync<TRow, TKey>(
         SupabaseLiveSync<TRow, TKey> target,
         IServiceProvider services,
         PostgrestWrite<TKey> write,
-        Func<IReadOnlyList<SupabaseWrite<TRow, TKey>>, IReadOnlyList<SupabaseWrite<TRow, TKey>>?> read,
-        Func<IReadOnlyList<SupabaseWrite<TRow, TKey>>> accepted,
+        Func<IReadOnlyList<LiveWrite<TRow, TKey>>, IReadOnlyList<LiveWrite<TRow, TKey>>?> read,
+        Func<IReadOnlyList<LiveWrite<TRow, TKey>>> accepted,
         CancellationToken cancellationToken)
         where TRow : notnull
         where TKey : notnull
@@ -206,7 +202,7 @@ internal static class SupabaseWrites
             var start = PostgrestClock.Next();
             var rows = await PostgrestWrites.SendAsync(session.Rest, target.Table, write, token.Value, cancellationToken).ConfigureAwait(false);
             var end = PostgrestClock.Next();
-            var returned = rows.ConvertAll(row => new SupabaseWrite<TRow, TKey>(target.KeySelector(row), true, row));
+            var returned = rows.ConvertAll(row => new LiveWrite<TRow, TKey>(target.KeySelector(row), true, row));
             return read(returned) is { } writes
                 ? new Sent<TRow, TKey>(writes, true, subject, start, end, writing)
                 : Sent<TRow, TKey>.Unread(subject, writing, accepted());
@@ -234,7 +230,7 @@ internal static class SupabaseWrites
         }
     }
 
-    private static SupabaseWrite<TRow, TKey> Accepted<TRow, TKey>(LiveMutationKind kind, TKey key, TRow? row) =>
+    private static LiveWrite<TRow, TKey> Accepted<TRow, TKey>(LiveMutationKind kind, TKey key, TRow? row) =>
         new(key, kind != LiveMutationKind.Delete, row);
 
     // ---- handover ---------------------------------------------------------------------------------------------------
@@ -275,86 +271,84 @@ internal static class SupabaseWrites
         where TRow : notnull
         where TKey : notnull
     {
-        // The probe is asked while the rows are being delivered, which can be before the ticket is returned.
-        SupabaseLiveSync<TRow, TKey>.Ticket ticket = new();
-        SupabaseLiveSync<TRow, TKey> applied;
+        SupabaseDirectWrite<TRow, TKey>? write = null;
         try
         {
-            if (participant is LiveTable<TRow, TKey> live)
+            if (participant is not LiveTable<TRow, TKey> table)
             {
-                applied = live.ExecuteDirectSourceWrite<SupabaseLiveSync<TRow, TKey>, Sent<TRow, TKey>, SupabaseLiveSync<TRow, TKey>>(
-                    transactions,
-                    origin,
-                    contextKey,
-                    resolveTarget: static fence => Target<TRow, TKey>(fence),
-                    collectOutsideGate: _ => (sent, [.. sent.Writes.Select(static w => w.Key)], [.. sent.Writes.Where(static w => w.Exists).Select(static w => w.Key)]),
-                    prepareDelivery: (_, _) => () => ticket.IsDelivered,
-                    deliver: (target, write) =>
-                    {
-                        Deliver(target, write, ticket);
-                        return target;
-                    })!;
+                var detached = write = new SupabaseDirectWrite<TRow, TKey>(detachedTarget!, sent, cancellationToken);
+                registerProbe?.Invoke(() => detached.IsDelivered);
+                return detached.Deliver() ?? Done;
             }
-            else
-            {
-                applied = detachedTarget!;
-                registerProbe?.Invoke(() => ticket.IsDelivered);
-                Deliver(applied, sent, ticket);
-            }
+
+            var refresh = table.ExecuteDirectSourceWrite<SupabaseLiveSync<TRow, TKey>, Sent<TRow, TKey>, Func<TimeSpan, CancellationToken, Task>>(
+                transactions,
+                origin,
+                contextKey,
+                resolveTarget: static fence => Target<TRow, TKey>(fence),
+                collectOutsideGate: _ => (sent, [.. sent.Writes.Select(static w => w.Key)], [.. sent.Writes.Where(static w => w.Exists).Select(static w => w.Key)]),
+                prepareDelivery: (target, _) =>
+                {
+                    var next = write = new SupabaseDirectWrite<TRow, TKey>(target, sent, cancellationToken);
+                    return () => next.IsDelivered;
+                },
+                deliver: (_, _) => write!.Deliver());
+            return refresh is null ? Done : (timeout, ct) => table.AwaitDirectWriteRefreshAsync(refresh, timeout, ct);
         }
         finally
         {
             sent.Writing?.Dispose();
         }
 
-        return ticket.Done.Task.IsCompletedSuccessfully
-            ? static (_, _) => Task.CompletedTask
-            : (timeout, ct) => participant is LiveTable<TRow, TKey> table
-                ? table.AwaitDirectWriteRefreshAsync(WaitAsync, timeout, ct)
-                : WaitAsync(timeout, ct);
-
-        async Task WaitAsync(TimeSpan timeout, CancellationToken ct)
-        {
-            try
-            {
-                await ticket.Done.Task.WaitAsync(timeout, applied.Time, ct).ConfigureAwait(false);
-            }
-#pragma warning disable CA1031 // The server has the write. Whatever keeps it from being read back, undoing it on screen would be wrong.
-            catch (Exception ex) when (ex is not LiveContextChangedException && !ct.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-#pragma warning restore CA1031
-            {
-                if (!applied.IsPublic)
-                {
-                    applied.KeepAccepted(sent.Subject, sent.Writes);
-                }
-            }
-        }
-
-        static void Deliver(SupabaseLiveSync<TRow, TKey> target, Sent<TRow, TKey> write, SupabaseLiveSync<TRow, TKey>.Ticket ticket)
-        {
-            if (write.IsRead && !target.IsPublic)
-            {
-                target.ApplyWrite(write.Subject, write.Writes, write.Start, write.End, ticket);
-            }
-            else
-            {
-                target.ReadAgain(write.Writes.Select(static w => w.Key), ticket);
-            }
-        }
+        static Task Done(TimeSpan timeout, CancellationToken cancellationToken) => Task.CompletedTask;
     }
-
-    /// <summary>Rows a handler got from the server itself.</summary>
-    internal static Sent<TRow, TKey> FromHandler<TRow, TKey>(object context, IReadOnlyList<SupabaseWrite<TRow, TKey>> writes)
-        where TRow : notnull
-        where TKey : notnull =>
-
-        Starts.TryGetValue(context, out var start)
-            ? new(writes, true, start.Subject, start.At, PostgrestClock.Next(), null)
-            : throw new InvalidOperationException("Server rows can only be applied while the table's own handler runs.");
 
     internal static SupabaseLiveSync<TRow, TKey> Target<TRow, TKey>(object? fence)
         where TRow : notnull
         where TKey : notnull =>
         fence as SupabaseLiveSync<TRow, TKey>
         ?? throw new InvalidOperationException($"The {typeof(TRow).Name} table doesn't read from Supabase.");
+}
+
+/// <summary>An accepted write on its way into the synced rows.</summary>
+internal sealed class SupabaseDirectWrite<TRow, TKey>(
+    SupabaseLiveSync<TRow, TKey> target, SupabaseWrites.Sent<TRow, TKey> sent, CancellationToken cancellationToken = default) : ILiveDirectWrite
+    where TRow : notnull
+    where TKey : notnull
+{
+    // It is asked for while the rows are being delivered, which can be before Deliver returns.
+    private readonly SupabaseLiveSync<TRow, TKey>.Ticket _ticket = new();
+
+    public bool IsDelivered => _ticket.IsDelivered;
+
+    public Func<TimeSpan, CancellationToken, Task>? Deliver()
+    {
+        if (sent.IsRead && !target.IsPublic)
+        {
+            target.ApplyWrite(sent.Subject, sent.Writes, sent.Start, sent.End, _ticket);
+        }
+        else
+        {
+            target.ReadAgain(sent.Writes.Select(static w => w.Key), _ticket);
+        }
+
+        return _ticket.Done.Task.IsCompletedSuccessfully ? null : WaitAsync;
+    }
+
+    private async Task WaitAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        try
+        {
+            await _ticket.Done.Task.WaitAsync(timeout, target.Time, ct).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // The server has the write. Whatever keeps it from being read back, undoing it on screen would be wrong.
+        catch (Exception ex) when (ex is not LiveContextChangedException && !ct.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            if (!target.IsPublic)
+            {
+                target.KeepAccepted(sent.Subject, sent.Writes);
+            }
+        }
+    }
 }

@@ -817,6 +817,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
+    public object? BeginWrites()
+    {
+        object? fence;
+        using (_scope.Enter())
+        {
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
+        }
+
+        return (fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
+    }
+
     public Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken) =>
         WaitForTokenAsync([transaction], token, cancellationToken);
 

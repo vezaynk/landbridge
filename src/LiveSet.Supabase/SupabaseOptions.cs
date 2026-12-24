@@ -18,7 +18,7 @@ public sealed class SupabaseOptions
     /// Returns the signed-in user's access token (a JWT), or <see langword="null"/> when signed out. Called with the
     /// table's scope before every request and on every heartbeat, so return a cached token and refresh it when it is
     /// about to expire. When the user changes, return the new user's token before the app announces the change. Tables marked
-    /// <see cref="SupabaseTableOptions{TRow}.Public"/> are read without it, but still written with it.
+    /// <see cref="LiveTableBuilder{TRow, TKey}.Public"/> are read without it, but still written with it.
     /// </summary>
     public Func<IServiceProvider, CancellationToken, ValueTask<string?>>? AccessToken { get; set; }
 

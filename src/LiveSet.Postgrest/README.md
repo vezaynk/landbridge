@@ -8,10 +8,10 @@ builder.Services.AddLiveSet()
     .AddPostgrest(o =>
     {
         o.Url = new Uri("https://api.example.com/");
-        o.AccessToken = (request, ct) => request.Services.GetRequiredService<MySession>().GetAccessTokenAsync(ct);
+        o.AccessToken = (sp, ct) => sp.GetRequiredService<MySession>().GetAccessTokenAsync(ct);
     })
     .AddTable<Todo, Guid>(t => t.Id, t => t
-        .Postgrest("todos", AppJson.Default.Todo, fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)))
+        .Postgrest("todos", AppJson.Default.Todo, o => o.PollInterval = TimeSpan.FromSeconds(30))
         .OnDemand());
 ```
 

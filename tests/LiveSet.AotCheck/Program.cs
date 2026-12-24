@@ -71,7 +71,7 @@ services.AddLiveSet()
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
     .AddTable<Memo, int>(row => row.Id, table => table.IndexedDB("memos", AotJson.Default.Memo))
     .AddTable<PullItem, int>(row => row.Id, table => table
-        .Fetch((_, _) => Task.FromResult<IEnumerable<PullItem>>([new PullItem(1, "pulled")]), refetchAfterMutations: false)
+        .Fetch((_, _) => Task.FromResult<IEnumerable<PullItem>>([new PullItem(1, "pulled")]), o => o.RefreshAfterMutations = false)
         .OnInsert(ctx =>
         {
             ctx.WriteUpsert(ctx.Modified! with { Text = ctx.Modified.Text.ToUpperInvariant() });
@@ -107,7 +107,7 @@ services.AddLiveSet()
             return Task.FromResult(res);
         })
         .Public())
-    .AddTable<ShapeProbe, int>(row => row.Id, table => table.Shape(new ShapeDefinition<ShapeProbe>("shape_probe")))
+    .AddTable<ShapeProbe, int>(row => row.Id, table => table.Electric(new ShapeDefinition<ShapeProbe>("shape_probe")))
     .AddAction<string>((label, tx) =>
     {
         var draftTable = tx.Table<Draft, int>();
