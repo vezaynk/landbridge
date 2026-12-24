@@ -80,7 +80,12 @@ public sealed class TunnelSpliceTests
     }
 
     [Fact]
-    public async Task AClientThatHasSentItsRequest_StillGetsTheResponse()
+    public void AnOriginMayTakeMinutesToAnswer() => Assert.True(TunnelSplice.DefaultLinger >= TimeSpan.FromMinutes(5));
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1_000)]
+    public async Task AClientThatHasSentItsRequest_StillGetsTheResponse(int thinkingMs)
     {
         // As `nc` does: it closes its sending side at once and waits for the answer.
         var (client, left) = await TcpPairAsync();
@@ -94,6 +99,7 @@ public sealed class TunnelSpliceTests
             client.Client.Shutdown(SocketShutdown.Send);
             Assert.Equal("request", await ReadAllAsync(originStream));
 
+            await Task.Delay(thinkingMs);
             await originStream.WriteAsync("response"u8.ToArray());
             origin.Client.Shutdown(SocketShutdown.Send);
             Assert.Equal("response", await ReadAllAsync(clientStream));
