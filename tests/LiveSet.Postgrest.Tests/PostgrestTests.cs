@@ -70,10 +70,7 @@ public sealed class PostgrestTests
     {
         await using var app = new App();
         app.Server.KeyColumns["todo_tags"] = ["todo_id", "tag_id"];
-        app.Server.Set("todo_tags", [.. Enumerable.Range(0, 20).Select(i => new JsonObject
-        {
-            ["todo_id"] = i / 5, ["tag_id"] = new Guid(i % 5, 0, 0, new byte[8]).ToString(), ["note"] = null, ["version"] = 1,
-        })]);
+        app.Server.Set("todo_tags", [.. Enumerable.Range(0, 20).Select(i => TagRow(i / 5, i % 5))]);
         app.Server.MaxRows = 3;
         var table = app.Tags;
         using var rows = table.Connect().AsObservableCache();
@@ -109,6 +106,25 @@ public sealed class PostgrestTests
         await Eventually(() => byKey.Count == 1000);
         Assert.Equal(app.Server.Requests.Count, app.Server.Requests.Select(r => r.Url).Distinct().Count());
     }
+
+    [Fact]
+    public async Task ARowWhoseKeyChangesInOneOfItsColumnsIsNotMissed()
+    {
+        await using var app = new App(tags: t => t.OnDemand());
+        app.Server.KeyColumns["todo_tags"] = ["todo_id", "tag_id"];
+        app.Server.Set("todo_tags", [.. Enumerable.Range(1, 1000).Select(i => TagRow(i, i))]);
+        var first = app.Server.Hold(r => r.IsRead);
+        int[] todos = [.. Enumerable.Range(1, 1000)];
+        using var some = app.Tags.Where(t => todos.Contains(t.TodoId)).AsObservableCache();
+        await first.Run();
+        app.Server.Update("todo_tags", r => r["todo_id"]!.GetValue<int>() == 1000, r => r["todo_id"] = 1);
+        await first.Release();
+        await Eventually(() => some.Count == 1000);
+        Assert.True(some.Lookup((1, new Guid(1000, 0, 0, new byte[8]))).HasValue);
+    }
+
+    private static JsonObject TagRow(int todo, int tag) =>
+        new() { ["todo_id"] = todo, ["tag_id"] = new Guid(tag, 0, 0, new byte[8]).ToString(), ["note"] = null, ["version"] = 1 };
 
     [Fact]
     public async Task ARowThatOnlyTheFirstPassSawIsLookedUp()
@@ -367,7 +383,8 @@ public sealed class PostgrestTests
         private readonly AsyncServiceScope _scope;
 
         public App(
-            Action<LiveTableBuilder<Todo, int>>? todos = null, Action<LiveFetchOptions>? fetch = null, Action<LiveTableBuilder<Document, int>>? documents = null)
+            Action<LiveTableBuilder<Todo, int>>? todos = null, Action<LiveFetchOptions>? fetch = null, Action<LiveTableBuilder<Document, int>>? documents = null,
+            Action<LiveTableBuilder<TodoTag, (int TodoId, Guid TagId)>>? tags = null)
         {
             var services = new ServiceCollection();
             services.AddLogging();
@@ -392,8 +409,11 @@ public sealed class PostgrestTests
                     t.Postgrest("documents", TestJson.Default.Document);
                     documents?.Invoke(t);
                 })
-                .AddTable<TodoTag, (int TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), t => t
-                    .Postgrest("todo_tags", TestJson.Default.TodoTag, o => o.ReadOnlyColumns(x => x.Version)));
+                .AddTable<TodoTag, (int TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), t =>
+                {
+                    t.Postgrest("todo_tags", TestJson.Default.TodoTag, o => o.ReadOnlyColumns(x => x.Version));
+                    tags?.Invoke(t);
+                });
             _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
             _scope = _provider.CreateAsyncScope();
         }

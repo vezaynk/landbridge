@@ -62,7 +62,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
         }
 
         // A row can move from a part still to come into one already read, and be in neither answer. Without events to tell,
-        // read once more, and look up by key what only the first pass saw. A key can't move.
+        // read once more, and look up by key what only the first pass saw. A key can't move, but one column of several can.
         var rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
         if (!AreSplitByKey(parts) && !hasEvents())
         {
@@ -105,7 +105,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     {
         var first = ((LiveWhereAnd)parts[0]!).Clauses;
         return parts.All(part => ((LiveWhereAnd)part!).Clauses.Zip(first).All(pair =>
-            ReferenceEquals(pair.First, pair.Second) || pair.First is LiveWhereIn list && table.Contract.KeyColumns.Contains(list.Column)));
+            ReferenceEquals(pair.First, pair.Second) || pair.First is LiveWhereIn list && table.Contract.KeyColumns is [var key] && list.Column == key));
     }
 
     /// <summary>
