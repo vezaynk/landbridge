@@ -7,6 +7,7 @@ using LiveSet.Blazor;
 using LiveSet.BrowserStorage;
 using LiveSet.Fetch;
 using LiveSet.ElectricSql;
+using LiveSet.Supabase;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Components;
@@ -29,8 +30,20 @@ var services = new ServiceCollection();
 services.AddScoped(_ => new ComponentStatePersistenceManager(NullLogger<ComponentStatePersistenceManager>.Instance));
 services.AddScoped(sp => sp.GetRequiredService<ComponentStatePersistenceManager>().State);
 services.AddElectricSql(options => options.BaseUri = new Uri("http://127.0.0.1:9"));
+services.AddHttpClient(SupabaseLiveSetExtensions.HttpClientName).ConfigurePrimaryHttpMessageHandler(static () => new AotPostgrest());
 services.AddLiveSet()
     .AddBlazor()
+    .AddSupabase(o =>
+    {
+        // No server: the rows are read without a live subscription.
+        o.Url = new Uri("http://127.0.0.1:9");
+        o.ApiKey = "sb_publishable_aot";
+        o.ConnectWebSocket = static (_, _) => throw new InvalidOperationException("offline");
+        o.RealtimeGracePeriod = TimeSpan.FromMilliseconds(1);
+    })
+    .AddTable<SupabaseItem, Guid>(row => row.Id, table => table
+        .Supabase("items", AotJson.Default.SupabaseItem, o => o.ReadOnlyColumns(row => row.Version))
+        .OnDemand())
     .AddTable<Item, int>(row => row.Id, table => table
         .InMemory(items)
         .AddIndex(row => row.ProjectId)
@@ -267,6 +280,21 @@ using (var pullCache = pulled.Connect().AsObservableCache())
     }
 }
 
+var supabaseItems = scope.ServiceProvider.GetRequiredService<ILiveTable<SupabaseItem, Guid>>();
+using (var supabaseCache = supabaseItems.Where(row => row.Text != null && row.Rank >= 1).OrderBy(row => row.Rank).AsObservableCache())
+{
+    for (var i = 0; i < 500 && supabaseCache.Count == 0; i++)
+    {
+        await Task.Delay(10);
+    }
+
+    await supabaseItems.Update(SupabaseItem.First, row => row with { Text = "changed" }).IsPersisted;
+    if (supabaseCache.Lookup(SupabaseItem.First).Value is not { Text: "changed", Rank: 1, Version: 2 })
+    {
+        throw new InvalidOperationException("Supabase table failed under Native AOT.");
+    }
+}
+
 var notes = scope.ServiceProvider.GetRequiredService<ILiveTable<Note, int>>();
 using var noteCache = notes.Connect().AsObservableCache();
 await notes.Batch(b =>
@@ -458,6 +486,28 @@ internal sealed record Memo(int Id, string Text);
 
 internal sealed record PullItem(int Id, string Text);
 
+internal sealed record SupabaseItem([property: JsonPropertyName("id")] Guid Id, [property: JsonPropertyName("text")] string? Text, [property: JsonPropertyName("rank")] int Rank, [property: JsonPropertyName("version")] int Version)
+{
+    public static readonly Guid First = new("00000000-0000-0000-0000-000000000001");
+}
+
+internal sealed class AotPostgrest : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var isWrite = request.Method == HttpMethod.Patch;
+        if (isWrite && await request.Content!.ReadAsStringAsync(cancellationToken) != "{\"text\":\"changed\"}")
+        {
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
+        }
+
+        var row = $"[{{\"id\":\"{SupabaseItem.First}\",\"text\":\"{(isWrite ? "changed" : "one")}\",\"rank\":1,\"version\":{(isWrite ? 2 : 1)}}}]";
+        var response = new HttpResponseMessage { Content = new StringContent(row) };
+        response.Content.Headers.TryAddWithoutValidation("Content-Range", "0-0/1");
+        return response;
+    }
+}
+
 internal sealed record SubsetPullItem(
     [property: JsonPropertyName("id")] int Id,
     [property: JsonPropertyName("text")] string Text,
@@ -468,6 +518,7 @@ internal sealed record SubsetPullItem(
 [JsonSerializable(typeof(Note))]
 [JsonSerializable(typeof(Memo))]
 [JsonSerializable(typeof(SubsetPullItem))]
+[JsonSerializable(typeof(SupabaseItem))]
 internal sealed partial class AotJson : JsonSerializerContext;
 
 internal sealed class AotSeededComponent : LiveComponentBase
