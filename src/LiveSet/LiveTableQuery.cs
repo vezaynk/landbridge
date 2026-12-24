@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.Linq.Expressions;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Runtime.CompilerServices;
 using DynamicData;
 
 namespace LiveSet;
@@ -125,6 +127,39 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             : _reactiveWhere.InScope(QueryScope).CombineLatest(predicates.InScope(QueryScope), CombineNullablePredicates);
         return new LiveTableQuery<TRow, TKey>(_table, _where, _inMemoryFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, nextReactiveWhere);
     }
+
+    private const string DelegateWhere =
+        "Where on a table query needs a lambda or an Expression<Func<...>>, so the source can run it before Take and Skip. For a delegate, use Filter(...).";
+
+    // LiveStream.Where takes delegates and runs after Take and Skip, so without these a delegate would filter the cut page.
+    // The priority keeps lambdas on the overloads above.
+
+    /// <summary>Not available: <see cref="Where(Expression{Func{TRow, bool}})"/> takes an expression. Use <see cref="Filter(Func{TRow, bool})"/>.</summary>
+    [Obsolete(DelegateWhere, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [OverloadResolutionPriority(-1)]
+    public LiveTableQuery<TRow, TKey> Where(Func<TRow, bool> predicate) => throw new NotSupportedException(DelegateWhere);
+
+    /// <inheritdoc cref="Where(Func{TRow, bool})"/>
+    [Obsolete(DelegateWhere, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [OverloadResolutionPriority(-1)]
+    public LiveTableQuery<TRow, TKey> Where<TVar>(IObservable<TVar> variable, Func<TRow, TVar, bool> predicate) =>
+        throw new NotSupportedException(DelegateWhere);
+
+    /// <inheritdoc cref="Where(Func{TRow, bool})"/>
+    [Obsolete(DelegateWhere, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [OverloadResolutionPriority(-1)]
+    public LiveTableQuery<TRow, TKey> Where<T1, T2>((IObservable<T1> First, IObservable<T2> Second) variables, Func<TRow, T1, T2, bool> predicate) =>
+        throw new NotSupportedException(DelegateWhere);
+
+    /// <inheritdoc cref="Where(Func{TRow, bool})"/>
+    [Obsolete(DelegateWhere, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [OverloadResolutionPriority(-1)]
+    public LiveTableQuery<TRow, TKey> Where<T1, T2, T3>((IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables, Func<TRow, T1, T2, T3, bool> predicate) =>
+        throw new NotSupportedException(DelegateWhere);
 
     /// <summary>
     /// Adds a client-side C# delegate filter to this table query without changing the pushed-down <see cref="LiveSubset"/>

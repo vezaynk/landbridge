@@ -143,6 +143,17 @@ public sealed class QueryOrderAndRegistrationTests
         Add(t => t.Local());
     }
 
+    /// <summary>A stream's <c>Where</c> would take the delegate and filter the rows that Take left.</summary>
+    [Fact]
+    public void ADelegateInWhereDoesNotCompile()
+    {
+        var delegates = typeof(LiveTableQuery<Item, int>).GetMethods()
+            .Where(m => m.Name == "Where" && m.GetParameters()[^1].ParameterType.Name.StartsWith("Func", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(4, delegates.Length);
+        Assert.All(delegates, m => Assert.True(m.GetCustomAttributes(typeof(ObsoleteAttribute), false).Cast<ObsoleteAttribute>().Single().IsError));
+    }
+
     [Fact]
     public void ATableHasOneSource()
     {
