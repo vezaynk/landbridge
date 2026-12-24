@@ -46,9 +46,11 @@ else { @foreach (var todo in _todos) { <TodoRow Todo="todo" /> } }
 }
 ```
 
-The query is rebuilt only when `dependencies` changes, and ends with the component. The same methods can be called in the
-markup, hook style, where every render's call returns the same query. Do that for a query that depends on another query's
-rows (the answers of the selected scan): new rows render the component but don't run `OnParametersSet`.
+The query is rebuilt only when `dependencies` changes, and ends with the component. For a query that depends on another
+query's rows (the answers of the selected scan), use a child component that takes the value as a parameter: new rows
+render the parent but don't run its `OnParametersSet`.
+
+The same methods can be called in the markup, hook style, where every render's call returns the same query:
 
 ```razor
 @inherits LiveComponentBase

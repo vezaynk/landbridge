@@ -501,20 +501,12 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 - Check `Error` before `IsLoading`: a query whose first load fails keeps `IsLoading` set, because it has nothing to show and the source may still recover.
 - The `null` check matters if the component also has an `OnInitializedAsync` that awaits something: Blazor then renders once before `OnParametersSet` runs.
 
-**A query that depends on another query's rows** goes in the markup, not in `OnParametersSet`. When a query's rows change, Blazor renders the component but does not run `OnParametersSet`, so a field query made there would keep following the old row. Rendering is what runs again, so work out the selection and make the dependent query there, with the value it depends on in `dependencies`:
+**A query that depends on another query's rows** (the answers of the selected scan) goes in a child component that takes the value as a parameter. When a query's rows change, Blazor renders the component but does not run its `OnParametersSet`, so a field query made there would keep following the old row. The child's `OnParametersSet` does run, because the render passes it the new value:
 
 ```razor
-@{
-    var scan = _scans?.FirstOrDefault(s => s.Id == _selectedId) ?? _scans?.FirstOrDefault();
-}
-@if (scan is not null)
-{
-    var runId = scan.RunId;
-    var answers = LiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
-    @if (answers.Error is { } error) { <p>Couldn't load: @error.Message</p> }
-    else if (answers.IsLoading) { <p>Loading…</p> }
-    else { @foreach (var answer in answers) { <AnswerRow Answer="answer" /> } }
-}
+@* ScansPage.razor *@
+@{ var scan = _scans?.FirstOrDefault(s => s.Id == _selectedId) ?? _scans?.FirstOrDefault(); }
+@if (scan is not null) { <RunAnswers RunId="scan.RunId" /> }
 
 @code {
     private LiveQuery<Scan>? _scans;
@@ -524,7 +516,7 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 }
 ```
 
-`answers` follows the selection, a new `RunId` on the selected scan, and the scan being deleted. While none of these change, every render gets the same query back. The rule of thumb: a field for what depends on nothing or on parameters, the markup for what depends on other rows.
+`RunAnswers` is the component above. It follows the selection and a new `RunId` on the selected scan, keeps its query while neither changes, and ends it when the scan is deleted.
 
 **Shorthand: query in the markup.** The same methods can be called while rendering. Every render makes the call again, and LiveSet recognises it by its place in the source and returns the same query. `UseReactiveVar(_search)` does the same for a plain field or parameter.
 
@@ -534,6 +526,8 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
     var answers = LiveQuery(() => Answers.Where(a => a.Text.Contains(search.Value)));
 }
 ```
+
+This also works for a query that depends on another query's rows, with the value in `dependencies`. One difference from a child component: a call skipped by an `@if` doesn't end its query. The last one stays subscribed, and an on-demand table keeps its rows synced, until the component is gone or the call runs with new `dependencies`.
 
 It is shorter, with rules of its own (see *Call-site identity* below). The two styles can be mixed in one component.
 

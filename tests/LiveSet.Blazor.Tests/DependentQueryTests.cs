@@ -6,7 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Blazor.Tests;
 
-/// <summary>A query that depends on another query's rows, made while rendering as the guide shows.</summary>
+/// <summary>A query that depends on another query's rows: in a child component, or made while rendering, as the guide shows.</summary>
 public sealed class DependentQueryTests : IAsyncDisposable
 {
     private readonly BunitContext _ctx = new();
@@ -16,9 +16,11 @@ public sealed class DependentQueryTests : IAsyncDisposable
     public ValueTask DisposeAsync() => _ctx.DisposeAsync();
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task FollowsTheOtherQuerysRows_AndTheSelection(bool onDemand)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task FollowsTheOtherQuerysRows_AndTheSelection(bool onDemand, bool inMarkup)
     {
         _ctx.Services.AddLiveSet().AddBlazor()
             .AddTable<Scan, int>(r => r.Id, t => t.InMemory(_scans))
@@ -33,7 +35,7 @@ public sealed class DependentQueryTests : IAsyncDisposable
         _answers.Default.Reset([new(1, 10), new(2, 20), new(3, 30)]);
 
         // No scans yet: nothing is selected, and nothing is asked for.
-        var cut = _ctx.Render<ScansPage>();
+        var cut = _ctx.Render<ScansPage>(p => p.Add(x => x.InMarkup, inMarkup));
         Assert.Equal("none", cut.Markup);
         Assert.Empty(_answers.Default.ActiveSubsets);
 
@@ -59,6 +61,15 @@ public sealed class DependentQueryTests : IAsyncDisposable
 
         _scans.Default.Delete(1);
         cut.WaitForAssertion(() => Assert.Equal("none", cut.Markup));
+        if (onDemand && inMarkup)
+        {
+            // Skipping the call doesn't end the query, as the guide says: only the component does.
+            Assert.Single(_answers.Default.ActiveSubsets);
+        }
+        else
+        {
+            Assert.True(SpinWait.SpinUntil(() => _answers.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(30)));
+        }
 
         await _ctx.DisposeComponentsAsync();
         Assert.True(SpinWait.SpinUntil(() => _answers.Default.ActiveSubsets.Count == 0, TimeSpan.FromSeconds(30)));
@@ -72,7 +83,7 @@ public sealed class DependentQueryTests : IAsyncDisposable
             .AddTable<Answer, int>(r => r.Id, t => t.InMemory(_answers));
         _answers.Default.Reset([new(1, 10)]);
         _scans.Default.Reset([new(1, 10)]);
-        var cut = _ctx.Render<ScansPage>();
+        var cut = _ctx.Render<ScansPage>(p => p.Add(x => x.InMarkup, true));
         cut.WaitForAssertion(() => Assert.Equal("scan=1 answers=1", cut.Markup));
         var query = cut.Instance.Answers;
 
@@ -94,6 +105,9 @@ public sealed class DependentQueryTests : IAsyncDisposable
 
         [Inject]
         private ILiveTable<Answer, int> AnswerTable { get; set; } = default!;
+
+        [Parameter]
+        public bool InMarkup { get; set; }
 
         public LiveQuery<Scan>? Scans { get; private set; }
 
@@ -120,10 +134,39 @@ public sealed class DependentQueryTests : IAsyncDisposable
                 return;
             }
 
+            builder.AddContent(1, $"scan={selected.Id} answers=");
+            if (!InMarkup)
+            {
+                builder.OpenComponent<RunAnswers>(2);
+                builder.AddComponentParameter(3, nameof(RunAnswers.RunId), selected.RunId);
+                builder.CloseComponent();
+                return;
+            }
+
             var runId = selected.RunId;
             var answers = LiveQuery(() => AnswerTable.Where(a => a.RunId == runId), dependencies: runId);
             Answers = answers;
-            builder.AddContent(1, $"scan={selected.Id} answers={string.Join(',', answers.Select(a => a.Id))}");
+            builder.AddContent(4, string.Join(',', answers.Select(a => a.Id)));
         }
+    }
+
+    public sealed class RunAnswers : LiveComponentBase
+    {
+        private LiveQuery<Answer>? _answers;
+
+        [Inject]
+        private ILiveTable<Answer, int> Answers { get; set; } = default!;
+
+        [Parameter, EditorRequired]
+        public int RunId { get; set; }
+
+        protected override void OnParametersSet()
+        {
+            var runId = RunId;
+            _answers = LiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
+        }
+
+        protected override void BuildRenderTree(RenderTreeBuilder builder) =>
+            builder.AddContent(0, string.Join(',', _answers!.Select(a => a.Id)));
     }
 }

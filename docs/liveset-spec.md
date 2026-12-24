@@ -511,7 +511,8 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   `LiveStream`, `LiveIndex<TRow, TValue>`, `LiveIndexMatch<TRow, TValue>`, `ReactiveVar<T>`, `IObservable<T>`, DynamicData caches/lists, and observable status
   members such as `IsSyncedChanged` / `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when
   subscribed directly, whereas synchronous snapshot reads (`Value`, `IsSynced`, `PendingCount`, `Error`) warn unless
-  listed in `dependencies`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
+  listed in `dependencies`, and so does reading a `LiveQuery` as a list (enumerating, indexing, LINQ), which reads its
+  `Items`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
   parameters whose scope contains the binder and that are never reassigned are exempt too: they outlive its queries.
 - **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
   statement; a discard (`_ =`) is silent.
