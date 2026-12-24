@@ -104,8 +104,11 @@ internal sealed class Host : IDisposable
         var set = collection.AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t =>
             {
-                t.InMemory(todos);
                 configure?.Invoke(t);
+                if (t.Options.SourceFactory is null)
+                {
+                    t.InMemory(todos);
+                }
             })
             .AddTable<Project, int>(p => p.Id, t =>
             {

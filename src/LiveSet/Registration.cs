@@ -105,7 +105,7 @@ public sealed class LiveSetBuilder
         if (builder.Options.SourceFactory is null)
         {
             var label = name is null ? typeof(TRow).Name : $"{typeof(TRow).Name} ('{name}')";
-            throw new InvalidOperationException($"The LiveSet table for {label} has no source. Call Source(...), or a connector's Shape(...).");
+            throw new InvalidOperationException($"The LiveSet table for {label} has no source. Call a connector, such as Fetch(...), Supabase(...), Shape(...) or Local(...), or Source(...).");
         }
 
         if (builder.Options.IsBuiltInLocalPersistence && builder.Options.SyncMode != LiveSyncMode.Eager)
@@ -171,9 +171,16 @@ public sealed class LiveTableBuilder<TRow, TKey>
     /// circuit, WebAssembly app or test scope holds its own rows. A source may share work between scopes itself (the
     /// Electric client shares one stream per shape).
     /// </summary>
+    /// <exception cref="InvalidOperationException">The table already has a source: connectors call this too.</exception>
     public LiveTableBuilder<TRow, TKey> Source(Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory)
     {
         ArgumentNullException.ThrowIfNull(factory);
+        if (Options.SourceFactory is not null)
+        {
+            throw new InvalidOperationException(
+                $"The LiveSet table for {typeof(TRow).Name} already has a source. A table reads from one place: call one connector (Fetch, Supabase, Shape, Local, ...) or Source(...), once.");
+        }
+
         Options.SourceFactory = factory;
         return this;
     }
@@ -194,7 +201,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnInsert = handler;
-        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -203,7 +209,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnUpdate = handler;
-        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -212,7 +217,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnDelete = handler;
-        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 
@@ -225,7 +229,6 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnBatch = handler;
-        Options.IsBuiltInLocalPersistence = false;
         return this;
     }
 

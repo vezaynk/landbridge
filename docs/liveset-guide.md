@@ -212,6 +212,8 @@ var fuzzyMatches = issues
     .Filter(i => FuzzyMatcher.Matches(i.Title, searchText));  // evaluated strictly in memory
 ```
 
+Both take reactive values, anywhere in the query: `.Where(search, (i, s) => i.Title == s)` is sent to the server and asked for again when `search` changes, and `.Filter(search, (i, s) => ...)` runs in memory.
+
 When `.Filter(...)` is attached to a `LiveTableQuery`, LiveSet automatically withholds `Limit`/`Offset` from the server subset request so client filtering runs *before* Top-N slicing.
 
 ### Runtime Expression Streams & Filter ASTs

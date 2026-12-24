@@ -137,20 +137,25 @@ internal sealed class PreparedPredicate<TRow>
             []);
     }
 
-    public PreparedPredicate<TRow> And(Expression<Func<TRow, bool>> next)
+    /// <summary>Both conditions, with the variables of both.</summary>
+    public PreparedPredicate<TRow> And(PreparedPredicate<TRow> next)
     {
         ArgumentNullException.ThrowIfNull(next);
-        var reboundNext = ParameterRebinder.Replace(next.Body, next.Parameters[0], _rowParam);
-        var combinedBody = Expression.AndAlso(_body, reboundNext);
-
-        var existingExplicit = new List<(ParameterExpression Param, IObservable<object?> Stream, IReactiveVar? Var)>();
-        foreach (var (param, slot) in _paramSlots.OrderBy(static kv => kv.Value))
+        var body = ParameterRebinder.Replace(next._body, next._rowParam, _rowParam);
+        var variables = ExplicitVariables().ToList();
+        foreach (var (param, stream, reactiveVar) in next.ExplicitVariables())
         {
-            existingExplicit.Add((param, _streams[slot], _initialVars[slot]));
+            // The same expression can be used twice with different variables, so its parameters can't be shared.
+            var own = Expression.Parameter(param.Type, param.Name);
+            body = ParameterRebinder.Replace(body, param, own);
+            variables.Add((own, stream, reactiveVar));
         }
 
-        return Build(_rowParam, combinedBody, [.. existingExplicit], []);
+        return Build(_rowParam, Expression.AndAlso(_body, body), [.. variables], []);
     }
+
+    private IEnumerable<(ParameterExpression Param, IObservable<object?> Stream, IReactiveVar? Var)> ExplicitVariables() =>
+        _paramSlots.OrderBy(static kv => kv.Value).Select(kv => (kv.Key, _streams[kv.Value], _initialVars[kv.Value]));
 
     public BoundPredicate<TRow> Bind(
         object?[] snapshot,
