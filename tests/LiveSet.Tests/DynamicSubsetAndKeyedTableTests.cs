@@ -152,13 +152,13 @@ public sealed class DynamicSubsetAndKeyedTableTests
                 && (string?)e.Fields.GetValueOrDefault("tag") == "erp"
                 && (string?)e.Fields.GetValueOrDefault("tag", default) == "erp")
             .OrderBy(e => (string?)e.Fields["rank"])
-            .Limit(2);
+            .Take(2);
 
         var translated = linqQuery.TranslateCurrentSubset();
         Assert.Equal(2, translated.Limit);
         Assert.Equal(["rank", "Id"], translated.OrderBy.Select(static o => o.Column));
 
-        var idOrderSlice = table.OrderBy(e => e.Id).Limit(2).TranslateCurrentSubset();
+        var idOrderSlice = table.OrderBy(e => e.Id).Take(2).TranslateCurrentSubset();
         Assert.Equal(2, idOrderSlice.Limit);
         Assert.Equal(["Id"], idOrderSlice.OrderBy.Select(static o => o.Column));
 
@@ -250,7 +250,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<DynamicEntity, string>>();
 
         // Without TrustSourceOrdering, string-keyed tables withhold server Limit/Offset for both LINQ and direct LiveSubset queries.
-        var linqTranslated = table.OrderBy(e => (string?)e.Fields["rank"]).Limit(1).TranslateCurrentSubset();
+        var linqTranslated = table.OrderBy(e => (string?)e.Fields["rank"]).Take(1).TranslateCurrentSubset();
         Assert.Null(linqTranslated.Limit);
 
         var directQuery = table.Query(new LiveSubset(
@@ -411,7 +411,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
         // 1. Enum `Stage > Draft`: source compares enum string names ("Beta" < "Draft" and "Active" < "Draft" and "Closed" < "Draft"!).
         //    Direct Query(LiveSubset) must broaden `Stage > Draft` out of the pushed Where and withhold Limit=1, returning Beta (Id=4)
         //    just like LINQ Where!
-        var linqEnumTop = table.Where(e => e.Stage > BadlyNamedStage.Draft).OrderBy(e => e.Priority).Limit(1);
+        var linqEnumTop = table.Where(e => e.Stage > BadlyNamedStage.Draft).OrderBy(e => e.Priority).Take(1);
         var directEnumTop = table.Query(new LiveSubset(
             where: LiveWhereNode.Compare(nameof(RelationalFilterEntity.Stage), LiveComparisonOperator.GreaterThan, BadlyNamedStage.Draft, columnCanBeNull: false),
             orderBy: [new LiveOrderClause(nameof(RelationalFilterEntity.Priority), LiveSortDirection.Ascending)],

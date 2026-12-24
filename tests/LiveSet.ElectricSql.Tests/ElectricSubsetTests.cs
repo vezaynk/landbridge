@@ -226,7 +226,7 @@ public sealed class ElectricSubsetTests
         var t1 = scope1.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
         var t2 = scope2.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
 
-        var q1Stream = t1.Where(r => r.Status == "busy" && r.ActiveCount >= 2).OrderByDescending(r => r.ActiveCount).Limit(5);
+        var q1Stream = t1.Where(r => r.Status == "busy" && r.ActiveCount >= 2).OrderByDescending(r => r.ActiveCount).Take(5);
         var q1Status = Assert.Single(q1Stream.Sources);
         using var c1 = q1Stream.AsObservableCache();
 
@@ -240,7 +240,7 @@ public sealed class ElectricSubsetTests
         Assert.Equal("5", snapReq["subset__limit"]);
 
         // Scope 2 subscribes to the identical subset -> collapses onto the shared coordinator with ZERO new snapshot HTTP calls!
-        using var c2 = t2.Where(r => r.Status == "busy" && r.ActiveCount >= 2).OrderByDescending(r => r.ActiveCount).Limit(5).AsObservableCache();
+        using var c2 = t2.Where(r => r.Status == "busy" && r.ActiveCount >= 2).OrderByDescending(r => r.ActiveCount).Take(5).AsObservableCache();
         await TestExtensions.WaitUntilAsync(() => c2.Count == 1);
         Assert.Single(snapshotRequests);
 
@@ -471,8 +471,8 @@ public sealed class ElectricSubsetTests
 
         // 1. Where(Status == "busy") initially sees [busyTop, busyNext]; idlePromoted is outside the snapshot.
         using var allBusy = table.Where(r => r.Status == "busy").AsObservableCache();
-        // 2. Windowed OrderByDescending(ActiveCount).Limit(1) initially sees only [busyTop].
-        using var topBusy = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Limit(1).AsObservableCache();
+        // 2. Windowed OrderByDescending(ActiveCount).Take(1) initially sees only [busyTop].
+        using var topBusy = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Take(1).AsObservableCache();
 
         await TestExtensions.WaitUntilAsync(() => allBusy.Count == 2 && topBusy.Count == 1);
         Assert.Equal(busyTop, topBusy.Items.Single().Id);
@@ -484,9 +484,9 @@ public sealed class ElectricSubsetTests
         await TestExtensions.WaitUntilAsync(() => allBusy.Count == 3 && allBusy.Lookup(idlePromoted).HasValue);
         Assert.Equal("was-idle", allBusy.Lookup(idlePromoted).Value.Label);
 
-        // 3. Mount an Offset(1).Limit(1) page over [busyTop(10), busyNext(5), idlePromoted(1)]:
+        // 3. Mount an Offset(1).Take(1) page over [busyTop(10), busyNext(5), idlePromoted(1)]:
         // its snapshot contains ONLY [busyNext], so busyTop is before the Offset page and NOT in its slot.ElectricKeys!
-        using var secondBusyPage = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Offset(1).Limit(1).AsObservableCache();
+        using var secondBusyPage = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Skip(1).Take(1).AsObservableCache();
         await TestExtensions.WaitUntilAsync(() => secondBusyPage.Count == 1 && secondBusyPage.Items.Single().Id == busyNext);
 
         // Deleting busyTop (before the Offset page) refreshes BOTH topBusy -> [busyNext] AND secondBusyPage -> [idlePromoted]!
@@ -637,7 +637,7 @@ public sealed class ElectricSubsetTests
         await using var scope = sp.CreateAsyncScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>();
 
-        using var top1 = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Limit(1).AsObservableCache();
+        using var top1 = table.Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Take(1).AsObservableCache();
         await TestExtensions.WaitUntilAsync(() => top1.Count == 1);
 
         // 1. Primary-key tie-break picked idLow (not idHigh)!
@@ -789,7 +789,7 @@ public sealed class ElectricSubsetTests
 
         static LiveTableQuery<FakeRunnerRow, Guid> Top(AsyncServiceScope scope, int offset) => scope.ServiceProvider
             .GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>()
-            .Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Offset(offset).Limit(1);
+            .Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Skip(offset).Take(1);
     }
 
     [Fact]

@@ -37,7 +37,7 @@ public sealed class PostgrestTests
         app.Server.MaxRows = 2;
         app.Server.EstimatedRows = 1;
         Fill(app, 9);
-        using var page = app.Todos.Where(t => t.ProjectId == 1).OrderByDescending(t => t.Id).Offset(1).Limit(5).AsObservableCache();
+        using var page = app.Todos.Where(t => t.ProjectId == 1).OrderByDescending(t => t.Id).Skip(1).Take(5).AsObservableCache();
         await Eventually(() => page.Keys.Order().SequenceEqual([4, 5, 6, 7, 8]));
         Assert.All(app.Server.Requests, r => Assert.Equal(("""(project_id.eq."1")""", "id.desc.nullslast"), (r.Filter, r.Query["order"])));
 
@@ -60,7 +60,7 @@ public sealed class PostgrestTests
         Assert.Equal(2500, some.Count);
 
         // A page is cut from all of them.
-        using var page = app.Todos.Where(t => ids.Contains(t.Id)).OrderByDescending(t => t.Id).Offset(1).Limit(3).AsObservableCache();
+        using var page = app.Todos.Where(t => ids.Contains(t.Id)).OrderByDescending(t => t.Id).Skip(1).Take(3).AsObservableCache();
         await Eventually(() => page.Keys.Order().SequenceEqual([2497, 2498, 2499]));
         Assert.All(app.Server.Requests, r => Assert.Equal(1, r.Query["and"].Split("in.(").Length - 1));
     }

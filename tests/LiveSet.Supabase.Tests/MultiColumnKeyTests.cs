@@ -96,7 +96,7 @@ public sealed class MultiColumnKeyTests
         }
 
         app.Server.Requests.Clear();
-        using var page = table.OrderByDescending(t => t.TodoId).Limit(3).AsObservableCache();
+        using var page = table.OrderByDescending(t => t.TodoId).Take(3).AsObservableCache();
         await Eventually(() => page.Count == 3);
         var request = Assert.Single(app.Server.Requests);
         Assert.Equal(("todo_id.desc.nullslast,tag_id.asc.nullsfirst", "3"), (request.Query["order"], request.Query["limit"]));

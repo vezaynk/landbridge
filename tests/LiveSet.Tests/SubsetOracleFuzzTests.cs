@@ -174,7 +174,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             // 3: De Morgan negation + untranslatable disjunct (||)
             3 => table.Where(r => !(r.Done && r.Title.Length > 5) || r.ProjectId == projectVar.Value),
             // 4: Ordered fluent query with pushed-down Offset + Limit windowing (relies on automatic primary-key tie-break for equal Value)!
-            4 => table.Where(r => r.ProjectId == projectVar.Value).OrderByDescending(r => r.Value).Offset(1).Limit(2),
+            4 => table.Where(r => r.ProjectId == projectVar.Value).OrderByDescending(r => r.Value).Skip(1).Take(2),
             // 5: Duplicate structurally-equal query on Scope B to stress cross-scope subset collapsing & late-joining snapshots!
             _ => table.Where(r => projectVar.Value == r.ProjectId && !r.Done),
         };

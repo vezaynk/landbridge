@@ -9,7 +9,7 @@ namespace LiveSet.ElectricSql;
 /// </summary>
 /// <typeparam name="TRow">The row type.</typeparam>
 /// <typeparam name="TKey">The table's key.</typeparam>
-public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
+internal sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
@@ -114,7 +114,7 @@ public sealed class ElectricLiveSourceFactory<TRow, TKey> : ILiveSourceFactory<T
         if (source.State is not ShapeDefinition<TRow> shape || shape.Options is null)
         {
             throw new ArgumentException(
-                $"The source '{source.Key}' carries no ShapeDefinition<{typeof(TRow).Name}>. Build Electric source refs with ElectricSourceKey.For.",
+                $"The source '{source.Key}' carries no ShapeDefinition<{typeof(TRow).Name}>. It was not made by .Electric(...).",
                 nameof(source));
         }
 

@@ -182,7 +182,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
     }
 
     [Fact]
-    public void UseLiveQuery_AutomaticallyInheritsFluentOrderByFromLiveTableQuery()
+    public void LiveQuery_AutomaticallyInheritsFluentOrderByFromLiveTableQuery()
     {
         _source.Default.Reset([
             new Item(1, "p1-first", ProjectId: 1),
@@ -203,7 +203,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
     }
 
     [Fact]
-    public void UseLiveQuery_ReactiveDirectSubset_PreservesAndUpdatesOrderBy_AndStringUseLiveRowPushesKeySubset()
+    public void LiveQuery_ReactiveDirectSubset_PreservesAndUpdatesOrderBy_AndStringUseLiveRowPushesKeySubset()
     {
         _source.Default.Reset([
             new Item(1, "low", ProjectId: 1),
@@ -245,7 +245,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
 
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
-            var project = UseReactiveVar(ProjectId);
+            var project = ReactiveVar(ProjectId);
             var query = Last = LiveQuery(() => Table.Where(r => r.ProjectId == project.Value));
             LoadingHistory.Add(query.IsLoading);
             ItemCountHistory.Add(query.Items.Count);

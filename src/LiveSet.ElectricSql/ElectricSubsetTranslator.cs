@@ -6,10 +6,10 @@ namespace LiveSet.ElectricSql;
 
 /// <summary>
 /// Translates a normalized <see cref="LiveSubset"/> into Electric's <see cref="SubsetParams"/> (<see cref="SubsetExpression"/>,
-/// parameterized <c>$n</c> bindings, <see cref="SubsetOrderBy"/>, <c>Limit</c>, and <c>Offset</c>), broadening conservatively
+/// parameterized <c>$n</c> bindings, <see cref="SubsetOrderBy"/>, <c>Take</c>, and <c>Skip</c>), broadening conservatively
 /// whenever a SQL construct could evaluate narrower than .NET semantics.
 /// </summary>
-public static class ElectricSubsetTranslator
+internal static class ElectricSubsetTranslator
 {
     /// <summary>
     /// Converts <paramref name="subset"/> into Electric <see cref="SubsetParams"/>. Returns <c>IsAlwaysEmpty = true</c> when

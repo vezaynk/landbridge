@@ -44,7 +44,7 @@ using var sub = todos.Subscribe(state => Render(state.Rows));  // every later ch
 After a write endpoint commits in Postgres and returns `pg_current_xact_id()`, await read-your-writes visibility directly:
 
 ```csharp
-await todos.WaitForTxIdAsync(txid, ct); // resolves once CurrentRows is at least as recent as that transaction
+await todos.WaitForTxAsync(txid, ct); // resolves once CurrentRows is at least as recent as that transaction
 ```
 
 Values are parsed using the shape's schema, so rows deserialize without `AllowReadingFromString` (see below).
@@ -69,7 +69,7 @@ Values are parsed using the shape's schema, so rows deserialize without `AllowRe
 | `isUpToDate`, `lastOffset`, `shapeHandle`, `isConnected`, `isLoading`, `lastSyncedAt`, `forceDisconnectAndRefresh` | same names as properties / `ForceDisconnectAndRefreshAsync` |
 | `new Shape(stream)`, `shape.rows`, `shape.currentRows`, `shape.subscribe` | `new Shape<TRow>(stream, typeInfo)`, `GetRowsAsync`, `CurrentRows`, `Subscribe`; also `IObservable<ShapeState<TRow>>` |
 | `getShapeStream`, `getShape`, `preloadShape` (React) | `IElectricClient.GetShapeStream`, `GetShape`, `PreloadShapeAsync` (+ `ShapeDefinition<TRow>`) |
-| `matchStream` / `txid` handoff | `WaitForTxIdAsync(ulong txid)` on `Shape<TRow>` and `ShapeStream` |
+| `matchStream` / `txid` handoff | `WaitForTxAsync(ulong txid)` on `Shape<TRow>` and `ShapeStream` |
 | `FetchError`, `MissingHeadersError`, `ParserNullValueError` | `ElectricFetchException`, `ElectricMissingHeadersException`, `ElectricParseException` |
 
 ## Behavior

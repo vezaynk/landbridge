@@ -182,7 +182,7 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
     /// that recent. A transaction committed after the snapshot resolves only through a change message, so its row must
     /// belong to the shape.
     /// </summary>
-    public Task WaitForTxIdAsync(ulong txid, CancellationToken cancellationToken = default) =>
+    public Task WaitForTxAsync(ulong txid, CancellationToken cancellationToken = default) =>
         _txIds.WaitAsync(txid, () => Subscribe(_ => { }), cancellationToken);
 
     internal bool IsTxIdStagedOrCommitted(ulong txid) => _txIds.IsStagedOrCommitted(txid);
@@ -372,7 +372,7 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
                     case ControlMessage { Control: ControlMessage.MustRefetch }:
                         // Existing subscribers are NOT notified while syncing (Electric's N1 rule: avoid an empty
                         // intermediate flash), while Current transitions to syncing so IsUpToDate, GetRowsAsync,
-                        // WaitForTxIdAsync, and new subscribers wait for the fresh post-rotation snapshot.
+                        // WaitForTxAsync, and new subscribers wait for the fresh post-rotation snapshot.
                         _rows.Clear();
                         _insertedKeys.Clear();
                         _pendingChanges.Clear();

@@ -30,7 +30,7 @@ public enum BrowserStorageKind
 /// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/>, so it is trimming- and AOT-safe. It works
 /// without the package's JavaScript file, minus cross-tab sync and the lock that keeps two tabs' saves apart.
 /// </summary>
-public sealed class BrowserStorageStore<TRow, TKey> : IIncrementalLocalStore<TRow, TKey>, IWatchableLocalStore<TRow, TKey>
+internal sealed class BrowserStorageStore<TRow, TKey> : IIncrementalLocalStore<TRow, TKey>, IWatchableLocalStore<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {

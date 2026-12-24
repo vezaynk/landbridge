@@ -1136,7 +1136,7 @@ public sealed class IndexTests
         using var reactiveCache = table
             .Where(t => t.ProjectId == selectedProject.Value && !t.Done)
             .OrderByDescending(t => t.Id)
-            .Limit(1)
+            .Take(1)
             .AsObservableCache();
         using var track = reactiveCache.Connect().Subscribe(_ => snapshots.Add([.. reactiveCache.Keys.Order()]));
 

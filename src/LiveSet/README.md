@@ -3,7 +3,7 @@
 Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanStack DB](https://tanstack.com/db), built on [`DynamicData`](https://github.com/reactivemarbles/DynamicData) and `System.Reactive`.
 
 - **Normalized live tables** kept in sync by pluggable connectors (ElectricSQL shapes, Supabase, PostgREST, HTTP pull/poll, `localStorage`/`IndexedDB`, or in-memory local state).
-- **Incremental relational queries** — `Where`, `Filter`, `OrderBy`/`Limit`/`Offset`, `LeftJoin`/`LeftJoinOptional`/`InnerJoin` (with automatic batched foreign-key `IN (...)` pushdown on `.OnDemand()` / `.Progressive()` parent tables), and $O(1)$ `LiveIndex` / `.AddIndex(...)` lookups that recompute only on affected rows.
+- **Incremental relational queries** — `Where`, `Filter`, `OrderBy`/`Take`/`Skip`, `LeftJoin`/`LeftJoinOptional`/`InnerJoin` (with automatic batched foreign-key `IN (...)` pushdown on `.OnDemand()` / `.Progressive()` parent tables), and $O(1)$ `LiveIndex` / `.AddIndex(...)` lookups that recompute only on affected rows.
 - **Query-driven sync** — `Eager` (default), `.OnDemand()` (pushes predicates/sorts/slices and join foreign-key batches to the source and evicts unused rows), and `.Progressive()` (fast initial subset paint while full sync completes in the background).
 - **Optimistic transactions with exact rollback** — single-row mutations, multi-row batches, cross-table transactions, manual multi-step draft transactions (`BeginDraft`), reusable domain actions, and debounced/throttled/queued paced mutations with zero-flicker fence handoff.
 - **Trimming & Native AOT clean** (`net10.0`, `IsAotCompatible=true`, source-generated `System.Text.Json`).
@@ -165,7 +165,7 @@ using var search = new ReactiveVar<string>("");
 using var subscription = todos
     .Where(t => !t.Done && t.Title.Contains(search.Value, StringComparison.OrdinalIgnoreCase))
     .OrderBy(t => t.CreatedAt)
-    .Limit(25)
+    .Take(25)
     .Subscribe(changeSet =>
     {
         // Incremental DynamicData adds, updates, moves, and removes
@@ -186,7 +186,7 @@ IObservable<Optional<Todo>> watched = todos.Watch(todoId);
 | Operator | Input | Pushdown & Evaluation |
 |---|---|---|
 | `table.Where(expr)` | `Expression<Func<TRow, bool>>` or `IObservable<Expression<Func<TRow, bool>>?>` | Translates supported comparisons, string ops, `Contains`/`IN`, `&&`/`\|\|`/`!`, and null checks into a normalized `LiveSubset` for `.OnDemand()` / `.Progressive()` sources (with stale-while-revalidate when reactive expressions change), and **always** evaluates the full C# predicate in memory. |
-| `table.Filter(fn)` | `Func<TRow, bool>` (+ up to 3 `IObservable<T>` parameters) | Runs arbitrary C# strictly in memory without changing the pushed-down subset cache key (withholds server `Limit`/`Offset` so client filtering happens before Top-N). |
+| `table.Filter(fn)` | `Func<TRow, bool>` (+ up to 3 `IObservable<T>` parameters) | Runs arbitrary C# strictly in memory without changing the pushed-down subset cache key (withholds server `Take`/`Skip` so client filtering happens before Top-N). |
 | `table.Query(subset)` | `LiveSubset` or `IObservable<LiveSubset>` | Drives filtering, ordering, and pagination directly from runtime ASTs (data grids, filter builders, SDUI), supporting `.DynamicColumns(...)` for dictionary-backed rows. |
 
 ### Relational joins

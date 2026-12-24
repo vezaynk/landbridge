@@ -18,7 +18,7 @@ builder.Services.AddLiveSet()
         }));
 ```
 
-- Each distinct shape is one cached stream on the singleton `IElectricClient`. Source keys (`ElectricSourceKey`) contain
+- Each distinct shape is one cached stream on the singleton `IElectricClient`. Source keys contain
   the shape's table, `where`, parameters, columns and other options, never header values. Put the user's identity in
   `where`/params. Each scope's table holds its own rows and subscribes to that stream.
 - Request-dependent shapes reject dynamic `RequestValue`s.
@@ -27,7 +27,7 @@ builder.Services.AddLiveSet()
 - `AddElectricBrowserVisibility()` registers `BrowserVisibility` (`IRuntimeVisibility`) in Blazor WebAssembly so streams
   pause while the tab is hidden and catch up when shown; it is a no-op outside the browser where streams are shared across users.
 - **Query-driven sync (`.OnDemand()` and `.Progressive()`):** `.OnDemand()` opens a shared `LogMode.ChangesOnly` stream
-  per shape and pushes `table.Where(...)` / `.OrderBy(...)` / `.Limit(...)` / `.Offset(...)` down as parameterized SQL
+  per shape and pushes `table.Where(...)` / `.OrderBy(...)` / `.Take(...)` / `.Skip(...)` down as parameterized SQL
   via `ShapeStream.RequestSnapshotAsync`, collapsing identical subsets across scopes, merging `Replica.Default` partial
   updates, and reloading active subsets on 409 rotations. `.Progressive()` serves fast initial query subsets over
   `ChangesOnly` while syncing the full `LogMode.Full` shape in the background.

@@ -8,7 +8,7 @@ using Microsoft.CodeAnalysis.Operations;
 namespace LiveSet.Blazor.Analyzers;
 
 /// <summary>
-/// Reports <c>LIVESET001</c> when a <c>LiveQuery</c>, <c>LiveRow</c> or <c>LiveValue</c> argument (or one of their earlier <c>Use…</c> names) captures an untracked
+/// Reports <c>LIVESET001</c> when a <c>LiveQuery</c>, <c>LiveRow</c> or <c>LiveValue</c> argument captures an untracked
 /// non-reactive value without wrapping it in <c>ReactiveVar</c> or listing it in <c>dependencies</c>.
 /// </summary>
 /// <remarks>
@@ -86,12 +86,10 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    /// <summary>The current name of the query method called, also for its earlier <c>Use…</c> name; null for any other method.</summary>
+    /// <summary>The name of the query method called; null for any other method.</summary>
     private static string? QueryMethodName(IMethodSymbol method) => method.Name switch
     {
-        "LiveQuery" or "UseLiveQuery" => "LiveQuery",
-        "LiveRow" or "UseLiveRow" => "LiveRow",
-        "LiveValue" or "UseLiveValue" => "LiveValue",
+        "LiveQuery" or "LiveRow" or "LiveValue" => method.Name,
         _ => null,
     };
 
@@ -231,7 +229,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (operation.ConstantValue.HasValue || operation is INameOfOperation or ITypeOfOperation or ISizeOfOperation) { return; }
 
         if (!insideDeferredFactory &&
-            operation is IInvocationOperation { TargetMethod.Name: "ReactiveVar" or "UseReactiveVar" } reactiveVarCall &&
+            operation is IInvocationOperation { TargetMethod.Name: "ReactiveVar" } reactiveVarCall &&
             state.Known.IsHookHost(reactiveVarCall.TargetMethod.ContainingType))
         {
             return;

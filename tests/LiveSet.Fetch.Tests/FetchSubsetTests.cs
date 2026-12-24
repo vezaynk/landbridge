@@ -62,7 +62,7 @@ public sealed class FetchSubsetTests
         Assert.Empty(raw1.Items);
 
         // Ada opens a pushed-down query in Scope 1: Where + OrderBy + Limit(1)
-        var q1Stream = ada1.Table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(1);
+        var q1Stream = ada1.Table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(1);
         var q1Status = Assert.Single(q1Stream.Sources);
         using var q1 = q1Stream.AsObservableCache();
         await WaitUntil(() => q1Status.IsSynced && q1.Count == 1);
@@ -77,14 +77,14 @@ public sealed class FetchSubsetTests
 
         // Ada's second scope subscribing to the identical subset reuses the warm shared subset slot with 0 new fetch calls!
         using var ada2 = Open(provider, "ada");
-        var q2Stream = ada2.Table.Where(r => 1 == r.ProjectId).OrderBy(r => r.Id).Limit(1);
+        var q2Stream = ada2.Table.Where(r => 1 == r.ProjectId).OrderBy(r => r.Id).Take(1);
         using var q2 = q2Stream.AsObservableCache();
         await WaitUntil(() => q2.Count == 1);
         Assert.Single(recorded);
 
         // Grace (different user partition) triggers her own subset fetch!
         using var grace = Open(provider, "grace");
-        using var qGrace = grace.Table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Limit(1).AsObservableCache();
+        using var qGrace = grace.Table.Where(r => r.ProjectId == 1).OrderBy(r => r.Id).Take(1).AsObservableCache();
         await WaitUntil(() => qGrace.Count == 1);
         Assert.Equal(2, recorded.Count);
 

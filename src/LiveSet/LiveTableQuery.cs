@@ -10,7 +10,7 @@ namespace LiveSet;
 
 /// <summary>
 /// A source-tracked query rooted directly at an <see cref="ILiveTable{TRow, TKey}"/>, supporting expression-tree pushdown
-/// (<c>Where</c>, <c>OrderBy</c>, <c>ThenBy</c>, <c>Limit</c>, <c>Offset</c>) into a <see cref="LiveSubset"/> for
+/// (<c>Where</c>, <c>OrderBy</c>, <c>ThenBy</c>, <c>Take</c>, <c>Skip</c>) into a <see cref="LiveSubset"/> for
 /// <see cref="LiveSyncMode.OnDemand"/> and <see cref="LiveSyncMode.Progressive"/> tables while always enforcing the full C#
 /// predicate, ordering, and slice in memory.
 /// </summary>
@@ -163,7 +163,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     /// <summary>
     /// Adds a client-side C# delegate filter to this table query without changing the pushed-down <see cref="LiveSubset"/>
-    /// cache key, automatically withholding server <c>Limit</c>/<c>Offset</c> slicing so client filtering runs before Top-N.
+    /// cache key, automatically withholding server <c>Take</c>/<c>Skip</c> slicing so client filtering runs before Top-N.
     /// </summary>
     public LiveTableQuery<TRow, TKey> Filter(Func<TRow, bool> predicate)
     {
@@ -174,7 +174,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     /// <summary>
     /// Adds a filter over a reactive parameter that always runs in memory, like <see cref="Filter(Func{TRow, bool})"/>. It
-    /// applies before <c>Limit</c> and <c>Offset</c>.
+    /// applies before <c>Take</c> and <c>Skip</c>.
     /// </summary>
     public LiveTableQuery<TRow, TKey> Filter<TVar>(IObservable<TVar> variable, Func<TRow, TVar, bool> predicate)
     {
@@ -185,7 +185,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     /// <summary>
     /// Adds a filter over two reactive parameters that always runs in memory, like <see cref="Filter(Func{TRow, bool})"/>. It
-    /// applies before <c>Limit</c> and <c>Offset</c>.
+    /// applies before <c>Take</c> and <c>Skip</c>.
     /// </summary>
     public LiveTableQuery<TRow, TKey> Filter<T1, T2>((IObservable<T1> First, IObservable<T2> Second) variables, Func<TRow, T1, T2, bool> predicate)
     {
@@ -199,7 +199,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     /// <summary>
     /// Adds a filter over three reactive parameters that always runs in memory, like <see cref="Filter(Func{TRow, bool})"/>. It
-    /// applies before <c>Limit</c> and <c>Offset</c>.
+    /// applies before <c>Take</c> and <c>Skip</c>.
     /// </summary>
     public LiveTableQuery<TRow, TKey> Filter<T1, T2, T3>((IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables, Func<TRow, T1, T2, T3, bool> predicate)
     {
@@ -240,8 +240,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         return WithOrders([.. _orders, CreateOrderSpec(keySelector, LiveSortDirection.Descending, comparer)]);
     }
 
-    /// <summary>Limits the query to the top <paramref name="count"/> rows.</summary>
-    public LiveTableQuery<TRow, TKey> Limit(int count)
+    /// <summary>Takes the first <paramref name="count"/> rows.</summary>
+    public LiveTableQuery<TRow, TKey> Take(int count)
     {
         if (count <= 0)
         {
@@ -251,11 +251,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         return new LiveTableQuery<TRow, TKey>(_table, _where, _inMemoryFilter, _reactiveInMemoryFilter, _orders, count, _offset, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
     }
 
-    /// <summary>LINQ alias for <see cref="Limit"/>: limits the query to the top <paramref name="count"/> rows.</summary>
-    public LiveTableQuery<TRow, TKey> Take(int count) => Limit(count);
-
     /// <summary>Skips the first <paramref name="count"/> ordered rows.</summary>
-    public LiveTableQuery<TRow, TKey> Offset(int count)
+    public LiveTableQuery<TRow, TKey> Skip(int count)
     {
         if (count < 0)
         {
@@ -264,9 +261,6 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         return new LiveTableQuery<TRow, TKey>(_table, _where, _inMemoryFilter, _reactiveInMemoryFilter, _orders, _limit, count == 0 ? null : count, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
     }
-
-    /// <summary>LINQ alias for <see cref="Offset"/>: skips the first <paramref name="count"/> ordered rows.</summary>
-    public LiveTableQuery<TRow, TKey> Skip(int count) => Offset(count);
 
     /// <summary>
     /// Translates this query's current parameter snapshot into the normalized <see cref="LiveSubset"/> IR that would be
@@ -741,7 +735,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             LiveSubsetTranslator.ReportUntranslated(orderUntranslated, options);
         }
 
-        // Conservative slicing rule: only push Limit/Offset to the server when EVERY Where and OrderBy/ThenBy clause
+        // Conservative slicing rule: only push Take/Skip to the server when EVERY Where and OrderBy/ThenBy clause
         // was translated faithfully without broadening AND the table's primary key maps to a database-orderable column
         // for deterministic tie-breaking matching SliceWindow. Otherwise server-side Top-N could truncate rows before
         // client-side filtering or break equal sort-key ties differently from Comparer<TKey>.Default.
@@ -803,7 +797,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     }
 
     private static LiveUntranslatedFragment WithheldSlice(LiveColumnResolver<TRow> resolver) => new(
-        Expression.Parameter(typeof(int), "Limit/Offset"),
+        Expression.Parameter(typeof(int), "Take/Skip"),
         KeyPropertySource.WhyNoOrder(typeof(TKey), resolver.EqualityKeyColumns.Count > 0));
 
     private bool TryResolveSingleInMemoryPrimaryOrder(

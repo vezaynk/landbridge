@@ -77,7 +77,7 @@ public sealed class KeyPropertyTests
         services.AddLiveSet().AddTable<Item, (int, int)>(r => (r.Other, r.Id), t => t.InMemory(source).OnDemand(o => o.OnUntranslated = reported.Add));
         using var provider = services.BuildServiceProvider();
         var table = provider.GetRequiredService<ILiveTable<Item, (int, int)>>();
-        var page = table.OrderByDescending(r => r.Id).Limit(2).TranslateCurrentSubset();
+        var page = table.OrderByDescending(r => r.Id).Take(2).TranslateCurrentSubset();
         Assert.Equal(2, page.Limit);
         Assert.Equal([new LiveOrderClause("Id", LiveSortDirection.Descending), new LiveOrderClause("Other", LiveSortDirection.Ascending)], page.OrderBy);
         using var watch = table.Watch((1, 2)).Subscribe(_ => { });
@@ -109,7 +109,7 @@ public sealed class KeyPropertyTests
         var table = limited.GetRequiredService<ILiveTable<Item, int>>();
         if (strict)
         {
-            var error = Assert.Throws<LiveSubsetTranslationException>(() => table.OrderBy(r => r.Other).Limit(1).Subscribe(_ => { }));
+            var error = Assert.Throws<LiveSubsetTranslationException>(() => table.OrderBy(r => r.Other).Take(1).Subscribe(_ => { }));
             Assert.Contains("KeyColumn", error.Message);
             Assert.DoesNotContain("Filter(", error.Message);
             return;
@@ -117,7 +117,7 @@ public sealed class KeyPropertyTests
 
         using var all = table.OrderBy(r => r.Other).Subscribe(_ => { });
         Assert.Empty(reported);
-        using var top = table.OrderBy(r => r.Other).Limit(1).Subscribe(_ => { });
+        using var top = table.OrderBy(r => r.Other).Take(1).Subscribe(_ => { });
         Assert.Contains("KeyColumn", Assert.Single(reported.DistinctBy(f => f.Reason)).Reason);
     }
 
@@ -126,7 +126,7 @@ public sealed class KeyPropertyTests
     {
         List<LiveUntranslatedFragment> reported = [];
         using var known = Table(KeyMethod, strict: false, reported, r => r.Id);
-        using var top = known.GetRequiredService<ILiveTable<Item, int>>().OrderBy(r => r.Other).Limit(1).Subscribe(_ => { });
+        using var top = known.GetRequiredService<ILiveTable<Item, int>>().OrderBy(r => r.Other).Take(1).Subscribe(_ => { });
         Assert.Empty(reported);
     }
 
@@ -195,7 +195,7 @@ public sealed class KeyPropertyTests
             o.OnUntranslated = reported.Add;
         }), "r => r.Id");
         using var provider = services.BuildServiceProvider();
-        var limited = provider.GetRequiredService<ILiveTable<TRow, TKey>>().Limit(1);
+        var limited = provider.GetRequiredService<ILiveTable<TRow, TKey>>().Take(1);
         Assert.Equal(reported.Count == 0 && trust ? 1 : null, limited.TranslateCurrentSubset().Limit);
         using var changes = limited.Subscribe(_ => { });
         return reported.DistinctBy(f => f.Reason).SingleOrDefault()?.Reason;

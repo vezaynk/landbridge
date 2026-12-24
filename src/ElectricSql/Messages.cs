@@ -57,10 +57,8 @@ public sealed class ChangeMessage : ShapeMessage
     /// <summary>Previous values of the changed columns. Only sent for updates with <see cref="Replica.Full"/>.</summary>
     public JsonObject? OldValue { get; }
 
-    /// <summary>
-    /// Transaction ids that produced the change. The waiting methods take the same ids as <see cref="ulong"/>, as Postgres does.
-    /// </summary>
-    public IReadOnlyList<long> Txids
+    /// <summary>Ids of the transactions that produced the change, to pass to <c>WaitForTxAsync</c>.</summary>
+    public IReadOnlyList<ulong> Txids
     {
         get
         {
@@ -69,10 +67,10 @@ public sealed class ChangeMessage : ShapeMessage
                 return [];
             }
 
-            var result = new List<long>(array.Count);
+            var result = new List<ulong>(array.Count);
             foreach (var item in array)
             {
-                if (item is JsonValue v && v.TryGetValue<long>(out var id))
+                if (item is JsonValue v && v.TryGetValue<ulong>(out var id))
                 {
                     result.Add(id);
                 }

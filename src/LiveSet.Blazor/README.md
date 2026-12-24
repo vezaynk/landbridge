@@ -70,9 +70,6 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
 @code { private string _search = ""; }
 ```
 
-(Earlier versions had these methods with a `Use` prefix, such as `UseLiveQuery` and `UseReactiveVar`, and called
-`PrerenderSeed` `UsePersistedTable`; those names still work.)
-
 - `LiveQuery(table, order?, limit?)` and `LiveQuery(() => LiveStream, order?, limit?)` discover every table (or
   per-query subset load on `.OnDemand()` / `.Progressive()` tables) the query touches (`Where`, `Filter`, `Select`,
   `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for `IsLoading`, `Error`, and fluent `OrderBy`

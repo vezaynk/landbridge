@@ -17,7 +17,7 @@ namespace LiveSet.ElectricSql;
 /// </remarks>
 /// <typeparam name="TRow">The row type.</typeparam>
 /// <typeparam name="TKey">The table's key.</typeparam>
-public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<ulong>, ITxFenceDeliveryProbe<ulong>
+internal sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFence<ulong>, ITxFenceDeliveryProbe<ulong>
     where TRow : notnull
     where TKey : notnull
 {
@@ -68,7 +68,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
 
     /// <inheritdoc />
     /// <remarks>
-    /// Delegates to <see cref="Shape{TRow}.WaitForTxIdAsync"/> on the cached shape, which also resolves from snapshot
+    /// Delegates to <see cref="Shape{TRow}.WaitForTxAsync"/> on the cached shape, which also resolves from snapshot
     /// visibility. Throws <see cref="TimeoutException"/> after <paramref name="timeout"/>
     /// (<see cref="Timeout.InfiniteTimeSpan"/> waits without limit).
     /// </remarks>
@@ -83,7 +83,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         var shape = AcquireShape();
         if (timeout == Timeout.InfiniteTimeSpan)
         {
-            await shape.WaitForTxIdAsync(token, cancellationToken).ConfigureAwait(false);
+            await shape.WaitForTxAsync(token, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -91,7 +91,7 @@ public sealed class ElectricLiveSync<TRow, TKey> : ILiveSync<TRow, TKey>, ITxFen
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
         try
         {
-            await shape.WaitForTxIdAsync(token, linked.Token).ConfigureAwait(false);
+            await shape.WaitForTxAsync(token, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {

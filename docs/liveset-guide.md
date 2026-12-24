@@ -77,7 +77,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 | Mode | Configuration | Behavior | When to Use |
 |---|---|---|---|
 | **`Eager`** | *(default)* | Syncs the entire shape/endpoint on first subscription and evaluates all queries in memory. | Bounded working sets (< 5,000 rows), reference tables, dashboards where instant local filtering/joins matter most. |
-| **`OnDemand`** | `.OnDemand(o => ...)` | Starts empty; translates active `Where` / `OrderBy` / `Limit` / `Offset` queries (or `Query(LiveSubset)`) into pushed-down `LiveSubset` requests, collapses identical queries across scopes, keeps previous rows visible during reactive parameter changes, and evicts unreferenced rows when queries dispose. | Large tables, paginated data grids, search views, and memory-sensitive multi-circuit Blazor Server hosts. |
+| **`OnDemand`** | `.OnDemand(o => ...)` | Starts empty; translates active `Where` / `OrderBy` / `Take` / `Skip` queries (or `Query(LiveSubset)`) into pushed-down `LiveSubset` requests, collapses identical queries across scopes, keeps previous rows visible during reactive parameter changes, and evicts unreferenced rows when queries dispose. | Large tables, paginated data grids, search views, and memory-sensitive multi-circuit Blazor Server hosts. |
 | **`Progressive`** | `.Progressive(o => ...)` | Requests active query subsets immediately for fast first paint while syncing the full source in the background, then transitions to in-memory `Eager` mode once caught up. | Medium tables (thousands of rows) where you want sub-50ms initial render *and* zero-latency local filtering afterwards. |
 
 > **Note:** `.Local()` and `LiveSet.BrowserStorage` tables hold their rows in scope and always use `Eager` mode.
@@ -138,7 +138,7 @@ builder.Services.AddLiveSet()
     1. Explicit `.Column(x => x.UpdatedAt, "updated_at")` mapping.
     2. `[JsonPropertyName]` metadata from `.JsonContract(AppJson.Default.Issue)` or `.PrerenderSeed(AppJson.Default.Issue)` (or the connector's own `JsonTypeInfo<TRow>`, such as `ShapeDefinition.TypeInfo`).
     3. Exact C# property name.
-  - The key's column comes from `AddTable`'s key when you write it as `x => x.Id`. For any other form (a method, a `Func` variable), name it with `.KeyColumn(x => x.Id)` or `.KeyColumn("id")`. A key of several columns has to be written there, as `x => (x.TodoId, x.TagId)`. Without the columns, `Watch(key)`, `<LiveRow>` and joins to the table load the whole table, and a `Limit` loads every matching row. Each is logged as a warning. A join to a table whose key is several columns always loads that table.
+  - The key's column comes from `AddTable`'s key when you write it as `x => x.Id`. For any other form (a method, a `Func` variable), name it with `.KeyColumn(x => x.Id)` or `.KeyColumn("id")`. A key of several columns has to be written there, as `x => (x.TodoId, x.TagId)`. Without the columns, `Watch(key)`, `<LiveRow>` and joins to the table load the whole table, and a `Take` loads every matching row. Each is logged as a warning. A join to a table whose key is several columns always loads that table.
 - **Dynamic Dictionary Columns (`.DynamicColumns`):**
   - For extensible or schema-driven entities carrying runtime fields in a dictionary, register `.DynamicColumns(row => row.Attributes)` (or `.DynamicColumns((row, col) => (found, value))`). Both server subset pushdown and LiveSet's in-memory 3-valued SQL `LiveSubset` evaluator will resolve unknown column names through your accessor.
 - **Custom Row Equality (`.Comparer`):**
@@ -162,8 +162,8 @@ var urgentOpenIssues = issues
     .Where(i => i.Status == statusFilter.Value && i.Priority >= minPriority.Value)
     .OrderByDescending(i => i.Priority)
     .ThenByDescending(i => i.UpdatedAt)
-    .Limit(50)
-    .Offset(0);
+    .Take(50)
+    .Skip(0);
 ```
 
 What happens under the hood:
@@ -174,7 +174,7 @@ What happens under the hood:
 2. **Subset translation:** Supported fragments (`==`, `!=`, relational `<`, `<=`, `>`, `>=` on numeric, temporal, `bool`, and `Guid` types, `null` checks, `&&`, `||`, `!`, `bool` members, `string.StartsWith`/`Contains`/`EndsWith`/`Equals`, and `collection.Contains(i.Col)`) normalize into a structural `LiveSubset` value record. Relational `<`, `<=`, `>`, `>=` comparisons on `string`, `char`, `enum`, `float`, and `double` broaden conservatively and evaluate in memory so database collation, enum representation, or IEEE 754 `NaN` differences never drop matching rows (equality `==`/`!=` still pushes down).
 3. **Conservative broadening vs. Strict mode:** If part of a `Where` expression calls a custom C# helper method that cannot be pushed down, LiveSet safely broadens the pushed-down `LiveSubset` (for example, dropping the untranslatable `AND` conjunct from the server request) and enforces the full C# predicate in memory.
    - Each such fragment is logged once as a warning (category `LiveSet`). Set `o.OnUntranslated = frag => ...` in `.OnDemand(o => ...)` to handle it yourself instead, or use `Filter(...)` if filtering in memory is intended.
-   - Set `o.Strict = true` to throw `LiveSubsetTranslationException` whenever a `Where` or `OrderBy` fragment cannot be pushed down, or a `Limit`, `Watch` or join needs a key the source can't use.
+   - Set `o.Strict = true` to throw `LiveSubsetTranslationException` whenever a `Where` or `OrderBy` fragment cannot be pushed down, or a `Take`, `Watch` or join needs a key the source can't use.
    - String and `enum` `OrderBy` clauses default to client-side sorting because database collations can differ from .NET ordinal/culture sorting; set `o.TrustSourceOrdering = true` to push string/enum `ORDER BY` and `LIMIT`/`OFFSET` slices to your source.
 
 ### What Runs on the Server, and What in Memory
@@ -189,13 +189,13 @@ This matters on `.OnDemand()` tables, and on `.Progressive()` ones until they ar
 | Column compared with column, your own methods, computed values | | Always |
 | `OrderBy` / `ThenBy` a column | Numbers, dates and times, `Guid`, `bool`. `string` and `enum` with `TrustSourceOrdering` | `string` and `enum` otherwise. `float`, `double`, `char`, computed values and custom comparers always |
 | `Filter(...)` | | Always |
-| `Limit` / `Offset` | If all of the query's `Where` and `OrderBy` run there, there is no `Filter(...)`, and the key column is known and can be ordered | Otherwise |
+| `Take` / `Skip` | If all of the query's `Where` and `OrderBy` run there, there is no `Filter(...)`, and the key column is known and can be ordered | Otherwise |
 
 What this means for the rows that are loaded:
 
 - **`Where(a && b)`** with only `a` translatable loads the rows that match `a`.
 - **`Where(a || b)`** with only `a` translatable loads the whole table: `b` might match any row.
-- **A `Limit` that stays in memory** loads every row that matches the `Where`. This is the expensive one: a page of 20 can load the table.
+- **A `Take` that stays in memory** loads every row that matches the `Where`. This is the expensive one: a page of 20 can load the table.
 
 A connector may widen a condition further when its server compares differently. To see what a query asks for, call `query.TranslateCurrentSubset()`. To be told about parts that stay in memory, use the warnings, `OnUntranslated` or `Strict` described above.
 
@@ -214,7 +214,7 @@ var fuzzyMatches = issues
 
 Both take reactive values, anywhere in the query: `.Where(search, (i, s) => i.Title == s)` is sent to the server and asked for again when `search` changes, and `.Filter(search, (i, s) => ...)` runs in memory.
 
-When `.Filter(...)` is attached to a `LiveTableQuery`, LiveSet automatically withholds `Limit`/`Offset` from the server subset request so client filtering runs *before* Top-N slicing.
+When `.Filter(...)` is attached to a `LiveTableQuery`, LiveSet automatically withholds `Take`/`Skip` from the server subset request so client filtering runs *before* Top-N slicing.
 
 ### Runtime Expression Streams & Filter ASTs
 
@@ -229,7 +229,7 @@ When filter *structure* varies dynamically at runtime (optional filter chips, co
    LiveTableQuery<Issue, Guid> filtered = issues
        .Where(dynamicPredicate)
        .OrderByDescending(i => i.Priority)
-       .Limit(50);
+       .Take(50);
 
    // Later — translates & pushes down the new subset with stale-while-revalidate continuity:
    dynamicPredicate.Value = i => (i.Status == "open" || i.Status == "in_progress") && i.Priority >= 2;
@@ -543,7 +543,7 @@ builder.Services.AddLiveSet()
         .OnDemand());
 ```
 
-This is a `.Fetch(...)` table with the requests already written: `Where`, `OrderBy`, `Limit` and `Offset` become PostgREST
+This is a `.Fetch(...)` table with the requests already written: `Where`, `OrderBy`, `Take` and `Skip` become PostgREST
 filters, and inserts, updates and deletes work without handlers. The JSON property names are the column names, and the
 table needs a primary key, which may be several columns:
 `AddTable<TodoTag, (Guid TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), ...)`.
@@ -798,8 +798,6 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 This also works for a query that depends on another query's rows, with the value in `dependencies`. One difference from a child component: a call skipped by an `@if` doesn't end its query. The last one stays subscribed, and an on-demand table keeps its rows synced, until the component is gone or the call runs with new `dependencies`.
 
 It is shorter, with rules of its own (see *Call-site identity* below). The two styles can be mixed in one component.
-
-> Earlier versions had these methods with a `Use` prefix (`UseLiveQuery`, `UseReactiveVar`, `UsePacedMutations`), and `PrerenderSeed` was `UsePersistedTable` here and `Persist` on the table registration. The old names still work and do the same.
 
 | Method | Purpose |
 |---|---|

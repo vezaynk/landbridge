@@ -115,7 +115,7 @@ public sealed class SubsetTests
     {
         await using var app = OnDemand();
         app.Server.Set("todos", Row(1, "a"), Row(2, "b"), Row(3, "c"), Row(4, "d"));
-        using var screen = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Limit(2));
+        using var screen = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Take(2));
         await Eventually(() => screen.Keys is [1, 2]);
         var request = Assert.Single(app.Server.Requests);
         Assert.Equal(("id.asc.nullsfirst", "2"), (request.Query["order"], request.Query["limit"]));
@@ -135,7 +135,7 @@ public sealed class SubsetTests
     {
         await using var app = OnDemand();
         app.Server.Set("todos", Row(1, "a"), Row(2, "b"), Row(3, "c"), Row(4, "d"));
-        using var screen = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Offset(1).Limit(2));
+        using var screen = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Skip(1).Take(2));
         await Eventually(() => screen.Keys is [2, 3]);
         app.Server.Delete("todos", 1);
         await Eventually(() => screen.Keys is [3, 4]);
@@ -177,7 +177,7 @@ public sealed class SubsetTests
     {
         await using var app = OnDemand();
         app.Server.Set("todos", Row(1, "a*b"), Row(2, "axb"), Row(3, "c"), Row(4, "za*b"));
-        using var screen = new Screen<Todo>(app.Todos.Where(t => t.Title!.Contains("a*b")).OrderByDescending(t => t.Id).Limit(1));
+        using var screen = new Screen<Todo>(app.Todos.Where(t => t.Title!.Contains("a*b")).OrderByDescending(t => t.Id).Take(1));
         await Eventually(() => screen.Keys is [4]);
         var request = app.Server.Requests.First();
         Assert.Equal("""(title.like."%a_b%")""", request.Filter);
@@ -225,9 +225,9 @@ public sealed class SubsetTests
             app.Server.Set("todos", Row(i, "t" + i, project: 1));
         }
 
-        using var page = new Screen<Todo>(app.Todos.Where(t => t.ProjectId == 1).OrderByDescending(t => t.Id).Offset(1).Limit(5));
+        using var page = new Screen<Todo>(app.Todos.Where(t => t.ProjectId == 1).OrderByDescending(t => t.Id).Skip(1).Take(5));
         await Eventually(() => page.Keys is [4, 5, 6, 7, 8]);
-        using var past = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Offset(50).Limit(5));
+        using var past = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Skip(50).Take(5));
         await Settle();
         Assert.Empty(past.Keys);
     }
@@ -245,7 +245,7 @@ public sealed class SubsetTests
             app.Server.Set("todos", Row(i, "t" + i, project: 1));
         }
 
-        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Offset(offset).Limit(5));
+        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Skip(offset).Take(5));
         await Eventually(() => page.Keys.SequenceEqual(Enumerable.Range(offset + 1, 5)));
         using var all = new Screen<Todo>(app.Todos.Where(t => t.ProjectId == 1));
         await Eventually(() => all.Keys.Count() == 12);
@@ -264,7 +264,7 @@ public sealed class SubsetTests
             held = app.Server.Hold(r => r.Query.GetValueOrDefault("limit") == "2");
         }
 
-        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.ProjectId).Limit(2));
+        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.ProjectId).Take(2));
         using var watch = new Screen<Todo>(app.Todos.Where(t => t.Id == 1));
         await Eventually(() => watch.Keys is [1]);
         if (isReload)
@@ -288,7 +288,7 @@ public sealed class SubsetTests
     {
         await using var app = OnDemand();
         app.Server.Set("todos", Row(1, "a"), Row(2, "b"));
-        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Limit(5));
+        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Take(5));
         await Eventually(() => page.Keys is [1, 2]);
         Assert.Single(app.Server.Requests);
     }

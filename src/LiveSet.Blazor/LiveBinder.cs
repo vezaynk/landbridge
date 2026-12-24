@@ -98,7 +98,7 @@ public sealed partial class LiveBinder : IDisposable
             {
                 if (table is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager })
                 {
-                    var q = order is null && limit is { } max ? table.Limit(max) : table.Query();
+                    var q = order is null && limit is { } max ? table.Take(max) : table.Query();
                     return new LiveQueryBinding<TRow, TKey>(() => q.Changes, q.Sources, order, comparer, bindingDeps, _invokeAsync, _stateHasChanged, limit);
                 }
 

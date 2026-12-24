@@ -93,7 +93,7 @@ public sealed class AffordanceTests
     }
 
     [Fact]
-    public async Task WaitForTxIdAsync_ResolvesAfterBatchMaterializes_AndHandlesAlreadySeenTxId()
+    public async Task WaitForTxAsync_ResolvesAfterBatchMaterializes_AndHandlesAlreadySeenTxId()
     {
         var r1 = Guid.NewGuid();
         var r2 = Guid.NewGuid();
@@ -135,18 +135,18 @@ public sealed class AffordanceTests
         var shape = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"));
         await shape.GetRowsAsync();
 
-        var waitTask = shape.WaitForTxIdAsync(900);
+        var waitTask = shape.WaitForTxAsync(900);
         await shape.NextStateAsync(s => s.Rows.Any(r => r.Label == "other"));
-        Assert.False(waitTask.IsCompleted); // txid 901 must NOT prematurely satisfy WaitForTxIdAsync(900)
+        Assert.False(waitTask.IsCompleted); // txid 901 must NOT prematurely satisfy WaitForTxAsync(900)
 
         secondBatchGate.SetResult();
         await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-        // CurrentRows must already contain the row written in txid 900 as soon as WaitForTxIdAsync resumes.
+        // CurrentRows must already contain the row written in txid 900 as soon as WaitForTxAsync resumes.
         Assert.Contains(shape.CurrentRows, r => r.Id == r2 && r.Label == "committed");
 
         // A late call for an already-processed txid returns synchronously without hanging.
-        var immediate = shape.WaitForTxIdAsync(900);
+        var immediate = shape.WaitForTxAsync(900);
         Assert.True(immediate.IsCompletedSuccessfully);
     }
 
@@ -195,7 +195,7 @@ public sealed class AffordanceTests
         var observedStates = new List<ShapeState<FakeRunnerRow>>();
         using var existingSub = shape.Subscribe(new RecordingObserver<ShapeState<FakeRunnerRow>>(observedStates));
         await TestExtensions.WaitUntilAsync(() => observedStates.Count == 1);
-        Assert.True(shape.WaitForTxIdAsync(500).IsCompletedSuccessfully);
+        Assert.True(shape.WaitForTxAsync(500).IsCompletedSuccessfully);
 
         // Trigger the 409 rotation and wait until MustRefetch has been processed and the stream is paused mid-refetch on h2.
         triggerRotate.SetResult();
@@ -207,7 +207,7 @@ public sealed class AffordanceTests
 
         // Pre-rotation txid 500 was wiped from TxIdTracker, so awaiting 500 does not complete against stale history.
         using var cts = new CancellationTokenSource();
-        var wipedTxWait = shape.WaitForTxIdAsync(500, cts.Token);
+        var wipedTxWait = shape.WaitForTxAsync(500, cts.Token);
         Assert.False(wipedTxWait.IsCompleted);
         cts.Cancel();
 
@@ -228,7 +228,7 @@ public sealed class AffordanceTests
     }
 
     [Fact]
-    public async Task SubsetSnapshotXmax_DoesNotPrematurelySatisfy_WaitForTxIdAsync()
+    public async Task SubsetSnapshotXmax_DoesNotPrematurelySatisfy_WaitForTxAsync()
     {
         var r1 = Guid.NewGuid();
         var r2 = Guid.NewGuid();
@@ -275,7 +275,7 @@ public sealed class AffordanceTests
 
         // Subset snapshot has xmax=999 (> 750), yet txid 750 touched a row outside that subset and hasn't arrived yet!
         await shape.RequestSnapshotAsync(new SubsetParams { Where = "label = 'subset-row'" });
-        var wait750 = shape.WaitForTxIdAsync(750);
+        var wait750 = shape.WaitForTxAsync(750);
         Assert.False(wait750.IsCompleted);
 
         liveGate.SetResult();
@@ -593,7 +593,7 @@ public sealed class AffordanceTests
         {
             var snapEx = await Record.ExceptionAsync(() => stream.RequestSnapshotAsync(new SubsetParams { Where = "1=1" }));
             var refreshEx = await Record.ExceptionAsync(() => stream.ForceDisconnectAndRefreshAsync());
-            var txEx = await Record.ExceptionAsync(() => stream.WaitForTxIdAsync(1));
+            var txEx = await Record.ExceptionAsync(() => stream.WaitForTxAsync(1));
             checksDone.TrySetResult((snapEx, refreshEx, txEx));
         });
 

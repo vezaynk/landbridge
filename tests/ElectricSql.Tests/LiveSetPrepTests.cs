@@ -32,12 +32,12 @@ public sealed class LiveSetPrepTests
         await shape.GetRowsAsync();
 
         // Committed before the snapshot (< xmin, or < xmax and not in progress): resolves without a change message.
-        await shape.WaitForTxIdAsync(700).WaitAsync(TimeSpan.FromSeconds(5));
-        await shape.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        await shape.WaitForTxAsync(700).WaitAsync(TimeSpan.FromSeconds(5));
+        await shape.WaitForTxAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
 
         // In progress at snapshot time, or not yet started: must keep waiting.
-        var inProgress = shape.WaitForTxIdAsync(748);
-        var future = shape.WaitForTxIdAsync(750);
+        var inProgress = shape.WaitForTxAsync(748);
+        var future = shape.WaitForTxAsync(750);
         await Task.Delay(100);
         Assert.False(inProgress.IsCompleted);
         Assert.False(future.IsCompleted);
@@ -72,11 +72,11 @@ public sealed class LiveSetPrepTests
         });
         await upToDate.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        await stream.WaitForTxIdAsync(700).WaitAsync(TimeSpan.FromSeconds(5));
-        await stream.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        await stream.WaitForTxAsync(700).WaitAsync(TimeSpan.FromSeconds(5));
+        await stream.WaitForTxAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
 
-        var inProgress = stream.WaitForTxIdAsync(748);
-        var future = stream.WaitForTxIdAsync(750);
+        var inProgress = stream.WaitForTxAsync(748);
+        var future = stream.WaitForTxAsync(750);
         await Task.Delay(100);
         Assert.False(inProgress.IsCompleted);
         Assert.False(future.IsCompleted);
@@ -117,7 +117,7 @@ public sealed class LiveSetPrepTests
         await shape.GetRowsAsync();
 
         // The write committed (txid 720) after the first snapshot, but the next thing the client sees is a rotation.
-        var wait = shape.WaitForTxIdAsync(720);
+        var wait = shape.WaitForTxAsync(720);
         Assert.False(wait.IsCompleted);
         rotate.SetResult();
         await wait.WaitAsync(TimeSpan.FromSeconds(5));
@@ -176,9 +176,9 @@ public sealed class LiveSetPrepTests
         await resumed.NextStateAsync(s => s.IsUpToDate).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("0_0", server.Requests.Last(r => r["live"] is null)["offset"]);
 
-        await resumed.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
-        await resumed.Stream.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
-        var inProgress = resumed.WaitForTxIdAsync(748);
+        await resumed.WaitForTxAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        await resumed.Stream.WaitForTxAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        var inProgress = resumed.WaitForTxAsync(748);
         await Task.Delay(100);
         Assert.False(inProgress.IsCompleted);
     }
@@ -226,8 +226,8 @@ public sealed class LiveSetPrepTests
         var resumed = client.GetShape(new ShapeDefinition<FakeRunnerRow>("runners"), captured);
         await resumed.NextStateAsync(s => s.IsUpToDate).WaitAsync(TimeSpan.FromSeconds(5));
 
-        await resumed.WaitForTxIdAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
-        var inProgress = resumed.WaitForTxIdAsync(748);
+        await resumed.WaitForTxAsync(749).WaitAsync(TimeSpan.FromSeconds(5));
+        var inProgress = resumed.WaitForTxAsync(748);
         await Task.Delay(100);
         Assert.False(inProgress.IsCompleted);
     }

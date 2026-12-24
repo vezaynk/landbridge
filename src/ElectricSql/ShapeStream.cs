@@ -254,7 +254,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     /// <summary>Subscribes to message batches. The first subscription starts the stream.</summary>
     /// <param name="onMessages">
     /// Receives each batch. The stream waits for it before continuing, so calling <see cref="RequestSnapshotAsync"/>,
-    /// <see cref="ForceDisconnectAndRefreshAsync"/>, or <see cref="WaitForTxIdAsync"/> on the same stream inside
+    /// <see cref="ForceDisconnectAndRefreshAsync"/>, or <see cref="WaitForTxAsync"/> on the same stream inside
     /// <paramref name="onMessages"/> (including unawaited calls or child tasks that inherit its <see cref="AsyncLocal{T}"/>
     /// execution context) throws <see cref="InvalidOperationException"/>. Exceptions are logged and do not stop the stream.
     /// </param>
@@ -619,9 +619,9 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     /// Called from inside a <see cref="Subscribe(ShapeMessagesHandler, Action{Exception}?, Action?)"/> message handler on the
     /// same stream (including unawaited calls or child tasks that inherit its <see cref="AsyncLocal{T}"/> execution context).
     /// </exception>
-    public Task WaitForTxIdAsync(ulong txid, CancellationToken cancellationToken = default)
+    public Task WaitForTxAsync(ulong txid, CancellationToken cancellationToken = default)
     {
-        ThrowIfInsideMessageCallback(nameof(WaitForTxIdAsync));
+        ThrowIfInsideMessageCallback(nameof(WaitForTxAsync));
         return _txIds.WaitAsync(txid, () => Subscribe((_, _) => ValueTask.CompletedTask), cancellationToken);
     }
 

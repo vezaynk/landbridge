@@ -15,7 +15,7 @@ namespace LiveSet.BrowserStorage;
 /// Rows are (de)serialized with the given <see cref="JsonTypeInfo{T}"/> and each record holds the row's JSON text as
 /// written, so a reload reads exactly what was saved (a JS object would round numbers beyond 2^53).
 /// </summary>
-public sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TKey>, IWatchableLocalStore<TRow, TKey>
+internal sealed class IndexedDbStore<TRow, TKey> : IIncrementalLocalStore<TRow, TKey>, IWatchableLocalStore<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {

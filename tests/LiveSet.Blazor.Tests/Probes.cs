@@ -128,7 +128,7 @@ public sealed class SeededPage : LiveComponentBase
 
     public bool SeedingEnabled { get; private set; }
 
-    protected override void OnInitialized() => SeedingEnabled = UsePersistedTable(Table);
+    protected override void OnInitialized() => SeedingEnabled = PrerenderSeed(Table);
 
     protected override void BuildRenderTree(RenderTreeBuilder builder)
     {

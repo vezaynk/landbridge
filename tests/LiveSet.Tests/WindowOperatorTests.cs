@@ -119,7 +119,7 @@ public sealed class WindowOperatorTests
 
         // Every row ties on the order and the keys cannot be compared: none may be lost from the window.
         source.Default.Reset(Enumerable.Range(0, 10).Select(i => new OpaqueRow(new OpaqueKey(i), Rank: 1)));
-        using var recorder = new Recorder<OpaqueRow, OpaqueKey>(table.OrderBy(r => r.Rank).Limit(4));
+        using var recorder = new Recorder<OpaqueRow, OpaqueKey>(table.OrderBy(r => r.Rank).Take(4));
         Assert.Equal(4, recorder.Items.Count);
 
         // A row that sorts first must enter the window and push one tied row out.
