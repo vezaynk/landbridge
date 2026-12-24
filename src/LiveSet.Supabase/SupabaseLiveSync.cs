@@ -1650,8 +1650,9 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                     {
                         next();
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
+                        SupabaseLog.SubscriberFailed(_session.Log, $"{Schema}.{Table}", ex);
                     }
                 }
             }

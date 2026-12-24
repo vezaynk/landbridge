@@ -33,6 +33,23 @@ public sealed class UserTests
     }
 
     [Theory]
+    [InlineData(ApiKey, null)]
+    [InlineData("legacy.anon.key", "legacy.anon.key")]
+    public async Task WithoutAUser_OnlyALegacyKeyIsSentAsAToken(string apiKey, string? expected)
+    {
+        await using var app = SupabaseApp.WithTodos(configure: o => o.ApiKey = apiKey);
+        string? sent = "none";
+        app.Server.Intercept = request =>
+        {
+            sent = request.Bearer;
+            return new HttpResponseMessage { Content = new StringContent("[]") };
+        };
+        using var screen = new Screen<Todo>(app.Todos.Connect());
+        await Eventually(() => sent != "none");
+        Assert.Equal(expected, sent);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task AUserSwitchLeavesNothingBehind(bool liveSetKnowsTheUser)

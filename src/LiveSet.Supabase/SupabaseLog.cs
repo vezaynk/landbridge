@@ -9,4 +9,7 @@ internal static partial class SupabaseLog
 
     [LoggerMessage(EventId = 2, Level = LogLevel.Warning, Message = "Supabase can't report changes to {Table}, so its rows stay as they were last read.")]
     public static partial void SubscriptionRefused(ILogger logger, string table, Exception error);
+
+    [LoggerMessage(EventId = 3, Level = LogLevel.Error, Message = "A subscriber to {Table} threw while it was given new rows.")]
+    public static partial void SubscriberFailed(ILogger logger, string table, Exception error);
 }

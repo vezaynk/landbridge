@@ -8,6 +8,9 @@ namespace LiveSet.Supabase;
 /// <summary>Sends requests to PostgREST and turns its errors into <see cref="SupabaseException"/>.</summary>
 internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string apiKey)
 {
+    /// <summary>The old anon and service_role keys are JWTs that name the role. The new keys are not, and belong in <c>apikey</c> only.</summary>
+    private readonly string? _legacyKey = apiKey.Count(static c => c == '.') == 2 ? apiKey : null;
+
     /// <param name="Rows">The body, or null when it is empty. Dispose the response to release it.</param>
     /// <param name="Total">The number of rows that match, if the server counted them.</param>
     internal sealed record Response(JsonDocument? Rows, long? Total) : IDisposable
@@ -20,7 +23,11 @@ internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string ap
     {
         using var request = new HttpRequestMessage(method, new Uri(root, path + (query.Length > 0 ? "?" + query : string.Empty)));
         request.Headers.TryAddWithoutValidation("apikey", apiKey);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Value ?? apiKey);
+        if ((token.Value ?? _legacyKey) is { } jwt)
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+        }
+
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (prefer is not null)
         {

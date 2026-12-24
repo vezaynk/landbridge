@@ -9,7 +9,7 @@ using System.Threading.Channels;
 namespace LiveSet.Supabase.Tests;
 
 /// <summary>One request as PostgREST got it.</summary>
-internal sealed record FakeRequest(string Method, string Path, IReadOnlyDictionary<string, string> Query, string? Prefer, string? User, string ApiKey, JsonNode? Body)
+internal sealed record FakeRequest(string Method, string Path, IReadOnlyDictionary<string, string> Query, string? Prefer, string? User, string ApiKey, string? Bearer, JsonNode? Body)
 {
     public string? Filter => Query.GetValueOrDefault("and");
 
@@ -262,14 +262,15 @@ internal sealed class FakeSupabase : HttpMessageHandler
             .Select(p => p.Split('=', 2))
             .ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
         var body = message.Content is null ? null : await message.Content.ReadAsStringAsync(cancellationToken);
-        var bearer = message.Headers.Authorization!.Parameter!;
+        var bearer = message.Headers.Authorization?.Parameter;
         var request = new FakeRequest(
             message.Method.Method,
             message.RequestUri.AbsolutePath["/rest/v1/".Length..],
             query,
             message.Headers.TryGetValues("Prefer", out var prefer) ? prefer.Single() : null,
-            Jwt.User(bearer),
+            bearer is null or "legacy.anon.key" ? null : Jwt.User(bearer),
             message.Headers.GetValues("apikey").Single(),
+            bearer,
             string.IsNullOrEmpty(body) ? null : JsonNode.Parse(body));
         Requests.Enqueue(request);
         HeldRequest? held = null;
