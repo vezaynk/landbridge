@@ -5493,6 +5493,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             existing.Leases.Add(lease);
             lease.BoundEntry = existing;
+            if (existing.State is SubsetEntryState.Loaded { PostLoadError: null })
+            {
+                // Only the source knows whether what it returned is still the result, or a new one is on its way. It
+                // answers at once if it is.
+                SubscribeSubsetUnderGate(attachment, existing, lease, loader);
+                return;
+            }
+
             switch (existing.State)
             {
                 case SubsetEntryState.Loaded loaded:
@@ -5516,7 +5524,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         lease.BoundEntry = entry;
         attachment.ActiveSubsets[lease.Subset] = entry;
         PublishStatusContained();
+        SubscribeSubsetUnderGate(attachment, entry, lease, loader);
+    }
 
+    private void SubscribeSubsetUnderGate(
+        Attachment attachment,
+        ActiveSubsetEntry entry,
+        TableSubsetLease lease,
+        ILiveSubsetLoader<TRow, TKey> loader)
+    {
         try
         {
             (loader as IColumnAwareSubsetLoader<TRow>)?.SetColumnResolver(ColumnResolver);
@@ -5524,22 +5540,29 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 lease.Subset,
                 rows => _scope.Post(() => OnSubsetSnapshot(attachment, entry, rows)),
                 err => _scope.Post(() => OnSubsetError(attachment, entry, err)));
-            if (entry.IsReleased || attachment.IsDisposed || attachment.IsEagerSynced)
+            var unneeded = handle;
+            if (!entry.IsReleased && !attachment.IsDisposed && !attachment.IsEagerSynced)
+            {
+                unneeded = entry.UpstreamHandle;
+                entry.UpstreamHandle = handle;
+            }
+
+            if (unneeded is not null)
             {
                 _scope.AfterExit(() =>
                 {
                     try
                     {
-                        handle.Dispose();
+                        unneeded.Dispose();
                     }
                     catch (Exception)
                     {
                     }
                 });
             }
-            else
+
+            if (ReferenceEquals(entry.UpstreamHandle, handle))
             {
-                entry.UpstreamHandle = handle;
                 ApplyPreSyncSubsetRowsUnderGate(attachment, entry, loader);
             }
         }
