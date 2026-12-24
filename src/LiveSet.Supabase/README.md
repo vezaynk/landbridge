@@ -44,9 +44,11 @@ It needs a primary key. For several columns, write the key as a tuple: `t => (t.
   table that anyone may read, using only the API key.
 - Realtime doesn't report a `TRUNCATE`, or a row that a policy hides after a change. Use `ResyncAsync()` or
   `o.ResyncInterval` where that matters.
+- Row level security applies to every read, write and live change. LiveSet doesn't need to know the policies.
 - A batch must be all inserts, all deletes, or the same change to every row. For anything else, call a Postgres function
   from `OnBatch` with `SupabaseRpc`.
 - Never use a secret or `service_role` key in Blazor WebAssembly.
 
 The [LiveSet guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md#supabase-livesetsupabase) covers guarantees, limits
-and custom handlers. The package is AOT- and trim-safe and has no dependency on the community Supabase clients.
+and custom handlers. The package is AOT- and trim-safe and doesn't depend on the `Supabase` package. To sign in with that,
+see the guide's example.
