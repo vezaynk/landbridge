@@ -714,7 +714,7 @@ public sealed class StaticWithInteractiveFallbackPage : LiveComponentBase
 
     private bool _enabled;
 
-    protected override void OnInitialized() => _enabled = UsePersistedTable(Table);
+    protected override void OnInitialized() => _enabled = PrerenderSeed(Table);
 
     protected override void BuildRenderTree(Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder builder)
     {

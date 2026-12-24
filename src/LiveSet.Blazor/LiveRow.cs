@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DynamicData.Kernel;
 using LiveSet.Blazor.Internal;
 
@@ -7,6 +8,7 @@ namespace LiveSet.Blazor;
 /// The live state of a single row watched by key (<c>LiveRow</c>), kept up to date on the component's renderer.
 /// </summary>
 /// <typeparam name="TRow">The row type.</typeparam>
+[DebuggerDisplay("{Value}")]
 public abstract class LiveRow<TRow>
     where TRow : notnull
 {

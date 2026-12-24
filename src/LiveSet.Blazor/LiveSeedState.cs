@@ -17,7 +17,7 @@ namespace LiveSet.Blazor;
 /// Prerender seeding for tables (spec §8.3), scoped, registered by <see cref="LiveSetBlazorExtensions.AddBlazor"/>.
 /// </summary>
 /// <remarks>
-/// <para>Opt a table in with <c>LiveComponentBase.UsePersistedTable</c> (or <see cref="Persist{TRow, TKey}"/> for
+/// <para>Opt a table in with <c>LiveComponentBase.PrerenderSeed</c> (or <see cref="Persist{TRow, TKey}"/> for
 /// components that do not inherit <see cref="LiveComponentBase"/>) from <c>OnInitialized</c> of an interactive
 /// component (one with an <c>@rendermode</c>, not a static shell when <c>@rendermode</c> sits on a child) before any
 /// query over the table. Each registration is bound to that component and its render mode, so each persisting callback
@@ -32,7 +32,7 @@ namespace LiveSet.Blazor;
 /// current user and the table hasn't connected yet; it then shows the rows at once with <c>IsSynced = false</c> and
 /// resumes from the token. Otherwise the seed is ignored and the table syncs normally.</item>
 /// </list>
-/// <para>Rows are serialized through the table's <c>LiveTableBuilder.Persist(JsonTypeInfo)</c> contract (or the one
+/// <para>Rows are serialized through the table's <c>LiveTableBuilder.PrerenderSeed(JsonTypeInfo)</c> contract (or the one
 /// passed here); nothing uses reflection-based JSON. Tables without a contract are skipped. Each table is restored once
 /// per scope and written at most once per store. On Blazor Server no seeding is needed, but enabling it is harmless.</para>
 /// </remarks>

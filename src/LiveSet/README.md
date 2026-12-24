@@ -17,7 +17,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 | Package | Role |
 |---|---|
 | **`LiveSet`** | Core tables, incremental queries & joins, `LiveSubset` AST, `LiveIndex`, `ReactiveVar<T>`, optimistic transactions, paced mutations, and `.Local()` tables. |
-| **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `UseReactiveVar` / `UsePacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
+| **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `ReactiveVar` / `PacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
 | **`LiveSet.ElectricSql`** | [ElectricSQL](https://electric-sql.com) shape connector (`.Shape(...)`), Postgres `txid` read-your-writes fence (`ITxFence<ulong>`), SQL subset pushdown, and WASM tab-visibility pausing. |
 | **`LiveSet.Fetch`** | Pull/polling connector (`.Fetch(...)`) with per-user/tenant partition sharing, post-mutation revalidation, and zero-flicker direct writes (`WriteUpsert` / `WriteDelete` / `WriteBatch`). |
 | **`LiveSet.BrowserStorage`** | Local tables persisted in browser `localStorage`, `sessionStorage`, or `IndexedDB` with automatic cross-tab sync. |
@@ -140,7 +140,7 @@ else
 
     private LiveQuery<(Todo Todo, string? ProjectName)> RenderQuery()
     {
-        var search = UseReactiveVar(_search);
+        var search = ReactiveVar(_search);
         return LiveQuery(
             () => Todos
                 .Where(t => t.Title.Contains(search.Value, StringComparison.OrdinalIgnoreCase))
@@ -261,7 +261,7 @@ Configure sync behavior per table on `LiveTableBuilder<TRow, TKey>`:
 - **`.OnDemand(options => ...)`:** Starts empty, requests only the `LiveSubset` slices required by currently mounted queries (collapsing identical subsets across scopes), switches reactive parameters with stale-while-revalidate continuity, and evicts unreferenced rows when queries dispose.
 - **`.Progressive(options => ...)`:** Fetches active query subsets immediately for fast first paint while syncing the full source in the background, then transitions seamlessly to in-memory eager evaluation.
 
-Use `.JsonContract(AppJson.Default.Todo)` (or `.Persist(...)`) and `.Column(t => t.CreatedAt, "created_at")` to map C# properties to connector column names without reflection.
+Use `.JsonContract(AppJson.Default.Todo)` (or `.PrerenderSeed(...)`) and `.Column(t => t.CreatedAt, "created_at")` to map C# properties to connector column names without reflection.
 
 ---
 
@@ -325,7 +325,7 @@ Register domain commands in DI with `.AddAction<TInput>(mutate, persist)` and in
 
 ### Paced mutations (`Debounce`, `Throttle`, `Queue`)
 
-For high-frequency interactions (sliders, inline text editing, drag-and-drop reordering), `CreatePacedMutations` (or `UsePacedMutations` in Blazor) applies every optimistic change immediately while coalescing or serializing network persistence:
+For high-frequency interactions (sliders, inline text editing, drag-and-drop reordering), `CreatePacedMutations` (or `PacedMutations` in Blazor) applies every optimistic change immediately while coalescing or serializing network persistence:
 
 ```csharp
 using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(

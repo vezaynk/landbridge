@@ -28,10 +28,10 @@ public static class AppTables
             .AddBlazor()
             .AddTable<Project, Guid>(p => p.Id, t => t
                 .Shape(Projects)
-                .Persist(AppJson.Default.Project))
+                .PrerenderSeed(AppJson.Default.Project))
             .AddTable<Todo, Guid>(t => t.Id, t => t
                 .Shape(context => TodosFor(UserId(context.User)))
-                .Persist(AppJson.Default.Todo)
+                .PrerenderSeed(AppJson.Default.Todo)
                 .OnInsert(async ctx =>
                 {
                     var todo = ctx.Row;

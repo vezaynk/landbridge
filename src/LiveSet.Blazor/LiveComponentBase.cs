@@ -169,8 +169,8 @@ public abstract partial class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null) =>
         Binder.LiveValue(value, initial, dependencies, key, callerFile, callerLine, callerValue, callerInitial, callerDependencies);
 
-    /// <inheritdoc cref="LiveBinder.UsePacedMutations{TInput}(ILiveTransactions, Action{TInput, ILiveTransactionBuilder}, Func{LivePacedContext, Task}, LivePacingStrategy, string?, string, int, string?, string?, string?, string?)"/>
-    protected LivePacedMutations<TInput> UsePacedMutations<TInput>(
+    /// <inheritdoc cref="LiveBinder.PacedMutations{TInput}(ILiveTransactions, Action{TInput, ILiveTransactionBuilder}, Func{LivePacedContext, Task}, LivePacingStrategy, string?, string, int, string?, string?, string?, string?)"/>
+    protected LivePacedMutations<TInput> PacedMutations<TInput>(
         ILiveTransactions transactions,
         Action<TInput, ILiveTransactionBuilder> onMutate,
         Func<LivePacedContext, Task> persist,
@@ -182,10 +182,10 @@ public abstract partial class LiveComponentBase : ComponentBase, IDisposable
         [CallerArgumentExpression(nameof(onMutate))] string? callerOnMutate = null,
         [CallerArgumentExpression(nameof(persist))] string? callerPersist = null,
         [CallerArgumentExpression(nameof(strategy))] string? callerStrategy = null) =>
-        Binder.UsePacedMutations(transactions, onMutate, persist, strategy, key, callerFile, callerLine, callerTransactions, callerOnMutate, callerPersist, callerStrategy);
+        Binder.PacedMutations(transactions, onMutate, persist, strategy, key, callerFile, callerLine, callerTransactions, callerOnMutate, callerPersist, callerStrategy);
 
-    /// <inheritdoc cref="LiveBinder.UseReactiveVar{T}(T, IEqualityComparer{T}?, string?, string, int, string?, string?)"/>
-    protected ReactiveVar<T> UseReactiveVar<T>(
+    /// <inheritdoc cref="LiveBinder.ReactiveVar{T}(T, IEqualityComparer{T}?, string?, string, int, string?, string?)"/>
+    protected ReactiveVar<T> ReactiveVar<T>(
         T value,
         IEqualityComparer<T>? comparer = null,
         string? key = null,
@@ -193,7 +193,7 @@ public abstract partial class LiveComponentBase : ComponentBase, IDisposable
         [CallerLineNumber] int callerLine = 0,
         [CallerArgumentExpression(nameof(value))] string? callerValue = null,
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null) =>
-        Binder.UseReactiveVar(value, comparer, key, callerFile, callerLine, callerValue, callerComparer);
+        Binder.ReactiveVar(value, comparer, key, callerFile, callerLine, callerValue, callerComparer);
 
     /// <inheritdoc cref="LiveBinder.TrackMutation(LiveTransaction, Action{Exception}?)"/>
     protected void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null) =>
@@ -208,18 +208,18 @@ public abstract partial class LiveComponentBase : ComponentBase, IDisposable
     /// component's render mode; on the interactive side, the persisted seed is offered to the table before it first
     /// connects. Call it in <c>OnInitialized</c> of an interactive component (not a static shell on a multi-mode host,
     /// where Blazor drops callbacks with no render mode), before any query over the table. Requires
-    /// <see cref="LiveSetBlazorExtensions.AddBlazor"/> and <c>LiveTableBuilder.Persist(typeInfo)</c> on the table;
-    /// without <c>Persist</c> (or on a static component whose host will not persist it) it returns <see langword="false"/>.
+    /// <see cref="LiveSetBlazorExtensions.AddBlazor"/> and <c>LiveTableBuilder.PrerenderSeed(typeInfo)</c> on the table;
+    /// without it (or on a static component whose host will not persist it) it returns <see langword="false"/>.
     /// </summary>
     /// <returns>Whether seeding is enabled for the table on this component.</returns>
-    protected bool UsePersistedTable<TRow, TKey>(ILiveTable<TRow, TKey> table)
+    protected bool PrerenderSeed<TRow, TKey>(ILiveTable<TRow, TKey> table)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
         ObjectDisposedException.ThrowIf(_disposed, this);
         var state = Services.GetService<LiveSeedState>()
-            ?? throw new InvalidOperationException("UsePersistedTable requires services.AddLiveSet().AddBlazor().");
+            ?? throw new InvalidOperationException("PrerenderSeed requires services.AddLiveSet().AddBlazor().");
         if (!state.Persist(this, table))
         {
             return false;

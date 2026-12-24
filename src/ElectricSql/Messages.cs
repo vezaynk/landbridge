@@ -57,7 +57,9 @@ public sealed class ChangeMessage : ShapeMessage
     /// <summary>Previous values of the changed columns. Only sent for updates with <see cref="Replica.Full"/>.</summary>
     public JsonObject? OldValue { get; }
 
-    /// <summary>Transaction ids that produced the change.</summary>
+    /// <summary>
+    /// Transaction ids that produced the change. The waiting methods take the same ids as <see cref="ulong"/>, as Postgres does.
+    /// </summary>
     public IReadOnlyList<long> Txids
     {
         get

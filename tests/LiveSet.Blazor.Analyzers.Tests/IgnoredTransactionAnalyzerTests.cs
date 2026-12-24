@@ -25,6 +25,7 @@ public sealed class IgnoredTransactionAnalyzerTests
     [InlineData("TrackMutation(Todos.Delete(1));")]
     [InlineData("var tx = Todos.Delete(1); System.Console.WriteLine(tx.State);")]
     [InlineData("await Todos.Delete(1).IsPersisted;")]
+    [InlineData("await Todos.Delete(1).WaitForPersistAsync();")]
     [InlineData("Transactions.Execute(tx => tx.Delete(Todos, 1)).IsPersisted.GetAwaiter();")]
     [InlineData("System.Func<LiveTransaction> save = () => Todos.Delete(1);")]
     public async Task UsedOrDiscardedTransaction_IsNotReported(string statement) =>

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Reactive.Disposables;
 using System.Reflection;
 using System.Reactive.Linq;
@@ -79,6 +81,7 @@ internal interface ILiveSubsetTable<TRow, TKey> : ILiveTable<TRow, TKey>
 /// failures fail closed: no source, no rows, pending transactions failed.
 /// </para>
 /// </remarks>
+[DebuggerDisplay("{DebuggerDisplay,nq}")]
 internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubsetTable<TRow, TKey>, ILiveTableSeeding<TRow>, ILiveTableBatchTarget<TRow, TKey>, ILiveScopedTable, IDisposable
     where TRow : notnull
     where TKey : notnull
@@ -180,6 +183,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     // What the log and messages call this table and its operations (one string each per table type).
     private static readonly string Label = $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>";
+
+    private string DebuggerDisplay =>
+        $"{Label}{(Name is { } name ? $" '{name}'" : "")}: {(IsSynced ? "synced" : "not synced")}, {PendingCount.ToString(CultureInfo.InvariantCulture)} pending" +
+        (Error is { } error ? $", {error.GetType().Name}: {error.Message}" : "");
+
     private static readonly string InsertOperation = Label + ".Insert(...)";
     private static readonly string UpdateOperation = Label + ".Update(...)";
     private static readonly string DeleteOperation = Label + ".Delete(...)";

@@ -67,6 +67,12 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
         Assert.Equal(3, binder.UseLiveQuery(() => table.Connect()).Items.Count);
         Assert.Equal(3, binder.UseLiveQuery(() => table.Connect(), waitFor: [table]).Items.Count);
         Assert.Equal("b", binder.UseLiveRow(table, 2).Value!.Text);
+
+        // Another name for the same call site: a component that mixes them gets one variable.
+        var variable = binder.UseReactiveVar(value: 5, key: "v", callerFile: "f", callerLine: 1, callerValue: "x");
+        Assert.Same(variable, binder.ReactiveVar(value: 6, key: "v", callerFile: "f", callerLine: 1, callerValue: "x"));
+        Assert.Equal(6, variable.Value);
+        Assert.Equal(5, binder.ReactiveVar(5).Value);
         Assert.Equal(5, binder.UseLiveValue(() => System.Reactive.Linq.Observable.Return(5), 0).Value);
     }
 

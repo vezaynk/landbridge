@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Claims;
 using Microsoft.Extensions.Logging;
 
@@ -20,6 +22,7 @@ public enum LiveTransactionState
 }
 
 /// <summary>An optimistic transaction handle tracking persistence state and completion (spec §6.2).</summary>
+[DebuggerDisplay("{DebuggerDisplay,nq}")]
 public sealed class LiveTransaction
 {
     private readonly TaskCompletionSource _persisted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -35,6 +38,10 @@ public sealed class LiveTransaction
         CreatedAt = createdAt;
     }
 
+    private string DebuggerDisplay => string.Create(
+        CultureInfo.InvariantCulture,
+        $"{Operation ?? "Transaction"} #{Sequence}: {State}{(_persisted.Task.Exception?.InnerException is { } error ? $" ({error.GetType().Name}: {error.Message})" : "")}");
+
     /// <summary>Unique id.</summary>
     public Guid Id { get; } = Guid.NewGuid();
 
@@ -49,6 +56,13 @@ public sealed class LiveTransaction
 
     /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>. A failure is also logged as a warning, for a caller that doesn't look.</summary>
     public Task IsPersisted => _persisted.Task;
+
+    /// <summary>
+    /// Waits until the change is saved. Throws what the save failed with: the handler's exception,
+    /// <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>. <see cref="IsPersisted"/> is the same
+    /// wait as a task. Cancelling stops the wait, not the save.
+    /// </summary>
+    public Task WaitForPersistAsync(CancellationToken cancellationToken = default) => _persisted.Task.WaitAsync(cancellationToken);
 
     internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
 

@@ -5,8 +5,8 @@
 @inject ServerApiClient Api
 
 @{
-    var sessionId = UseReactiveVar(Id);
-    var nullableSessionId = UseReactiveVar<Guid?>(Id);
+    var sessionId = ReactiveVar(Id);
+    var nullableSessionId = ReactiveVar<Guid?>(Id);
 
     var header = LiveQuery(
         () => Db.Sessions

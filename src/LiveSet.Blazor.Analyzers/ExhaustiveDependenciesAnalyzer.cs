@@ -9,7 +9,7 @@ namespace LiveSet.Blazor.Analyzers;
 
 /// <summary>
 /// Reports <c>LIVESET001</c> when a <c>LiveQuery</c>, <c>LiveRow</c> or <c>LiveValue</c> argument (or one of their earlier <c>Use…</c> names) captures an untracked
-/// non-reactive value without wrapping it in <c>UseReactiveVar</c> or listing it in <c>dependencies</c>.
+/// non-reactive value without wrapping it in <c>ReactiveVar</c> or listing it in <c>dependencies</c>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -37,11 +37,11 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
     public static readonly DiagnosticDescriptor Rule = new(
         id: DiagnosticId,
         title: "Untracked reactive dependency in live query",
-        messageFormat: "Live query captures '{0}' without tracking it; wrap it in UseReactiveVar(...) for incremental updates or pass it in 'dependencies' to rebuild when it changes",
+        messageFormat: "Live query captures '{0}' without tracking it; wrap it in ReactiveVar(...) for incremental updates or pass it in 'dependencies' to rebuild when it changes",
         category: "LiveSet.Blazor",
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true,
-        description: "Factory lambdas passed to LiveQuery and LiveValue run once per call site unless 'dependencies' changes. Wrap reactive inputs in UseReactiveVar(...) or pass them in 'dependencies'.");
+        description: "Factory lambdas passed to LiveQuery and LiveValue run once per call site unless 'dependencies' changes. Wrap reactive inputs in ReactiveVar(...) or pass them in 'dependencies'.");
 
     private const int MaxInlineDepth = 16;
 
@@ -231,7 +231,7 @@ public sealed class ExhaustiveDependenciesAnalyzer : DiagnosticAnalyzer
         if (operation.ConstantValue.HasValue || operation is INameOfOperation or ITypeOfOperation or ISizeOfOperation) { return; }
 
         if (!insideDeferredFactory &&
-            operation is IInvocationOperation { TargetMethod.Name: "UseReactiveVar" } reactiveVarCall &&
+            operation is IInvocationOperation { TargetMethod.Name: "ReactiveVar" or "UseReactiveVar" } reactiveVarCall &&
             state.Known.IsHookHost(reactiveVarCall.TargetMethod.ContainingType))
         {
             return;

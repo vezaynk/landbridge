@@ -276,7 +276,7 @@ public sealed partial class LiveBinder : IDisposable
     /// Creates or updates a call-site-scoped <see cref="ReactiveVar{T}"/> from a component parameter or state expression,
     /// so queries can react to parameter changes inline without <c>OnParametersSet</c> boilerplate.
     /// </summary>
-    public ReactiveVar<T> UseReactiveVar<T>(
+    public ReactiveVar<T> ReactiveVar<T>(
         T value,
         IEqualityComparer<T>? comparer = null,
         string? key = null,
@@ -306,7 +306,7 @@ public sealed partial class LiveBinder : IDisposable
     /// latest render's <paramref name="onMutate"/> and <paramref name="persist"/>; a different strategy disposes the
     /// instance (persisting what's pending) and starts a new one.
     /// </summary>
-    public LivePacedMutations<TInput> UsePacedMutations<TInput>(
+    public LivePacedMutations<TInput> PacedMutations<TInput>(
         ILiveTransactions transactions,
         Action<TInput, ILiveTransactionBuilder> onMutate,
         Func<LivePacedContext, Task> persist,

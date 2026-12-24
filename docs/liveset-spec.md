@@ -262,7 +262,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   without `OnBatch` or `persist` likewise throws `InvalidOperationException`).
   `ILiveTransactions.CreateAction<TInput>(mutate, persist)` (and `AddLiveSet().AddAction(...)`) wraps a reusable domain
   command as a `LiveAction<TInput>` (`Invoke` / `ExecuteAsync`).
-- **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Task IsPersisted` (faults with the
+- **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `WaitForPersistAsync(ct)`, `Task IsPersisted` (faults with the
   handler's exception, or `LiveDraftRolledBackException` when a manual draft is rolled back) and an id. Standard
   mutations auto-commit: `Insert`/`Update`/`Delete`, `Batch`, `ILiveTransactions.Execute`, and `LiveAction` apply their
   optimistic changes atomically and enter `Persisting` immediately.
@@ -317,7 +317,7 @@ Overlays are per scope: two circuits of the same user share a stream (through th
 ### 6.5 Paced mutations
 
 `ILiveTransactions.CreatePacedMutations(onMutate, persist, strategy)` mirrors TanStack DB's `createPacedMutations`
-(`LiveBinder.UsePacedMutations` / `LiveComponentBase.UsePacedMutations` mirror `usePacedMutations`, disposed with the
+(`LiveBinder.PacedMutations` / `LiveComponentBase.PacedMutations` mirror `usePacedMutations`, disposed with the
 component, following the latest render's `onMutate` and `persist`; a different strategy starts a new instance). Each
 `Mutate(input)` runs `onMutate` through `Execute`, so its optimistic changes apply at once; only
 persistence is paced. The returned transaction completes or fails when its persist does.
@@ -491,20 +491,20 @@ LiveQuery<TView> LiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>
                                            IReadOnlyList<ILiveStatus> waitFor,
                                            IComparer<TView>? order = null, object? dependencies = null);
 LiveRow<TRow> LiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
-ReactiveVar<T> UseReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
+ReactiveVar<T> ReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
 LiveValue<T> LiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
 void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
 void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ```
 
 - The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
-  watched `table` / `rowKey`) changes. Reactive filter parameters go through `UseReactiveVar<T>` / `ReactiveVar<T>`, not
+  watched `table` / `rowKey`) changes. Reactive filter parameters go through `ReactiveVar<T>`, not
   `dependencies`.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` ships a bundled Roslyn analyzer
   (`ExhaustiveDependenciesAnalyzer` in `analyzers/dotnet/cs`) that inspects `LiveQuery` (`query`/`pipeline`,
   `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue` (`value`, `initial`) arguments (including `.razor` markup via
   source-generated `#line` mappings) and warns (`LIVESET001`) when an outer parameter, mutable field/property or local is
-  captured without wrapping it in `UseReactiveVar(...)` at the render site or passing it in `dependencies` (single value,
+  captured without wrapping it in `ReactiveVar(...)` at the render site or passing it in `dependencies` (single value,
   tuple or anonymous object; member-access prefixes such as `Filter` cover `Filter.CategoryId`, stopping at stable
   reactive/table instances so `dependencies: search` does not silence `search.Value`). `[Inject]` services,
   `readonly`/`static`/`const` members, comparers, delegates, and reactive objects/streams (`ILiveTable`,
@@ -596,7 +596,7 @@ serialized through a `JsonTypeInfo<TRow>` the app supplies.
   (no flash).
 - On Blazor Server seeding is optional: the circuit's table resubscribes to the shape prerendering already loaded into
   the server's `IElectricClient` cache, with no new request.
-- **Trimming/AOT.** Prerender seeding (`LiveSeedState.Persist`, `LiveComponentBase.UsePersistedTable`) is trim- and
+- **Trimming/AOT.** Prerender seeding (`LiveSeedState.Persist`, `LiveComponentBase.PrerenderSeed`) is trim- and
   AOT-safe (`IsAotCompatible` / `IsTrimmable`, with no `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]`). Seeds
   are serialized through the app's `JsonTypeInfo<TRow>`; only the outer `string` crosses `PersistentComponentState`
   (falling back to its byte accessors when reflection-based `System.Text.Json` or dynamic code is disabled).
@@ -863,7 +863,7 @@ Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` t
 `LiveSet.ElectricSql`:
 
 - **Removed `ElectricSql.Blazor`.** Blazor apps use `LiveSet.Blazor` (`LiveComponentBase`, `LiveBinder`, `LiveQuery`,
-  `LiveRow`, `LiveValue`, `UseReactiveVar`) with `LiveSet.ElectricSql` directly.
+  `LiveRow`, `LiveValue`, `ReactiveVar`) with `LiveSet.ElectricSql` directly.
 - **`BrowserVisibility` moved to `LiveSet.ElectricSql`.** `AddElectricBrowserVisibility()` registers `BrowserVisibility`
   (`IRuntimeVisibility`) in Blazor WebAssembly so streams pause in background tabs and catch up when shown, while acting
   as a no-op outside the browser where streams are shared across users.
@@ -912,7 +912,7 @@ Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` t
    against the Docker Electric container.
 6. **AOT and trimming.** `tests/LiveSet.AotCheck`: a Native AOT publish of a console app exercising all packages
    (including `LiveSet.Blazor` prerender seeding), failing on any IL2xxx/IL3xxx warning; passes and the binary runs. A
-   trimmed Blazor WebAssembly publish of `samples/LiveSet.Sample.Client` (which uses `UsePersistedTable`) also completes
+   trimmed Blazor WebAssembly publish of `samples/LiveSet.Sample.Client` (which uses `PrerenderSeed`) also completes
    with zero IL2xxx/IL3xxx warnings.
 7. **Sample.** Todos + Projects page: a fixed `Projects` shape, a per-user `Todos` shape, `Filter(search)`,
    the §7.3 join, `ConnectWithMetadata()` for pending styling, txid-fenced mutations, running on both hosts.

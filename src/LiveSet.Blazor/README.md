@@ -10,7 +10,7 @@ builder.Services.AddLiveSet()
     .AddBlazor()                                           // auth-backed ILiveUser + LiveSeedState (scoped)
     .AddTable<Todo, Guid>(t => t.Id, t => t
         .Shape(...)                                        // a connector's source
-        .Persist(AppJson.Default.Todo));                   // optional: prerender seeding
+        .PrerenderSeed(AppJson.Default.Todo));             // optional: prerender seeding
 ```
 
 `AddBlazor()` replaces the core's anonymous user with `AuthenticationStateLiveUser`, which exposes
@@ -57,7 +57,7 @@ The same methods can be called in the markup, hook style, where every render's c
 @inject ILiveTable<Todo, Guid> Todos
 @inject ILiveTable<Project, Guid> Projects
 @{
-    var search = UseReactiveVar(_search);
+    var search = ReactiveVar(_search);
     var todos = LiveQuery(
         () => Todos
             .Where(search, (t, s) => t.Title.Contains(s, StringComparison.OrdinalIgnoreCase))
@@ -70,24 +70,24 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
 @code { private string _search = ""; }
 ```
 
-(`LiveQuery`, `LiveRow` and `LiveValue` were `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` up to 0.1.4; those names
-still work.)
+(Earlier versions had these methods with a `Use` prefix, such as `UseLiveQuery` and `UseReactiveVar`, and called
+`PrerenderSeed` `UsePersistedTable`; those names still work.)
 
 - `LiveQuery(table, order?, limit?)` and `LiveQuery(() => LiveStream, order?, limit?)` discover every table (or
   per-query subset load on `.OnDemand()` / `.Progressive()` tables) the query touches (`Where`, `Filter`, `Select`,
   `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for `IsLoading`, `Error`, and fluent `OrderBy`
   comparers; raw `IObservable<IChangeSet<TView, TKey>>` overloads remain available.
 - `LiveRow(table, key)` watches a single row by key (`findOne`), rebinding cleanly when `key` changes.
-- `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
+- `ReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
-- `UsePacedMutations(transactions, onMutate, persist, strategy)` creates a component-lifetime `LivePacedMutations<TInput>` (`Debounce`, `Throttle`, `Queue`) that updates callbacks across renders and flushes pending edits on unmount.
+- `PacedMutations(transactions, onMutate, persist, strategy)` creates a component-lifetime `LivePacedMutations<TInput>` (`Debounce`, `Throttle`, `Queue`) that updates callbacks across renders and flushes pending edits on unmount.
 - **Ignored transactions (`LIVESET002`, a suggestion).** Points out a mutation whose `LiveTransaction` is dropped: if saving
   fails, the change disappears without the user seeing why. Use `TrackMutation(...)`, or `_ =` if that is intended.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
   `LiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue`
   (`value`, `initial`) and warns
   when an argument captures an untracked parameter, mutable field/property or local without wrapping it in
-  `UseReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
+  `ReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
   `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence
   `search.Value`). `[Inject]` services, `readonly`/`const`/`static` members, comparers, callbacks, and reactive streams
   (`ILiveTable`, `LiveStream`, `LiveIndex`, `LiveIndexMatch`, `ILiveContext`, `ILiveUser`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
@@ -109,14 +109,14 @@ still work.)
 
 ## Prerender seeding
 
-Call `UsePersistedTable(table)` (or `LiveSeedState.Persist(this, table)` from components that don't inherit
+Call `PrerenderSeed(table)` (or `LiveSeedState.Persist(this, table)` from components that don't inherit
 `LiveComponentBase`) in `OnInitialized` of an interactive component (one with an `@rendermode`, not a static shell when
 `@rendermode` sits on a child) before any query over the table. Each registration is bound to that component and its
 render mode, so each persisting callback writes only the tables that component opted into. While prerendering, the
 table's seed is persisted with `PersistentComponentState`; on the interactive side it is offered to the table
-(`TrySeed`) before the table connects. Rows are serialized through the table's `Persist(JsonTypeInfo)` contract.
+(`TrySeed`) before the table connects. Rows are serialized through the table's `PrerenderSeed(JsonTypeInfo)` contract.
 `PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON string (a built-in converter, no
-reflection over app types), making `UsePersistedTable` and `LiveSeedState.Persist` trim- and AOT-safe with no
+reflection over app types), making `PrerenderSeed` and `LiveSeedState.Persist` trim- and AOT-safe with no
 `[RequiresUnreferencedCode]` / `[RequiresDynamicCode]` warnings. When a client disables reflection-based
 `System.Text.Json` (`JsonSerializerIsReflectionEnabledByDefault=false`), `LiveSeedState` reads and writes the same
 JSON-string envelope through `PersistentComponentState`'s byte store directly (note that ASP.NET Core's server-side

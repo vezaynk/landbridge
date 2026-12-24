@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Runtime.ExceptionServices;
@@ -16,6 +17,7 @@ internal interface IReactiveVar
 /// A reactive value for query parameters (spec §7.2): settable (works with <c>@bind</c>), replays its current value on
 /// subscribe and emits on change, gated by an equality comparer.
 /// </summary>
+[DebuggerDisplay("{_value}")]
 public sealed class ReactiveVar<T> : IObservable<T>, IReactiveVar, IDisposable
 {
     private readonly IEqualityComparer<T> _comparer;

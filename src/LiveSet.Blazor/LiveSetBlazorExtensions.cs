@@ -18,7 +18,7 @@ public static class LiveSetBlazorExtensions
     /// builder.Services.AddCascadingAuthenticationState();
     /// builder.Services.AddLiveSet()
     ///     .AddBlazor()
-    ///     .AddTable&lt;Todo, Guid&gt;(t =&gt; t.Id, t =&gt; t.Source(...).Persist(AppJson.Default.Todo));
+    ///     .AddTable&lt;Todo, Guid&gt;(t =&gt; t.Id, t =&gt; t.Source(...).PrerenderSeed(AppJson.Default.Todo));
     /// </code>
     /// </example>
     public static LiveSetBuilder AddBlazor(this LiveSetBuilder builder)
