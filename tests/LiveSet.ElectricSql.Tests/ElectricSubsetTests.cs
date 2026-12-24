@@ -671,6 +671,10 @@ public sealed class ElectricSubsetTests
     [InlineData("deleted", true)]
     [InlineData("no longer matches", false)]
     [InlineData("no longer matches", true)]
+    [InlineData("moves down", false)]
+    [InlineData("moves down", true)]
+    [InlineData("deleted before the page", false)]
+    [InlineData("deleted before the page", true)]
     [InlineData("must-refetch", false)]
     [InlineData("must-refetch", true)]
     public async Task OnDemand_AQueryOpenedWhileASharedSubsetRefills_WaitsForTheRefill(string change, bool sameTable)
@@ -678,7 +682,9 @@ public sealed class ElectricSubsetTests
         var mustRefetch = change == "must-refetch";
         var first = new FakeRunnerRow(Guid.NewGuid(), "first", "busy", 9);
         var second = new FakeRunnerRow(Guid.NewGuid(), "second", "busy", 5);
-        List<FakeRunnerRow> rows = [first, second];
+        var beforePage = new FakeRunnerRow(Guid.NewGuid(), "before the page", "busy", 20);
+        var offset = change == "deleted before the page" ? 1 : 0;
+        List<FakeRunnerRow> rows = offset == 0 ? [first, second] : [beforePage, first, second];
         var liveLog = new FakeElectricLiveLog("h-refill");
         var refetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var refilling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -696,7 +702,7 @@ public sealed class ElectricSubsetTests
                     await refill.Task;
                 }
 
-                var top = rows.OrderByDescending(r => r.ActiveCount).First();
+                var top = rows.OrderByDescending(r => r.ActiveCount).Skip(offset).First();
                 ctx.Response.Headers["electric-handle"] = handle;
                 ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
                 ctx.Response.ContentType = "application/json";
@@ -741,11 +747,16 @@ public sealed class ElectricSubsetTests
         await using var sp = services.BuildServiceProvider();
         await using var scopeA = sp.CreateAsyncScope();
         await using var scopeB = sp.CreateAsyncScope();
-        using var a = Top(scopeA).AsObservableCache();
+        using var a = Top(scopeA, offset).AsObservableCache();
         await TestExtensions.WaitUntilAsync(() => a.Count == 1);
 
-        // The first row goes, and the snapshot that brings in the second is on its way.
-        rows = [second];
+        // The second row is the result now, and the snapshot that brings it in is on its way.
+        rows = change switch
+        {
+            "moves down" => [first with { ActiveCount = 1 }, second],
+            "deleted before the page" => [first, second],
+            _ => [second],
+        };
         Volatile.Write(ref loaded, true);
         if (mustRefetch)
         {
@@ -755,25 +766,30 @@ public sealed class ElectricSubsetTests
         {
             liveLog.Append(Msg.UpdateStatus($"r/{first.Id}", first.Id, "idle", 950UL));
         }
+        else if (change == "moves down")
+        {
+            liveLog.Append($$$"""{"key":"r/{{{first.Id}}}","headers":{"operation":"update","txids":[950]},"value":{"id":"{{{first.Id}}}","active_count":"1"}}""");
+        }
         else
         {
-            liveLog.Append(Msg.Delete($"r/{first.Id}", first.Id, 950UL));
+            var deleted = offset == 0 ? first : beforePage;
+            liveLog.Append(Msg.Delete($"r/{deleted.Id}", deleted.Id, 950UL));
         }
 
         await refilling.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        var query = Top(sameTable ? scopeA : scopeB);
+        var query = Top(sameTable ? scopeA : scopeB, offset);
         var status = Assert.Single(query.Sources);
         using var b = query.AsObservableCache();
         Assert.False(status.IsSynced, "A window with a row missing was reported as loaded.");
 
         refill.SetResult();
-        await TestExtensions.WaitUntilAsync(() => status.IsSynced && a.Count == 1 && b.Count == 1);
+        await TestExtensions.WaitUntilAsync(() => status.IsSynced && a.Lookup(second.Id).HasValue && b.Lookup(second.Id).HasValue);
         Assert.Equal(second.Id, a.Items.Single().Id);
         Assert.Equal(second.Id, b.Items.Single().Id);
 
-        static LiveTableQuery<FakeRunnerRow, Guid> Top(AsyncServiceScope scope) => scope.ServiceProvider
+        static LiveTableQuery<FakeRunnerRow, Guid> Top(AsyncServiceScope scope, int offset) => scope.ServiceProvider
             .GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>()
-            .Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Limit(1);
+            .Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Offset(offset).Limit(1);
     }
 
     [Fact]

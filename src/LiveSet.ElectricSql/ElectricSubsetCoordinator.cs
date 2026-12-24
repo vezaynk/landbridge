@@ -392,9 +392,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     }
 
                     slot.Listeners.Add(listener);
-                    if (slot.IsMissingRows)
+                    if (slot.IsOutdated)
                     {
-                        // What is left would pass for the whole result. The load on its way answers this listener too.
+                        // What is held would pass for the result. The load on its way answers this listener too.
                         if (!slot.IsLoading && TryClaimSlotLoadLocked(slot))
                         {
                             slotToStart = slot;
@@ -728,7 +728,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                         ReplaceSlotKeysLocked(slot, nextKeys);
                         slot.HasLoaded = true;
-                        slot.IsMissingRows = false;
+                        slot.IsOutdated = _dirtySlots.Contains(slot) || slot.LoadPhase == SlotLoadPhase.LoadingRefreshQueued;
                         rowsToDeliver = rows;
                         callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
 
@@ -888,7 +888,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 }
 
                 slot.HasLoaded = true;
-                slot.IsMissingRows = false;
+                slot.IsOutdated = _dirtySlots.Contains(slot) || slot.LoadPhase == SlotLoadPhase.LoadingRefreshQueued;
                 callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
                 if (slot.LoadPhase == SlotLoadPhase.LoadingRefreshQueued)
                 {
@@ -999,7 +999,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             foreach (var slot in _subsets.Values)
                             {
                                 slot.ElectricKeys.Clear();
-                                slot.IsMissingRows = true;
+                                slot.IsOutdated = true;
                             }
 
                             _materializedRows.Clear();
@@ -1136,7 +1136,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                     if (slot.IsWindowed)
                     {
-                        _dirtySlots.Add(slot);
+                        MarkOutdatedLocked(slot);
                     }
                     else if (MatchesSlotWhereLocked(slot, row))
                     {
@@ -1175,7 +1175,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     {
                         if (!slot.IsReleased && !slot.ElectricKeys.Contains(key) && MayEnterSlotLocked(slot, change))
                         {
-                            _dirtySlots.Add(slot);
+                            MarkOutdatedLocked(slot);
                         }
                     }
 
@@ -1207,8 +1207,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                     if (slot.IsWindowed)
                     {
-                        slot.IsMissingRows |= slot.ElectricKeys.Contains(key) && !MatchesSlotWhereLocked(slot, row);
-                        _dirtySlots.Add(slot);
+                        MarkOutdatedLocked(slot);
                     }
                     else if (MatchesSlotWhereLocked(slot, row))
                     {
@@ -1254,14 +1253,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                         continue;
                     }
 
-                    var held = slot.ElectricKeys.Contains(key);
                     RemoveKeyFromSlotLocked(slot, key);
                     if (slot.IsWindowed)
                     {
-                        slot.IsMissingRows |= held;
-
                         // Backfill or shift the Limit/Offset window (including when a row before an Offset page is deleted).
-                        _dirtySlots.Add(slot);
+                        MarkOutdatedLocked(slot);
                     }
                 }
 
@@ -1278,6 +1274,13 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 break;
             }
         }
+    }
+
+    /// <summary>Has <paramref name="slot"/> loaded again once the stream is up to date.</summary>
+    private void MarkOutdatedLocked(SubsetSlot slot)
+    {
+        slot.IsOutdated = true;
+        _dirtySlots.Add(slot);
     }
 
     /// <summary>
@@ -1650,8 +1653,8 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
         public bool HasLoaded { get; set; }
 
-        /// <summary>Rows were taken out that only the next load can replace, so what is held is not the result.</summary>
-        public bool IsMissingRows { get; set; }
+        /// <summary>A change may have altered the result in a way only the next load shows, so what is held doesn't answer new listeners.</summary>
+        public bool IsOutdated { get; set; }
 
         public SlotLoadPhase LoadPhase { get; set; }
 

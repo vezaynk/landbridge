@@ -5072,12 +5072,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             // full-table reset batches on Batches must not populate unrequested rows or wipe loaded subset snapshots.
             if (mode == LiveSyncMode.OnDemand && Created.SubsetLoader is not null && batch.IsReset)
             {
-                // The source starts over, and loads the subsets again. Their rows stay on screen, but don't answer new queries.
-                foreach (var entry in ActiveSubsets.Values)
-                {
-                    entry.IsMissingRows |= entry.HasLoaded;
-                }
-
                 _streamSynced = batch.IsSynced;
                 HasDelivered = true;
                 return changed;
@@ -5114,7 +5108,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         {
                             if (entry.RetainedKeys.Remove(delKey))
                             {
-                                entry.IsMissingRows |= entry.IsWindowed;
                                 possiblyEvicted.Add(delKey);
                             }
                         }
@@ -5133,7 +5126,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             }
                             else if (entry.RetainedKeys.Remove(key))
                             {
-                                entry.IsMissingRows = true;
                                 possiblyEvicted.Add(key);
                             }
                         }
@@ -5150,8 +5142,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                             if (upsertsByKey.TryGetValue(retainedKey, out var updatedRow))
                             {
-                                entry.IsMissingRows |= entry.Subset.Where is not null
-                                    && !LiveSubsetEvaluator.EvaluateNode(updatedRow, entry.Subset.Where, resolver);
                                 candidates[retainedKey] = updatedRow;
                             }
                             else if (Rows.TryGetValue(retainedKey, out var existingRow))
@@ -5503,9 +5493,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             existing.Leases.Add(lease);
             lease.BoundEntry = existing;
-            if (existing.HasLoaded && existing.IsMissingRows)
+            if (existing.State is SubsetEntryState.Loaded { PostLoadError: null })
             {
-                // What is left would pass for the whole result. The source knows whether the rest is on its way.
+                // Only the source knows whether what it returned is still the result, or a new one is on its way. It
+                // answers at once if it is.
                 SubscribeSubsetUnderGate(attachment, existing, lease, loader);
                 return;
             }
@@ -5953,17 +5944,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public bool IsReleased => State is SubsetEntryState.Released;
 
-        public bool IsWindowed => Subset.Limit is not null || Subset.Offset is > 0;
-
-        /// <summary>What is retained is not the result until the next snapshot: a row of a window is gone, or the source starts over.</summary>
-        public bool IsMissingRows { get; set; }
-
         public void MarkLoaded()
         {
             if (State is not SubsetEntryState.Released)
             {
                 State = new SubsetEntryState.Loaded();
-                IsMissingRows = false;
             }
         }
 
