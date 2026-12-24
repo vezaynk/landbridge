@@ -55,7 +55,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 3. **Zero-flicker optimistic handoff.**
    - When you call `table.Insert`, `table.Update`, `table.Delete`, `table.Batch`, or `ILiveTransactions.Execute`, the optimistic change appears synchronously in every query over that table.
    - Your persistence handler writes to your backend and awaits read-your-writes confirmation (`ctx.WaitForTxAsync(txid)` on ElectricSQL, or `ctx.WriteUpsert(savedRow)` / automatic refetch on `LiveSet.Fetch`). The optimistic overlay retires in the exact same turn that the synced row lands — no intermediate revert or flash.
-   - If persistence throws or a fence times out, LiveSet rolls back *only* that transaction and replays any still-pending transactions on top of the current synced state. If the user's identity or context switches to a different `LiveSourceRef.Key`, LiveSet aborts *all* pending transactions on that table with `LiveContextChangedException` before attaching the new source.
+   - If persistence throws or a fence times out, LiveSet rolls back *only* that transaction and keeps any still-pending ones on top of the current synced state. If the user's identity or context switches to a different `LiveSourceRef.Key`, LiveSet aborts *all* pending transactions on that table with `LiveContextChangedException` before attaching the new source.
 
 ---
 
@@ -330,8 +330,16 @@ await tx2.WaitForPersistAsync(); // optional: await server confirmation + fence 
 If saving fails, the change is rolled back and `IsPersisted` faults. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx.WaitForPersistAsync()` throws it. The analyzer suggests this (`LIVESET002`) where a transaction is ignored; `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
 
 **Why `Update` takes `Func<TRow, TRow>` instead of a replacement row:**
-1. While `tx2` is in flight to your server, a real-time batch may arrive updating `issue.Title`. LiveSet replays your lambda against the newly synced row so `EffectiveRow` has *both* the server's new `Title` and your pending `Priority + 1`.
+1. It tells LiveSet which fields you changed. While `tx2` is in flight, `Priority` keeps the value your lambda gave it, and every other field shows the server's: a real-time batch updating `issue.Title` appears at once.
 2. Inside your `OnUpdate(ctx => ...)` handler, persist the **intent** (e.g., `PATCH /issues/{id}` with `{ priority: ctx.Row.Priority }`) rather than overwriting every column of the database row with `ctx.Modified`, because `ctx.Modified` reflects all currently pending optimistic mutations on that key.
+
+**What a pending update shows.** The lambda runs once, when you call `Update`. LiveSet remembers the fields it changed and puts those values over each row the server sends until the save finishes, so `Priority + 1` is never counted twice, even if the server's row already contains it. This means:
+- If someone else changes the *same* field meanwhile, you see your value until your save finishes, then the server's.
+- A field set to the value it already had isn't a change, so it keeps following the server.
+- If an earlier pending change on the row fails to save, the updates made after it are made again without it. That is the only time a lambda runs again, so keep it pure: take `DateTime.UtcNow` or `Guid.NewGuid()` outside it.
+- To add to a value the server may also be changing, send the increment itself from your handler (`SET votes = votes + 1`) and let the server's row show the total.
+
+This works by setting properties, `init` ones included. For a row type where that can't give the same row (get-only properties, or values kept in private fields), LiveSet runs the lambda again on each new row instead.
 
 ### Single-Table Atomic Batches
 

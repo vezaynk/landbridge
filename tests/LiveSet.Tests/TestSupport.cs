@@ -10,6 +10,24 @@ namespace LiveSet.Tests;
 
 public sealed record Todo(int Id, string Title, bool Done = false, int ProjectId = 0, bool Secret = false, int Value = 0);
 
+/// <summary>
+/// A <see cref="Todo"/> without setters. What an update changed can't be put on another row, so LiveSet has to run the
+/// update again for each new one.
+/// </summary>
+public sealed record FixedTodo(int Id, string Title, bool Done = false, int Value = 0)
+{
+    public int Id { get; } = Id;
+
+    public string Title { get; } = Title;
+
+    public bool Done { get; } = Done;
+
+    public int Value { get; } = Value;
+
+    public FixedTodo With(int? id = null, string? title = null, bool? done = null, int? value = null) =>
+        new(id ?? Id, title ?? Title, done ?? Done, value ?? Value);
+}
+
 public sealed record Project(int Id, string Name);
 
 /// <summary>

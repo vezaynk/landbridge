@@ -601,38 +601,42 @@ public sealed class BatchAndActionTests
     public async Task Batch_ThrowingEarlierUpdateLambdaOnReplay_DropsPoisonedUpdateWithoutLeakingPrivateException()
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
-        host.Todos.Default.Reset([new Todo(1, "initial", Done: false)]);
+        var source = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(source).OnUpdate(_ => gate.Task));
+        await using var provider = services.BuildServiceProvider();
+        source.Default.Reset([new FixedTodo(1, "initial", Done: false)]);
 
-        using var scope = host.CreateScope();
-        using var cache = scope.Todos.Connect().AsObservableCache();
+        using var scope = provider.CreateScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
+        using var cache = todos.Connect().AsObservableCache();
 
         var shouldThrowOnReplay = false;
-        var poisoned = scope.Todos.Update(1, row =>
+        var poisoned = todos.Update(1, row =>
         {
             if (shouldThrowOnReplay)
             {
                 throw new InvalidOperationException("poisoned on replay");
             }
 
-            return row with { Title = "first-pass" };
+            return row.With(title: "first-pass");
         });
 
-        Assert.Equal(1, scope.Todos.PendingCount);
+        Assert.Equal(1, todos.PendingCount);
         shouldThrowOnReplay = true;
 
         // Staging a subsequent Batch replays key 1: poisoned must be dropped and faulted cleanly, and the Batch itself succeeds!
-        var batchTx = scope.Todos.Batch(b => b.Update(1, row => row with { Done = true }), _ =>
+        var batchTx = todos.Batch(b => b.Update(1, row => row.With(done: true)), _ =>
         {
-            host.Todos.Default.Upsert([new Todo(1, "initial", Done: true)]);
+            source.Default.Upsert([new FixedTodo(1, "initial", Done: true)]);
             return Task.CompletedTask;
         });
 
         var poisonedEx = await Assert.ThrowsAsync<InvalidOperationException>(() => poisoned.IsPersisted);
         Assert.Equal("poisoned on replay", poisonedEx.Message);
         await AsyncAssert.Within(batchTx.IsPersisted);
-        Assert.Equal(0, scope.Todos.PendingCount);
-        Assert.Equal(new Todo(1, "initial", Done: true), cache.Lookup(1).Value);
+        Assert.Equal(0, todos.PendingCount);
+        Assert.Equal(new FixedTodo(1, "initial", Done: true), cache.Lookup(1).Value);
     }
 
     [Fact]
@@ -1131,22 +1135,22 @@ public sealed class BatchAndActionTests
             b.Update(999, r => r with { Value = 2 });
         }));
 
-        // Upstream upserts Value = 2: tx1 is still pending and must replay +10 -> 12 (not 2).
+        // Upstream upserts Value = 2: tx1 is still pending and keeps the 11 it set (not 2).
         source.Default.Upsert([new Todo(1, "item", Value: 2)]);
-        Assert.Equal(12, cache.Lookup(1).Value.Value);
+        Assert.Equal(11, cache.Lookup(1).Value.Value);
         gate1.TrySetResult();
         await tx1.IsPersisted;
 
-        // 1b. Batch Value = 1 while synced value is already 1, handler still in flight; upstream upserts Value = 5 -> stays 1.
+        // 1b. Batch Value = 1 while the value is already 1 changes nothing, so upstream's Value = 5 shows.
         source.Default.Upsert([new Todo(1, "item", Value: 1)]);
         var txConst = table.Batch(b => b.Update(1, r => r with { Value = 1 }));
         source.Default.Upsert([new Todo(1, "item", Value: 5)]);
-        Assert.Equal(1, cache.Lookup(1).Value.Value);
+        Assert.Equal(5, cache.Lookup(1).Value.Value);
         gate2.TrySetResult();
         await txConst.IsPersisted;
         Assert.Equal(5, cache.Lookup(1).Value.Value);
 
-        // 2. Net-zero batch (+10 then -10 from 10): intermediate echo 20 retires step 1 so step 2 replays -> 10 (not 20).
+        // 2. Net-zero batch (+10 then -10 from 10): the server storing only the first step doesn't show -> 10 (not 20).
         gate2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         source.Default.Upsert([new Todo(1, "item", Value: 10)]);
         var txNetZero = table.Batch(b =>
@@ -2440,11 +2444,11 @@ public sealed class BatchAndActionTests
             Assert.Equal(1, Settled(scope, table).PendingCount);
             Assert.Equal(("n11", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
 
-            // (c) The echo of Value holds only while synced still shows it: a later server value is the lambda's input
-            //     again, and so is a row that came back after the key was removed.
+            // (c) Both fields keep what the update set until it finishes: over a later server value, and over a row that
+            //     came back after the key was removed.
             Settle(table);
             source.Default.Upsert([new Todo(1, "server", Value: 5)]);
-            Assert.Equal(("n15", 15), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
+            Assert.Equal(("n11", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
             source.Default.Delete([1]);
             source.Default.Upsert([new Todo(1, "other", Value: 1)]);
             Assert.Equal(("n11", 11), (Settled(scope, cache).Lookup(1).Value.Title, Settled(scope, cache).Lookup(1).Value.Value));
@@ -2890,14 +2894,14 @@ public sealed class BatchAndActionTests
         Assert.True(Settled(scope, cache).Lookup(1).HasValue);
         Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
-        // Single-property Case 17c: settle txIns, echo txUpd at 11, then push server 5 -> must replay +10 -> 15.
+        // With txIns settled, txUpd keeps the 11 it set, whatever value the server sends meanwhile.
         source.Default.Upsert([new Todo(1, "server", Value: 11)]);
         insertGate.SetResult();
         await txIns.IsPersisted;
         Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
         source.Default.Upsert([new Todo(1, "server", Value: 5)]);
-        Assert.Equal(15, Settled(scope, cache).Lookup(1).Value.Value);
+        Assert.Equal(11, Settled(scope, cache).Lookup(1).Value.Value);
 
         source.Default.Delete([1]);
         source.Default.Upsert([new Todo(1, "other", Value: 1)]);
@@ -3006,14 +3010,14 @@ public sealed class BatchAndActionTests
     public async Task PoisonedMultiKeyBatch_RollsBackSiblingKeyInSameEmission()
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
-        source.Default.Reset([new Todo(2, "seed", Value: 1)]);
+        var source = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
+        source.Default.Reset([new FixedTodo(2, "seed", Value: 1)]);
 
         var services = new ServiceCollection();
-        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, b => b.InMemory(source));
+        services.AddLiveSet().AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(source));
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
 
         var armed = false;
         var sawTorn = false;
@@ -3029,13 +3033,13 @@ public sealed class BatchAndActionTests
         var tx = table.Batch(
             b =>
             {
-                b.Insert(new Todo(1, "phantom"));
-                b.Update(2, r => r.Value < 0 ? throw new InvalidOperationException("poison") : r with { Title = "ok" });
+                b.Insert(new FixedTodo(1, "phantom"));
+                b.Update(2, r => r.Value < 0 ? throw new InvalidOperationException("poison") : r.With(title: "ok"));
             },
             _ => gate.Task);
 
         armed = true;
-        source.Default.Upsert([new Todo(2, "seed", Value: -1)]);
+        source.Default.Upsert([new FixedTodo(2, "seed", Value: -1)]);
         await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
 
         Assert.False(sawTorn);
@@ -3140,18 +3144,18 @@ public sealed class BatchAndActionTests
     [Fact]
     public async Task MultiTableExecute_ReplayPoisonOnFirstTable_NeverPublishesSecondTable()
     {
-        var todosSource = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        var todosSource = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
         var projectsSource = new InMemoryLiveSource<Project, int>(p => p.Id);
-        todosSource.Default.Reset([new Todo(1, "init")]);
+        todosSource.Default.Reset([new FixedTodo(1, "init")]);
         projectsSource.Default.Reset([new Project(1, "existing")]);
 
         var services = new ServiceCollection();
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, b => b.InMemory(todosSource))
+            .AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(todosSource))
             .AddTable<Project, int>(p => p.Id, b => b.InMemory(projectsSource));
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
         var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
         var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
@@ -3171,7 +3175,7 @@ public sealed class BatchAndActionTests
                         throw new InvalidOperationException("replay poison");
                     }
 
-                    return r with { Title = "first-probe" };
+                    return r.With(title: "first-probe");
                 });
                 b.Insert(projects, new Project(99, "should-never-publish"));
             },
@@ -3189,14 +3193,14 @@ public sealed class BatchAndActionTests
     [InlineData(true)]
     public async Task SingleTableBatch_ReplayPoison_NeverFlashesSubsequentOrPrecedingInsert(bool insertFirst)
     {
-        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
-        source.Default.Reset([new Todo(1, "init")]);
+        var source = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
+        source.Default.Reset([new FixedTodo(1, "init")]);
 
         var services = new ServiceCollection();
-        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, b => b.InMemory(source));
+        services.AddLiveSet().AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(source));
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
 
         var emissions = 0;
         var persistCalled = false;
@@ -3209,7 +3213,7 @@ public sealed class BatchAndActionTests
             {
                 if (insertFirst)
                 {
-                    b.Insert(new Todo(2, "should-never-flash"));
+                    b.Insert(new FixedTodo(2, "should-never-flash"));
                 }
 
                 b.Update(1, r =>
@@ -3219,12 +3223,12 @@ public sealed class BatchAndActionTests
                         throw new InvalidOperationException("replay poison");
                     }
 
-                    return r with { Title = "first-probe" };
+                    return r.With(title: "first-probe");
                 });
 
                 if (!insertFirst)
                 {
-                    b.Insert(new Todo(2, "should-never-flash"));
+                    b.Insert(new FixedTodo(2, "should-never-flash"));
                 }
             },
             _ =>
@@ -3248,18 +3252,18 @@ public sealed class BatchAndActionTests
     public async Task MultiTableExecute_PoisonsInFlightUpdateThenFailsValidationOnSecondTable_PublishesInFlightRollback()
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var todosSource = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        var todosSource = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
         var projectsSource = new InMemoryLiveSource<Project, int>(p => p.Id);
-        todosSource.Default.Reset([new Todo(1, "init")]);
+        todosSource.Default.Reset([new FixedTodo(1, "init")]);
         projectsSource.Default.Reset([new Project(1, "existing")]);
 
         var services = new ServiceCollection();
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, b => b.InMemory(todosSource).OnUpdate(_ => gate.Task))
+            .AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(todosSource).OnUpdate(_ => gate.Task))
             .AddTable<Project, int>(p => p.Id, b => b.InMemory(projectsSource));
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
         var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
         var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
@@ -3270,7 +3274,7 @@ public sealed class BatchAndActionTests
         var inFlight = todos.Update(1, r =>
             armPoison
                 ? throw new InvalidOperationException("in-flight poisoned")
-                : r with { Title = "in-flight" });
+                : r.With(title: "in-flight"));
 
         Assert.Equal("in-flight", todos.Lookup(1).Value.Title);
         Assert.Equal("in-flight", todosCache.Lookup(1).Value.Title);
@@ -3280,7 +3284,7 @@ public sealed class BatchAndActionTests
         Assert.Throws<KeyNotFoundException>(() => transactions.Execute(
             b =>
             {
-                b.Update(todos, 1, r => r with { Title = "batch-update" });
+                b.Update(todos, 1, r => r.With(title: "batch-update"));
                 b.Delete(projects, 999);
             },
             _ => Task.CompletedTask));
@@ -3300,18 +3304,18 @@ public sealed class BatchAndActionTests
     public async Task MultiTableExecute_PoisonsInFlightUpdateAndSelfOnFirstTable_PublishesRollbackAndNeverFlashesSecondTable()
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var todosSource = new InMemoryLiveSource<Todo, int>(t => t.Id);
+        var todosSource = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
         var projectsSource = new InMemoryLiveSource<Project, int>(p => p.Id);
-        todosSource.Default.Reset([new Todo(1, "init-1"), new Todo(2, "init-2")]);
+        todosSource.Default.Reset([new FixedTodo(1, "init-1"), new FixedTodo(2, "init-2")]);
         projectsSource.Default.Reset([new Project(1, "existing")]);
 
         var services = new ServiceCollection();
         services.AddLiveSet()
-            .AddTable<Todo, int>(t => t.Id, b => b.InMemory(todosSource).OnUpdate(_ => gate.Task))
+            .AddTable<FixedTodo, int>(t => t.Id, b => b.InMemory(todosSource).OnUpdate(_ => gate.Task))
             .AddTable<Project, int>(p => p.Id, b => b.InMemory(projectsSource));
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
         var projects = scope.ServiceProvider.GetRequiredService<ILiveTable<Project, int>>();
         var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 
@@ -3324,7 +3328,7 @@ public sealed class BatchAndActionTests
         var inFlight = todos.Update(1, r =>
             armPoison
                 ? throw new InvalidOperationException("in-flight poisoned")
-                : r with { Title = "in-flight" });
+                : r.With(title: "in-flight"));
 
         Assert.Equal("in-flight", todos.Lookup(1).Value.Title);
         Assert.Equal("in-flight", todosCache.Lookup(1).Value.Title);
@@ -3334,7 +3338,7 @@ public sealed class BatchAndActionTests
         var batchTx = transactions.Execute(
             b =>
             {
-                b.Update(todos, 1, r => r with { Title = "batch-1" });
+                b.Update(todos, 1, r => r.With(title: "batch-1"));
                 b.Update(todos, 2, r =>
                 {
                     if (++selfCalls > 1)
@@ -3342,7 +3346,7 @@ public sealed class BatchAndActionTests
                         throw new InvalidOperationException("self poisoned");
                     }
 
-                    return r with { Title = "first-probe" };
+                    return r.With(title: "first-probe");
                 });
                 b.Insert(projects, new Project(99, "should-never-flash"));
             },
@@ -3366,12 +3370,12 @@ public sealed class BatchAndActionTests
     [Fact]
     public async Task SingleRowUpdate_LambdaThrowsDuringRecompute_FaultsWithoutInvokingOnUpdate()
     {
-        var source = new InMemoryLiveSource<Todo, int>(t => t.Id);
-        source.Default.Reset([new Todo(1, "synced")]);
+        var source = new InMemoryLiveSource<FixedTodo, int>(t => t.Id);
+        source.Default.Reset([new FixedTodo(1, "synced")]);
         var onUpdateCalled = false;
 
         var services = new ServiceCollection();
-        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, b => b
+        services.AddLiveSet().AddTable<FixedTodo, int>(t => t.Id, b => b
             .InMemory(source)
             .OnUpdate(_ =>
             {
@@ -3380,7 +3384,7 @@ public sealed class BatchAndActionTests
             }));
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<FixedTodo, int>>();
         using var cache = table.Connect().AsObservableCache();
 
         var calls = 0;
@@ -3391,7 +3395,7 @@ public sealed class BatchAndActionTests
                 throw new InvalidOperationException("recompute poison");
             }
 
-            return r with { Title = "optimistic" };
+            return r.With(title: "optimistic");
         });
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);

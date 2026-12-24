@@ -89,10 +89,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     public string? Name => _options.TableName;
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
     private static readonly LiveContext AnonymousContext = new(Anonymous);
-    private static readonly Func<object, object> ShallowCloneObject = (Func<object, object>)Delegate.CreateDelegate(
-        typeof(Func<object, object>),
-        typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic)!);
-
     [ThreadStatic]
     private static bool t_reportingLocalError;
 
@@ -659,14 +655,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     {
         _stagedBatchContexts.Remove(transaction);
         _pendingStagedKeys.Remove(transaction, out var discardedKeys);
-        if (RemoveAllForTransaction(transaction, out _, out var earliestRemovedByKey))
-        {
-            foreach (var (key, earliestOrder) in earliestRemovedByKey)
-            {
-                RefreshOverlayExpectationsUnderGate(key, earliestOrder);
-            }
-        }
-
+        RemoveAllForTransaction(transaction, out _);
         if (discardedKeys is { Count: > 0 })
         {
             Recompute(discardedKeys);
@@ -1253,8 +1242,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         var mutations = new List<TableMutation<TRow, TKey>>(operations.Count);
         var touchedKeys = new HashSet<TKey>(_keyComparer);
         var poisonedKeys = new HashSet<TKey>(_keyComparer);
-        var syncedBaseByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
-        var insertEpochBaseByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
         var supersedesInsertByKey = new Dictionary<TKey, bool>(_keyComparer);
         try
         {
@@ -1264,22 +1251,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 var visibleBefore = rawBefore.HasValue && IsVisible(rawBefore.Value)
                     ? Optional.Some(rawBefore.Value)
                     : Optional<TRow>.None;
-                if (!syncedBaseByKey.ContainsKey(op.Key))
-                {
-                    if (HasSyncedUpdateBaseUnderGate(attachment, op.Key, out var initBase))
-                    {
-                        syncedBaseByKey[op.Key] = Optional.Some(initBase);
-                        insertEpochBaseByKey[op.Key] = Optional<TRow>.None;
-                    }
-                    else
-                    {
-                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
-                        insertEpochBaseByKey[op.Key] = TryGetInsertEpochBaseUnderGate(op.Key, out var initEpochBase)
-                            ? Optional.Some(initEpochBase)
-                            : Optional<TRow>.None;
-                    }
-                }
-
                 if (!supersedesInsertByKey.TryGetValue(op.Key, out var hasEarlierInsert))
                 {
                     // Only an uncompleted Insert from an EARLIER transaction can land independently and need a tombstone.
@@ -1288,10 +1259,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 }
 
                 MutationKind internalKind;
-                Optional<TRow> expectedPostImage = Optional<TRow>.None;
-                (PropertyInfo Property, object? ExpectedValue)[]? expectedDiffs = null;
-                (PropertyInfo Property, object? ExpectedValue)[]? epochDiffs = null;
-                OwnPropDiff[]? epochOwnPropDiffs = null;
+                RowPatch<TRow>? patch = null;
                 var supersedesInsert = false;
                 switch (op.Kind)
                 {
@@ -1301,8 +1269,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{op.Key}' would not be visible to the current context.");
                         }
 
-                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
-                        insertEpochBaseByKey[op.Key] = Optional.Some(op.Row!);
                         internalKind = MutationKind.Insert;
                         break;
 
@@ -1318,18 +1284,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             throw new ArgumentException("An update must not change the row's key.", nameof(operations));
                         }
 
-                        expectedPostImage = Optional.Some(probe);
-                        if (syncedBaseByKey[op.Key].HasValue)
-                        {
-                            expectedDiffs = ComputePropertyDiffs(syncedBaseByKey[op.Key].Value, visibleBefore.Value, probe);
-                        }
-                        else if (insertEpochBaseByKey[op.Key].HasValue)
-                        {
-                            var initSyncOpt = attachment.Rows.TryGetValue(op.Key, out var curSync) ? Optional.Some(curSync) : Optional<TRow>.None;
-                            epochDiffs = ComputePropertyDiffs(insertEpochBaseByKey[op.Key].Value, visibleBefore.Value, probe);
-                            epochOwnPropDiffs = ComputeOwnEpochPropDiffs(insertEpochBaseByKey[op.Key].Value, initSyncOpt, visibleBefore.Value, probe);
-                        }
-
+                        patch = RowPatch.TryCapture(_options, visibleBefore.Value, probe);
                         internalKind = MutationKind.Update;
                         break;
 
@@ -1339,34 +1294,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
                         }
 
-                        syncedBaseByKey[op.Key] = Optional<TRow>.None;
-                        insertEpochBaseByKey[op.Key] = Optional<TRow>.None;
                         supersedesInsert = hasEarlierInsert;
                         internalKind = MutationKind.Delete;
                         break;
                 }
 
-                DiffBaseline baseline = expectedDiffs is not null
-                    ? new DiffBaseline.Synced { ExpectedDiffs = expectedDiffs }
-                    : (epochDiffs is not null || epochOwnPropDiffs is not null
-                        ? new DiffBaseline.InsertEpoch { EpochDiffs = epochDiffs, EpochOwnPropDiffs = epochOwnPropDiffs }
-                        : DiffBaseline.None.Instance);
                 var entry = new TxEntry(transaction, op.Key, internalKind, op.Row, op.Change)
                 {
-                    OptimisticBefore = visibleBefore,
-                    ExpectedPostImage = expectedPostImage,
-                    Baseline = baseline,
+                    Before = rawBefore,
+                    Patch = patch,
                     SupersedesPendingInsert = supersedesInsert,
                 };
-                if (internalKind == MutationKind.Update && attachment.Rows.TryGetValue(op.Key, out var initOpSynced))
-                {
-                    entry.ExpectedMatchesInitialSynced = MatchesExpected(entry, initOpSynced);
-                    if (entry.Baseline is DiffBaseline.InsertEpoch epInit)
-                    {
-                        epInit.EpochMatchesInitialSynced = MatchesPropertyDiffs(initOpSynced, epInit.EpochDiffs);
-                    }
-                }
-
                 AddTransaction(entry);
                 touchedKeys.Add(op.Key);
 
@@ -1423,73 +1361,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 attachment.Created.Fence,
                 _options.FenceTimeout,
                 cancellationToken);
-        }
-
-        if (_byTransaction.TryGetValue(transaction, out var stagedEntries))
-        {
-            var finalByKey = new Dictionary<TKey, Optional<TRow>>(_keyComparer);
-            var lastByKey = new Dictionary<TKey, TxEntry>(_keyComparer);
-            foreach (var staged in stagedEntries)
-            {
-                lastByKey[staged.Key] = staged;
-                finalByKey[staged.Key] = staged.Kind switch
-                {
-                    MutationKind.Insert => Optional.Some(staged.Row!),
-                    MutationKind.Update => staged.ExpectedPostImage,
-                    _ => Optional<TRow>.None,
-                };
-            }
-
-            foreach (var last in lastByKey.Values)
-            {
-                last.IsLastOpForTransactionOnKey = true;
-            }
-
-            foreach (var staged in stagedEntries)
-            {
-                if (staged.Kind == MutationKind.Update && finalByKey.TryGetValue(staged.Key, out var finalPost))
-                {
-                    staged.TransactionFinalPostImage = finalPost;
-                    if (finalPost.HasValue && staged.OptimisticBefore.HasValue)
-                    {
-                        if (syncedBaseByKey.TryGetValue(staged.Key, out var syncedBase) && syncedBase.HasValue)
-                        {
-                            var finalDiffs = ComputeFinalPropertyDiffs(syncedBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: false);
-                            if (staged.Baseline is DiffBaseline.Synced sb)
-                            {
-                                sb.FinalDiffs = finalDiffs;
-                            }
-                            else if (finalDiffs is not null)
-                            {
-                                staged.Baseline = new DiffBaseline.Synced { FinalDiffs = finalDiffs };
-                            }
-                        }
-                        else if (insertEpochBaseByKey.TryGetValue(staged.Key, out var epochBase) && epochBase.HasValue)
-                        {
-                            var epochFinalDiffs = ComputeFinalPropertyDiffs(epochBase.Value, stagedEntries, staged.Key, finalPost.Value, useEpochDiffs: true);
-                            if (staged.Baseline is DiffBaseline.InsertEpoch eb)
-                            {
-                                eb.EpochFinalDiffs = epochFinalDiffs;
-                            }
-                            else if (epochFinalDiffs is not null)
-                            {
-                                staged.Baseline = new DiffBaseline.InsertEpoch { EpochFinalDiffs = epochFinalDiffs };
-                            }
-                        }
-                    }
-
-                    if (attachment.Rows.TryGetValue(staged.Key, out var initSynced))
-                    {
-                        staged.ExpectedMatchesInitialSynced = MatchesExpected(staged, initSynced);
-                        staged.FinalMatchesInitialSynced = MatchesFinal(staged, initSynced);
-                        if (staged.Baseline is DiffBaseline.InsertEpoch ebSync)
-                        {
-                            ebSync.EpochMatchesInitialSynced = MatchesPropertyDiffs(initSynced, ebSync.EpochDiffs);
-                            ebSync.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(initSynced, ebSync.EpochFinalDiffs);
-                        }
-                    }
-                }
-            }
         }
 
         stagedContext = _context;
@@ -1802,7 +1673,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
 
             var original = _items.Lookup(key);
-            Optional<TRow> expectedPostImage = Optional<TRow>.None;
+            RowPatch<TRow>? patch = null;
             switch (kind)
             {
                 case MutationKind.Insert:
@@ -1825,7 +1696,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         throw new ArgumentException("An update must not change the row's key.", nameof(change));
                     }
 
-                    expectedPostImage = Optional.Some(probe);
+                    patch = RowPatch.TryCapture(_options, original.Value.Value, probe);
                     break;
                 default:
                     if (!original.HasValue)
@@ -1838,56 +1709,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             var transaction = NewTransaction(operation);
             transaction.SetState(LiveTransactionState.Persisting);
-            TRow syncedBase = default!;
-            var hasSyncedBase = kind == MutationKind.Update &&
-                                original.HasValue &&
-                                expectedPostImage.HasValue &&
-                                HasSyncedUpdateBaseUnderGate(attachment, key, out syncedBase);
-            var expectedDiffs = hasSyncedBase
-                ? ComputePropertyDiffs(syncedBase!, original.Value.Value, expectedPostImage.Value)
-                : null;
-            TRow insertEpochBase = default!;
-            var hasInsertEpochBase = !hasSyncedBase &&
-                                     kind == MutationKind.Update &&
-                                     original.HasValue &&
-                                     expectedPostImage.HasValue &&
-                                     TryGetInsertEpochBaseUnderGate(key, out insertEpochBase);
-            var epochDiffs = hasInsertEpochBase
-                ? ComputePropertyDiffs(insertEpochBase, original.Value.Value, expectedPostImage.Value)
-                : null;
-            var initSyncedOpt = attachment.Rows.TryGetValue(key, out var initSyncedForEpoch)
-                ? Optional.Some(initSyncedForEpoch)
-                : Optional<TRow>.None;
-            var epochOwnPropDiffs = hasInsertEpochBase
-                ? ComputeOwnEpochPropDiffs(insertEpochBase, initSyncedOpt, original.Value.Value, expectedPostImage.Value)
-                : null;
             var supersedesInsert = kind == MutationKind.Delete && HasUncompletedInsertUnderGate(key);
-            DiffBaseline singleBaseline = hasSyncedBase && expectedDiffs is not null
-                ? new DiffBaseline.Synced { ExpectedDiffs = expectedDiffs, FinalDiffs = expectedDiffs }
-                : (hasInsertEpochBase && (epochDiffs is not null || epochOwnPropDiffs is not null)
-                    ? new DiffBaseline.InsertEpoch { EpochDiffs = epochDiffs, EpochFinalDiffs = epochDiffs, EpochOwnPropDiffs = epochOwnPropDiffs }
-                    : DiffBaseline.None.Instance);
             entry = new TxEntry(transaction, key, kind, row, change)
             {
-                OptimisticBefore = original.HasValue ? Optional.Some(original.Value.Value) : Optional<TRow>.None,
-                ExpectedPostImage = expectedPostImage,
-                TransactionFinalPostImage = expectedPostImage,
-                Baseline = singleBaseline,
+                Before = original.HasValue ? Optional.Some(original.Value.Value) : ComputeSafe(key, out _),
+                Patch = patch,
                 SupersedesPendingInsert = supersedesInsert,
-                IsLastOpForTransactionOnKey = true,
             };
-            if (kind == MutationKind.Update && attachment.Rows.TryGetValue(key, out var initSynced))
-            {
-                var matchesInit = MatchesExpected(entry, initSynced);
-                entry.ExpectedMatchesInitialSynced = matchesInit;
-                entry.FinalMatchesInitialSynced = matchesInit;
-                if (entry.Baseline is DiffBaseline.InsertEpoch epSingle)
-                {
-                    var matchesEpochInit = MatchesPropertyDiffs(initSynced, epSingle.EpochDiffs);
-                    epSingle.EpochMatchesInitialSynced = matchesEpochInit;
-                    epSingle.EpochFinalMatchesInitialSynced = matchesEpochInit;
-                }
-            }
             AddTransaction(entry);
             var postPoisoned = new HashSet<TKey>(_keyComparer);
             var modified = ComputeSafe(key, out _, postPoisoned);
@@ -2092,7 +1920,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     /// </summary>
     private bool RollBackTransaction(LiveTransaction transaction, Exception error, bool queueFailure, out List<TKey> affectedKeys, bool capturedInWorklist = false)
     {
-        if (!RemoveAllForTransaction(transaction, out affectedKeys, out var earliestRemovedByKey))
+        if (!RemoveAllForTransaction(transaction, out affectedKeys))
         {
             return false;
         }
@@ -2110,30 +1938,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     .ToList();
                 foreach (var other in pending)
                 {
-                    if (RemoveAllForTransaction(other, out var otherKeys, out var otherEarliestRemoved))
+                    if (RemoveAllForTransaction(other, out var otherKeys))
                     {
                         _stagedBatchContexts.Remove(other);
                         _pendingStagedKeys.Remove(other);
                         affectedKeys.AddRange(otherKeys);
-                        foreach (var (k, order) in otherEarliestRemoved)
-                        {
-                            if (!earliestRemovedByKey.TryGetValue(k, out var existing) || order.CompareTo(existing) < 0)
-                            {
-                                earliestRemovedByKey[k] = order;
-                            }
-                        }
-
                         (_failed ??= []).Add((other, error));
                     }
                 }
-            }
-        }
-
-        foreach (var (key, earliestOrder) in earliestRemovedByKey)
-        {
-            if (RefreshOverlayExpectationsUnderGate(key, earliestOrder) && IsCurrent(_attachment))
-            {
-                ObserveUpstreamEcho(_attachment!, key);
             }
         }
 
@@ -2155,16 +1967,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     {
         using (_scope.Enter())
         {
-            if (_byTransaction.TryGetValue(transaction, out var entries))
+            if (_byTransaction.ContainsKey(transaction))
             {
                 _retiringTransactions.Add(transaction);
-                if (IsCurrent(_attachment))
-                {
-                    foreach (var entry in entries)
-                    {
-                        TryRetireSettledEpochEchoesUnderGate(_attachment, entry.Key);
-                    }
-                }
             }
         }
     }
@@ -2326,7 +2131,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         foreach (var key in touched)
         {
-            TryRetireSettledEpochEchoesUnderGate(_attachment, key);
             PruneCompletedOverlays(key);
         }
 
@@ -2334,48 +2138,66 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         return true;
     }
 
-    private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys) =>
-        RemoveAllForTransaction(transaction, out keys, out _);
-
-    private bool RemoveAllForTransaction(
-        LiveTransaction transaction,
-        out List<TKey> keys,
-        out Dictionary<TKey, (DateTimeOffset CreatedAt, long Sequence)> earliestRemovedOrderByKey)
+    private bool RemoveAllForTransaction(LiveTransaction transaction, out List<TKey> keys)
     {
         _retiringTransactions.Remove(transaction);
         _fenceProbes.Remove(transaction);
-        earliestRemovedOrderByKey = new Dictionary<TKey, (DateTimeOffset CreatedAt, long Sequence)>(_keyComparer);
         if (!_byTransaction.Remove(transaction, out var entries))
         {
             keys = [];
             return false;
         }
 
-        var txOrder = (transaction.CreatedAt, transaction.Sequence);
         var touched = new HashSet<TKey>(_keyComparer);
         keys = new List<TKey>(entries.Count);
         foreach (var entry in entries)
         {
             keys.Add(entry.Key);
-            if (_transactions.TryGetValue(entry.Key, out var list) && list.Remove(entry))
+            if (_transactions.TryGetValue(entry.Key, out var list) && list.IndexOf(entry) is >= 0 and var index)
             {
-                if (!earliestRemovedOrderByKey.TryGetValue(entry.Key, out var existing) || txOrder.CompareTo(existing) < 0)
-                {
-                    earliestRemovedOrderByKey[entry.Key] = txOrder;
-                }
-
+                list.RemoveAt(index);
+                RebaseUpdatesUnderGate(list, index, entry.Before);
                 touched.Add(entry.Key);
             }
         }
 
         foreach (var key in touched)
         {
-            TryRetireSettledEpochEchoesUnderGate(_attachment, key);
             PruneCompletedOverlays(key);
         }
 
         _transactionCount = _byTransaction.Count;
         return true;
+    }
+
+    /// <summary>
+    /// Runs the updates that were made on top of a mutation that is gone once more, on the row as it was before it, so
+    /// that nothing of it is left in their values.
+    /// </summary>
+    private void RebaseUpdatesUnderGate(List<TxEntry> list, int from, Optional<TRow> before)
+    {
+        for (var i = from; i < list.Count && before.HasValue && list[i].Kind == MutationKind.Update; i++)
+        {
+            var entry = list[i];
+            TRow after;
+            try
+            {
+                after = entry.Change!(before.Value);
+                if (!_keyComparer.Equals(_options.KeySelector(after), entry.Key))
+                {
+                    return;
+                }
+            }
+            catch (Exception)
+            {
+                // The change can't be made without the one that failed. Its own save decides what becomes of it.
+                return;
+            }
+
+            entry.Before = before;
+            entry.Patch = RowPatch.TryCapture(_options, before.Value, after);
+            before = Optional.Some(after);
+        }
     }
 
     private void PruneCompletedOverlays(TKey key)
@@ -2386,13 +2208,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
 
         var hasPrecedingActiveReplace = false;
+        HashSet<PropertyInfo>? held = null;
         var write = 0;
         for (var i = 0; i < list.Count; i++)
         {
             var entry = list[i];
             if (entry.IsCompletedOverlay)
             {
-                if (hasPrecedingActiveReplace || HasActiveTombstoneUnderGate(list, i))
+                if (hasPrecedingActiveReplace || HasActiveTombstoneUnderGate(list, i) || entry.Patch?.Overlaps(held) == true)
                 {
                     list[write++] = entry;
                 }
@@ -2404,6 +2227,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     hasPrecedingActiveReplace = true;
                 }
 
+                entry.Patch?.AddTo(ref held);
                 list[write++] = entry;
             }
         }
@@ -2716,38 +2540,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             return row;
         }
 
-        if (sourceAttachment is not null)
-        {
-            TryRetireSettledEpochEchoesUnderGate(sourceAttachment, key);
-        }
-
-        var startIndex = 0;
-        for (var i = list.Count - 1; i >= 0; i--)
-        {
-            if (list[i].EchoObserved)
-            {
-                // Synced has observed the post-image up through this entry: retire this entry and every earlier
-                // entry in the stack (even if this entry is already fence-satisfied or retiring), while keeping
-                // IsOptimistic true as long as any covered entry is still pending.
-                startIndex = i + 1;
-                for (var k = 0; k <= i; k++)
-                {
-                    var covered = list[k];
-                    if (!covered.IsCompletedOverlay &&
-                        !_retiringTransactions.Contains(covered.Transaction) &&
-                        !IsEntryFenceSatisfiedUnderGate(covered))
-                    {
-                        optimistic = true;
-                        break;
-                    }
-                }
-
-                break;
-            }
-        }
-
         var replacedSyncedRow = false;
-        for (var i = startIndex; i < list.Count; i++)
+        HashSet<PropertyInfo>? held = null;
+        for (var i = 0; i < list.Count; i++)
         {
             var entry = list[i];
             var settled = entry.IsCompletedOverlay ||
@@ -2756,6 +2551,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             var retainTombstone = HasActiveTombstoneUnderGate(list, i);
             if (settled && !replacedSyncedRow && !retainTombstone)
             {
+                // Saved, so the synced row has it. But an earlier change of the same fields that is still being saved
+                // would show through, although this one was made after it.
+                if (row.HasValue && entry.Patch is { } saved && saved.Overlaps(held))
+                {
+                    row = Optional.Some(saved.Apply(row.Value, held));
+                }
+
                 continue;
             }
 
@@ -2773,117 +2575,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 case MutationKind.Update:
                     if (row.HasValue)
                     {
-                        var observedOwnCount = 0;
-                        var ownProps = !replacedSyncedRow && entry.Baseline is DiffBaseline.InsertEpoch ep ? ep.EpochOwnPropDiffs : null;
-                        if (ownProps is { Length: > 0 })
+                        if (entry.Patch is { } patch)
                         {
-                            for (var p = 0; p < ownProps.Length; p++)
-                            {
-                                if (ownProps[p].PropEchoObserved)
-                                {
-                                    observedOwnCount++;
-                                }
-                            }
-
-                            if (observedOwnCount == ownProps.Length)
-                            {
-                                if (!settled)
-                                {
-                                    optimistic = true;
-                                }
-
-                                break;
-                            }
+                            row = Optional.Some(patch.Apply(row.Value));
+                        }
+                        else
+                        {
+                            row = Optional.Some(Replay(entry, row.Value));
                         }
 
-                        var beforeRow = row.Value;
-                        var inputRow = beforeRow;
-                        if (observedOwnCount > 0 && ownProps is not null)
-                        {
-                            object? boxedInput = null;
-                            for (var p = 0; p < ownProps.Length; p++)
-                            {
-                                var d = ownProps[p];
-                                if (!d.PropEchoObserved || !d.Property.CanWrite)
-                                {
-                                    continue;
-                                }
-
-                                try
-                                {
-                                    if (!Equals(d.Property.GetValue(beforeRow), d.PreValue))
-                                    {
-                                        boxedInput ??= typeof(TRow).IsValueType
-                                            ? (object)beforeRow!
-                                            : ShallowCloneObject(beforeRow!);
-                                        d.Property.SetValue(boxedInput, d.PreValue);
-                                    }
-                                }
-                                catch
-                                {
-                                    // Leave inputRow as beforeRow if reflection write fails.
-                                }
-                            }
-
-                            if (boxedInput is not null)
-                            {
-                                inputRow = (TRow)boxedInput;
-                            }
-                        }
-
-                        TRow changed;
-                        try
-                        {
-                            changed = entry.Change!(inputRow);
-                            if (!_keyComparer.Equals(_options.KeySelector(changed), key))
-                            {
-                                // Rolled back like a throwing change, rather than silently skipped while still pending.
-                                throw new InvalidOperationException("An update must not change the row's key.");
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            throw new PoisonedTransactionException(entry, ex);
-                        }
-
-                        if (observedOwnCount > 0 && ownProps is not null)
-                        {
-                            object? boxed = null;
-                            for (var p = 0; p < ownProps.Length; p++)
-                            {
-                                var d = ownProps[p];
-                                if (!d.PropEchoObserved || !d.Property.CanWrite)
-                                {
-                                    continue;
-                                }
-
-                                try
-                                {
-                                    var keepVal = d.Property.GetValue(beforeRow);
-                                    if (!Equals(d.Property.GetValue(changed), keepVal))
-                                    {
-                                        boxed ??= typeof(TRow).IsValueType || !ReferenceEquals(changed, beforeRow)
-                                            ? (object)changed!
-                                            : ShallowCloneObject(changed!);
-                                        d.Property.SetValue(boxed, keepVal);
-                                    }
-                                }
-                                catch
-                                {
-                                    // Leave changed as computed if reflection write fails.
-                                }
-                            }
-
-                            if (boxed is not null)
-                            {
-                                changed = (TRow)boxed;
-                            }
-                        }
-
-                        row = Optional.Some(changed);
                         if (!settled)
                         {
                             optimistic = true;
+                            entry.Patch?.AddTo(ref held);
                         }
                     }
 
@@ -2901,6 +2605,26 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
 
         return row;
+    }
+
+    /// <summary>For a row whose changes can't be told from its properties: runs the change on the current row.</summary>
+    private TRow Replay(TxEntry entry, TRow row)
+    {
+        try
+        {
+            var changed = entry.Change!(row);
+            if (!_keyComparer.Equals(_options.KeySelector(changed), entry.Key))
+            {
+                // Rolled back like a throwing change, rather than silently skipped while still pending.
+                throw new InvalidOperationException("An update must not change the row's key.");
+            }
+
+            return changed;
+        }
+        catch (Exception ex)
+        {
+            throw new PoisonedTransactionException(entry, ex);
+        }
     }
 
     /// <summary><see cref="ComputeRaw"/>, failing (and dropping) any transaction whose update lambda throws.</summary>
@@ -3833,7 +3557,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         RecordUpstreamRemoveUnderGate(key);
                     }
 
-                    ObserveUpstreamEcho(attachment, key);
+                    PruneCompletedOverlays(key);
                 }
 
                 // Upstream deletes or resets for keys not currently in attachment.Rows still satisfy pending tombstones.
@@ -3844,7 +3568,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         if (!attachment.Rows.ContainsKey(key) && observed.Add(key))
                         {
                             RecordUpstreamRemoveUnderGate(key);
-                            ObserveUpstreamEcho(attachment, key);
+                            PruneCompletedOverlays(key);
                         }
                     }
                 }
@@ -3855,7 +3579,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         if (!attachment.Rows.ContainsKey(key) && observed.Add(key))
                         {
                             RecordUpstreamRemoveUnderGate(key);
-                            ObserveUpstreamEcho(attachment, key);
+                            PruneCompletedOverlays(key);
                         }
                     }
                 }
@@ -4105,34 +3829,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
-    private abstract record DiffBaseline
-    {
-        public sealed record None : DiffBaseline
-        {
-            public static readonly None Instance = new();
-        }
-
-        public sealed record Synced : DiffBaseline
-        {
-            public (PropertyInfo Property, object? ExpectedValue)[]? ExpectedDiffs { get; set; }
-
-            public (PropertyInfo Property, object? ExpectedValue)[]? FinalDiffs { get; set; }
-        }
-
-        public sealed record InsertEpoch : DiffBaseline
-        {
-            public (PropertyInfo Property, object? ExpectedValue)[]? EpochDiffs { get; set; }
-
-            public (PropertyInfo Property, object? ExpectedValue)[]? EpochFinalDiffs { get; set; }
-
-            public OwnPropDiff[]? EpochOwnPropDiffs { get; set; }
-
-            public bool EpochMatchesInitialSynced { get; set; }
-
-            public bool EpochFinalMatchesInitialSynced { get; set; }
-        }
-    }
-
     private sealed class TxEntry(LiveTransaction transaction, TKey key, MutationKind kind, TRow? row, Func<TRow, TRow>? change)
     {
         public LiveTransaction Transaction { get; } = transaction;
@@ -4145,770 +3841,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public Func<TRow, TRow>? Change { get; } = change;
 
-        public Optional<TRow> OptimisticBefore { get; set; }
+        /// <summary>The row the mutation was made on, if there was one, even one this context may not see.</summary>
+        public Optional<TRow> Before { get; set; }
 
-        public Optional<TRow> ExpectedPostImage { get; set; }
-
-        public Optional<TRow> TransactionFinalPostImage { get; set; }
-
-        public DiffBaseline Baseline { get; set; } = DiffBaseline.None.Instance;
-
-        public bool IsLastOpForTransactionOnKey { get; set; }
-
-        public bool ExpectedMatchesInitialSynced { get; set; }
-
-        public bool FinalMatchesInitialSynced { get; set; }
+        /// <summary>What an update changed. <see langword="null"/> when properties can't tell: it is run again instead.</summary>
+        public RowPatch<TRow>? Patch { get; set; }
 
         public bool SupersedesPendingInsert { get; set; }
 
         public bool UpstreamRemoveObserved { get; set; }
 
-        public bool EchoObserved { get; set; }
-
         public bool IsCompletedOverlay { get; set; }
 
         public Func<bool>? DirectWriteProbe { get; set; }
-    }
-
-    private sealed class OwnPropDiff(PropertyInfo property, object? preValue, object? expectedValue)
-    {
-        public PropertyInfo Property { get; } = property;
-
-        public object? PreValue { get; } = preValue;
-
-        public object? ExpectedValue { get; } = expectedValue;
-
-        public bool MatchesBaseline { get; set; }
-
-        public bool PropEchoObserved { get; set; }
-    }
-
-    private OwnPropDiff[]? ComputeOwnEpochPropDiffs(TRow insertEpochBase, Optional<TRow> initialSynced, TRow optimisticBefore, TRow after)
-    {
-        var props = _options.ReadableProperties;
-        if (props.Length == 0)
-        {
-            return null;
-        }
-
-        List<OwnPropDiff>? diffs = null;
-        foreach (var prop in props)
-        {
-            try
-            {
-                var beforeVal = prop.GetValue(optimisticBefore);
-                var afterVal = prop.GetValue(after);
-                if (!Equals(beforeVal, afterVal))
-                {
-                    var matchesBase = Equals(prop.GetValue(insertEpochBase), afterVal) ||
-                                      (initialSynced.HasValue && Equals(prop.GetValue(initialSynced.Value), afterVal));
-                    (diffs ??= []).Add(new OwnPropDiff(prop, beforeVal, afterVal) { MatchesBaseline = matchesBase });
-                }
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        return diffs?.ToArray();
-    }
-
-    private bool TryGetInsertEpochBaseUnderGate(TKey key, out TRow insertBase)
-    {
-        insertBase = default!;
-        if (!_transactions.TryGetValue(key, out var list))
-        {
-            return false;
-        }
-
-        var startIndex = 0;
-        for (var i = list.Count - 1; i >= 0; i--)
-        {
-            if (list[i].EchoObserved)
-            {
-                startIndex = i + 1;
-                break;
-            }
-        }
-
-        var replaced = false;
-        var currentBase = Optional<TRow>.None;
-        for (var i = startIndex; i < list.Count; i++)
-        {
-            var entry = list[i];
-            var settled = entry.IsCompletedOverlay ||
-                          _retiringTransactions.Contains(entry.Transaction) ||
-                          IsEntryFenceSatisfiedUnderGate(entry);
-            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
-            if (settled && !replaced && !retainTombstone)
-            {
-                continue;
-            }
-
-            if (entry.Kind == MutationKind.Insert)
-            {
-                replaced = true;
-                currentBase = Optional.Some(entry.Row!);
-            }
-            else if (entry.Kind == MutationKind.Delete)
-            {
-                replaced = true;
-                currentBase = Optional<TRow>.None;
-            }
-        }
-
-        if (currentBase.HasValue)
-        {
-            insertBase = currentBase.Value;
-            return true;
-        }
-
-        return false;
-    }
-
-    private bool HasSyncedUpdateBaseUnderGate(Attachment attachment, TKey key, out TRow syncedBase)
-    {
-        if (!attachment.Rows.TryGetValue(key, out syncedBase!))
-        {
-            return false;
-        }
-
-        if (!_transactions.TryGetValue(key, out var list))
-        {
-            return true;
-        }
-
-        for (var i = list.Count - 1; i >= 0; i--)
-        {
-            var entry = list[i];
-            if (entry.EchoObserved)
-            {
-                break;
-            }
-
-            if (HasActiveTombstoneUnderGate(list, i))
-            {
-                return false;
-            }
-
-            if (entry.IsCompletedOverlay || _retiringTransactions.Contains(entry.Transaction) || IsEntryFenceSatisfiedUnderGate(entry))
-            {
-                continue;
-            }
-
-            if (entry.Kind != MutationKind.Update)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private (PropertyInfo Property, object? ExpectedValue)[]? ComputePropertyDiffs(TRow syncedBase, TRow optimisticBefore, TRow after)
-    {
-        var props = _options.ReadableProperties;
-        if (props.Length == 0)
-        {
-            return null;
-        }
-
-        List<(PropertyInfo Property, object? ExpectedValue)>? diffs = null;
-        foreach (var prop in props)
-        {
-            try
-            {
-                var baseVal = prop.GetValue(syncedBase);
-                var beforeVal = prop.GetValue(optimisticBefore);
-                var afterVal = prop.GetValue(after);
-                if (!Equals(baseVal, afterVal) || !Equals(beforeVal, afterVal))
-                {
-                    (diffs ??= []).Add((prop, afterVal));
-                }
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        return diffs?.ToArray();
-    }
-
-    private (PropertyInfo Property, object? ExpectedValue)[]? ComputeFinalPropertyDiffs(
-        TRow syncedBase,
-        List<TxEntry> stagedEntries,
-        TKey key,
-        TRow finalAfter,
-        bool useEpochDiffs)
-    {
-        var props = _options.ReadableProperties;
-        if (props.Length == 0)
-        {
-            return null;
-        }
-
-        List<(PropertyInfo Property, object? ExpectedValue)>? diffs = null;
-        foreach (var prop in props)
-        {
-            try
-            {
-                var finalVal = prop.GetValue(finalAfter);
-                var changed = !Equals(prop.GetValue(syncedBase), finalVal);
-                if (!changed)
-                {
-                    foreach (var op in stagedEntries)
-                    {
-                        var candidateDiffs = useEpochDiffs
-                            ? (op.Baseline as DiffBaseline.InsertEpoch)?.EpochDiffs
-                            : (op.Baseline as DiffBaseline.Synced)?.ExpectedDiffs;
-                        if (op.Kind == MutationKind.Update &&
-                            _keyComparer.Equals(op.Key, key) &&
-                            candidateDiffs is { Length: > 0 } opDiffs &&
-                            Array.Exists(opDiffs, d => ReferenceEquals(d.Property, prop) || d.Property == prop))
-                        {
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (changed)
-                {
-                    (diffs ??= []).Add((prop, finalVal));
-                }
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        return diffs?.ToArray();
-    }
-
-    private bool MatchesExpected(TxEntry entry, TRow row) =>
-        (entry.ExpectedPostImage.HasValue && _options.Comparer.Equals(row, entry.ExpectedPostImage.Value)) ||
-        MatchesPropertyDiffs(row, (entry.Baseline as DiffBaseline.Synced)?.ExpectedDiffs);
-
-    private bool MatchesFinal(TxEntry entry, TRow row) =>
-        (entry.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(row, entry.TransactionFinalPostImage.Value)) ||
-        MatchesPropertyDiffs(row, (entry.Baseline as DiffBaseline.Synced)?.FinalDiffs);
-
-    private static bool MatchesPropertyDiffs(TRow row, (PropertyInfo Property, object? ExpectedValue)[]? diffs)
-    {
-        if (diffs is not { Length: > 0 })
-        {
-            return false;
-        }
-
-        foreach (var (prop, expected) in diffs)
-        {
-            try
-            {
-                if (!Equals(prop.GetValue(row), expected))
-                {
-                    return false;
-                }
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private bool RefreshOverlayExpectationsUnderGate(TKey key, (DateTimeOffset CreatedAt, long Sequence) earliestRemovedOrder)
-    {
-        if (!IsCurrent(_attachment) || !_transactions.TryGetValue(key, out var list) || list.Count == 0)
-        {
-            return false;
-        }
-
-        var syncedOpt = _attachment!.Rows.TryGetValue(key, out var syncedRow)
-            ? Optional.Some(syncedRow)
-            : Optional<TRow>.None;
-        var current = syncedOpt;
-        var syncedBase = syncedOpt;
-        var insertEpochBase = Optional<TRow>.None;
-        var replacedSyncedRow = false;
-        Dictionary<TxEntry, TRow>? epochBaseByEntry = null;
-        HashSet<LiveTransaction>? affectedTxs = null;
-
-        for (var i = 0; i < list.Count; i++)
-        {
-            var entry = list[i];
-            var settled = entry.IsCompletedOverlay ||
-                          _retiringTransactions.Contains(entry.Transaction) ||
-                          IsEntryFenceSatisfiedUnderGate(entry);
-            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
-            if (settled && !replacedSyncedRow && !retainTombstone)
-            {
-                continue;
-            }
-
-            switch (entry.Kind)
-            {
-                case MutationKind.Insert:
-                    replacedSyncedRow = true;
-                    current = Optional.Some(entry.Row!);
-                    syncedBase = Optional<TRow>.None;
-                    insertEpochBase = Optional.Some(entry.Row!);
-                    break;
-                case MutationKind.Delete:
-                    replacedSyncedRow = true;
-                    current = Optional<TRow>.None;
-                    syncedBase = Optional<TRow>.None;
-                    insertEpochBase = Optional<TRow>.None;
-                    break;
-                case MutationKind.Update:
-                    if (!current.HasValue)
-                    {
-                        continue;
-                    }
-
-                    var entryOrder = (entry.Transaction.CreatedAt, entry.Transaction.Sequence);
-                    if (entryOrder.CompareTo(earliestRemovedOrder) < 0)
-                    {
-                        if (entry.ExpectedPostImage.HasValue)
-                        {
-                            current = entry.ExpectedPostImage;
-                        }
-                        else
-                        {
-                            try
-                            {
-                                current = Optional.Some(entry.Change!(current.Value));
-                            }
-                            catch
-                            {
-                            }
-                        }
-
-                        continue;
-                    }
-
-                    TRow after;
-                    try
-                    {
-                        after = entry.Change!(current.Value);
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-
-                    (affectedTxs ??= new HashSet<LiveTransaction>(ReferenceEqualityComparer.Instance)).Add(entry.Transaction);
-                    entry.OptimisticBefore = current;
-                    entry.ExpectedPostImage = Optional.Some(after);
-                    if (syncedBase.HasValue)
-                    {
-                        entry.Baseline = new DiffBaseline.Synced
-                        {
-                            ExpectedDiffs = ComputePropertyDiffs(syncedBase.Value, current.Value, after),
-                        };
-                    }
-                    else if (insertEpochBase.HasValue)
-                    {
-                        (epochBaseByEntry ??= new Dictionary<TxEntry, TRow>(ReferenceEqualityComparer.Instance))[entry] = insertEpochBase.Value;
-                        entry.Baseline = new DiffBaseline.InsertEpoch
-                        {
-                            EpochDiffs = ComputePropertyDiffs(insertEpochBase.Value, current.Value, after),
-                            EpochOwnPropDiffs = ComputeOwnEpochPropDiffs(insertEpochBase.Value, syncedOpt, current.Value, after),
-                        };
-                    }
-                    else
-                    {
-                        entry.Baseline = DiffBaseline.None.Instance;
-                    }
-
-                    current = Optional.Some(after);
-                    break;
-            }
-        }
-
-        if (affectedTxs is null)
-        {
-            return false;
-        }
-
-        // Refresh per-transaction final expectations for transactions whose entries were affected.
-        foreach (var tx in affectedTxs)
-        {
-            if (!_byTransaction.TryGetValue(tx, out var txEntries))
-            {
-                continue;
-            }
-
-            var finalPost = Optional<TRow>.None;
-            for (var j = 0; j < txEntries.Count; j++)
-            {
-                var staged = txEntries[j];
-                if (!_keyComparer.Equals(staged.Key, key))
-                {
-                    continue;
-                }
-
-                finalPost = staged.Kind switch
-                {
-                    MutationKind.Insert => Optional.Some(staged.Row!),
-                    MutationKind.Update => staged.ExpectedPostImage,
-                    _ => Optional<TRow>.None,
-                };
-            }
-
-            for (var j = 0; j < txEntries.Count; j++)
-            {
-                var staged = txEntries[j];
-                if (!_keyComparer.Equals(staged.Key, key) || staged.Kind != MutationKind.Update)
-                {
-                    continue;
-                }
-
-                staged.TransactionFinalPostImage = finalPost;
-                if (finalPost.HasValue && staged.OptimisticBefore.HasValue)
-                {
-                    if (syncedOpt.HasValue && staged.Baseline is DiffBaseline.Synced sb && sb.ExpectedDiffs is not null)
-                    {
-                        sb.FinalDiffs = ComputeFinalPropertyDiffs(syncedOpt.Value, txEntries, key, finalPost.Value, useEpochDiffs: false);
-                    }
-                    else if (staged.Baseline is DiffBaseline.InsertEpoch eb && eb.EpochDiffs is not null && epochBaseByEntry is not null && epochBaseByEntry.TryGetValue(staged, out var entryEpochBase))
-                    {
-                        eb.EpochFinalDiffs = ComputeFinalPropertyDiffs(entryEpochBase, txEntries, key, finalPost.Value, useEpochDiffs: true);
-                    }
-                    else if (staged.Baseline is DiffBaseline.Synced sbClear)
-                    {
-                        sbClear.FinalDiffs = null;
-                    }
-                    else if (staged.Baseline is DiffBaseline.InsertEpoch ebClear)
-                    {
-                        ebClear.EpochFinalDiffs = null;
-                    }
-                }
-
-                if (syncedOpt.HasValue)
-                {
-                    staged.ExpectedMatchesInitialSynced = MatchesExpected(staged, syncedOpt.Value);
-                    staged.FinalMatchesInitialSynced = MatchesFinal(staged, syncedOpt.Value);
-                    if (staged.Baseline is DiffBaseline.InsertEpoch ebRef)
-                    {
-                        ebRef.EpochMatchesInitialSynced = MatchesPropertyDiffs(syncedOpt.Value, ebRef.EpochDiffs);
-                        ebRef.EpochFinalMatchesInitialSynced = MatchesPropertyDiffs(syncedOpt.Value, ebRef.EpochFinalDiffs);
-                    }
-                }
-                else
-                {
-                    staged.ExpectedMatchesInitialSynced = false;
-                    staged.FinalMatchesInitialSynced = false;
-                    if (staged.Baseline is DiffBaseline.InsertEpoch ebNoSync)
-                    {
-                        ebNoSync.EpochMatchesInitialSynced = false;
-                        ebNoSync.EpochFinalMatchesInitialSynced = false;
-                    }
-                }
-            }
-        }
-
-        return true;
-    }
-
-    private void ObserveUpstreamEcho(Attachment attachment, TKey key)
-    {
-        if (!_transactions.TryGetValue(key, out var list))
-        {
-            return;
-        }
-
-        // Echoes hold only while the current synced row still shows them; clear before re-evaluating.
-        for (var i = 0; i < list.Count; i++)
-        {
-            list[i].EchoObserved = false;
-        }
-
-        ClearPropEchoes(list);
-
-        if (!attachment.Rows.TryGetValue(key, out var synced))
-        {
-            for (var i = 0; i < list.Count; i++)
-            {
-                list[i].ExpectedMatchesInitialSynced = false;
-                list[i].FinalMatchesInitialSynced = false;
-                if (list[i].Baseline is DiffBaseline.InsertEpoch ebGone)
-                {
-                    ebGone.EpochMatchesInitialSynced = false;
-                    ebGone.EpochFinalMatchesInitialSynced = false;
-                    if (ebGone.EpochOwnPropDiffs is { } ownProps)
-                    {
-                        for (var p = 0; p < ownProps.Length; p++)
-                        {
-                            ownProps[p].MatchesBaseline = false;
-                        }
-                    }
-                }
-            }
-
-            PruneCompletedOverlays(key);
-            return;
-        }
-
-        var retireUpTo = -1;
-        for (var i = 0; i < list.Count; i++)
-        {
-            var candidate = list[i];
-            if (candidate.Kind != MutationKind.Update)
-            {
-                continue;
-            }
-
-            var exactExpected = candidate.ExpectedPostImage.HasValue && _options.Comparer.Equals(synced, candidate.ExpectedPostImage.Value);
-            var syncedBaseline = candidate.Baseline as DiffBaseline.Synced;
-            var diffExpected = MatchesPropertyDiffs(synced, syncedBaseline?.ExpectedDiffs);
-            var matchesExpected = exactExpected || diffExpected;
-
-            var exactFinal = candidate.TransactionFinalPostImage.HasValue && _options.Comparer.Equals(synced, candidate.TransactionFinalPostImage.Value);
-            var diffFinal = MatchesPropertyDiffs(synced, syncedBaseline?.FinalDiffs);
-            var matchesFinal = exactFinal || diffFinal;
-
-            if (candidate.ExpectedMatchesInitialSynced && !matchesExpected)
-            {
-                candidate.ExpectedMatchesInitialSynced = false;
-            }
-
-            if (candidate.FinalMatchesInitialSynced && !matchesFinal)
-            {
-                candidate.FinalMatchesInitialSynced = false;
-            }
-
-            if (candidate.Baseline is DiffBaseline.InsertEpoch candEpoch)
-            {
-                if (candEpoch.EpochMatchesInitialSynced && !MatchesPropertyDiffs(synced, candEpoch.EpochDiffs))
-                {
-                    candEpoch.EpochMatchesInitialSynced = false;
-                }
-
-                if (candEpoch.EpochFinalMatchesInitialSynced && !MatchesPropertyDiffs(synced, candEpoch.EpochFinalDiffs))
-                {
-                    candEpoch.EpochFinalMatchesInitialSynced = false;
-                }
-
-                if (candEpoch.EpochOwnPropDiffs is { } candOwnProps)
-                {
-                    for (var p = 0; p < candOwnProps.Length; p++)
-                    {
-                        var d = candOwnProps[p];
-                        if (d.MatchesBaseline)
-                        {
-                            try
-                            {
-                                if (!Equals(d.Property.GetValue(synced), d.ExpectedValue))
-                                {
-                                    d.MatchesBaseline = false;
-                                }
-                            }
-                            catch
-                            {
-                                d.MatchesBaseline = false;
-                            }
-                        }
-                    }
-                }
-            }
-
-            var triggeredExpected = !candidate.ExpectedMatchesInitialSynced && matchesExpected;
-            var triggeredFinal = !candidate.FinalMatchesInitialSynced && matchesFinal;
-
-            if (triggeredExpected || triggeredFinal)
-            {
-                retireUpTo = i;
-                if (triggeredFinal)
-                {
-                    for (var k = i + 1; k < list.Count; k++)
-                    {
-                        if (ReferenceEquals(list[k].Transaction, candidate.Transaction))
-                        {
-                            retireUpTo = k;
-                        }
-                    }
-                }
-            }
-        }
-
-        for (var i = 0; i <= retireUpTo; i++)
-        {
-            list[i].EchoObserved = true;
-        }
-
-        TryRetireSettledEpochEchoesUnderGate(attachment, key);
-        PruneCompletedOverlays(key);
-    }
-
-    private void TryRetireSettledEpochEchoesUnderGate(Attachment? attachment, TKey key)
-    {
-        if (!_transactions.TryGetValue(key, out var list))
-        {
-            return;
-        }
-
-        // A property's echo holds only while synced still shows it: recomputed from the current synced row each time,
-        // and gone when the key is. Otherwise a later server value, or a row that came back after a removal, would be
-        // replayed from the update's pre-image.
-        ClearPropEchoes(list);
-        if (attachment is null || !attachment.Rows.TryGetValue(key, out var synced))
-        {
-            return;
-        }
-
-        var startIndex = 0;
-        for (var i = list.Count - 1; i >= 0; i--)
-        {
-            if (list[i].EchoObserved)
-            {
-                startIndex = i + 1;
-                break;
-            }
-        }
-
-        var retireUpTo = -1;
-        for (var i = startIndex; i < list.Count; i++)
-        {
-            var candidate = list[i];
-            var settled = candidate.IsCompletedOverlay ||
-                          _retiringTransactions.Contains(candidate.Transaction) ||
-                          IsEntryFenceSatisfiedUnderGate(candidate);
-            var retainTombstone = HasActiveTombstoneUnderGate(list, i);
-            if (candidate.Kind != MutationKind.Update)
-            {
-                if (!settled || retainTombstone)
-                {
-                    break;
-                }
-
-                continue;
-            }
-
-            if (candidate.Baseline is not DiffBaseline.InsertEpoch epochCand)
-            {
-                continue;
-            }
-
-            var matchesEpoch = MatchesPropertyDiffs(synced, epochCand.EpochDiffs);
-            var matchesEpochFinal = MatchesPropertyDiffs(synced, epochCand.EpochFinalDiffs);
-            var triggeredEpoch = !epochCand.EpochMatchesInitialSynced && matchesEpoch;
-            var triggeredEpochFinal = !epochCand.EpochFinalMatchesInitialSynced && matchesEpochFinal;
-            if (triggeredEpoch || triggeredEpochFinal)
-            {
-                retireUpTo = i;
-                if (triggeredEpochFinal)
-                {
-                    for (var k = i + 1; k < list.Count; k++)
-                    {
-                        var next = list[k];
-                        if (next.Kind != MutationKind.Update)
-                        {
-                            var nextSettled = next.IsCompletedOverlay ||
-                                              _retiringTransactions.Contains(next.Transaction) ||
-                                              IsEntryFenceSatisfiedUnderGate(next);
-                            if (!nextSettled || HasActiveTombstoneUnderGate(list, k))
-                            {
-                                break;
-                            }
-                        }
-
-                        if (ReferenceEquals(next.Transaction, candidate.Transaction))
-                        {
-                            retireUpTo = k;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (retireUpTo >= 0)
-        {
-            for (var i = 0; i <= retireUpTo; i++)
-            {
-                list[i].EchoObserved = true;
-            }
-
-            startIndex = retireUpTo + 1;
-        }
-
-        for (var i = startIndex; i < list.Count; i++)
-        {
-            var candidate = list[i];
-            if (candidate.Kind != MutationKind.Update)
-            {
-                var settled = candidate.IsCompletedOverlay ||
-                              _retiringTransactions.Contains(candidate.Transaction) ||
-                              IsEntryFenceSatisfiedUnderGate(candidate);
-                if (!settled || HasActiveTombstoneUnderGate(list, i))
-                {
-                    break;
-                }
-
-                continue;
-            }
-
-            if (candidate.Baseline is not DiffBaseline.InsertEpoch { EpochOwnPropDiffs: { Length: > 0 } ownProps })
-            {
-                continue;
-            }
-
-            for (var p = 0; p < ownProps.Length; p++)
-            {
-                var d = ownProps[p];
-                if (d.MatchesBaseline)
-                {
-                    continue;
-                }
-
-                bool matchesProp;
-                try
-                {
-                    matchesProp = Equals(d.Property.GetValue(synced), d.ExpectedValue);
-                }
-                catch
-                {
-                    matchesProp = false;
-                }
-
-                if (!matchesProp)
-                {
-                    continue;
-                }
-
-                for (var k = 0; k <= i; k++)
-                {
-                    if (list[k].Baseline is DiffBaseline.InsertEpoch { EpochOwnPropDiffs: { } earlierProps })
-                    {
-                        for (var ep = 0; ep < earlierProps.Length; ep++)
-                        {
-                            if (ReferenceEquals(earlierProps[ep].Property, d.Property) || earlierProps[ep].Property == d.Property)
-                            {
-                                earlierProps[ep].PropEchoObserved = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private static void ClearPropEchoes(List<TxEntry> list)
-    {
-        foreach (var entry in list)
-        {
-            if (entry.Baseline is DiffBaseline.InsertEpoch { EpochOwnPropDiffs: { } props })
-            {
-                foreach (var d in props)
-                {
-                    d.PropEchoObserved = false;
-                }
-            }
-        }
     }
 
     /// <summary>An update lambda threw while replaying; carries the transaction to roll back.</summary>
@@ -5736,7 +4681,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         RecordUpstreamRemoveUnderGate(key);
                     }
 
-                    ObserveUpstreamEcho(attachment, key);
+                    PruneCompletedOverlays(key);
                 }
 
                 if (!IsCurrent(attachment))
