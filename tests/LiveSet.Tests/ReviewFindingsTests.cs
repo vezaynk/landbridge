@@ -448,7 +448,7 @@ public sealed class ReviewFindingsTests
 
     // Cursor (PR #392, LiveTable.cs:369): a handler failing after the table was disposed never failed the transaction.
     [Fact]
-    public async Task HandlerFailingAfterDispose_StillFailsIsPersisted()
+    public async Task HandlerFailingAfterDispose_StillFailsTransaction()
     {
         var gate = new TaskCompletionSource();
         using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
@@ -460,7 +460,7 @@ public sealed class ReviewFindingsTests
         scope.Dispose();
         gate.SetException(new InvalidOperationException("server said no"));
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("server said no", error.Message);
     }
 
@@ -483,7 +483,7 @@ public sealed class ReviewFindingsTests
 
         source.Default.Upsert(new FixedTodo(1, "moved"));
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(new FixedTodo(1, "moved"), rows.Items[1]);
         Assert.Equal(0, todos.PendingCount);
     }
@@ -606,7 +606,7 @@ public sealed class ReviewFindingsTests
 
         scope.Identity.Set(TestIdentity.Principal("bob"));
 
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("Shared", shownWhenFinished);
         rows.Dispose();
     }
@@ -1018,7 +1018,7 @@ public sealed class ReviewFindingsTests
             tenantSubject.OnNext("t1");
             Assert.Equal([1], rows.Items.Keys);
 
-            await table.Update(1, r => r with { Title = "edited" }).IsPersisted;
+            await table.Update(1, r => r with { Title = "edited" });
             Assert.Equal("t1", seenTenant);
 
             tenantSubject.OnNext(null!);
@@ -1138,7 +1138,7 @@ public sealed class ReviewFindingsTests
 
         Assert.True(switchedDuringRollback);
         Assert.False(sawEmptyAfterInitialLoad);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.AsTask());
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("bob-beta", rows.Items[3].Title);
         Assert.False(table.Lookup(2).HasValue);
@@ -1210,7 +1210,7 @@ public sealed class ReviewFindingsTests
 
         Assert.True(switchedOnPendingDrop);
         Assert.False(sawEmptyAfterInitialLoad);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.AsTask());
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("bob-beta", rows.Items[3].Title);
         Assert.False(table.Lookup(2).HasValue);
@@ -1220,9 +1220,9 @@ public sealed class ReviewFindingsTests
     }
 
     // Cursor PR #429 (bc-c3ad6c05): if a handler completes during an in-flight RecomputeCore callback and that same
-    // callback disposes the scope/table, the completed transaction's IsPersisted task must still resolve.
+    // callback disposes the scope/table, the completed transaction's the transaction task must still resolve.
     [Fact]
-    public async Task InFlightRecompute_HandlerCompletesAndCallbackDisposesScope_StillCompletesIsPersisted()
+    public async Task InFlightRecompute_HandlerCompletesAndCallbackDisposesScope_StillCompletesTransaction()
     {
         var persistGate = new TaskCompletionSource();
         using var host = Host.Create(t => t.OnUpdate(_ => persistGate.Task));
@@ -1242,7 +1242,7 @@ public sealed class ReviewFindingsTests
         var tx = scope.Todos.Update(1, t => t with { Title = "B" });
         host.Todos.Default.Upsert(new Todo(99, "trigger"));
 
-        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(LiveTransactionState.Completed, tx.State);
     }
 
@@ -1359,9 +1359,9 @@ public sealed class ReviewFindingsTests
             Assert.Equal("alice-alpha", lookupDuringRollback.Value.Title);
             Assert.NotNull(sneakyTx);
             Assert.Equal(LiveTransactionState.Failed, sneakyTx!.State);
-            await Assert.ThrowsAsync<LiveContextChangedException>(() => sneakyTx.IsPersisted);
+            await Assert.ThrowsAsync<LiveContextChangedException>(() => sneakyTx.AsTask());
             Assert.False(insertHandlerCalled);
-            await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.IsPersisted);
+            await Assert.ThrowsAsync<LiveContextChangedException>(() => pending.AsTask());
             Assert.Equal(0, table.PendingCount);
             Assert.Equal(0, inner["alice:alpha"].SubscriberCount);
             Assert.Equal(1, inner["alice:beta"].SubscriberCount);
@@ -1445,7 +1445,7 @@ public sealed class ReviewFindingsTests
         Assert.True(switched);
         Assert.Equal(0, handlerInvocations);
         Assert.Equal(LiveTransactionState.Failed, tx.State);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => tx.AsTask());
         Assert.Equal(0, table.PendingCount);
         Assert.Equal([3], rows.Items.Keys);
         Assert.Equal("alice-beta", rows.Items[3].Title);
@@ -1533,7 +1533,7 @@ public sealed class ReviewFindingsTests
             Assert.NotNull(sneakyTx);
             Assert.Equal(0, insertHandlerInvocations);
             Assert.Equal(LiveTransactionState.Failed, sneakyTx!.State);
-            await Assert.ThrowsAsync<LiveContextChangedException>(() => sneakyTx.IsPersisted);
+            await Assert.ThrowsAsync<LiveContextChangedException>(() => sneakyTx.AsTask());
             Assert.Equal(0, table.PendingCount);
             Assert.Equal(0, inner["alice:alpha"].SubscriberCount);
             Assert.Equal(0, inner["alice:beta"].SubscriberCount);

@@ -605,7 +605,7 @@ public sealed class SubsetOracleFuzzTests(ITestOutputHelper output)
             {
                 try
                 {
-                    await tx.IsPersisted.ConfigureAwait(false);
+                    await tx.AsTask().ConfigureAwait(false);
                 }
                 catch (Exception)
                 {

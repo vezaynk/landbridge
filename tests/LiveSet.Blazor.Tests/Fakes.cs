@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
@@ -159,7 +160,12 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
     public IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata() =>
         Connect().Transform(r => new LiveItem<TRow>(r, false));
 
-    public Optional<TRow> Lookup(TKey key) => _cache.Lookup(key);
+    public bool TryGet(TKey key, [MaybeNullWhen(false)] out TRow row)
+    {
+        var found = _cache.Lookup(key);
+        row = found.HasValue ? found.Value : default;
+        return found.HasValue;
+    }
 
     public LiveTransaction Insert(TRow row) => throw new NotSupportedException("Use Upsert in tests.");
 

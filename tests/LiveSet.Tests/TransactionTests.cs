@@ -28,7 +28,7 @@ public sealed class TransactionTests
 
         // The write syncs back (fresh instance, equal value) and the fence completes after the batch is applied.
         sync.Upsert([new Todo(1, "A", Done: true)], 7L);
-        await AsyncAssert.Within(tx.IsPersisted);
+        await AsyncAssert.Within(tx.AsTask());
 
         Assert.Equal(LiveTransactionState.Completed, tx.State);
         Assert.Equal(0, rows.Changes);
@@ -48,7 +48,7 @@ public sealed class TransactionTests
         rows.Clear();
 
         host.Todos.Default.Upsert([new Todo(1, "b")], 8L);
-        await AsyncAssert.Within(tx.IsPersisted);
+        await AsyncAssert.Within(tx.AsTask());
 
         var change = Assert.Single(rows.ChangeSets.SelectMany(c => c));
         Assert.Equal(ChangeReason.Update, change.Reason);
@@ -77,7 +77,7 @@ public sealed class TransactionTests
         var gate1 = gates.Dequeue();
         var gate2 = gates.Dequeue();
         gate1.SetException(new InvalidOperationException("nope"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => tx1.IsPersisted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx1.AsTask());
 
         // The §6.3 example: only Tx2 replays over the synced row.
         Assert.Equal(LiveTransactionState.Failed, tx1.State);
@@ -86,7 +86,7 @@ public sealed class TransactionTests
         Assert.Equal(1, scope.Todos.PendingCount);
 
         gate2.SetResult();
-        await AsyncAssert.Within(tx2.IsPersisted);
+        await AsyncAssert.Within(tx2.AsTask());
         Assert.Equal(new Todo(1, "A", Done: false), rows.Items[1]);
         Assert.Equal(0, scope.Todos.PendingCount);
     }
@@ -105,9 +105,9 @@ public sealed class TransactionTests
         Assert.Empty(rows.Items);
 
         host.Time.Advance(TimeSpan.FromSeconds(4));
-        Assert.False(tx.IsPersisted.IsCompleted);
+        Assert.False(tx.AsTask().IsCompleted);
         host.Time.Advance(TimeSpan.FromSeconds(2));
-        await Assert.ThrowsAsync<TimeoutException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<TimeoutException>(() => tx.AsTask());
 
         Assert.Equal(LiveTransactionState.Failed, tx.State);
         Assert.Equal(new Todo(1, "A"), rows.Items[1]);
@@ -177,7 +177,7 @@ public sealed class TransactionTests
         using var scope = host.CreateScope();
         host.Todos.Default.Reset([new Todo(1, "A")]);
 
-        await scope.Todos.Update(1, t => t with { Done = true }).IsPersisted;
+        await scope.Todos.Update(1, t => t with { Done = true });
         Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Insert(new Todo(2, "B")));
         Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Delete(1));
     }
@@ -203,7 +203,7 @@ public sealed class TransactionTests
         {
             persisted = true;
             return Task.CompletedTask;
-        }).IsPersisted;
+        }).AsTask();
         Assert.True(persisted);
     }
 
@@ -218,7 +218,7 @@ public sealed class TransactionTests
         var tx = scope.Todos.Insert(new Todo(5, "New"));
 
         Assert.Equal(LiveTransactionState.Failed, tx.State);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.AsTask());
         Assert.Empty(rows.Items);
     }
 
@@ -238,7 +238,7 @@ public sealed class TransactionTests
         host.Todos["alice"].Reset([new Todo(1, "A")]);
         using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
 
-        scope.Todos.Update(1, t => t with { Title = "X" });
+        _ = scope.Todos.Update(1, t => t with { Title = "X" });
         var tx = scope.Todos.Update(1, t => t with { Done = true });
 
         Assert.NotNull(seen);
@@ -252,7 +252,7 @@ public sealed class TransactionTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => seen.WaitForTxAsync("not-a-long"));
 
         gate.SetResult();
-        await AsyncAssert.Within(tx.IsPersisted);
+        await AsyncAssert.Within(tx.AsTask());
     }
 
     [Fact]

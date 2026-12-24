@@ -289,33 +289,33 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         app.Requests.Clear();
         for (var i = 1; i <= 5; i++)
         {
-            await todos.Insert(new DockerTodo(i, "one \"" + i, 7, 2.5m, default)).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+            await todos.Insert(new DockerTodo(i, "one \"" + i, 7, 2.5m, default)).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
             Assert.NotEqual(default, screen[i]!.UpdatedAt);
         }
 
         await EchoesPassed(98);
         for (var i = 1; i <= 5; i++)
         {
-            await todos.Update(i, t => t with { Title = "two" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+            await todos.Update(i, t => t with { Title = "two" }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
             Assert.DoesNotContain(null, screen.History(i).Select(r => r?.Title));
         }
 
         await EchoesPassed(99);
         Assert.All(Enumerable.Range(1, 5), i => Assert.Equal("two", screen[i]!.Title));
 
-        await todos.Delete(1).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        await todos.Delete(1).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         await todos.Batch(b =>
         {
             b.Insert(new DockerTodo(11, "a", 1, 1, default));
             b.Insert(new DockerTodo(12, "b", 1, 1, default, Tags: ["x"]));
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         await todos.Batch(b =>
         {
             b.Delete(11);
             b.Delete(12);
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         Assert.Equal([2, 3, 4, 5, 98, 99], screen.Keys);
-        var error = await Assert.ThrowsAsync<SupabaseException>(() => todos.Insert(new DockerTodo(100, null!, 1, 1, default)).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        var error = await Assert.ThrowsAsync<SupabaseException>(() => todos.Insert(new DockerTodo(100, null!, 1, 1, default)).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.Equal("23502", error.Code);
 
         // Someone else's row after them is the only thing that was read: the events are in commit order.
@@ -353,7 +353,7 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
                 });
                 if (writer == 1 && todos.Lookup(id).HasValue)
                 {
-                    await Record.ExceptionAsync(() => todos.Update(id, t => t with { Title = "app-" + i }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+                    await Record.ExceptionAsync(() => todos.Update(id, t => t with { Title = "app-" + i }).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
                 }
             }
         }));
@@ -386,7 +386,7 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         // The delete event names only the key, whoever's row it was.
         await containers.ExecuteAsync("delete from documents where id = 3; update documents set title = 'bb' where id = 2; insert into documents values (4, 'd', 'ada');");
         await Until(() => screen.Keys is [1, 4]);
-        var refused = await Assert.ThrowsAsync<SupabaseException>(() => documents.Insert(new Document(9, "x", "bob")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        var refused = await Assert.ThrowsAsync<SupabaseException>(() => documents.Insert(new Document(9, "x", "bob")).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.Equal("42501", refused.Code);
 
         app.UserName = "bob";
@@ -420,7 +420,7 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
 
         await containers.ExecuteAsync("insert into plans values (3, 'b', 'blue'), (4, 'r', 'red');");
         await Until(() => screen.Keys.Order().SequenceEqual([1, 4]));
-        await Assert.ThrowsAsync<SupabaseException>(() => plans.Insert(new DockerPlan(9, "x", "blue")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        await Assert.ThrowsAsync<SupabaseException>(() => plans.Insert(new DockerPlan(9, "x", "blue")).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.Equal([1, 4], screen.Keys.Order());
 
         // Joining or leaving a team changes no plan, so only a read shows it.
@@ -483,13 +483,13 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
             """);
         await Until(() => !rows.Lookup((1, Tag(2))).HasValue && rows.Lookup((2, Tag(2))).Value.Note == "theirs" && rows.Lookup((7, Tag(2))).HasValue);
 
-        await app.Tags.Update((3, Tag(5)), t => t with { Note = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
-        await app.Tags.Insert(new DockerTag(8, Tag(1))).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        await app.Tags.Update((3, Tag(5)), t => t with { Note = "ours" }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+        await app.Tags.Insert(new DockerTag(8, Tag(1))).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         await app.Tags.Batch(b =>
         {
             b.Delete((0, Tag(0)));
             b.Delete((4, Tag(39)));
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         Assert.Equal(["new", "ours", "theirs"], rows.Items.Select(t => t.Note).Where(n => n is not null).Order());
         Assert.Equal(199, rows.Count);
     }
@@ -523,25 +523,25 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         using var listed = new Screen<DockerTodo>(todos.Where(t => ids.Contains(t.Id)));
         await Until(() => listed.Rows.Count == 31);
 
-        await todos.Update(1, t => t with { Title = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        await todos.Update(1, t => t with { Title = "ours" }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         Assert.True(odd.Rows.Single(t => t.Id == 1) is { Title: "ours" } updated && updated.UpdatedAt > DateTimeOffset.UnixEpoch);
         await todos.Batch(b =>
         {
             b.Insert(new DockerTodo(201, "a", 1, 1.25m, default));
             b.Insert(new DockerTodo(203, "b", 1, 1, default, Tags: ["x"]));
-        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         Assert.True(odd.Rows.Single(t => t.Id == 201).UpdatedAt > DateTimeOffset.UnixEpoch);
-        await todos.Delete(3).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        await todos.Delete(3).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
         Assert.Equal(66, odd.Rows.Count);
 
         var error = await Assert.ThrowsAsync<PostgrestException>(
-            () => todos.Insert(new DockerTodo(5, "duplicate", 1, 1, default)).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+            () => todos.Insert(new DockerTodo(5, "duplicate", 1, 1, default)).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.Equal("23505", error.Code);
         Assert.Equal("t5", odd.Rows.Single(t => t.Id == 5).Title);
 
         // Deleted elsewhere: the update says so, and the row goes.
         await containers.ExecuteAsync("delete from todos where id = 7");
-        await Assert.ThrowsAsync<PostgrestException>(() => todos.Update(7, t => t with { Title = "x" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        await Assert.ThrowsAsync<PostgrestException>(() => todos.Update(7, t => t with { Title = "x" }).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
         await Until(() => odd.Rows.All(t => t.Id != 7));
     }
 

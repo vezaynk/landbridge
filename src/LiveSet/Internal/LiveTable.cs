@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reactive.Disposables;
@@ -442,7 +443,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     public IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata() => Held(() => _items.Connect());
 
-    public Optional<TRow> Lookup(TKey key)
+    public bool TryGet(TKey key, [MaybeNullWhen(false)] out TRow row)
+    {
+        var found = Lookup(key);
+        row = found.HasValue ? found.Value : default;
+        return found.HasValue;
+    }
+
+    private Optional<TRow> Lookup(TKey key)
     {
         using (_scope.Enter())
         {
@@ -1901,7 +1909,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
         else if (finishTransaction && !IsQueuedFailure(transaction))
         {
-            // No longer tracked (the table was disposed, or already failed): nothing is shown for it, but IsPersisted
+            // No longer tracked (the table was disposed, or already failed): nothing is shown for it, but the transaction
             // must still resolve. One queued by a rollback or a context switch keeps that error.
             transaction.TryFail(error);
         }
@@ -3831,7 +3839,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             _deferredAttachDone = null;
             deferredDone?.TrySetResult();
 
-            // In-flight transactions keep running; their outcome only resolves IsPersisted now.
+            // In-flight transactions keep running; their outcome only completes the transaction now.
             _transactions.Clear();
             _byTransaction.Clear();
             _stagedBatchContexts.Clear();

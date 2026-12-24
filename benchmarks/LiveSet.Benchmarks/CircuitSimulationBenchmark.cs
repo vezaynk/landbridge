@@ -895,8 +895,7 @@ public static class CircuitSimulationBenchmark
     {
         for (var i = 0; i < tables.Length; i++)
         {
-            var lookedUp = tables[i].Lookup(key);
-            if (!lookedUp.HasValue || lookedUp.Value.SequenceNumber != expectedSequence)
+            if (!tables[i].TryGet(key, out var row) || row.SequenceNumber != expectedSequence)
             {
                 SpinWaitForScope(tables[i], key, expectedSequence);
             }
@@ -909,8 +908,7 @@ public static class CircuitSimulationBenchmark
         var spinner = default(SpinWait);
         while (sw.Elapsed < TimeSpan.FromSeconds(10))
         {
-            var lookedUp = table.Lookup(key);
-            if (lookedUp.HasValue && lookedUp.Value.SequenceNumber == expectedSequence)
+            if (table.TryGet(key, out var row) && row.SequenceNumber == expectedSequence)
             {
                 return;
             }

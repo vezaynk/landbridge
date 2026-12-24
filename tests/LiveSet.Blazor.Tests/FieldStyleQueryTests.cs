@@ -76,6 +76,52 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
         Assert.Equal(5, binder.UseLiveValue(() => System.Reactive.Linq.Observable.Return(5), 0).Value);
     }
 
+    [Fact]
+    public void ATableWorksInALambda()
+    {
+        using var table = new FakeLiveTable<Answer, int>(a => a.Id);
+        table.Upsert(new Answer(1, 1, "a"), new Answer(2, 1, "b"));
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+
+        var all = binder.LiveQuery(() => table);
+        Assert.True(all.IsLoading);
+        table.SetSynced();
+        Assert.False(all.IsLoading);
+        Assert.Equal(["a", "b"], all.Select(a => a.Text));
+        Assert.Equal(["b"], binder.LiveQuery(() => table, Comparer<Answer>.Create((x, y) => y.Id.CompareTo(x.Id)), limit: 1).Select(a => a.Text));
+    }
+
+    [Fact]
+    public void AQueryWithoutALambdaDoesNotCompile()
+    {
+        foreach (var type in new[] { typeof(LiveBinder), typeof(LiveComponentBase) })
+        {
+            var direct = Assert.Single(
+                type.GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic),
+                m => m.Name == "LiveQuery" && m.GetParameters()[0].ParameterType.Name == "IObservable`1");
+            var attribute = Assert.Single(direct.GetCustomAttributes(typeof(ObsoleteAttribute), false).Cast<ObsoleteAttribute>());
+            Assert.True(attribute.IsError);
+            Assert.Contains("Pass a lambda", attribute.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void ALiveValueIsLoadingUntilItHasAValue()
+    {
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        var source = new System.Reactive.Subjects.Subject<int>();
+        var value = binder.LiveValue(() => source, 0);
+        Assert.True(value.IsLoading);
+        source.OnNext(0);
+        Assert.False(value.IsLoading);
+
+        var failing = new System.Reactive.Subjects.Subject<int>();
+        var failed = binder.LiveValue(() => failing, 0);
+        failing.OnError(new InvalidOperationException("no"));
+        Assert.False(failed.IsLoading);
+        Assert.NotNull(failed.Error);
+    }
+
     public sealed record Answer(int Id, int RunId, string Text);
 
     public sealed class AnswersPage : LiveComponentBase

@@ -24,11 +24,11 @@ public sealed class EverydayCodeTests
 
             var tx = table.Update(1, t => t with { Title = "new" });
             await Task.Delay(50);
-            Assert.False(tx.IsPersisted.IsCompleted);
+            Assert.False(tx.AsTask().IsCompleted);
 
             source.Default.Upsert(new Todo(1, "new"));
             source.Default.CompleteTx(42);
-            await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(30));
+            await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         }
     }
 
@@ -49,7 +49,7 @@ public sealed class EverydayCodeTests
         {
             using var scope = provider.CreateScope();
             await scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>()
-                .Update(1, t => t with { Title = "new" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(30));
+                .Update(1, t => t with { Title = "new" }).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         }
     }
 
@@ -76,15 +76,15 @@ public sealed class EverydayCodeTests
         if (batch)
         {
             // A batch of one change runs that change's own handler.
-            await table.Batch(b => b.Insert(new Todo(9, "added"))).IsPersisted;
-            await table.Batch(b => b.Update(1, t => t with { Title = "renamed" })).IsPersisted;
-            await table.Batch(b => b.Delete(2)).IsPersisted;
+            await table.Batch(b => b.Insert(new Todo(9, "added")));
+            await table.Batch(b => b.Update(1, t => t with { Title = "renamed" }));
+            await table.Batch(b => b.Delete(2));
         }
         else
         {
-            await table.Insert(new Todo(9, "added")).IsPersisted;
-            await table.Update(1, t => t with { Title = "renamed" }).IsPersisted;
-            await table.Delete(2).IsPersisted;
+            await table.Insert(new Todo(9, "added"));
+            await table.Update(1, t => t with { Title = "renamed" });
+            await table.Delete(2);
         }
 
         Assert.Equal(
@@ -108,7 +108,7 @@ public sealed class EverydayCodeTests
         {
             b.Update(1, t => t with { Title = "renamed" });
             b.Delete(2);
-        }).IsPersisted;
+        }).AsTask();
         Assert.Equal(["renamed", "second"], titles);
     }
 

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using DynamicData;
 using Microsoft.AspNetCore.Components;
@@ -85,6 +86,42 @@ public abstract partial class LiveComponentBase : ComponentBase, IDisposable
         where TRow : notnull
         where TKey : notnull =>
         Binder.LiveQuery(table, order, limit, dependencies, comparer, key, callerFile, callerLine, callerTable, callerOrder, callerLimit, callerDependencies, callerComparer);
+
+    /// <summary>
+    /// Binds all visible rows of a table, for symmetry with a query: <c>LiveQuery(() =&gt; Todos)</c> is
+    /// <c>LiveQuery(Todos)</c>.
+    /// </summary>
+    protected LiveQuery<TRow> LiveQuery<TRow, TKey>(
+        Func<ILiveTable<TRow, TKey>> query,
+        IComparer<TRow>? order = null,
+        int? limit = null,
+        object? dependencies = null,
+        IEqualityComparer<TRow>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(query))] string? callerQuery = null,
+        [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
+        [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
+        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
+        where TRow : notnull
+        where TKey : notnull =>
+        Binder.LiveQuery(query, order, limit, dependencies, comparer, key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer);
+
+    /// <summary>Not available: pass a lambda, <c>LiveQuery(() =&gt; query)</c>.</summary>
+    [Obsolete(LiveBinder.QueryNeedsLambda, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    protected LiveQuery<TRow> LiveQuery<TRow, TKey>(
+        IObservable<IChangeSet<TRow, TKey>> query,
+        IComparer<TRow>? order = null,
+        int? limit = null,
+        object? dependencies = null,
+        IEqualityComparer<TRow>? comparer = null,
+        string? key = null)
+        where TRow : notnull
+        where TKey : notnull =>
+        throw new NotSupportedException(LiveBinder.QueryNeedsLambda);
 
     /// <inheritdoc cref="LiveBinder.LiveQuery{TView, TKey}(Func{LiveStream{TView, TKey}}, IComparer{TView}?, int?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?, string?)"/>
     protected LiveQuery<TView> LiveQuery<TView, TKey>(

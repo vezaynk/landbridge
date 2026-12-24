@@ -10,7 +10,7 @@ builder.Services.AddLiveSet()
     .AddBlazor()                                           // auth-backed ILiveUser + LiveSeedState (scoped)
     .AddTable<Todo, Guid>(t => t.Id, t => t
         .Electric(...)                                        // a connector's source
-        .PrerenderSeed(AppJson.Default.Todo));             // optional: prerender seeding
+        .PrerenderSeed());                                 // optional: prerender seeding
 ```
 
 `AddBlazor()` replaces the core's anonymous user with `AuthenticationStateLiveUser`, which exposes
@@ -82,7 +82,8 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
   `OnParametersSet` or `Dispose` boilerplate.
 - `PacedMutations(transactions, onMutate, persist, strategy)` creates a component-lifetime `LivePacedMutations<TInput>` (`Debounce`, `Throttle`, `Queue`) that updates callbacks across renders and flushes pending edits on unmount.
 - **Ignored transactions (`LIVESET002`, a suggestion).** Points out a mutation whose `LiveTransaction` is dropped: if saving
-  fails, the change disappears without the user seeing why. Use `TrackMutation(...)`, or `_ =` if that is intended.
+  fails, the change disappears without the user seeing why. Use `TrackMutation(...)`, `await`, or `_ =` if that is intended. In `async` code the
+  compiler warns itself (CS4014).
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
   `LiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue`
   (`value`, `initial`) and warns
@@ -99,7 +100,7 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
   constructors, field/property initializers), and direct calls or same-instance method groups to non-overridable/static
   helpers in source; it stays silent on multi-assigned or reassigned streams, virtual/interface calls, and arbitrary
   delegates to avoid false positives (details in the `ExhaustiveDependenciesAnalyzer` doc comment).
-- `TrackMutation(transaction)` observes `IsPersisted` without `async void` and surfaces rollback errors in
+- `TrackMutation(transaction)` waits for `transaction` without `async void` and surfaces rollback errors in
   `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` clears once every table (or
   on-demand subset) the query reads has loaded, and stays cleared until `dependencies` changes. To show a loading state
@@ -114,7 +115,7 @@ Call `PrerenderSeed(table)` (or `LiveSeedState.Persist(this, table)` from compon
 `@rendermode` sits on a child) before any query over the table. Each registration is bound to that component and its
 render mode, so each persisting callback writes only the tables that component opted into. While prerendering, the
 table's seed is persisted with `PersistentComponentState`; on the interactive side it is offered to the table
-(`TrySeed`) before the table connects. Rows are serialized through the table's `PrerenderSeed(JsonTypeInfo)` contract.
+(`TrySeed`) before the table connects. Rows are serialized through the table's JSON contract, or the one passed to `PrerenderSeed(typeInfo)`.
 `PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON string (a built-in converter, no
 reflection over app types), making `PrerenderSeed` and `LiveSeedState.Persist` trim- and AOT-safe with no
 `[RequiresUnreferencedCode]` / `[RequiresDynamicCode]` warnings. When a client disables reflection-based

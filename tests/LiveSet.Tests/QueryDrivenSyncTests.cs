@@ -187,7 +187,7 @@ public sealed class QueryDrivenSyncTests
         Assert.Equal([1], p1Query.Items.Select(t => t.Id));
 
         host.Todos.Default.Upsert([new Todo(10, "outside", ProjectId: 2)], 101L);
-        await txOutside.IsPersisted;
+        await txOutside;
         Assert.Equal(LiveTransactionState.Completed, txOutside.State);
         // Evicted after settle because no active subset retains ProjectId == 2!
         Assert.Equal([1], rawTable.Items.Select(t => t.Id));
@@ -198,7 +198,7 @@ public sealed class QueryDrivenSyncTests
         Assert.Equal([1], rawTable.Items.Select(t => t.Id)); // Still in rawTable while txMove is pending
 
         host.Todos.Default.Upsert([new Todo(1, "p1", ProjectId: 2)], 102L);
-        await txMove.IsPersisted;
+        await txMove;
         Assert.Empty(rawTable.Items);
     }
 
@@ -447,7 +447,7 @@ public sealed class QueryDrivenSyncTests
             Assert.Equal(2, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
 
             gate.SetResult();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => failDel.IsPersisted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failDel.AsTask());
             WaitScopeAndSubsets(1);
             Assert.Equal([1], topById.Items.Select(t => t.Id));
             Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
@@ -459,7 +459,7 @@ public sealed class QueryDrivenSyncTests
             Assert.Equal([2], topById.Items.Select(t => t.Id));
             host.Todos.Default.Delete([1], 3L);
             gate.SetResult();
-            await okDel.IsPersisted;
+            await okDel;
             WaitScopeAndSubsets(1);
             Assert.Equal([2], topById.Items.Select(t => t.Id));
             Assert.Equal(1, Assert.Single(host.Todos.Default.ActiveSubsets).Limit);
@@ -478,7 +478,7 @@ public sealed class QueryDrivenSyncTests
             Assert.Equal([3], topByVal.Items.Select(t => t.Id));
 
             gate.SetResult();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => failDemote.IsPersisted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failDemote.AsTask());
             WaitScopeAndSubsets(1);
             Assert.Equal([2], topByVal.Items.Select(t => t.Id));
         }
@@ -495,7 +495,7 @@ public sealed class QueryDrivenSyncTests
             Assert.Equal([2], secondPage.Items.Select(t => t.Id));
 
             gate.SetResult();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => failInsert.IsPersisted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failInsert.AsTask());
             WaitScopeAndSubsets(1);
             Assert.Equal([3], secondPage.Items.Select(t => t.Id));
             var settledSubset = Assert.Single(host.Todos.Default.ActiveSubsets);

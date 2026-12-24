@@ -23,4 +23,7 @@
     <ProjectReference Include="..\..\src\LiveSet.ElectricSql\LiveSet.ElectricSql.csproj" />
     <ProjectReference Include="..\..\src\ElectricSql.AspNetCore\ElectricSql.AspNetCore.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\LiveSet.Tests\TableLookup.cs" Link="TableLookup.cs" />
+  </ItemGroup>
 </Project>

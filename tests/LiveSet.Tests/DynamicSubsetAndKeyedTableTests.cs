@@ -84,7 +84,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
             b.Insert(resolvedA, new DynamicEntity("draft:a2", "Draft", EntityLifecycle.Draft, new Dictionary<string, object?>()));
             b.Insert(resolvedB, new DynamicEntity("draft:b2", "Draft", EntityLifecycle.Draft, new Dictionary<string, object?>()));
         });
-        await crossKeyedTx.IsPersisted;
+        await crossKeyedTx;
 
         Assert.Equal(["draft:a1", "draft:a2"], draftACache.Keys.OrderBy(static k => k));
         Assert.Equal(["draft:b1", "draft:b2"], draftBCache.Keys.OrderBy(static k => k));
@@ -206,7 +206,7 @@ public sealed class DynamicSubsetAndKeyedTableTests
         Assert.Equal(["item:0", "item:2"], q1.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
 
         gate.SetResult();
-        await pendingTx.IsPersisted;
+        await pendingTx;
         Assert.Equal(["item:0", "item:2"], q1.Items.OrderBy(static x => (string?)x.Fields["rank"]).Select(static x => x.Id));
 
         // 3. Reactive IObservable<LiveSubset> query updates subsets seamlessly.

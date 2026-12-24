@@ -112,7 +112,7 @@ builder.Services.AddLiveSet()
     .AddBlazor()
     .AddTable<Issue, Guid>(i => i.Id, table => table
         .Electric(ShapeDefinition.ForTable("issues", typeInfo: AppJson.Default.Issue))
-        .PrerenderSeed(AppJson.Default.Issue)      // enables prerender seeding + JSON column resolution
+        .PrerenderSeed()                           // enables prerender seeding
         .FenceTimeout(TimeSpan.FromSeconds(15))    // default 15s for WaitForTxAsync
         .Progressive(o =>
         {
@@ -261,7 +261,7 @@ When filter *structure* varies dynamically at runtime (optional filter chips, co
 
 ### Relational Joins (`LeftJoin`, `LeftJoinOptional` & `InnerJoin`)
 
-Join tables or filtered `LiveStream` pipelines over non-nullable or nullable foreign keys (`LeftJoinOptional` passes `Optional<TRight>` so both reference-type and `struct` parent rows work cleanly):
+Join tables or queries (`issues.LeftJoin(projects.Where(p => p.Active), ...)`) over non-nullable or nullable foreign keys (`LeftJoinOptional` passes `Optional<TRight>` so both reference-type and `struct` parent rows work cleanly):
 
 ```csharp
 LiveStream<IssueCardView, Guid> cards = issues
@@ -362,7 +362,7 @@ On an `.OnDemand()` table this loads every row with that value. Write the filter
 
 ### Point Lookups, Single-Row Streams, Optimistic Metadata & DynamicData Escape Hatch
 
-- **Point read:** `Optional<Issue> row = issues.Lookup(issueId);` (reads currently materialized effective rows in memory without leasing subsets).
+- **Point read:** `if (issues.TryGet(issueId, out var issue)) { ... }` (reads currently materialized effective rows in memory without leasing subsets).
 - **In-memory snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();` (returns currently materialized effective rows in memory without leasing `LiveSubset.All`; on `.OnDemand()` tables, subscribe to `issues.Query()` when you want to fetch all rows).
 - **Reactive single-row watch:** `IObservable<Optional<Issue>> stream = issues.Watch(issueId);` (on `.OnDemand()` / `.Progressive()` tables, automatically pushes down a `key == issueId` subset query for mapped non-floating-point primary keys, falling back to `LiveSubset.All` for computed or `float`/`double` keys).
 - **Optimistic row metadata:** `issues.QueryWithMetadata()` (or `issues.ConnectWithMetadata()` on `Eager` / synced `Progressive` tables; on `.OnDemand()` tables use `QueryWithMetadata()`, which leases `LiveSubset.All`, since raw `ConnectWithMetadata()` observes only in-memory rows) streams `LiveItem<Issue>(Value, IsOptimistic)` so UI rows can render a subtle saving indicator while `IsOptimistic` is `true`.
@@ -379,10 +379,10 @@ LiveTransaction tx1 = issues.Insert(newIssue);
 LiveTransaction tx2 = issues.Update(issueId, issue => issue with { Priority = issue.Priority + 1 });
 LiveTransaction tx3 = issues.Delete(issueId);
 
-await tx2.WaitForPersistAsync(); // optional: await server confirmation + fence handoff
+await tx2; // optional: await server confirmation + fence handoff
 ```
 
-If saving fails, the change is rolled back and `IsPersisted` faults. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx.WaitForPersistAsync()` throws it. The analyzer suggests this (`LIVESET002`) where a transaction is ignored; `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
+If saving fails, the change is rolled back and `tx.Error` says why. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx` throws it. For a timeout or `Task.WhenAll`, use `tx.AsTask()`. The analyzer suggests this (`LIVESET002`) where a transaction is ignored, and in `async` code the compiler does (CS4014); `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
 
 **Why `Update` takes `Func<TRow, TRow>` instead of a replacement row:**
 1. It tells LiveSet which fields you changed. While `tx2` is in flight, `Priority` keeps the value your lambda gave it, and every other field shows the server's: a real-time batch updating `issue.Title` appears at once.
@@ -471,7 +471,7 @@ await draft.CommitAsync();
 
 - If a `draft.Mutate(...)` call throws a synchronous validation error (such as updating a missing key), only that `Mutate` step unwinds — earlier steps remain intact and `draft.State` stays `Pending`.
 - If an earlier in-flight transaction on a key touched by the draft fails and rolls back, LiveSet automatically cascades rollback across the entire `Pending` draft (`draft.State == LiveTransactionState.Failed`).
-- Calling `draft.Rollback()` (or letting `using var draft` dispose before `Commit`) reverts every staged step immediately and faults `draft.Transaction.IsPersisted` with `LiveDraftRolledBackException`.
+- Calling `draft.Rollback()` (or letting `using var draft` dispose before `Commit`) reverts every staged step immediately and fails `draft.Transaction` with `LiveDraftRolledBackException`.
 
 ### Reusable Domain Actions (`LiveAction<TInput>`)
 
@@ -804,12 +804,12 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 | Method | Purpose |
 |---|---|
 | `LiveQuery(table, order?, limit?)` | Subscribes to all effective rows of `table` and exposes `Items`, `IsLoading`, `Error`, and `WaitForLoadAsync()`. |
-| `LiveQuery(() => stream, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
+| `LiveQuery(() => query, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
 | `LiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when a later call passes another `rowKey` (so call it in `OnParametersSet` if the key is a parameter). |
-| `LiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`). |
+| `LiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`) and exposes `Value`, `IsLoading` and `Error`. |
 | `ReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
 | `PacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
-| `TrackMutation(transaction, onError?)` | Observes `transaction.IsPersisted` safely without `async void`, storing any rollback failure on `MutationError` (`ClearMutationError()` resets it) and triggering `StateHasChanged`. |
+| `TrackMutation(transaction, onError?)` | Waits for `transaction` without `async void`, storing any rollback failure on `MutationError` (`ClearMutationError()` resets it) and triggering `StateHasChanged`. |
 | `ObserveStatus(table1, table2)` | Re-renders the component when `IsSynced`, `Error`, or `PendingCount` changes on tables not already observed via `LiveQuery`. |
 | `PrerenderSeed(table)` | Persists/restores synced rows across SSR prerendering and interactive startup (`OnInitialized`). |
 
@@ -850,7 +850,7 @@ var answers = LiveQuery(
 
 To eliminate loading flashes when transitioning from Blazor Static SSR prerendering to Interactive Server, WebAssembly, or Auto mode:
 
-1. Configure `.PrerenderSeed(AppJson.Default.Todo)` on the table registration.
+1. Configure `.PrerenderSeed()` on the table registration. If neither the connector nor `.JsonContract(...)` gave the table a JSON contract, pass it: `.PrerenderSeed(AppJson.Default.Todo)`.
 2. In your **interactive** component (the component bearing `@rendermode`), call `PrerenderSeed(Todos)` in `OnInitialized` *before* evaluating queries, and await `WaitForLoadAsync()` in `OnInitializedAsync`:
 
 ```razor
@@ -1085,12 +1085,12 @@ using var sub = todos.Connect().Subscribe();
 
 // 2. Trigger an optimistic update — visible immediately while still Persisting:
 var tx = todos.Update(id, t => t with { Done = true });
-Assert.True(todos.Lookup(id).Value.Done);
+Assert.True(todos.TryGet(id, out var todo) && todo.Done);
 Assert.Equal(1, todos.PendingCount);
 
 // 3. Deliver the replicated server batch carrying token 1 — retires overlay cleanly:
-source.Default.Upsert([todos.Lookup(id).Value], txTokens: 1);
-await tx.WaitForPersistAsync();
+source.Default.Upsert([todo], txTokens: 1);
+await tx;
 Assert.Equal(0, todos.PendingCount);
 ```
 

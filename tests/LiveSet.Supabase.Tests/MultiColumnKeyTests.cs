@@ -67,19 +67,19 @@ public sealed class MultiColumnKeyTests
         using var rows = table.Connect().AsObservableCache();
         await Eventually(() => rows.Count == 4);
 
-        await table.Update((1, Tag(2)), t => t with { Note = "mine" }).IsPersisted;
+        await table.Update((1, Tag(2)), t => t with { Note = "mine" });
         Assert.Equal(["mine"], rows.Items.Select(r => r.Note).Where(n => n is not null));
         Assert.Equal(2, rows.Lookup((1, Tag(2))).Value.Version);
-        await table.Insert(new TodoTag(3, Tag(1))).IsPersisted;
-        await table.Delete((2, Tag(1))).IsPersisted;
+        await table.Insert(new TodoTag(3, Tag(1)));
+        await table.Delete((2, Tag(1)));
         await table.Batch(b =>
         {
             b.Delete((1, Tag(1)));
             b.Delete((2, Tag(2)));
-        }).IsPersisted;
+        }).AsTask();
         await Settle();
         Assert.Equal([(1, Tag(2)), (3, Tag(1))], rows.Keys.Order());
-        await Assert.ThrowsAsync<SupabaseException>(() => table.Insert(new TodoTag(3, Tag(1), "again")).IsPersisted);
+        await Assert.ThrowsAsync<SupabaseException>(() => table.Insert(new TodoTag(3, Tag(1), "again")).AsTask());
     }
 
     [Fact]

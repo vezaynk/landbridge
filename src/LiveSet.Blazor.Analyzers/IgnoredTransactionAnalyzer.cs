@@ -20,7 +20,7 @@ public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
     public static readonly DiagnosticDescriptor Rule = new(
         id: DiagnosticId,
         title: "Ignored LiveSet transaction",
-        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await its WaitForPersistAsync(), or discard it with '_ ='",
+        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await it, or discard it with '_ ='",
         category: "LiveSet.Blazor",
         defaultSeverity: DiagnosticSeverity.Info,
         isEnabledByDefault: true,
@@ -47,17 +47,36 @@ public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
                 operation =>
                 {
                     var expression = ((IExpressionStatementOperation)operation.Operation).Operation;
+                    var isConditional = false;
                     if (expression is IConditionalAccessOperation conditional)
                     {
+                        isConditional = true;
                         expression = conditional.WhenNotNull;
                     }
 
-                    if (expression is IInvocationOperation call && SymbolEqualityComparer.Default.Equals(call.Type, transaction))
+                    if (expression is IInvocationOperation call && SymbolEqualityComparer.Default.Equals(call.Type, transaction) && (isConditional || !IsInAsyncCode(operation.Operation, operation.ContainingSymbol)))
                     {
                         operation.ReportDiagnostic(Diagnostic.Create(Rule, call.Syntax.GetLocation(), call.TargetMethod.Name));
                     }
                 },
                 OperationKind.ExpressionStatement);
         });
+    }
+
+    /// <summary>There the compiler warns already, because a transaction can be awaited (CS4014). It overlooks <c>a?.B()</c>.</summary>
+    private static bool IsInAsyncCode(IOperation operation, ISymbol containing)
+    {
+        for (var parent = operation.Parent; parent is not null; parent = parent.Parent)
+        {
+            switch (parent)
+            {
+                case IAnonymousFunctionOperation lambda:
+                    return lambda.Symbol.IsAsync;
+                case ILocalFunctionOperation local:
+                    return local.Symbol.IsAsync;
+            }
+        }
+
+        return containing is IMethodSymbol { IsAsync: true };
     }
 }

@@ -29,13 +29,13 @@ public sealed class LocalStoreSyncTests
         var (table, cache) = Open(scope);
         using var _ = cache;
 
-        await table.Update(2, t => t with { Done = true }).IsPersisted;
-        await table.Delete(3).IsPersisted;
+        await table.Update(2, t => t with { Done = true });
+        await table.Delete(3);
         await table.Batch(b =>
         {
             b.Insert(new Todo(4, "d"));
             b.Update(1, t => t with { Title = "A" });
-        }).IsPersisted;
+        }).AsTask();
 
         var tab = storage.Tabs.Single();
         Assert.Equal(0, tab.FullSaves);
@@ -57,7 +57,7 @@ public sealed class LocalStoreSyncTests
 
         storage.FailNextApply = true;
         var tx = table.Update(1, t => t with { Title = "lost" });
-        await Assert.ThrowsAsync<IOException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<IOException>(() => tx.AsTask());
 
         Assert.Equal("a", cache.Lookup(1).Value.Title);
         Assert.Equal("a", storage.Rows[1].Title);
@@ -76,9 +76,9 @@ public sealed class LocalStoreSyncTests
         using var __ = cacheB;
         await WaitUntil(() => cacheA.Count == 2 && cacheB.Count == 2);
 
-        await a.Insert(new Todo(3, "from A")).IsPersisted;
-        await a.Update(1, t => t with { Done = true }).IsPersisted;
-        await a.Delete(2).IsPersisted;
+        await a.Insert(new Todo(3, "from A"));
+        await a.Update(1, t => t with { Done = true });
+        await a.Delete(2);
         await storage.Settled();
         // The other tab applies the batch on its scope gate, after the store notification returns.
         await WaitUntil(() => cacheB.Count == 2 && cacheB.Lookup(1).Value.Done && cacheB.Lookup(3).Value.Title == "from A");
@@ -89,7 +89,7 @@ public sealed class LocalStoreSyncTests
         Assert.Equal(0, ((ILiveStatus)b).PendingCount);
 
         // B's own write starts from A's row, and A sees it in turn.
-        await b.Update(1, t => t with { Title = "B" }).IsPersisted;
+        await b.Update(1, t => t with { Title = "B" });
         await storage.Settled();
         await WaitUntil(() => cacheA.Lookup(1).Value.Title == "B");
         Assert.Equal(new Todo(1, "B", true), cacheA.Lookup(1).Value);
@@ -111,7 +111,7 @@ public sealed class LocalStoreSyncTests
         var changeSets = new List<IChangeSet<Todo, int>>();
         using var sub = cacheB.Connect().Skip(1).Subscribe(changeSets.Add);
 
-        await a.Delete(2).IsPersisted;
+        await a.Delete(2);
         await storage.Settled();
         await WaitUntil(() => cacheB.Count == 1);
 
@@ -137,8 +137,8 @@ public sealed class LocalStoreSyncTests
         storage.Tabs[1].HoldNextApply = gate.Task;
         var pending = b.Update(1, t => t with { Title = "B pending" });
 
-        await a.Update(1, t => t with { Done = true }).IsPersisted;
-        await a.Update(2, t => t with { Title = "A" }).IsPersisted;
+        await a.Update(1, t => t with { Done = true });
+        await a.Update(2, t => t with { Title = "A" });
         await Task.Delay(50);
 
         // B still shows its own pending title over the synced row; A's change to row 2 waits for B's write.
@@ -146,7 +146,7 @@ public sealed class LocalStoreSyncTests
         Assert.Equal("b", cacheB.Lookup(2).Value.Title);
 
         gate.SetResult();
-        await pending.IsPersisted;
+        await pending;
         await storage.Settled();
         await WaitUntil(() => cacheB.Lookup(2).Value.Title == "A" && cacheA.Lookup(1).Value.Title == "B pending");
         Assert.Equal("A", cacheB.Lookup(2).Value.Title);

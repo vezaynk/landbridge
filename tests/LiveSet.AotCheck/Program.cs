@@ -263,7 +263,7 @@ using (var manualDraft = aotTxRunner.BeginDraft())
 // Local and browser-storage tables (scoped sources, JSON through source-generated contracts).
 var drafts = scope.ServiceProvider.GetRequiredService<ILiveTable<Draft, int>>();
 using var draftCache = drafts.Connect().AsObservableCache();
-await drafts.Insert(new Draft(2, "second")).IsPersisted;
+await drafts.Insert(new Draft(2, "second"));
 var pulled = scope.ServiceProvider.GetRequiredService<ILiveTable<PullItem, int>>();
 using (var pullCache = pulled.Connect().AsObservableCache())
 {
@@ -277,7 +277,7 @@ using (var pullCache = pulled.Connect().AsObservableCache())
         throw new InvalidOperationException("Fetch table did not sync.");
     }
 
-    await pulled.Insert(new PullItem(2, "direct")).IsPersisted;
+    await pulled.Insert(new PullItem(2, "direct"));
     pulled.WriteBatch(b =>
     {
         b.Upsert(new PullItem(3, "batched"));
@@ -301,7 +301,7 @@ foreach (var supabaseItems in new[]
         await Task.Delay(10);
     }
 
-    await supabaseItems.Update(SupabaseItem.First, row => row with { Text = "changed" }).IsPersisted;
+    await supabaseItems.Update(SupabaseItem.First, row => row with { Text = "changed" });
     if (supabaseCache.Lookup(SupabaseItem.First).Value is not { Text: "changed", Rank: 1, Version: 2 })
     {
         throw new InvalidOperationException("A PostgREST table failed under Native AOT.");
@@ -317,7 +317,7 @@ using (var pairCache = pairs.Where(row => row.Rank == 1).AsObservableCache())
         await Task.Delay(10);
     }
 
-    await pairs.Update((SupabaseItem.First, 1), row => row with { Text = "changed" }).IsPersisted;
+    await pairs.Update((SupabaseItem.First, 1), row => row with { Text = "changed" });
     if (pairCache.Lookup((SupabaseItem.First, 1)).Value is not { Text: "changed", Version: 2 })
     {
         throw new InvalidOperationException("A key of two columns failed under Native AOT.");
@@ -331,10 +331,10 @@ await notes.Batch(b =>
     b.Insert(new Note(7, "saved"));
     b.Insert(new Note(8, "second-note"));
     b.Delete(8);
-}).IsPersisted;
+}).AsTask();
 var memos = scope.ServiceProvider.GetRequiredService<ILiveTable<Memo, int>>();
 using var memoCache = memos.Connect().AsObservableCache();
-await memos.Insert(new Memo(11, "indexed")).IsPersisted;
+await memos.Insert(new Memo(11, "indexed"));
 var addDraft = scope.ServiceProvider.GetRequiredService<LiveAction<string>>();
 await addDraft.ExecuteAsync("from-action");
 if (draftCache.Count != 3 ||
@@ -355,7 +355,7 @@ if (transaction.State != LiveTransactionState.Persisting)
 }
 
 items.Default.Upsert([new Item(1, "ALPHA", 1)], 42L);
-await transaction.IsPersisted;
+await transaction;
 if (transaction.State != LiveTransactionState.Completed || todos.PendingCount != 0)
 {
     throw new InvalidOperationException("Handoff did not complete.");

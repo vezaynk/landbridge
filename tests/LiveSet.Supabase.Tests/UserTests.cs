@@ -106,7 +106,7 @@ public sealed class UserTests
         // The change is made on ada's screen; the token is already bob's.
         app.User.Token = Jwt.For("bob");
         var transaction = app.Documents.Update(1, d => d with { Title = "x" });
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => transaction.AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.All(app.Server.Requests, r => Assert.True(r.IsRead));
         await Eventually(() => screen.Keys is [2]);
     }
@@ -174,7 +174,7 @@ public sealed class UserTests
         Assert.Null(Assert.Single(app.Server.OpenSockets).Joins.Values.Single().User);
 
         // Ada may write a row that only she can read. The answer must not enter the shared rows.
-        await app.Documents.Insert(new Document(4, "secret", "ada")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Documents.Insert(new Document(4, "secret", "ada")).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("ada", app.Server.Requests.Single(r => r.Method == "POST").User);
         await Settle();
         Assert.Equal([3], two.Keys);

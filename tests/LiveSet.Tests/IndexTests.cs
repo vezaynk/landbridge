@@ -143,7 +143,7 @@ public sealed class IndexTests
         Assert.Equal([1, 2], recorder.Items.Keys.Order());
 
         persist.SetException(new InvalidOperationException("nope"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.IsPersisted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tx.AsTask());
         Assert.Equal([1], recorder.Items.Keys);
     }
 

@@ -790,6 +790,33 @@ public static class LiveQueryExtensions
     }
 
     /// <summary>
+    /// Incremental many-to-one left join over a nullable value-type foreign key (such as <c>Guid?</c> or <c>int?</c>) that
+    /// passes <see cref="Optional{T}"/> to <paramref name="resultSelector"/>.
+    /// </summary>
+    public static IObservable<IChangeSet<TResult, TLeftKey>> LeftJoinOptional<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this IObservable<IChangeSet<TLeft, TLeftKey>> left,
+        IObservable<IChangeSet<TRight, TRightKey>> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, Optional<TRight>, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : notnull
+        where TRightKey : struct
+        where TResult : notnull
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        ArgumentNullException.ThrowIfNull(foreignKeySelector);
+        ArgumentNullException.ThrowIfNull(resultSelector);
+        return ManyToOneJoin<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+            left,
+            right,
+            row => foreignKeySelector(row) is { } fk ? (true, fk) : (false, default),
+            resultSelector,
+            innerOnly: false);
+    }
+
+    /// <summary>
     /// Incremental many-to-one inner join: emits only rows in <paramref name="left"/> whose foreign key matches a row
     /// currently present in <paramref name="right"/>, keeping <typeparamref name="TLeftKey"/>.
     /// </summary>
@@ -992,12 +1019,7 @@ public static class LiveQueryExtensions
         }
 
         return new LiveStream<TResult, TLeftKey>(
-            ManyToOneJoin(
-                left.Changes,
-                right.Connect(),
-                row => foreignKeySelector(row) is { } fk ? (true, fk) : (false, default),
-                resultSelector,
-                innerOnly: false),
+            left.Changes.LeftJoinOptional(right.Connect(), foreignKeySelector, resultSelector),
             LiveStream<TResult, TLeftKey>.MergeSources(left.Sources, [right]));
     }
 
@@ -1037,12 +1059,7 @@ public static class LiveQueryExtensions
         ArgumentNullException.ThrowIfNull(foreignKeySelector);
         ArgumentNullException.ThrowIfNull(resultSelector);
         return new LiveStream<TResult, TLeftKey>(
-            ManyToOneJoin(
-                left.Changes,
-                right.Changes,
-                row => foreignKeySelector(row) is { } fk ? (true, fk) : (false, default),
-                resultSelector,
-                innerOnly: false),
+            left.Changes.LeftJoinOptional(right.Changes, foreignKeySelector, resultSelector),
             LiveStream<TResult, TLeftKey>.MergeSources(left.Sources, right.Sources));
     }
 
@@ -1127,6 +1144,58 @@ public static class LiveQueryExtensions
     public static LiveStream<TResult, TLeftKey> LeftJoinOptional<TLeft, TLeftKey, TRight, TRightKey, TResult>(
         this ILiveTable<TLeft, TLeftKey> left,
         ILiveTable<TRight, TRightKey> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, Optional<TRight>, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : notnull
+        where TRightKey : struct
+        where TResult : notnull =>
+        left.Query().LeftJoinOptional(right, foreignKeySelector, resultSelector);
+
+    /// <summary>Left-joins the rows of <paramref name="left"/> to a query, for example <c>projects.Where(...)</c>.</summary>
+    public static LiveStream<TResult, TLeftKey> LeftJoin<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this ILiveTable<TLeft, TLeftKey> left,
+        LiveStream<TRight, TRightKey> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, TRight?, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : class
+        where TRightKey : notnull
+        where TResult : notnull =>
+        left.Query().LeftJoin(right, foreignKeySelector, resultSelector);
+
+    /// <summary>Left-joins the rows of <paramref name="left"/> to a query over a nullable value-type foreign key.</summary>
+    public static LiveStream<TResult, TLeftKey> LeftJoin<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this ILiveTable<TLeft, TLeftKey> left,
+        LiveStream<TRight, TRightKey> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, TRight?, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : class
+        where TRightKey : struct
+        where TResult : notnull =>
+        left.Query().LeftJoin(right, foreignKeySelector, resultSelector);
+
+    /// <summary>Left-joins the rows of <paramref name="left"/> to a query passing <see cref="Optional{T}"/>, for example <c>projects.Where(...)</c>.</summary>
+    public static LiveStream<TResult, TLeftKey> LeftJoinOptional<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this ILiveTable<TLeft, TLeftKey> left,
+        LiveStream<TRight, TRightKey> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, Optional<TRight>, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : notnull
+        where TRightKey : notnull
+        where TResult : notnull =>
+        left.Query().LeftJoinOptional(right, foreignKeySelector, resultSelector);
+
+    /// <summary>Left-joins the rows of <paramref name="left"/> to a query passing <see cref="Optional{T}"/> over a nullable value-type foreign key.</summary>
+    public static LiveStream<TResult, TLeftKey> LeftJoinOptional<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this ILiveTable<TLeft, TLeftKey> left,
+        LiveStream<TRight, TRightKey> right,
         Func<TLeft, TRightKey?> foreignKeySelector,
         Func<TLeft, Optional<TRight>, TResult> resultSelector)
         where TLeft : notnull
@@ -1265,6 +1334,32 @@ public static class LiveQueryExtensions
     public static LiveStream<TResult, TLeftKey> InnerJoin<TLeft, TLeftKey, TRight, TRightKey, TResult>(
         this ILiveTable<TLeft, TLeftKey> left,
         ILiveTable<TRight, TRightKey> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, TRight, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : notnull
+        where TRightKey : struct
+        where TResult : notnull =>
+        left.Query().InnerJoin(right, foreignKeySelector, resultSelector);
+
+    /// <summary>Inner-joins the rows of <paramref name="left"/> to a query, for example <c>projects.Where(...)</c>.</summary>
+    public static LiveStream<TResult, TLeftKey> InnerJoin<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this ILiveTable<TLeft, TLeftKey> left,
+        LiveStream<TRight, TRightKey> right,
+        Func<TLeft, TRightKey?> foreignKeySelector,
+        Func<TLeft, TRight, TResult> resultSelector)
+        where TLeft : notnull
+        where TLeftKey : notnull
+        where TRight : notnull
+        where TRightKey : notnull
+        where TResult : notnull =>
+        left.Query().InnerJoin(right, foreignKeySelector, resultSelector);
+
+    /// <summary>Inner-joins the rows of <paramref name="left"/> to a query over a nullable value-type foreign key.</summary>
+    public static LiveStream<TResult, TLeftKey> InnerJoin<TLeft, TLeftKey, TRight, TRightKey, TResult>(
+        this ILiveTable<TLeft, TLeftKey> left,
+        LiveStream<TRight, TRightKey> right,
         Func<TLeft, TRightKey?> foreignKeySelector,
         Func<TLeft, TRight, TResult> resultSelector)
         where TLeft : notnull

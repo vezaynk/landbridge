@@ -142,6 +142,9 @@ public abstract class LiveValue<T>
     /// <summary>True once the source has emitted a value.</summary>
     public bool HasValue { get; private protected set; }
 
+    /// <summary><see langword="true"/> until the source has emitted a value or failed.</summary>
+    public bool IsLoading => !HasValue && Error is null;
+
     /// <summary>The error that ended the source, or <see langword="null"/>.</summary>
     public Exception? Error { get; private protected set; }
 

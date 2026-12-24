@@ -29,8 +29,8 @@ public sealed class PacedMutationHookTests
         Assert.Equal(persists, Persists());
         Assert.Equal(strategies, Strategies());
 
-        await persists.A.Mutate("x").IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
-        await persists.B.Mutate("y").IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await persists.A.Mutate("x").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await persists.B.Mutate("y").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(["first", "second"], saved);
     }
 
@@ -66,7 +66,7 @@ public sealed class PacedMutationHookTests
         Assert.Empty(persisted);
 
         binder.Dispose();
-        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(["typed"], persisted);
         Assert.Throws<ObjectDisposedException>(() => first.Mutate("late"));
     }
@@ -105,7 +105,7 @@ public sealed class PacedMutationHookTests
 
         var third = Render(2, TimeSpan.FromSeconds(1)); // another strategy: the old one persists and is replaced
         Assert.NotSame(second, third);
-        await tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5));
+        await tx.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(["2:typed"], persisted);
     }
 }

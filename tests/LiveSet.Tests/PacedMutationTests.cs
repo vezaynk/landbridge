@@ -59,7 +59,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Empty(_persisted);
         _host.Time.Advance(TimeSpan.FromMilliseconds(1));
 
-        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted, t3.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t1.AsTask(), t2.AsTask(), t3.AsTask()));
         Assert.Equal([["x", "xy", "xyz"]], _persisted);
         Assert.Equal("xyz", Title);
         Assert.Equal(0, ((ILiveStatus)Todos).PendingCount);
@@ -75,9 +75,9 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal("xy", Title);
 
         _host.Time.Advance(Wait);
-        await AsyncAssert.Settled(Task.WhenAll(t1.IsPersisted, t2.IsPersisted).ContinueWith(_ => { }, TaskScheduler.Default));
-        await Assert.ThrowsAsync<IOException>(() => t1.IsPersisted);
-        await Assert.ThrowsAsync<IOException>(() => t2.IsPersisted);
+        await AsyncAssert.Settled(Task.WhenAll(t1.AsTask(), t2.AsTask()).ContinueWith(_ => { }, TaskScheduler.Default));
+        await Assert.ThrowsAsync<IOException>(() => t1.AsTask());
+        await Assert.ThrowsAsync<IOException>(() => t2.AsTask());
         Assert.Equal("a", Title);
     }
 
@@ -87,13 +87,13 @@ public sealed class PacedMutationTests : IDisposable
         using var paced = Create(LivePacingStrategy.Debounce(Wait, leading: true));
 
         var first = paced.Mutate("x");
-        await AsyncAssert.Within(first.IsPersisted);
+        await AsyncAssert.Within(first.AsTask());
         Assert.Equal([["x"]], _persisted);
 
         var t2 = paced.Mutate("xy");
         var t3 = paced.Mutate("xyz");
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(Task.WhenAll(t2.IsPersisted, t3.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t2.AsTask(), t3.AsTask()));
         Assert.Equal([["x"], ["xy", "xyz"]], _persisted);
     }
 
@@ -106,14 +106,14 @@ public sealed class PacedMutationTests : IDisposable
         var dropped = paced.Mutate("xy");
 
         Assert.Equal(LiveTransactionState.Failed, dropped.State);
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.AsTask());
         Assert.Equal("x", Title);
-        await AsyncAssert.Within(first.IsPersisted);
+        await AsyncAssert.Within(first.AsTask());
 
         // After a quiet period the next call leads a new burst.
         _host.Time.Advance(Wait);
         await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle));
-        await AsyncAssert.Within(paced.Mutate("new").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("new").AsTask());
         Assert.Equal([["x"], ["new"]], _persisted);
     }
 
@@ -123,7 +123,7 @@ public sealed class PacedMutationTests : IDisposable
         using var paced = Create(LivePacingStrategy.Throttle(Wait));
 
         var leading = paced.Mutate("x");
-        await AsyncAssert.Within(leading.IsPersisted);
+        await AsyncAssert.Within(leading.AsTask());
 
         var t2 = paced.Mutate("xy");
         _host.Time.Advance(TimeSpan.FromMilliseconds(200));
@@ -133,7 +133,7 @@ public sealed class PacedMutationTests : IDisposable
 
         // The window ends 500 ms after the leading call, however recent the last call.
         _host.Time.Advance(TimeSpan.FromMilliseconds(100));
-        await AsyncAssert.Within(Task.WhenAll(t2.IsPersisted, t3.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t2.AsTask(), t3.AsTask()));
         Assert.Equal([["x"], ["xy", "xyz"]], _persisted);
     }
 
@@ -142,14 +142,14 @@ public sealed class PacedMutationTests : IDisposable
     {
         using var paced = Create(LivePacingStrategy.Throttle(Wait, trailing: false));
 
-        await AsyncAssert.Within(paced.Mutate("x").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("x").AsTask());
         var dropped = paced.Mutate("xy");
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.AsTask());
         Assert.Equal("x", Title);
 
         _host.Time.Advance(Wait);
         await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle));
-        await AsyncAssert.Within(paced.Mutate("later").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("later").AsTask());
         Assert.Equal([["x"], ["later"]], _persisted);
     }
 
@@ -184,11 +184,11 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal("3", Title);
 
         gates["1"].SetResult();
-        await AsyncAssert.Within(t1.IsPersisted);
+        await AsyncAssert.Within(t1.AsTask());
         gates["2"].SetException(new IOException("2 failed"));
-        await Assert.ThrowsAsync<IOException>(() => t2.IsPersisted);
+        await Assert.ThrowsAsync<IOException>(() => t2.AsTask());
         gates["3"].SetResult();
-        await AsyncAssert.Within(t3.IsPersisted);
+        await AsyncAssert.Within(t3.AsTask());
 
         Assert.Equal([["1"], ["2"], ["3"]], _persisted);
         Assert.Equal(1, maxRunning);
@@ -213,10 +213,10 @@ public sealed class PacedMutationTests : IDisposable
         var t2 = paced.Mutate("2");
         var t3 = paced.Mutate("3");
         var overflow = paced.Mutate("4");
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => overflow.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => overflow.AsTask());
 
         first.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted, t3.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t1.AsTask(), t2.AsTask(), t3.AsTask()));
         Assert.Equal([["1"], ["3"], ["2"]], _persisted);
     }
 
@@ -244,7 +244,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Single(_persisted); // waits for the first run
 
         inFlight.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t1.AsTask(), t2.AsTask()));
         Assert.Equal([["x"], ["xy"]], _persisted);
     }
 
@@ -255,7 +255,7 @@ public sealed class PacedMutationTests : IDisposable
         var pending = paced.Mutate("x");
 
         paced.Dispose();
-        await AsyncAssert.Within(pending.IsPersisted);
+        await AsyncAssert.Within(pending.AsTask());
         Assert.Equal([["x"]], _persisted);
         Assert.Throws<ObjectDisposedException>(() => paced.Mutate("y"));
     }
@@ -296,7 +296,7 @@ public sealed class PacedMutationTests : IDisposable
         var call = paced.Mutate("x!");
 
         // The clock does not move: disposal persists without waiting out a quiet period or window.
-        await AsyncAssert.Within(call.IsPersisted);
+        await AsyncAssert.Within(call.AsTask());
         Assert.Equal([["x!"]], _persisted);
         await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle && paced.QueuedCount == 0));
     }
@@ -329,7 +329,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal(1, paced.QueuedCount);
 
         inFlight.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted, t3.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t1.AsTask(), t2.AsTask(), t3.AsTask()));
         Assert.Equal([["x"], ["xy", "z!"]], _persisted);
         await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle && paced.QueuedCount == 0));
     }
@@ -350,7 +350,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Throws<KeyNotFoundException>(() => paced.Mutate(42));
         _host.Time.Advance(Wait);
 
-        await AsyncAssert.Within(ok.IsPersisted);
+        await AsyncAssert.Within(ok.AsTask());
         Assert.Equal([["1"]], _persisted);
     }
 
@@ -390,10 +390,10 @@ public sealed class PacedMutationTests : IDisposable
         var abc = paced.Mutate("abc"); // not a new leading edge: the burst goes on
 
         release.SetResult();
-        await AsyncAssert.Within(a.IsPersisted);
+        await AsyncAssert.Within(a.AsTask());
         Assert.Single(_persisted);
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(Task.WhenAll(ab.IsPersisted, abc.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(ab.AsTask(), abc.AsTask()));
         Assert.Equal([["a"], ["ab", "abc"]], _persisted);
     }
 
@@ -411,7 +411,7 @@ public sealed class PacedMutationTests : IDisposable
         var abc = paced.Mutate("abc");
 
         release.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, ab.IsPersisted, abc.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(a.AsTask(), ab.AsTask(), abc.AsTask()));
         Assert.Equal([["a"], ["ab", "abc"]], _persisted);
     }
 
@@ -420,16 +420,16 @@ public sealed class PacedMutationTests : IDisposable
     {
         var paced = Create(LivePacingStrategy.Debounce(Wait, leading: true));
 
-        await AsyncAssert.Within(paced.Mutate("a").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("a").AsTask());
         var ab = paced.Mutate("ab");
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(ab.IsPersisted);
+        await AsyncAssert.Within(ab.AsTask());
         await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle));
 
-        await AsyncAssert.Within(paced.Mutate("c").IsPersisted); // the next leading edge, at once
+        await AsyncAssert.Within(paced.Mutate("c").AsTask()); // the next leading edge, at once
         var cd = paced.Mutate("cd");
         paced.Dispose(); // persists what's pending, at once
-        await AsyncAssert.Within(cd.IsPersisted);
+        await AsyncAssert.Within(cd.AsTask());
         Assert.Equal([["a"], ["ab"], ["c"], ["cd"]], _persisted);
     }
 
@@ -438,14 +438,14 @@ public sealed class PacedMutationTests : IDisposable
     {
         using var paced = Create(LivePacingStrategy.Queue(Wait, maxSize: 1));
 
-        await AsyncAssert.Within(paced.Mutate("1").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("1").AsTask());
         var waiting = paced.Mutate("2"); // waits out the gap after "1"
         var dropped = paced.Mutate("3");
 
         Assert.Equal(LiveTransactionState.Failed, dropped.State);
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.AsTask());
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(waiting.IsPersisted);
+        await AsyncAssert.Within(waiting.AsTask());
         Assert.Equal([["1"], ["2"]], _persisted);
     }
 
@@ -461,12 +461,12 @@ public sealed class PacedMutationTests : IDisposable
             },
             LivePacingStrategy.Throttle(Wait));
 
-        await AsyncAssert.Within(paced.Mutate(1).IsPersisted);
+        await AsyncAssert.Within(paced.Mutate(1).AsTask());
         Assert.Throws<KeyNotFoundException>(() => paced.Mutate(42));
         _host.Time.Advance(Wait);
         await AsyncAssert.Within(WaitUntilAsync(() => paced.IsIdle));
 
-        await AsyncAssert.Within(paced.Mutate(2).IsPersisted); // a new leading edge
+        await AsyncAssert.Within(paced.Mutate(2).AsTask()); // a new leading edge
         Assert.Equal([["1"], ["2"]], _persisted);
     }
 
@@ -499,7 +499,7 @@ public sealed class PacedMutationTests : IDisposable
 
         Assert.Equal("second", Title); // the later call wins the overlay
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(Task.WhenAll(firstTx.IsPersisted, second.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(firstTx.AsTask(), second.AsTask()));
         Assert.Equal([["first", "second"]], _persisted);
     }
 
@@ -529,7 +529,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Throws<KeyNotFoundException>(() => paced.Mutate(42));
         var next = paced.Mutate(1); // the first call that applied anything: the leading edge
         Assert.NotEqual(LiveTransactionState.Failed, next.State);
-        await AsyncAssert.Within(next.IsPersisted);
+        await AsyncAssert.Within(next.AsTask());
         Assert.Equal([["1"]], _persisted);
     }
 
@@ -538,20 +538,20 @@ public sealed class PacedMutationTests : IDisposable
     {
         using (var paced = CreateById(LivePacingStrategy.Queue(Wait, maxSize: 1)))
         {
-            await AsyncAssert.Within(paced.Mutate(1).IsPersisted);
+            await AsyncAssert.Within(paced.Mutate(1).AsTask());
             Assert.Throws<KeyNotFoundException>(() => paced.Mutate(42));
             Assert.Equal(0, paced.QueuedCount);
             var retry = paced.Mutate(1); // not dropped: the failed call holds no slot
             Assert.NotEqual(LiveTransactionState.Failed, retry.State);
             _host.Time.Advance(Wait);
-            await AsyncAssert.Within(retry.IsPersisted);
+            await AsyncAssert.Within(retry.AsTask());
         }
 
         _persisted.Clear();
         using (var paced = CreateById(LivePacingStrategy.Queue(Wait)))
         {
             Assert.Throws<KeyNotFoundException>(() => paced.Mutate(42));
-            await AsyncAssert.Within(paced.Mutate(1).IsPersisted); // no gap after a call that never ran
+            await AsyncAssert.Within(paced.Mutate(1).AsTask()); // no gap after a call that never ran
             Assert.Equal([["1"]], _persisted);
         }
     }
@@ -621,7 +621,7 @@ public sealed class PacedMutationTests : IDisposable
             _host.Time.Advance(Wait);
         }
 
-        await AsyncAssert.Within(Task.WhenAll(outer.IsPersisted, inner!.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(outer.AsTask(), inner!.AsTask()));
         _host.Time.Advance(Wait * 3);
         await Task.Delay(20);
         Assert.Equal([["inner", "outer"]], _persisted);
@@ -635,7 +635,7 @@ public sealed class PacedMutationTests : IDisposable
         using var paced = CreateNesting(LivePacingStrategy.Queue(), t => inner = t);
 
         var outer = paced.Mutate("outer");
-        await AsyncAssert.Within(Task.WhenAll(outer.IsPersisted, inner!.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(outer.AsTask(), inner!.AsTask()));
         Assert.Equal([["inner"], ["outer"]], _persisted);
         Assert.Equal("outer", Title);
     }
@@ -648,7 +648,7 @@ public sealed class PacedMutationTests : IDisposable
 
         var outer = paced.Mutate("outer");
         Assert.Equal("outer", Title);
-        await AsyncAssert.Within(Task.WhenAll(outer.IsPersisted, inner!.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(outer.AsTask(), inner!.AsTask()));
         Assert.Equal([["inner"], ["outer"]], _persisted);
         Assert.Equal("outer", Title);
     }
@@ -676,7 +676,7 @@ public sealed class PacedMutationTests : IDisposable
         var newest = paced.Mutate("newest");
 
         inFlight.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(held.IsPersisted, outer.IsPersisted, newest.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(held.AsTask(), outer.AsTask(), newest.AsTask()));
         Assert.Equal([["held"], ["newest"], ["inner"], ["outer"]], _persisted);
     }
 
@@ -693,7 +693,7 @@ public sealed class PacedMutationTests : IDisposable
         using var paced = CreateNesting(Strategy(kind), t => inner = t);
 
         Assert.Throws<InvalidOperationException>(() => paced.Mutate("outer-throws"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => AsyncAssert.Within(inner!.IsPersisted));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => AsyncAssert.Within(inner!.AsTask()));
         await AsyncAssert.Within(WaitUntilAsync(() => Title == "a"));
         Assert.True(paced.IsIdle);
         Assert.Equal(0, paced.QueuedCount);
@@ -708,7 +708,7 @@ public sealed class PacedMutationTests : IDisposable
             _host.Time.Advance(Wait);
         }
 
-        await AsyncAssert.Within(next.IsPersisted);
+        await AsyncAssert.Within(next.AsTask());
         Assert.Equal([["next"]], _persisted);
     }
 
@@ -721,7 +721,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => paced.Mutate("bad"));
         _host.Time.Advance(Wait);
 
-        await AsyncAssert.Within(x.IsPersisted);
+        await AsyncAssert.Within(x.AsTask());
         Assert.Equal([["x"]], _persisted);
     }
 
@@ -735,7 +735,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => paced.Mutate("bad"));
         _host.Time.Advance(TimeSpan.FromMilliseconds(100)); // the original quiet period ends here
 
-        await AsyncAssert.Within(x.IsPersisted);
+        await AsyncAssert.Within(x.AsTask());
         Assert.Equal([["x"]], _persisted);
     }
 
@@ -756,7 +756,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal(1, paced.QueuedCount);
 
         release.SetResult(); // no more time passes: the queued run persists once the first settles
-        await AsyncAssert.Within(Task.WhenAll(x.IsPersisted, xy.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(x.AsTask(), xy.AsTask()));
         Assert.Equal([["x"], ["xy"]], _persisted);
     }
 
@@ -776,7 +776,7 @@ public sealed class PacedMutationTests : IDisposable
         var abc = paced.Mutate("abc"); // "ab" hasn't started persisting: still joinable
 
         release.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, ab.IsPersisted, abc.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(a.AsTask(), ab.AsTask(), abc.AsTask()));
         Assert.Equal([["a"], ["ab", "abc"]], _persisted);
     }
 
@@ -784,13 +784,13 @@ public sealed class PacedMutationTests : IDisposable
     public async Task Dispose_WakesARunnerWaitingOutTheGap()
     {
         var paced = Create(LivePacingStrategy.Queue(Wait));
-        await AsyncAssert.Within(paced.Mutate("1").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("1").AsTask());
         var second = paced.Mutate("2"); // waits out the gap after "1"
         await Task.Delay(50);
         Assert.Single(_persisted);
 
         paced.Dispose(); // queued items run without waiting out the gap (the clock does not move)
-        await AsyncAssert.Within(second.IsPersisted);
+        await AsyncAssert.Within(second.AsTask());
         Assert.Equal([["1"], ["2"]], _persisted);
     }
 
@@ -817,7 +817,7 @@ public sealed class PacedMutationTests : IDisposable
             return Task.CompletedTask;
         });
 
-        await AsyncAssert.Within(paced.Mutate("a").IsPersisted);
+        await AsyncAssert.Within(paced.Mutate("a").AsTask());
         Assert.False(heldInsidePersist);
     }
 
@@ -837,7 +837,7 @@ public sealed class PacedMutationTests : IDisposable
         Assert.Equal(1, trailingPaced.QueuedCount);
 
         release.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, b.IsPersisted, bc.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(a.AsTask(), b.AsTask(), bc.AsTask()));
         Assert.Equal([["a"], ["b", "bc"]], _persisted);
 
         // Leading-only Throttle(trailing: false): once "b" actually starts persisting at t=800ms, calls at t=1150ms must drop.
@@ -851,10 +851,10 @@ public sealed class PacedMutationTests : IDisposable
         var y = leadingOnly.Mutate("y"); // queued behind "x"
         _host.Time.Advance(TimeSpan.FromMilliseconds(200)); // t=800ms
         release2.SetResult(); // "x" finishes; "y" starts persisting at t=800ms -> cooldown [800ms, 1300ms)
-        await AsyncAssert.Within(Task.WhenAll(x.IsPersisted, y.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(x.AsTask(), y.AsTask()));
         _host.Time.Advance(TimeSpan.FromMilliseconds(350)); // t=1150ms (350ms after "y" started; < 500ms)
         var dropped = leadingOnly.Mutate("z");
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => dropped.AsTask());
     }
 
     // PR #412 review Finding 3: nested Mutate rolled back synchronously before throwing outer Mutate unwinds.
@@ -907,7 +907,7 @@ public sealed class PacedMutationTests : IDisposable
         var t1 = paced.Mutate(true);
         var t2 = paced.Mutate(false);
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(Task.WhenAll(t1.IsPersisted, t2.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(t1.AsTask(), t2.AsTask()));
         Assert.Equal(0, _scope.Todos.PendingCount);
 
         _host.Todos.Default.Upsert(new Todo(99, "from-server"));
@@ -941,12 +941,12 @@ public sealed class PacedMutationTests : IDisposable
         // Switching to bob aborts a1 and a2; bob's call must not be dropped by maxSize.
         userScope.Identity.Set(TestIdentity.Principal("bob"));
         release.SetResult();
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => a1.IsPersisted);
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => a2.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => a1.AsTask());
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => a2.AsTask());
 
         var b1 = paced.Mutate("b1");
         userHost.Time.Advance(Wait);
-        await AsyncAssert.Within(b1.IsPersisted);
+        await AsyncAssert.Within(b1.AsTask());
         Assert.Equal(LiveTransactionState.Completed, b1.State);
     }
 
@@ -974,13 +974,13 @@ public sealed class PacedMutationTests : IDisposable
         _host.Time.Advance(TimeSpan.FromMilliseconds(200));
         var bDropped = paced.Mutate("b-dropped");
         Assert.Equal(LiveTransactionState.Failed, bDropped.State);
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => bDropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => bDropped.AsTask());
 
         _host.Time.Advance(Wait);
         var c = paced.Mutate("c");
 
         firstGate.SetResult();
-        await AsyncAssert.Within(Task.WhenAll(a.IsPersisted, b.IsPersisted, c.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(a.AsTask(), b.AsTask(), c.AsTask()));
         Assert.Equal([["a"], ["b"], ["c"]], _persisted);
     }
 
@@ -1008,14 +1008,14 @@ public sealed class PacedMutationTests : IDisposable
         _host.Time.Advance(TimeSpan.FromMilliseconds(200));
         var xDropped = paced.Mutate("x-dropped");
         Assert.Equal(LiveTransactionState.Failed, xDropped.State);
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => xDropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => xDropped.AsTask());
 
         _host.Time.Advance(TimeSpan.FromMilliseconds(300)); // t = 500ms: window closed
         var y = paced.Mutate("y");
         _host.Time.Advance(TimeSpan.FromMilliseconds(200)); // t = 700ms: inside y's window
         var yDropped = paced.Mutate("y-dropped");
         Assert.Equal(LiveTransactionState.Failed, yDropped.State);
-        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => yDropped.IsPersisted);
+        await Assert.ThrowsAsync<LivePacedCallDroppedException>(() => yDropped.AsTask());
 
         _host.Time.Advance(TimeSpan.FromMilliseconds(300)); // t = 1000ms: window closed again
         var z = paced.Mutate("z");
@@ -1026,7 +1026,7 @@ public sealed class PacedMutationTests : IDisposable
 
         // z waits out the throttle gap after y starts.
         _host.Time.Advance(Wait);
-        await AsyncAssert.Within(Task.WhenAll(x.IsPersisted, y.IsPersisted, z.IsPersisted));
+        await AsyncAssert.Within(Task.WhenAll(x.AsTask(), y.AsTask(), z.AsTask()));
         Assert.Equal([["x"], ["y"], ["z"]], _persisted);
         Assert.Equal(3, startTimes.Count);
         Assert.True(startTimes[1] - startTimes[0] >= Wait);
@@ -1084,8 +1084,8 @@ public sealed class PacedMutationTests : IDisposable
 
         // Releasing alice's persist lets bob's "z" persist immediately without advancing userHost.Time.
         aliceGate.SetResult();
-        await Assert.ThrowsAsync<LiveContextChangedException>(() => a.IsPersisted);
-        await AsyncAssert.Within(z.IsPersisted);
+        await Assert.ThrowsAsync<LiveContextChangedException>(() => a.AsTask());
+        await AsyncAssert.Within(z.AsTask());
         Assert.Equal(LiveTransactionState.Completed, z.State);
         Assert.Equal(["a", "z"], persisted);
         Assert.Equal("z", userScope.Todos.Lookup(1).Value.Title);

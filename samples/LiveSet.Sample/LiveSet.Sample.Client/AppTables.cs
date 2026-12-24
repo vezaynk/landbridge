@@ -28,7 +28,7 @@ public static class AppTables
             .AddBlazor()
             .AddTable<Project, Guid>(p => p.Id, t => t
                 .Electric(Projects)
-                .PrerenderSeed(AppJson.Default.Project))
+                .PrerenderSeed())
             .AddTable<Todo, Guid>(t => t.Id, t => t
                 .Electric(context => TodosFor(UserId(context.User)))
                 .PrerenderSeed(AppJson.Default.Todo)
