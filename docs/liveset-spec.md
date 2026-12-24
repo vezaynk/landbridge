@@ -448,7 +448,7 @@ it once and query with `Where(index.Is(value))` on a table, with a fixed value o
 ```csharp
 static readonly LiveIndex<Todo, Guid> ByProject = LiveIndex.By((Todo t) => t.ProjectId);
 
-todos.Where(ByProject.Is(projectId));   // LiveStream<Todo, Guid>
+todos.Where(ByProject.Is(projectId));   // LiveIndexQuery<Todo, Guid>: Where, OrderBy, Take, Skip
 todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 ```
 
@@ -465,6 +465,8 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
   | Switch a reactive value | ~3.3 ms / ~16 ms | ~0.01 ms / ~0.1 ms |
 
   It does not help a query that matches a large share of the table: the change is that large either way.
+- **Work per change.** Every engine applies a change to the rows it holds (`QueryResult`): a query re-evaluates all its
+  rows only when its own parameters change. An index that doesn't fit a query costs that query nothing.
 - **Lifetime.** Each table builds an index the first time a query on it uses the index, shares it between all such
   queries, and drops it when the last one unsubscribes. Identity is the `LiveIndex` instance, so share one (a
   `static readonly` field) rather than creating one per query.

@@ -387,7 +387,7 @@ public static class LiveQueryExtensions
     }
 
     private const string StreamOrderBy =
-        "This query has no order of its own (it comes from an index lookup, a join or a projection). Pass order: and limit: "
+        "This query has no order of its own (it comes from a join or a projection). Pass order: and limit: "
         + "to LiveQuery, or start from an expression: table.Where(row => row.Key == value).OrderBy(...).";
 
     /// <summary>Not supported: here so that the compiler says what to use instead.</summary>
