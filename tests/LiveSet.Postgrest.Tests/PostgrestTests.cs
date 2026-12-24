@@ -86,6 +86,34 @@ public sealed class PostgrestTests
     }
 
     [Fact]
+    public async Task ARowThatOnlyTheFirstPassSawIsLookedUp()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.Set("todos", [.. Enumerable.Range(1, 1000).Select(i => Row(i, "t" + i, i))]);
+        var reads = 0;
+        app.Server.Intercept = r =>
+        {
+            // The second pass starts with the first URL again, and the rows move once it has been answered.
+            if (r.IsRead && r.Url == app.Server.Requests.First().Url && ++reads == 2)
+            {
+                app.Server.Update("todos", 1000, x => x["project_id"] = 1);
+                app.Server.Update("todos", 999, x => x["project_id"] = 5000);
+                var answer = FakeSupabase.Rows(app.Server.Read("todos", x => x["id"]!.GetValue<int>() < 100));
+                answer.Content.Headers.TryAddWithoutValidation("Content-Range", "0-98/99");
+                return answer;
+            }
+
+            return null;
+        };
+        int[] projects = [.. Enumerable.Range(1, 1000)];
+        using var some = app.Todos.Where(t => projects.Contains(t.ProjectId)).AsObservableCache();
+        await Eventually(() => some.Count > 0);
+        Assert.Equal(2, reads);
+        Assert.True(some.Lookup(1000).HasValue);
+        Assert.False(some.Lookup(999).HasValue);
+    }
+
+    [Fact]
     public async Task AWholeTableIsReadInPages_AndPolled()
     {
         await using var app = new App(fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)));

@@ -124,6 +124,14 @@ internal sealed class FakeSupabase : HttpMessageHandler
         }
     }
 
+    public List<JsonObject> Read(string table, Func<JsonObject, bool> match)
+    {
+        lock (_gate)
+        {
+            return [.. Table(table).Where(match).Select(r => (JsonObject)r.DeepClone())];
+        }
+    }
+
     public JsonObject? Find(string table, int id)
     {
         lock (_gate)
