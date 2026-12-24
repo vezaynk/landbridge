@@ -9,13 +9,15 @@ internal readonly record struct SupabaseRead<TRow>(TRow Row, long Start, long En
 
 /// <summary>
 /// Reads a table completely, however few rows the server returns per request. Supabase caps every response (1000 rows
-/// by default) without saying so, so a short page proves nothing: only the server's own count or an empty page ends a read.
+/// by default) without saying so, so a short page proves nothing. A read ends with a page that holds as many rows as the
+/// server counted, or an empty one.
 /// </summary>
 internal sealed class SupabaseReader<TRow, TKey>(SupabaseSession session, SupabaseSourceSettings<TRow, TKey> settings)
     where TRow : notnull
     where TKey : notnull
 {
-    // Exact up to the server's cap and an estimate above it, which is all that is needed to tell whether a page was the last.
+    // Exact up to the server's cap. Above it, an estimate that may be too low, but never as low as the cap: so a count that
+    // a single page reaches is exact. Reads that start at a later row can't use it, and are refused if they start beyond it.
     private const string CountRows = "count=estimated";
 
     public Task<List<SupabaseRead<TRow>>> ReadAllAsync(SupabaseToken token, CancellationToken cancellationToken) =>
@@ -96,7 +98,7 @@ internal sealed class SupabaseReader<TRow, TKey>(SupabaseSession session, Supaba
             var limit = Math.Min(settings.PageSize, (subset.Limit ?? int.MaxValue) - rows.Count);
             var position = offset + rows.Count;
             var (count, total, _) = await ReadPageAsync(rows, filter, order, limit, position, token, cancellationToken).ConfigureAwait(false);
-            if (count == 0 || position + count >= total || rows.Count >= subset.Limit)
+            if (count == 0 || total <= count || rows.Count >= subset.Limit)
             {
                 return rows;
             }
@@ -121,7 +123,7 @@ internal sealed class SupabaseReader<TRow, TKey>(SupabaseSession session, Supaba
 
         var start = SupabaseClock.Next();
         using var response = await session.Rest.SendAsync(
-            HttpMethod.Get, Uri.EscapeDataString(settings.Table), query.ToString(), settings.Schema, token, CountRows, null, cancellationToken).ConfigureAwait(false);
+            HttpMethod.Get, Uri.EscapeDataString(settings.Table), query.ToString(), settings.Schema, token, offset == 0 ? CountRows : null, null, cancellationToken).ConfigureAwait(false);
         var end = SupabaseClock.Next();
         if (response.Rows is not { RootElement: { ValueKind: JsonValueKind.Array } page } || page.GetArrayLength() == 0)
         {

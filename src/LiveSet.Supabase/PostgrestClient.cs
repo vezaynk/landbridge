@@ -51,12 +51,6 @@ internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string ap
 
         using var response = await http().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
 
-        // A page that starts after the last row.
-        if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && method == HttpMethod.Get)
-        {
-            return new Response(null, null);
-        }
-
         var content = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {

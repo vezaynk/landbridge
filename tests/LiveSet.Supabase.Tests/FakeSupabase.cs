@@ -75,6 +75,9 @@ internal sealed class FakeSupabase : HttpMessageHandler
 
     public bool CountsRows { get; set; } = true;
 
+    /// <summary>What the planner expects a read to match. Reported when there are more matches than <see cref="MaxRows"/>.</summary>
+    public int? EstimatedRows { get; set; }
+
     /// <summary>Keeps events back until <see cref="SendEvents"/>, as a slow replication poller would.</summary>
     public bool HoldEvents { get; set; }
 
@@ -323,7 +326,10 @@ internal sealed class FakeSupabase : HttpMessageHandler
                     matches.Sort(FakeFilter.Order(request.Query["order"]));
                     var offset = int.Parse(request.Query.GetValueOrDefault("offset", "0"));
                     var limit = Math.Min(MaxRows, int.Parse(request.Query["limit"]));
-                    if (CountsRows && offset > matches.Count)
+                    int? total = !CountsRows || request.Prefer?.Contains("count=estimated") != true ? null
+                        : matches.Count <= MaxRows ? matches.Count
+                        : Math.Max(MaxRows + 1, EstimatedRows ?? matches.Count);
+                    if (offset > total)
                     {
                         return Error(HttpStatusCode.RequestedRangeNotSatisfiable, "PGRST103", "Requested range not satisfiable");
                     }
@@ -331,7 +337,7 @@ internal sealed class FakeSupabase : HttpMessageHandler
                     var page = matches.Skip(offset).Take(limit).ToList();
                     var response = Json(HttpStatusCode.OK, page);
                     response.Content.Headers.TryAddWithoutValidation(
-                        "Content-Range", (page.Count == 0 ? "*" : $"{offset}-{offset + page.Count - 1}") + "/" + (CountsRows ? matches.Count.ToString() : "*"));
+                        "Content-Range", (page.Count == 0 ? "*" : $"{offset}-{offset + page.Count - 1}") + "/" + (total?.ToString() ?? "*"));
                     return response;
                 }
 

@@ -174,6 +174,35 @@ public sealed class SubsetTests
         Assert.Empty(past.Keys);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(6)]
+    public async Task ATotalEstimatedTooLow_DoesNotCutAResultShort(int offset)
+    {
+        await using var app = OnDemand();
+        app.Server.MaxRows = 2;
+        app.Server.EstimatedRows = 1;
+        for (var i = 1; i <= 12; i++)
+        {
+            app.Server.Set("todos", Row(i, "t" + i, project: 1));
+        }
+
+        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Offset(offset).Limit(5));
+        await Eventually(() => page.Keys.SequenceEqual(Enumerable.Range(offset + 1, 5)));
+        using var all = new Screen<Todo>(app.Todos.Where(t => t.ProjectId == 1));
+        await Eventually(() => all.Keys.Count() == 12);
+    }
+
+    [Fact]
+    public async Task APageThatHoldsEverythingTakesOneRequest()
+    {
+        await using var app = OnDemand();
+        app.Server.Set("todos", Row(1, "a"), Row(2, "b"));
+        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.Id).Limit(5));
+        await Eventually(() => page.Keys is [1, 2]);
+        Assert.Single(app.Server.Requests);
+    }
+
     [Fact]
     public async Task RowsInsertedWhilePagingAreNeitherLostNorDoubled()
     {
