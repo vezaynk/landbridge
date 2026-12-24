@@ -534,7 +534,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             if (directUntranslated.Count > 0)
             {
                 whereWasBroadened = true;
-                LiveSubsetTranslator.ReportUntranslated(directUntranslated, options);
+                LiveSubsetTranslator.ReportUntranslated(directUntranslated, options, isCondition: true);
             }
 
             wherePred = row => LiveSubsetEvaluator.EvaluateNode(row, dsWhere, resolver);

@@ -175,7 +175,7 @@ internal sealed class PreparedPredicate<TRow>
             _paramSlots,
             snapshot);
 
-        LiveSubsetTranslator.ReportUntranslated(untranslated, options);
+        LiveSubsetTranslator.ReportUntranslated(untranslated, options, isCondition: true);
         var snapCopy = snapshot.Length == 0 ? Array.Empty<object?>() : snapshot;
         var compiled = _compiled;
         return new BoundPredicate<TRow>(row => compiled(row, snapCopy), where, untranslated, extraClauses);
@@ -390,7 +390,8 @@ internal static class LiveSubsetTranslator
 {
     public static void ReportUntranslated(
         IReadOnlyList<LiveUntranslatedFragment> untranslated,
-        LiveSubsetOptions? options)
+        LiveSubsetOptions? options,
+        bool isCondition = false)
     {
         if (untranslated.Count == 0 || options is null)
         {
@@ -407,7 +408,7 @@ internal static class LiveSubsetTranslator
 
         if (options.Strict)
         {
-            throw new LiveSubsetTranslationException(untranslated[0].Expression, untranslated[0].Reason);
+            throw new LiveSubsetTranslationException(untranslated[0].Expression, untranslated[0].Reason, isCondition);
         }
     }
 

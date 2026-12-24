@@ -239,8 +239,9 @@ public sealed partial class SubsetTranslationTests
 
         // 5. Strict mode throws LiveSubsetTranslationException.
         var strictOptions = new LiveSubsetOptions { Strict = true };
-        Assert.Throws<LiveSubsetTranslationException>(() =>
+        var error = Assert.Throws<LiveSubsetTranslationException>(() =>
             Translate(r => r.ProjectId == 4 && CustomClientPredicate(r), resolver, strictOptions));
+        Assert.Contains("table.Filter(...)", error.Message);
     }
 
     [Fact]
