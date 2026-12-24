@@ -1,3 +1,4 @@
+using DynamicData.Kernel;
 using System.Security.Claims;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -112,6 +113,12 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal bool HasDirectSourceWrite { get; set; }
 
+    /// <summary>What the source said when the handler started (<see cref="ILiveWriteTarget{TRow, TKey}.BeginHandler"/>).</summary>
+    internal object? WriteOrigin { get; private set; }
+
+    /// <summary>Called right before the handler, so the source can tell how old the rows it writes may be.</summary>
+    internal void BeginHandler() => WriteOrigin = (_fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
+
     internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
 
     internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
@@ -161,6 +168,50 @@ public sealed class BatchMutationContext<TRow, TKey>
         }
 
         return fence.WaitAsync(_fenceTimeout, effective);
+    }
+
+    /// <summary>
+    /// Reads the table from its source again and completes when those rows have been applied, so the optimistic rows stay
+    /// until then. For Fetch, Postgrest and Supabase tables, which do this by themselves after a handler that
+    /// returned without <see cref="WriteUpsert"/>, <see cref="WriteDelete"/> or <see cref="WriteBatch"/>.
+    /// </summary>
+    public Task RefreshAsync(CancellationToken cancellationToken = default) => WaitForTxAsync(new LiveRefresh(), cancellationToken);
+
+    /// <summary>
+    /// Shows the row the server returned in place of the optimistic one, in one step and without reading the table again.
+    /// </summary>
+    /// <remarks>
+    /// For Fetch, Postgrest and Supabase tables. Pass only what the server returned: scopes that share the table's rows
+    /// see it too.
+    /// </remarks>
+    public void WriteUpsert(TRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        WriteBatch(b => b.Upsert(row));
+    }
+
+    /// <summary>Removes the row with <paramref name="key"/>, which the server has deleted, without reading the table again.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    public void WriteDelete(TKey key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        WriteBatch(b => b.Delete(key));
+    }
+
+    /// <summary>Shows several rows the server returned or deleted, together and without reading the table again.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    /// <param name="write">Names the rows. It runs at once and must not wait for anything.</param>
+    public void WriteBatch(Action<ILiveWriteBatch<TRow, TKey>> write)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var refresh = Participant is LiveTable<TRow, TKey> table
+            ? LiveDirectWrites.OnTable(table, AllTransactions, Context, Optional<TKey>.None, WriteOrigin, write)
+            : LiveDirectWrites.OnFence(_fence, RegisterFenceProbe, WriteOrigin, write);
+        HasDirectSourceWrite = true;
+        if (refresh is not null)
+        {
+            AddDirectWriteRefresh(refresh);
+        }
     }
 }
 
@@ -218,6 +269,7 @@ public interface ILiveTransactionBuilder
 public sealed class LiveTransactionContext
 {
     private readonly Dictionary<object, object> _mutationsByTable;
+    private readonly Dictionary<object, object>? _writeOrigins;
 
     internal LiveTransactionContext(
         LiveTransaction transaction,
@@ -232,6 +284,13 @@ public sealed class LiveTransactionContext
         _mutationsByTable = mutationsByTable;
         CancellationToken = cancellationToken;
         AllTransactions = [transaction];
+        foreach (var table in mutationsByTable.Keys)
+        {
+            if (table is ILiveTransactionParticipant participant && participant.BeginWrites() is { } origin)
+            {
+                (_writeOrigins ??= new(ReferenceEqualityComparer.Instance))[table] = origin;
+            }
+        }
     }
 
     /// <summary>The atomic transaction being persisted.</summary>
@@ -301,6 +360,60 @@ public sealed class LiveTransactionContext
         var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
         return participant.WaitForFenceAsync(AllTransactions, token, effectiveToken);
     }
+
+    /// <summary>
+    /// Reads <paramref name="table"/> from its source again and completes when those rows have been applied, so its
+    /// optimistic rows stay until then. For Fetch, Postgrest and Supabase tables.
+    /// </summary>
+    public Task RefreshAsync<TRow, TKey>(ILiveTable<TRow, TKey> table, CancellationToken cancellationToken = default)
+        where TRow : notnull
+        where TKey : notnull =>
+        WaitForTxAsync(table, new LiveRefresh(), cancellationToken);
+
+    /// <summary>
+    /// Shows the row the server returned for <paramref name="table"/> in place of the optimistic one, in one step and
+    /// without reading the table again.
+    /// </summary>
+    /// <remarks>
+    /// For Fetch, Postgrest and Supabase tables. Pass only what the server returned: scopes that share the table's rows
+    /// see it too.
+    /// </remarks>
+    public void WriteUpsert<TRow, TKey>(ILiveTable<TRow, TKey> table, TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        WriteBatch(table, b => b.Upsert(row));
+    }
+
+    /// <summary>Removes the row with <paramref name="key"/>, which the server has deleted, from <paramref name="table"/>.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    public void WriteDelete<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        WriteBatch(table, b => b.Delete(key));
+    }
+
+    /// <summary>Shows several rows of <paramref name="table"/> the server returned or deleted, together.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    /// <param name="table">The table.</param>
+    /// <param name="write">Names the rows. It runs at once and must not wait for anything.</param>
+    public void WriteBatch<TRow, TKey>(ILiveTable<TRow, TKey> table, Action<ILiveWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var live = LiveDirectWrites.Require(table, nameof(WriteBatch));
+        if (LiveDirectWrites.OnTable(live, AllTransactions, OriginContext, Optional<TKey>.None, WriteOriginFor(table), write) is { } refresh)
+        {
+            AddPostPersistRefresh(ct => refresh(LiveDirectWrites.FallbackTimeout, ct));
+        }
+    }
+
+    /// <summary>What <paramref name="table"/>'s source said when this context was made, if the transaction changed the table.</summary>
+    internal object? WriteOriginFor(object table) => _writeOrigins?.GetValueOrDefault(table);
 }
 
 /// <summary>
@@ -1387,6 +1500,9 @@ internal readonly record struct StagedOp<TRow, TKey>(LiveMutationKind Kind, TKey
 internal interface ILiveTransactionParticipant
 {
     long ParticipantOrderId { get; }
+
+    /// <summary>Tells the table's source that a <c>persist</c> callback starts, which may write rows to it.</summary>
+    object? BeginWrites();
 
     bool SupportsAtomicCrossTableDefaultPersist { get; }
 

@@ -1,5 +1,4 @@
 using System.Net.Http.Headers;
-using LiveSet.Fetch;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -25,8 +24,8 @@ internal sealed class PostgrestServer(IOptions<PostgrestOptions> options, IHttpC
         services.GetService<PostgrestServer>()
         ?? throw new InvalidOperationException("Set the PostgREST API first: services.AddLiveSet().AddPostgrest(o => o.Url = ...).");
 
-    public async ValueTask<string?> GetTokenAsync(FetchRequest request, CancellationToken cancellationToken) =>
-        options.Value.AccessToken is { } provider && await provider(request, cancellationToken).ConfigureAwait(false) is { Length: > 0 } token
+    public async ValueTask<string?> GetTokenAsync(IServiceProvider services, CancellationToken cancellationToken) =>
+        options.Value.AccessToken is { } provider && await provider(services, cancellationToken).ConfigureAwait(false) is { Length: > 0 } token
             ? token
             : null;
 }

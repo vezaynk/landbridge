@@ -390,7 +390,7 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         Assert.Equal("42501", refused.Code);
 
         app.UserName = "bob";
-        await documents.ResyncAsync().ContinueWith(_ => { }, TaskScheduler.Default);
+        await documents.RefreshAsync().ContinueWith(_ => { }, TaskScheduler.Default);
         await Until(() => screen.Keys is [2] && screen[2]!.Title == "bb");
         await containers.ExecuteAsync("insert into documents values (5, 'e', 'ada'), (6, 'f', 'bob');");
         await Until(() => screen.Keys is [2, 6]);
@@ -427,11 +427,11 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         await containers.ExecuteAsync("insert into members values (3, 'blue', 'ada');");
         await Task.Delay(1500);
         Assert.Equal([1, 4], screen.Keys.Order());
-        await plans.ResyncAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        await plans.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(20));
         await Until(() => screen.Keys.Order().SequenceEqual([1, 2, 3, 4]));
 
         // The guide's example: read again when the memberships change.
-        using var memberships = app.Table<DockerMember>().Connect().Skip(1).Subscribe(changes => plans.ResyncAsync());
+        using var memberships = app.Table<DockerMember>().Connect().Skip(1).Subscribe(changes => plans.RefreshAsync());
         await Until(() => app.Table<DockerMember>().IsSynced);
         await containers.ExecuteAsync("delete from members where id = 1;");
         await Until(() => screen.Keys.Order().SequenceEqual([2, 3]));

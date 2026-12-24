@@ -14,9 +14,9 @@ public sealed class EverydayCodeTests
     public async Task Fetch_TakesAnyCollection()
     {
         await Loads(t => t.Fetch((_, ct) => Http.GetFromJsonAsync<List<Todo>>("todos", ct)));
-        await Loads(t => t.Fetch((_, ct) => Http.GetFromJsonAsync<Todo[]>("todos", ct), o => o.PollEvery(TimeSpan.FromMinutes(1))));
+        await Loads(t => t.Fetch((_, ct) => Http.GetFromJsonAsync<Todo[]>("todos", ct), o => o.PollInterval = TimeSpan.FromMinutes(1)));
         await Loads(t => t.Fetch(async (_, ct) => await Http.GetFromJsonAsync<List<Todo>>("todos", ct) ?? []));
-        await Loads(t => t.Fetch((_, _) => Task.FromResult<IReadOnlyList<Todo>>([new(1, "a")]), refetchAfterMutations: false));
+        await Loads(t => t.Fetch((_, _) => Task.FromResult<IReadOnlyList<Todo>>([new(1, "a")]), o => o.RefreshAfterMutations = false));
         await Loads(t => t.Fetch((_, _) => Task.FromResult<HashSet<Todo>>([new(1, "a")])));
 
         // The original signature.
@@ -52,7 +52,7 @@ public sealed class EverydayCodeTests
         using var scope = provider.CreateScope();
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().RefreshAsync().WaitAsync(TimeSpan.FromSeconds(30)));
-        Assert.Contains("isn't a Fetch table", error.Message, StringComparison.Ordinal);
+        Assert.Contains("can't be read again", error.Message, StringComparison.Ordinal);
     }
 
     private static ServiceProvider Build(Action<LiveTableBuilder<Todo, int>> configure)

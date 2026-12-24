@@ -9,12 +9,6 @@ public sealed class ConfigurationTests
     private static void Add(Action<LiveTableBuilder<Todo, int>> table) =>
         new ServiceCollection().AddLiveSet().AddTable<Todo, int>(t => t.Id, table);
 
-    /// <summary>Fetch's Public() compiles on any table.</summary>
-    [Fact]
-    public void FetchsPublicNamesTheOptionToUse() =>
-        Assert.Contains("o => o.Public()", Assert.Throws<InvalidOperationException>(
-            () => Add(t => FetchLiveSetExtensions.Public(t.Supabase("todos", TestJson.Default.Todo)))).Message);
-
     [Fact]
     public void AMissingProjectIsNamed()
     {

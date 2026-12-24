@@ -53,6 +53,11 @@ public static class LocalLiveSetExtensions
                     "they would replace that, and saved rows would be lost. To save somewhere else, pass an ILocalStore to Local(...) or use another connector.");
             }
 
+            if (configured.Options.IsPublic)
+            {
+                throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is local, so its rows belong to one scope and it can't be Public().");
+            }
+
             SetHandlers(configured, tableName);
         });
         return builder;

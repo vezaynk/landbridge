@@ -1,3 +1,4 @@
+using DynamicData.Kernel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Claims;
@@ -225,6 +226,12 @@ public sealed class MutationContext<TRow, TKey>
 
     internal bool HasDirectSourceWrite { get; set; }
 
+    /// <summary>What the source said when the handler started (<see cref="ILiveWriteTarget{TRow, TKey}.BeginHandler"/>).</summary>
+    internal object? WriteOrigin { get; private set; }
+
+    /// <summary>Called right before the handler, so the source can tell how old the rows it writes may be.</summary>
+    internal void BeginHandler() => WriteOrigin = (_fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
+
     internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
 
     internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
@@ -291,6 +298,50 @@ public sealed class MutationContext<TRow, TKey>
         }
 
         return fence.WaitAsync(_fenceTimeout, effectiveToken);
+    }
+
+    /// <summary>
+    /// Reads the table from its source again and completes when those rows have been applied, so the optimistic rows stay
+    /// until then. For Fetch, Postgrest and Supabase tables, which do this by themselves after a handler that
+    /// returned without <see cref="WriteUpsert"/>, <see cref="WriteDelete"/> or <see cref="WriteBatch"/>.
+    /// </summary>
+    public Task RefreshAsync(CancellationToken cancellationToken = default) => WaitForTxAsync(new LiveRefresh(), cancellationToken);
+
+    /// <summary>
+    /// Shows the row the server returned in place of the optimistic one, in one step and without reading the table again.
+    /// </summary>
+    /// <remarks>
+    /// For Fetch, Postgrest and Supabase tables. Pass only what the server returned: scopes that share the table's rows
+    /// see it too.
+    /// </remarks>
+    public void WriteUpsert(TRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        WriteBatch(b => b.Upsert(row));
+    }
+
+    /// <summary>Removes the row with <paramref name="key"/>, which the server has deleted, without reading the table again.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    public void WriteDelete(TKey key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        WriteBatch(b => b.Delete(key));
+    }
+
+    /// <summary>Shows several rows the server returned or deleted, together and without reading the table again.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    /// <param name="write">Names the rows. It runs at once and must not wait for anything.</param>
+    public void WriteBatch(Action<ILiveWriteBatch<TRow, TKey>> write)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var refresh = Participant is LiveTable<TRow, TKey> table
+            ? LiveDirectWrites.OnTable(table, [Transaction], Context, Optional.Some(Key), WriteOrigin, write)
+            : LiveDirectWrites.OnFence(_fence, RegisterFenceProbe, WriteOrigin, write);
+        HasDirectSourceWrite = true;
+        if (refresh is not null)
+        {
+            AddDirectWriteRefresh(refresh);
+        }
     }
 }
 

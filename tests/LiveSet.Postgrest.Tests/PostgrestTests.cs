@@ -157,7 +157,7 @@ public sealed class PostgrestTests
     [Fact]
     public async Task AWholeTableIsReadInPages_AndPolled()
     {
-        await using var app = new App(fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)));
+        await using var app = new App(options: f => f.PollInterval = TimeSpan.FromSeconds(30));
         app.Server.MaxRows = 2;
         Fill(app, 5);
         using var all = app.Todos.Connect().AsObservableCache();
@@ -447,7 +447,7 @@ public sealed class PostgrestTests
         private readonly AsyncServiceScope _scope;
 
         public App(
-            Action<LiveTableBuilder<Todo, int>>? todos = null, Action<LiveFetchOptions>? fetch = null, Action<LiveTableBuilder<Document, int>>? documents = null,
+            Action<LiveTableBuilder<Todo, int>>? todos = null, Action<PostgrestTableOptions<Todo>>? options = null, Action<LiveTableBuilder<Document, int>>? documents = null,
             Action<LiveTableBuilder<TodoTag, (int TodoId, Guid TagId)>>? tags = null)
         {
             var services = new ServiceCollection();
@@ -460,11 +460,15 @@ public sealed class PostgrestTests
                 .AddPostgrest(o =>
                 {
                     o.Url = new Uri("https://test.example/rest/v1");
-                    o.AccessToken = (request, _) => ValueTask.FromResult(request.Services.GetRequiredService<SignedIn>().Token);
+                    o.AccessToken = (sp, _) => ValueTask.FromResult(sp.GetRequiredService<SignedIn>().Token);
                 })
                 .AddTable<Todo, int>(t => t.Id, t =>
                 {
-                    t.Postgrest("todos", TestJson.Default.Todo, o => o.ReadOnlyColumns(x => x.Version), fetch);
+                    t.Postgrest("todos", TestJson.Default.Todo, o =>
+                    {
+                        o.ReadOnlyColumns(x => x.Version);
+                        options?.Invoke(o);
+                    });
                     todos?.Invoke(t);
                 })
                 .AddTable<Document, int>(d => d.Id, t =>

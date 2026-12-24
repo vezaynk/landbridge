@@ -155,6 +155,11 @@ public sealed class QueryOrderAndRegistrationTests
     }
 
     [Fact]
+    public void ALocalTableCantBePublic() =>
+        Assert.Contains("can't be Public()", Assert.Throws<InvalidOperationException>(() =>
+            new ServiceCollection().AddLiveSet().AddTable<Item, int>(i => i.Id, t => t.Public().Local())).Message, StringComparison.Ordinal);
+
+    [Fact]
     public void ATableHasOneSource()
     {
         var source = new InMemoryLiveSource<Item, int>(i => i.Id);

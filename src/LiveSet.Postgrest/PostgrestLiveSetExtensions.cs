@@ -1,6 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Reactive.Linq;
-using System.Reactive.Threading.Tasks;
 using System.Text.Json.Serialization.Metadata;
 using LiveSet.Fetch;
 using Microsoft.Extensions.DependencyInjection;
@@ -23,7 +21,7 @@ public static class PostgrestLiveSetExtensions
     ///     .AddPostgrest(o =&gt;
     ///     {
     ///         o.Url = new Uri("https://api.example.com/");
-    ///         o.AccessToken = (request, ct) =&gt; request.Services.GetRequiredService&lt;MySession&gt;().GetAccessTokenAsync(ct);
+    ///         o.AccessToken = (sp, ct) =&gt; sp.GetRequiredService&lt;MySession&gt;().GetAccessTokenAsync(ct);
     ///     })
     ///     .AddTable&lt;Todo, Guid&gt;(t =&gt; t.Id, t =&gt; t.Postgrest("todos", AppJson.Default.Todo).OnDemand());
     /// </code></example>
@@ -38,11 +36,7 @@ public static class PostgrestLiveSetExtensions
         services.TryAddScoped(static sp =>
         {
             var server = sp.GetRequiredService<PostgrestServer>();
-            return new PostgrestRpc(server.Rest, async ct =>
-            {
-                var context = await sp.GetRequiredService<ILiveContext>().Context.FirstAsync().ToTask(ct).ConfigureAwait(false);
-                return await server.GetTokenAsync(new FetchRequest(sp, context), ct).ConfigureAwait(false);
-            });
+            return new PostgrestRpc(server.Rest, async ct => await server.GetTokenAsync(sp, ct).ConfigureAwait(false));
         });
         return builder;
     }
@@ -50,22 +44,19 @@ public static class PostgrestLiveSetExtensions
     /// <summary>
     /// Reads the table through PostgREST, and saves inserts, updates and deletes through it unless the table sets its own
     /// handlers. It is a <c>.Fetch(...)</c> table: PostgREST doesn't report changes, so other people's appear with the
-    /// next pull (<c>PollEvery</c>, <c>RefreshAsync</c>), and Fetch's <c>Public()</c> and direct writes work on it. Unlike
-    /// other Fetch tables, every scope reads for itself with its own token, unless the table is <c>Public()</c>. The
+    /// next pull (<see cref="PostgrestTableOptions{TRow}.PollInterval"/>, <c>RefreshAsync</c>). Unlike other Fetch tables, every scope reads for itself with its own token, unless the table is <c>Public()</c>. The
     /// JSON property names are the column names. Needs <see cref="AddPostgrest"/> and a primary key,
     /// which is the table's key: <c>t =&gt; t.Id</c>, or <c>t =&gt; (t.A, t.B)</c> for several columns.
     /// </summary>
     /// <param name="builder">The table.</param>
     /// <param name="table">The name of the table or view in the database.</param>
     /// <param name="rowInfo">The row's JSON contract, from a source-generated context.</param>
-    /// <param name="configure">The schema, columns the database fills in, and paging. Optional.</param>
-    /// <param name="fetch">Polling and how failed pulls are handled. Optional.</param>
+    /// <param name="configure">The schema, columns the database fills in, paging and polling. Optional.</param>
     public static LiveTableBuilder<TRow, TKey> Postgrest<TRow, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
         string table,
         JsonTypeInfo<TRow> rowInfo,
-        Action<PostgrestTableOptions<TRow>>? configure = null,
-        Action<LiveFetchOptions>? fetch = null)
+        Action<PostgrestTableOptions<TRow>>? configure = null)
         where TRow : notnull
         where TKey : notnull
     {
@@ -84,9 +75,12 @@ public static class PostgrestLiveSetExtensions
         {
             settings = PostgrestTable<TRow, TKey>.Create(
                 configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties);
-            SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, () => FetchLiveSetExtensions.IsPublic(configured)));
+            SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, configured.Options.IsPublic));
         });
-        builder.Fetch(
+
+        // A policy can read any claim of the token, so nobody else's rows are safe to show, not even the same user's.
+        return FetchLiveSetExtensions.FetchCore(
+            builder,
             async Task<IEnumerable<TRow>> (request, ct) =>
             {
                 if (request.Subset is { } empty && PostgrestFilter.IsAlwaysEmpty(empty))
@@ -95,18 +89,15 @@ public static class PostgrestLiveSetExtensions
                 }
 
                 var server = PostgrestServer.Of(request.Services);
-                var token = FetchLiveSetExtensions.IsPublic(builder) ? null : await server.GetTokenAsync(request, ct).ConfigureAwait(false);
+                var token = builder.Options.IsPublic ? null : await server.GetTokenAsync(request.Services, ct).ConfigureAwait(false);
                 var reader = new PostgrestReader<TRow, TKey>(server.Rest, settings!);
                 var rows = request.Subset is { } subset
                     ? await reader.ReadSubsetAsync(subset, settings!.Columns, static () => false, token, ct).ConfigureAwait(false)
                     : await reader.ReadAllAsync(token, ct).ConfigureAwait(false);
                 return rows.Select(static r => r.Row);
             },
-            fetch);
-
-        // A policy can read any claim of the token, so nobody else's rows are safe to show, not even the same user's.
-        FetchLiveSetExtensions.PerScope(builder);
-        return builder;
+            options.Fetch,
+            isPerScope: true);
     }
 
     private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder, PostgrestHandlers<TRow, TKey> handlers)

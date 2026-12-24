@@ -288,7 +288,7 @@ public sealed class FetchSharingTests
                         fetched(request);
                         return Task.FromResult<IEnumerable<Todo>>([new Todo(1, "one")]);
                     },
-                    options => options.PollEvery(TimeSpan.FromSeconds(10)));
+                    options => options.PollInterval = TimeSpan.FromSeconds(10));
                 if (publicData)
                 {
                     table.Public();

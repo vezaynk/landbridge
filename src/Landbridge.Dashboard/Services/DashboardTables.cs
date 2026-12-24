@@ -279,26 +279,26 @@ public static class DashboardTables
         return services.AddLiveSet()
             .AddBlazor()
             .AddTable<RunnerShapeRow, Guid>(static r => r.Id, static t => t
-                .Shape(RunnersShape)
+                .Electric(RunnersShape)
                 .OnUpdate(PersistRunnerUpdateAsync))
             .AddTable<ScopeShapeRow, Guid>(static s => s.Id, static t => t
-                .Shape(ScopesShape)
+                .Electric(ScopesShape)
                 .OnUpdate(PersistScopeUpdateAsync))
             .AddTable<SessionShapeRow, Guid>(static s => s.Id, static t => t
-                .Shape(SessionsShape)
+                .Electric(SessionsShape)
                 .OnUpdate(PersistSessionUpdateAsync))
             .AddTable<SessionMessageShapeRow, Guid>(static m => m.Id, static t => t
-                .Shape(SessionMessagesShape))
+                .Electric(SessionMessagesShape))
             .AddTable<AttentionItemShapeRow, Guid>(static a => a.Id, static t => t
-                .Shape(OpenAttentionShape))
+                .Electric(OpenAttentionShape))
             .AddTable<PreviewShapeRow, Guid>(static p => p.Id, static t => t
-                .Shape(OpenPreviewsShape))
+                .Electric(OpenPreviewsShape))
             .AddTable<TunnelShapeRow, Guid>(static t => t.Id, static t => t
-                .Shape(OpenTunnelsShape))
+                .Electric(OpenTunnelsShape))
             .AddTable<TelemetrySpanShapeRow, string>(static s => s.SpanId, static t => t
-                .Shape(TelemetrySpansShape))
+                .Electric(TelemetrySpansShape))
             .AddTable<SystemSettingShapeRow, string>(static s => s.Key, static t => t
-                .Shape(SystemSettingsShape)
+                .Electric(SystemSettingsShape)
                 .OnInsert(PersistSettingAsync)
                 .OnUpdate(PersistSettingAsync));
     }

@@ -16,7 +16,7 @@ public sealed class AcceptedWriteTests
         private readonly IServiceScope _scope;
         private readonly IDisposable _subscription;
 
-        public Rig(bool handlerRefetches = false)
+        public Rig(bool handlerRefreshes = false)
         {
             async Task Saved(Func<CancellationToken, Task> refetch, Action apply)
             {
@@ -27,7 +27,7 @@ public sealed class AcceptedWriteTests
                 }
 
                 FailPulls = true;
-                if (handlerRefetches)
+                if (handlerRefreshes)
                 {
                     await refetch(default);
                 }
@@ -47,10 +47,10 @@ public sealed class AcceptedWriteTests
                         return Task.FromResult<IEnumerable<Todo>>([.. Server.Values]);
                     }
                 }, o => o.OnPollError = error => PullError = error)
-                .OnInsert(ctx => Saved(ctx.RefetchAsync, () => Server[ctx.Key] = ctx.Modified!))
-                .OnUpdate(ctx => Saved(ctx.RefetchAsync, () => Server[ctx.Key] = ctx.Modified!))
-                .OnDelete(ctx => Saved(ctx.RefetchAsync, () => Server.Remove(ctx.Key)))
-                .OnBatch(ctx => Saved(ctx.RefetchAsync, () =>
+                .OnInsert(ctx => Saved(ctx.RefreshAsync, () => Server[ctx.Key] = ctx.Modified!))
+                .OnUpdate(ctx => Saved(ctx.RefreshAsync, () => Server[ctx.Key] = ctx.Modified!))
+                .OnDelete(ctx => Saved(ctx.RefreshAsync, () => Server.Remove(ctx.Key)))
+                .OnBatch(ctx => Saved(ctx.RefreshAsync, () =>
                 {
                     foreach (var m in ctx.Mutations)
                     {
@@ -120,7 +120,7 @@ public sealed class AcceptedWriteTests
     [Fact]
     public async Task A_handler_that_refetches_itself_still_sees_the_failure()
     {
-        using var rig = new Rig(handlerRefetches: true);
+        using var rig = new Rig(handlerRefreshes: true);
         await WaitUntil(() => rig.Table.IsSynced);
         var tx = rig.Table.Insert(new Todo(3, "three"));
         await Assert.ThrowsAnyAsync<Exception>(() => tx.IsPersisted.WaitAsync(TimeSpan.FromSeconds(5)));

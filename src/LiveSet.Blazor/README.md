@@ -9,7 +9,7 @@ builder.Services.AddCascadingAuthenticationState();        // or any Authenticat
 builder.Services.AddLiveSet()
     .AddBlazor()                                           // auth-backed ILiveUser + LiveSeedState (scoped)
     .AddTable<Todo, Guid>(t => t.Id, t => t
-        .Shape(...)                                        // a connector's source
+        .Electric(...)                                        // a connector's source
         .PrerenderSeed(AppJson.Default.Todo));             // optional: prerender seeding
 ```
 

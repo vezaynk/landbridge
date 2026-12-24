@@ -40,10 +40,10 @@ It needs a primary key. For several columns, write the key as a tuple: `t => (t.
 - The connector subscribes first and reads then, and reads everything again after any interruption. An older row never
   replaces a newer one.
 - The row that a write returns replaces the optimistic row in the same step.
-- Every scope reads as its own user. When the user changes, the previous user's rows go at once. `o.Public()` shares a
+- Every scope reads as its own user. When the user changes, the previous user's rows go at once. `.Public()` shares a
   table that anyone may read, using only the API key.
-- Realtime doesn't report a `TRUNCATE`, or a row that a policy hides after a change. Use `ResyncAsync()` or
-  `o.ResyncInterval` where that matters.
+- Realtime doesn't report a `TRUNCATE`, or a row that a policy hides after a change. Use `RefreshAsync()` or
+  `o.PollInterval` where that matters.
 - Row level security applies to every read, write and live change. LiveSet doesn't need to know the policies.
 - A batch must be all inserts, all deletes, or the same change to every row. For anything else, call a Postgres function
   from `OnBatch` with `SupabaseRpc`.

@@ -1,6 +1,3 @@
-using System.Security.Claims;
-using LiveSet.Fetch;
-
 namespace LiveSet.Postgrest;
 
 /// <summary>
@@ -11,14 +8,14 @@ namespace LiveSet.Postgrest;
 /// <param name="isPublic">
 /// Whether everyone shares the rows. A write returns what its user may see, which the others perhaps may not.
 /// </param>
-internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> table, Func<bool> isPublic)
+internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> table, bool isPublic)
     where TRow : notnull
     where TKey : notnull
 {
     public async Task InsertAsync(MutationContext<TRow, TKey> context)
     {
-        var rows = await InsertAsync(Request(context), context.RefetchAsync, [context.Row], context.CancellationToken).ConfigureAwait(false);
-        if (rows.Count > 0 && !isPublic())
+        var rows = await InsertAsync(context.Services, context.RefreshAsync, [context.Row], context.CancellationToken).ConfigureAwait(false);
+        if (rows.Count > 0 && !isPublic)
         {
             context.WriteBatch(b => b.UpsertRange(rows));
         }
@@ -34,15 +31,14 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
             return;
         }
 
-        var request = Request(context);
-        var rows = await SendAsync(request, context.RefetchAsync, PostgrestWrites.Update(table, [context.Key], changes), context.CancellationToken).ConfigureAwait(false);
+        var rows = await SendAsync(context.Services, context.RefreshAsync, PostgrestWrites.Update(table, [context.Key], changes), context.CancellationToken).ConfigureAwait(false);
         if (rows.Count == 0)
         {
-            await PullAsync(context.RefetchAsync, context.CancellationToken).ConfigureAwait(false);
+            await PullAsync(context.RefreshAsync, context.CancellationToken).ConfigureAwait(false);
             throw new PostgrestException(PostgrestWrites.NotUpdated<TRow>(0, 1));
         }
 
-        if (!isPublic())
+        if (!isPublic)
         {
             context.WriteBatch(b => b.UpsertRange(rows));
         }
@@ -50,8 +46,8 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
 
     public async Task DeleteAsync(MutationContext<TRow, TKey> context)
     {
-        await DeleteAsync(Request(context), context.RefetchAsync, [context.Key], context.CancellationToken).ConfigureAwait(false);
-        if (!isPublic())
+        await DeleteAsync(context.Services, context.RefreshAsync, [context.Key], context.CancellationToken).ConfigureAwait(false);
+        if (!isPublic)
         {
             context.WriteDelete(context.Key);
         }
@@ -67,11 +63,10 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
         }
 
         var ct = context.CancellationToken;
-        var request = new FetchRequest(context.Services, context.Context ?? ContextOf(context.User));
         List<TRow> rows = [];
         if (batch.Inserts.Count > 0)
         {
-            rows = await InsertAsync(request, context.RefetchAsync, batch.Inserts, ct).ConfigureAwait(false);
+            rows = await InsertAsync(context.Services, context.RefreshAsync, batch.Inserts, ct).ConfigureAwait(false);
             if (rows.Count < batch.Inserts.Count)
             {
                 return;
@@ -79,19 +74,19 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
         }
         else if (batch.Deletes.Length > 0)
         {
-            await DeleteAsync(request, context.RefetchAsync, batch.Deletes, ct).ConfigureAwait(false);
+            await DeleteAsync(context.Services, context.RefreshAsync, batch.Deletes, ct).ConfigureAwait(false);
         }
         else
         {
-            rows = await SendAsync(request, context.RefetchAsync, PostgrestWrites.Update(table, batch.Updates, batch.Changes), ct).ConfigureAwait(false);
+            rows = await SendAsync(context.Services, context.RefreshAsync, PostgrestWrites.Update(table, batch.Updates, batch.Changes), ct).ConfigureAwait(false);
             if (rows.Count < batch.Updates.Length)
             {
-                await PullAsync(context.RefetchAsync, ct).ConfigureAwait(false);
+                await PullAsync(context.RefreshAsync, ct).ConfigureAwait(false);
                 throw new PostgrestException(PostgrestWrites.NotUpdated<TRow>(rows.Count, batch.Updates.Length));
             }
         }
 
-        if (!isPublic())
+        if (!isPublic)
         {
             context.WriteBatch(b =>
             {
@@ -102,20 +97,20 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
     }
 
     private Task<List<TRow>> InsertAsync(
-        FetchRequest request, Func<CancellationToken, Task> refetch, IReadOnlyList<TRow> rows, CancellationToken cancellationToken) =>
-        SendAsync(request, refetch, PostgrestWrites.Insert(table, rows), cancellationToken);
+        IServiceProvider services, Func<CancellationToken, Task> refresh, IReadOnlyList<TRow> rows, CancellationToken cancellationToken) =>
+        SendAsync(services, refresh, PostgrestWrites.Insert(table, rows), cancellationToken);
 
-    private async Task DeleteAsync(FetchRequest request, Func<CancellationToken, Task> refetch, TKey[] keys, CancellationToken cancellationToken)
+    private async Task DeleteAsync(IServiceProvider services, Func<CancellationToken, Task> refresh, TKey[] keys, CancellationToken cancellationToken)
     {
-        var deleted = await SendAsync(request, refetch, PostgrestWrites.Delete(table, keys), cancellationToken).ConfigureAwait(false);
+        var deleted = await SendAsync(services, refresh, PostgrestWrites.Delete(table, keys), cancellationToken).ConfigureAwait(false);
         if (deleted.Count >= keys.Length)
         {
             return;
         }
 
         // The others were gone already, or may not be deleted.
-        var server = PostgrestServer.Of(request.Services);
-        var token = await server.GetTokenAsync(request, cancellationToken).ConfigureAwait(false);
+        var server = PostgrestServer.Of(services);
+        var token = await server.GetTokenAsync(services, cancellationToken).ConfigureAwait(false);
         var left = await new PostgrestReader<TRow, TKey>(server.Rest, table)
             .ReadKeysAsync([.. keys.Select(table.Contract.FormatKey)], token, cancellationToken).ConfigureAwait(false);
         if (left.Count > 0)
@@ -125,10 +120,10 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
     }
 
     private async Task<List<TRow>> SendAsync(
-        FetchRequest request, Func<CancellationToken, Task> refetch, PostgrestWrite<TKey> write, CancellationToken cancellationToken)
+        IServiceProvider services, Func<CancellationToken, Task> refresh, PostgrestWrite<TKey> write, CancellationToken cancellationToken)
     {
-        var server = PostgrestServer.Of(request.Services);
-        var token = await server.GetTokenAsync(request, cancellationToken).ConfigureAwait(false);
+        var server = PostgrestServer.Of(services);
+        var token = await server.GetTokenAsync(services, cancellationToken).ConfigureAwait(false);
         try
         {
             return await PostgrestWrites.SendAsync(server.Rest, table, write, token, cancellationToken).ConfigureAwait(false);
@@ -136,17 +131,17 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
         catch (Exception ex) when (ex is not PostgrestException { IsTransient: false } && !cancellationToken.IsCancellationRequested)
         {
             // It may have been saved all the same (a lost answer), so look.
-            await PullAsync(refetch, cancellationToken).ConfigureAwait(false);
+            await PullAsync(refresh, cancellationToken).ConfigureAwait(false);
             throw;
         }
     }
 
     /// <summary>Shows what the server has before a write is reported as failed.</summary>
-    private static async Task PullAsync(Func<CancellationToken, Task> refetch, CancellationToken cancellationToken)
+    private static async Task PullAsync(Func<CancellationToken, Task> refresh, CancellationToken cancellationToken)
     {
         try
         {
-            await refetch(cancellationToken).ConfigureAwait(false);
+            await refresh(cancellationToken).ConfigureAwait(false);
         }
 #pragma warning disable CA1031 // The failed write is what the caller has to hear about.
         catch (Exception)
@@ -154,8 +149,4 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
         {
         }
     }
-
-    private static FetchRequest Request(MutationContext<TRow, TKey> context) => new(context.Services, context.Context ?? ContextOf(context.User));
-
-    private static LiveContext ContextOf(ClaimsPrincipal user) => new(user);
 }

@@ -16,6 +16,7 @@
     <InternalsVisibleTo Include="LiveSet.Postgrest" />
     <InternalsVisibleTo Include="LiveSet.Supabase" />
     <InternalsVisibleTo Include="LiveSet.Tests" />
+    <InternalsVisibleTo Include="LiveSet.Fetch.Tests" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
     <InternalsVisibleTo Include="LiveSet.Postgrest.Tests" />
     <InternalsVisibleTo Include="LiveSet.Supabase.Tests" />

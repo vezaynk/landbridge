@@ -105,7 +105,7 @@ public sealed class LiveSetBuilder
         if (builder.Options.SourceFactory is null)
         {
             var label = name is null ? typeof(TRow).Name : $"{typeof(TRow).Name} ('{name}')";
-            throw new InvalidOperationException($"The LiveSet table for {label} has no source. Call a connector, such as Fetch(...), Supabase(...), Shape(...) or Local(...), or Source(...).");
+            throw new InvalidOperationException($"The LiveSet table for {label} has no source. Call a connector, such as Fetch(...), Supabase(...), Electric(...) or Local(...), or Source(...).");
         }
 
         if (builder.Options.IsBuiltInLocalPersistence && builder.Options.SyncMode != LiveSyncMode.Eager)
@@ -178,7 +178,7 @@ public sealed class LiveTableBuilder<TRow, TKey>
         if (Options.SourceFactory is not null)
         {
             throw new InvalidOperationException(
-                $"The LiveSet table for {typeof(TRow).Name} already has a source. A table reads from one place: call one connector (Fetch, Supabase, Shape, Local, ...) or Source(...), once.");
+                $"The LiveSet table for {typeof(TRow).Name} already has a source. A table reads from one place: call one connector (Fetch, Supabase, Electric, Local, ...) or Source(...), once.");
         }
 
         Options.SourceFactory = factory;
@@ -193,6 +193,20 @@ public sealed class LiveTableBuilder<TRow, TKey>
     {
         ArgumentNullException.ThrowIfNull(predicate);
         Options.VisibleWhen = predicate;
+        return this;
+    }
+
+    /// <summary>
+    /// Everyone shares the table's rows, and they are read once, without a user: an anonymous pull for <c>Fetch</c>, no
+    /// token for <c>Postgrest</c>, the API key alone for <c>Supabase</c>. Only for rows that anyone may read.
+    /// </summary>
+    /// <remarks>
+    /// Not for Electric tables, which share by shape already, nor for local ones. A custom connector reads
+    /// <see cref="LiveTableOptions{TRow, TKey}.IsPublic"/>.
+    /// </remarks>
+    public LiveTableBuilder<TRow, TKey> Public()
+    {
+        Options.IsPublic = true;
         return this;
     }
 
@@ -638,6 +652,9 @@ public sealed class LiveTableOptions<TRow, TKey>
     public Func<BatchMutationContext<TRow, TKey>, Task>? OnBatch { get; internal set; }
 
     internal bool IsBuiltInLocalPersistence { get; set; }
+
+    /// <summary>Whether everyone shares the table's rows (<see cref="LiveTableBuilder{TRow, TKey}.Public"/>).</summary>
+    public bool IsPublic { get; internal set; }
 
     internal PropertyInfo[] ReadableProperties { get; set; } = [];
 

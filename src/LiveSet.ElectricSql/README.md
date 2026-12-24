@@ -7,9 +7,9 @@ builder.Services.AddElectricSql(/* ... */);
 builder.Services.AddElectricBrowserVisibility(); // pauses streams in hidden WebAssembly tabs (no-op on Server)
 builder.Services.AddLiveSet()
     .AddTable<Project, Guid>(p => p.Id, t => t
-        .Shape(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project)))           // fixed, shared
+        .Electric(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project)))           // fixed, shared
     .AddTable<Todo, Guid>(t => t.Id, t => t
-        .Shape(context => ShapeDefinition.ForTable(
+        .Electric(context => ShapeDefinition.ForTable(
             "todos", "owner_id = $1", [context.User.FindFirstValue("sub")!], AppJson.Default.Todo)) // per context
         .OnUpdate(async ctx =>
         {

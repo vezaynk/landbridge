@@ -65,8 +65,8 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 
 | Connector | Package | Best For | Read-Your-Writes Mechanism |
 |---|---|---|---|
-| **`.Shape(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`pg_current_xact_id()`, as `long` or `ulong`). |
-| **`.Fetch(...)`** | `LiveSet.Fetch` | Existing REST, RPC, or GraphQL endpoints with optional polling or SignalR/SSE invalidation. | Direct `ctx.WriteUpsert(row)` / `ctx.WriteDelete(key)` / `ctx.WriteBatch(...)`, or automatic post-mutation `RefetchAsync()`. |
+| **`.Electric(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`pg_current_xact_id()`, as `long` or `ulong`). |
+| **`.Fetch(...)`** | `LiveSet.Fetch` | Existing REST, RPC, or GraphQL endpoints with optional polling or SignalR/SSE invalidation. | Direct `ctx.WriteUpsert(row)` / `ctx.WriteDelete(key)` / `ctx.WriteBatch(...)`, or automatic post-mutation `RefreshAsync()`. |
 | **`.Postgrest(...)`** | `LiveSet.Postgrest` | A [PostgREST](https://postgrest.org) API, with optional polling. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.Supabase(...)`** | `LiveSet.Supabase` | A [Supabase](https://supabase.com) project, used directly from Blazor WebAssembly or Server with row level security. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)`** | `LiveSet.BrowserStorage` | Client-persisted preferences, offline drafts, or local-first browser data with automatic cross-tab sync. | Built-in local persistence (rolls back automatically on quota/storage failure). |
@@ -111,7 +111,7 @@ builder.Services.AddElectricSql(o => o.BaseUri = new Uri("https://app.example.co
 builder.Services.AddLiveSet()
     .AddBlazor()
     .AddTable<Issue, Guid>(i => i.Id, table => table
-        .Shape(ShapeDefinition.ForTable("issues", typeInfo: AppJson.Default.Issue))
+        .Electric(ShapeDefinition.ForTable("issues", typeInfo: AppJson.Default.Issue))
         .PrerenderSeed(AppJson.Default.Issue)      // enables prerender seeding + JSON column resolution
         .FenceTimeout(TimeSpan.FromSeconds(15))    // default 15s for WaitForTxAsync
         .Progressive(o =>
@@ -431,7 +431,7 @@ var tx = transactions.Execute(
     persist: async ctx =>
     {
         var result = await api.CloseIssueWithAuditAsync(issueId, ctx.CancellationToken);
-        // Wait for ElectricSQL fences on both shapes (or call ctx.WriteUpsert on Fetch tables):
+        // Wait for ElectricSQL fences on both shapes (or call ctx.WriteUpsert on Fetch, Postgrest and Supabase tables):
         await Task.WhenAll(
             ctx.WaitForTxAsync(issues, result.TxId),
             ctx.WaitForTxAsync(auditEntries, result.TxId));
@@ -492,7 +492,7 @@ builder.Services.AddLiveSet()
             var issues = ctx.Services.GetRequiredService<ILiveTable<Issue, Guid>>();
             var api = ctx.Services.GetRequiredService<ApiClient>();
             var saved = await api.AssignIssueAsync(cmd.IssueId, cmd.AssigneeId, ctx.CancellationToken);
-            // Await ElectricSQL shape txid fence (on LiveSet.Fetch tables, call ctx.WriteUpsert(issues, saved) instead):
+            // Await ElectricSQL shape txid fence (on Fetch, Postgrest and Supabase tables, call ctx.WriteUpsert(issues, saved) instead):
             await ctx.WaitForTxAsync(issues, saved.TxId);
         });
 ```
@@ -511,16 +511,19 @@ High-frequency UI gestures (typing into a live-synced title, dragging a slider, 
 
 Disposing a `LivePacedMutations<TInput>` immediately flushes any pending coalesced transaction without waiting out the remaining timer gap.
 
-### Direct Writes & Sequence Fencing in `LiveSet.Fetch`
+### Showing what the server returned: `WriteUpsert` and `RefreshAsync`
 
-When using `.Fetch(...)`, you don't need to re-download an entire collection after a `POST`/`PATCH`/`DELETE` or when an out-of-band SignalR/SSE notification arrives:
+On `.Fetch(...)`, `.Postgrest(...)` and `.Supabase(...)` tables the methods are the same: `WriteUpsert`, `WriteDelete` and
+`WriteBatch` show rows the server returned, and `RefreshAsync` reads the table again. With them you don't need to re-download
+an entire collection after a `POST`/`PATCH`/`DELETE` or when an out-of-band SignalR/SSE notification arrives. An Electric
+table gets the row by itself, so there you wait for it with `WaitForTxAsync(txid)`, and these methods say so in their error.
 
 - **Inside single-table `OnInsert` / `OnUpdate` / `OnDelete` / `OnBatch` handlers:**
-  Call `ctx.WriteUpsert(authoritativeRow)`, `ctx.WriteDelete(key)`, or `ctx.WriteBatch(b => ...)` (or `await ctx.RefetchAsync()`). LiveSet skips the post-handler full-table refetch, retires the optimistic transaction seamlessly in the same turn, and stamps the written key with a monotonic sequence fence so an already-in-flight background poll cannot overwrite your fresher mutation with a stale response.
+  Call `ctx.WriteUpsert(authoritativeRow)`, `ctx.WriteDelete(key)`, or `ctx.WriteBatch(b => ...)` (or `await ctx.RefreshAsync()`). LiveSet skips the post-handler full-table refetch, retires the optimistic transaction seamlessly in the same turn, and stamps the written key with a monotonic sequence fence so an already-in-flight background poll cannot overwrite your fresher mutation with a stale response.
 - **Inside multi-table `ILiveTransactions` (`Execute` / `AddAction`) and `LivePacedMutations` (`CreatePacedMutations` / `PacedMutations`) `persist` callbacks:**
-  Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefetchAsync(table)`.
+  Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefreshAsync(table)`.
 - **Outside handlers (e.g., SignalR/WebSocket push listener):**
-  Create a writer when you subscribe to the push channel, `var writer = table.BindWriter();`, and call `writer.WriteUpsert(row)`, `writer.WriteDelete(key)`, or `writer.WriteBatch(b => ...)` for each push. The writer is tied to the source the table reads now: once the user or tenant changes, it writes nothing and returns `false`. (`table.WriteUpsert(row)` writes to whatever source is current when it runs, so a late push could put the previous user's row into the next one's shared rows.) Or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
+  Create a writer when you subscribe to the push channel, `var writer = table.BindWriter();`, and call `writer.WriteUpsert(row)`, `writer.WriteDelete(key)`, or `writer.WriteBatch(b => ...)` for each push. The writer is tied to the source the table reads now: once the user or tenant changes, it writes nothing and returns `false`. (`table.WriteUpsert(row)` writes to whatever source is current when it runs, so a late push could put the previous user's row into the next one's shared rows.) Or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch. A Supabase table reads a row written from outside a handler again as its user, because nothing says how old it is or who may see it.
 
 ### PostgREST (`LiveSet.Postgrest`)
 
@@ -529,10 +532,14 @@ builder.Services.AddLiveSet()
     .AddPostgrest(o =>
     {
         o.Url = new Uri("https://api.example.com/");
-        o.AccessToken = (request, ct) => request.Services.GetRequiredService<MySession>().GetAccessTokenAsync(ct);   // optional
+        o.AccessToken = (sp, ct) => sp.GetRequiredService<MySession>().GetAccessTokenAsync(ct);   // optional
     })
     .AddTable<Todo, Guid>(t => t.Id, t => t
-        .Postgrest("todos", AppJson.Default.Todo, o => o.ReadOnlyColumns(x => x.CreatedAt), fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)))
+        .Postgrest("todos", AppJson.Default.Todo, o =>
+        {
+            o.ReadOnlyColumns(x => x.CreatedAt);
+            o.PollInterval = TimeSpan.FromSeconds(30);
+        })
         .OnDemand());
 ```
 
@@ -541,15 +548,14 @@ filters, and inserts, updates and deletes work without handlers. The JSON proper
 table needs a primary key, which may be several columns:
 `AddTable<TodoTag, (Guid TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), ...)`.
 
-- **Changes by others** appear with the next pull, because PostgREST doesn't report them: use `PollEvery`, or
+- **Changes by others** appear with the next pull, because PostgREST doesn't report them: set `PollInterval`, or
   `RefreshAsync()` when you hear of a change some other way. For live changes, use Supabase or Electric.
 - **`AccessToken`** runs for every request, in the services of the scope that makes it. Unlike other `.Fetch(...)` tables,
   scopes never share their rows, not even for the same user, because a row level security policy can read any claim of the
   token. If those claims change, call `RefreshAsync()`.
-- **`.Public()`** after `.Postgrest(...)` shares one read between everyone and makes it without a token. Writes still
+- **`.Public()`** shares one read between everyone and makes it without a token. Writes still
   carry the user's token, and the table is then read again instead of showing the row that the write returned.
-- **Batches and functions** work as described for Supabase below, with `PostgrestRpc` in place of `SupabaseRpc` and
-  `ctx.WriteUpsert(row)` in place of `ctx.ApplyServerRow(row)`.
+- **Batches and functions** work as described for Supabase below, with `PostgrestRpc` in place of `SupabaseRpc`.
 - **Errors** are `PostgrestException`, with the Postgres or PostgREST error code.
 - **A gateway's API key** goes on the HTTP client:
   `services.AddHttpClient(PostgrestLiveSetExtensions.HttpClientName, c => c.DefaultRequestHeaders.Add("apikey", key))`.
@@ -664,15 +670,15 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
   rows this shows or hides, so read them again. If the user can read the table that decides it, follow that table:
 
   ```csharp
-  memberships.Connect().Skip(1).Subscribe(changes => todos.ResyncAsync());
+  memberships.Connect().Skip(1).Subscribe(changes => todos.RefreshAsync());
   ```
 
-  Otherwise set `o.ResyncInterval`. Until the next read, rows the user already has stay on screen.
+  Otherwise set `o.PollInterval`. Until the next read, rows the user already has stay on screen.
 - *Hide a button the user may not use.* LiveSet doesn't know what a policy allows. It shows the change, and rolls it back
   when the database refuses. To know beforehand, let the database say so: a function called with `SupabaseRpc`, or a column.
 - *The rule is easier to write as a function.* Save through it from `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch` with
   `SupabaseRpc`. A `security definer` function skips the policies and has to check the user itself.
-- *Rows come from a view or a function.* Realtime reports only tables. Read a view with `.Postgrest(...)` and `PollEvery`, and
+- *Rows come from a view or a function.* Realtime reports only tables. Read a view with `.Postgrest(...)` and `PollInterval`, and
   a function's rows with `.Fetch(...)`.
 
 **What it guarantees:**
@@ -683,7 +689,7 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
 - An optimistic row is replaced by the saved row without a gap. A refused write is rolled back and its
   `SupabaseException` carries the Postgres or PostgREST error code.
 - A query never misses a row because its filter had no exact PostgREST equivalent, or because the project caps responses.
-- Scopes share nothing. When the user changes, the previous user's rows go at once. `o.Public()` shares one read and one
+- Scopes share nothing. When the user changes, the previous user's rows go at once. `.Public()` on the table shares one read and one
   subscription for the whole app, and reads with the API key only.
 
 **What it doesn't:**
@@ -691,8 +697,8 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
 - *Conflict checks.* An update sends only the columns the lambda changed, and the last write to
   a column wins.
 - *Changes that Realtime doesn't report.* These are a `TRUNCATE`, and a row that a policy hides from the user after a
-  change (Realtime stays silent then). They show after the next full read. Set `o.ResyncInterval`, or call
-  `await todos.ResyncAsync()` when you know of one.
+  change (Realtime stays silent then). They show after the next full read. Set `o.PollInterval`, or call
+  `await todos.RefreshAsync()` when you know of one.
 - *Mixed batches.* PostgREST can insert many rows, delete many rows, or make the same change to many rows in one
   request. `Batch` accepts these, all or nothing. Any other batch fails with `NotSupportedException` before anything is
   sent. For those, write a Postgres function and call it from `OnBatch`:
@@ -703,7 +709,7 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
       var saved = await batch.Services.GetRequiredService<SupabaseRpc>().CallAsync(
           "save_todos", MyArguments.From(batch.Mutations), AppJson.Default.MyArguments, AppJson.Default.TodoArray,
           cancellationToken: batch.CancellationToken);
-      batch.ApplyServerRows(saved!, deletedKeys: []);
+      batch.WriteBatch(b => b.UpsertRange(saved!));
   })
   ```
 
@@ -715,8 +721,8 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
 - *Read replicas.* Reads must go to the primary database. A replica that lags behind can show a row as it was before a change.
 
 Your own handlers work as with other connectors. When one returns, the row is read again before the optimistic row goes.
-If your API returned the saved row, `ctx.ApplyServerRow(row)` saves that read. In multi-table transactions and paced
-mutations, end the persist callback with `await tx.WaitForTxAsync(todos, SupabaseRefresh.Now)`.
+If your API returned the saved row, `ctx.WriteUpsert(row)` saves that read. In multi-table transactions and paced
+mutations, end the persist callback with `tx.WriteUpsert(todos, row)`, or with `await tx.RefreshAsync(todos)`.
 
 Without `.OnDemand()` the whole table is loaded. If `ReadOnlyColumns` leaves a column out, its value appears once the
 row is saved. Other columns are sent on insert, nulls included, unless the JSON contract ignores them.
@@ -897,7 +903,7 @@ builder.Services.AddLiveSet()
     .AddBlazor()
     .WithContext(AppContextKeys.TenantId, sp => sp.GetRequiredService<TenantSelector>().CurrentTenant)
     .AddTable<Project, Guid>(p => p.Id, table => table
-        .Shape(ctx =>
+        .Electric(ctx =>
         {
             var tenantId = ctx.Get(AppContextKeys.TenantId);
             return ShapeDefinition.ForTable(

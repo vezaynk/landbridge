@@ -1,3 +1,4 @@
+using DynamicData.Kernel;
 using System.Security.Claims;
 
 namespace LiveSet;
@@ -191,6 +192,63 @@ public sealed class LivePacedContext
         }
 
         return Task.WhenAll(waits);
+    }
+
+    /// <summary>
+    /// Reads <paramref name="table"/> from its source again and completes when those rows have been applied, so its
+    /// optimistic rows stay until then. For Fetch, Postgrest and Supabase tables.
+    /// </summary>
+    public Task RefreshAsync<TRow, TKey>(ILiveTable<TRow, TKey> table, CancellationToken cancellationToken = default)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        return Transactions.Any(t => t.MutationsFor(table).Count > 0)
+            ? WaitForTxAsync(table, new LiveRefresh(), cancellationToken)
+            : Transactions[0].RefreshAsync(table, cancellationToken);
+    }
+
+    /// <summary>
+    /// Shows the row the server returned for <paramref name="table"/> in place of the optimistic one, in one step and
+    /// without reading the table again.
+    /// </summary>
+    /// <remarks>
+    /// For Fetch, Postgrest and Supabase tables. Pass only what the server returned: scopes that share the table's rows
+    /// see it too.
+    /// </remarks>
+    public void WriteUpsert<TRow, TKey>(ILiveTable<TRow, TKey> table, TRow row)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        WriteBatch(table, b => b.Upsert(row));
+    }
+
+    /// <summary>Removes the row with <paramref name="key"/>, which the server has deleted, from <paramref name="table"/>.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    public void WriteDelete<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey key)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        WriteBatch(table, b => b.Delete(key));
+    }
+
+    /// <summary>Shows several rows of <paramref name="table"/> the server returned or deleted, together.</summary>
+    /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
+    /// <param name="table">The table.</param>
+    /// <param name="write">Names the rows. It runs at once and must not wait for anything.</param>
+    public void WriteBatch<TRow, TKey>(ILiveTable<TRow, TKey> table, Action<ILiveWriteBatch<TRow, TKey>> write)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var live = LiveDirectWrites.Require(table, nameof(WriteBatch));
+        var origin = Transactions.Select(t => t.WriteOriginFor(table)).FirstOrDefault(static o => o is not null);
+        if (LiveDirectWrites.OnTable(live, [.. Transactions.Select(static t => t.Transaction)], Transactions[0].OriginContext, Optional<TKey>.None, origin, write) is { } refresh)
+        {
+            Transactions[0].AddPostPersistRefresh(ct => refresh(LiveDirectWrites.FallbackTimeout, ct));
+        }
     }
 }
 

@@ -817,6 +817,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
     }
 
+    public object? BeginWrites()
+    {
+        object? fence;
+        using (_scope.Enter())
+        {
+            fence = IsCurrent(_attachment) ? _attachment!.Created.Fence : null;
+        }
+
+        return (fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
+    }
+
     public Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken) =>
         WaitForTokenAsync([transaction], token, cancellationToken);
 
@@ -1383,6 +1394,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Task task;
         try
         {
+            context.BeginHandler();
             task = (persist is not null
                 ? persist(context)
                 : RunDefaultBatchPersistenceAsync(context, context.CancellationToken)) ?? Task.CompletedTask;
@@ -1470,6 +1482,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             BatchMutationContext<TRow, TKey> ctx,
             CancellationToken ct)
         {
+            ctx.BeginHandler();
             var batchTask = handler(ctx);
             if (batchTask is not null)
             {
@@ -1522,6 +1535,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 RegisterFenceProbe = p => AddFenceProbe(batch.Transaction, p),
                 Participant = this,
             };
+            itemCtx.BeginHandler();
             var task = handler(itemCtx);
             if (task is not null)
             {
@@ -1779,6 +1793,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Task task;
         try
         {
+            context.BeginHandler();
             task = handler(context) ?? Task.CompletedTask;
         }
         catch (Exception ex)

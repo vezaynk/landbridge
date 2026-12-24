@@ -538,9 +538,9 @@ public sealed class ProxySubsetTests
             var services = new ServiceCollection();
             services.AddSingleton<IElectricClient>(electricClient);
             services.AddLiveSet()
-                .AddTable<FakeRunnerRow, Guid>(r => r.Id, t => _ = progressive ? t.Shape(Runners).Progressive() : t.Shape(Runners).OnDemand())
-                .AddTable<FakeSessionRow, Guid>(s => s.Id, t => t.Shape(Sessions))
-                .AddTable<TypedRow, long>(r => r.Id, t => t.Shape(Typed).OnDemand());
+                .AddTable<FakeRunnerRow, Guid>(r => r.Id, t => _ = progressive ? t.Electric(Runners).Progressive() : t.Electric(Runners).OnDemand())
+                .AddTable<FakeSessionRow, Guid>(s => s.Id, t => t.Electric(Sessions))
+                .AddTable<TypedRow, long>(r => r.Id, t => t.Electric(Typed).OnDemand());
             return new Rig(electric, proxy, electricClient, services.BuildServiceProvider()) { MaxLimit = maxLimit, Responses = recorder };
         }
 
