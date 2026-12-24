@@ -11,6 +11,9 @@ namespace LiveSet.Supabase.Tests;
 /// <summary>One request as PostgREST got it.</summary>
 internal sealed record FakeRequest(string Method, string Path, IReadOnlyDictionary<string, string> Query, string? Prefer, string? User, string? ApiKey, string? Bearer, JsonNode? Body)
 {
+    /// <summary>The path and query as sent, percent-encoded.</summary>
+    public string Url { get; init; } = "";
+
     public string? Filter => Query.GetValueOrDefault("and");
 
     /// <summary>Whether it is a read by key, a page of the table, or something else is up to the filter.</summary>
@@ -118,6 +121,14 @@ internal sealed class FakeSupabase : HttpMessageHandler
             {
                 Table(table).Add(row);
             }
+        }
+    }
+
+    public List<JsonObject> Read(string table, Func<JsonObject, bool> match)
+    {
+        lock (_gate)
+        {
+            return [.. Table(table).Where(match).Select(r => (JsonObject)r.DeepClone())];
         }
     }
 
@@ -274,7 +285,10 @@ internal sealed class FakeSupabase : HttpMessageHandler
             bearer is null or "legacy.anon.key" ? null : Jwt.User(bearer),
             message.Headers.TryGetValues("apikey", out var apiKey) ? apiKey.Single() : null,
             bearer,
-            string.IsNullOrEmpty(body) ? null : JsonNode.Parse(body));
+            string.IsNullOrEmpty(body) ? null : JsonNode.Parse(body))
+        {
+            Url = message.RequestUri.PathAndQuery,
+        };
         Requests.Enqueue(request);
         HeldRequest? held = null;
         lock (_gate)

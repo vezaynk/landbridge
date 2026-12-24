@@ -416,6 +416,11 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         using var odd = new Screen<DockerTodo>(todos.Where(t => t.ProjectId == 1));
         await Until(() => odd.Rows.Count == 65);
 
+        // More keys than fit in one URL.
+        int[] ids = [.. Enumerable.Range(100, 20_000)];
+        using var listed = new Screen<DockerTodo>(todos.Where(t => ids.Contains(t.Id)));
+        await Until(() => listed.Rows.Count == 31);
+
         await todos.Update(1, t => t with { Title = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.True(odd.Rows.Single(t => t.Id == 1) is { Title: "ours" } updated && updated.UpdatedAt > DateTimeOffset.UnixEpoch);
         await todos.Batch(b =>

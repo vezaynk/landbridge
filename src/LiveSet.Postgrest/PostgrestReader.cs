@@ -20,38 +20,92 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     // a single page reaches is exact. Reads that start at a later row can't use it, and are refused if they start beyond it.
     private const string CountRows = "count=estimated";
 
+    private const int KeysPerRead = 30;
+
     public Task<List<PostgrestRead<TRow>>> ReadAllAsync(string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(null, token, cancellationToken);
 
     public Task<List<PostgrestRead<TRow>>> ReadKeysAsync(IReadOnlyList<string> keys, string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(PostgrestFilter.Keys(table.Contract.KeyColumn, keys), token, cancellationToken);
 
+    /// <param name="hasEvents">Asked after a read in parts: whether the caller heard of every row that changed meanwhile, or will read again.</param>
     public async Task<IReadOnlyList<PostgrestRead<TRow>>> ReadSubsetAsync(
-        LiveSubset subset, LiveColumnResolver<TRow> columns, string? token, CancellationToken cancellationToken)
+        LiveSubset subset, LiveColumnResolver<TRow> columns, Func<bool> hasEvents, string? token, CancellationToken cancellationToken)
     {
-        var filter = PostgrestFilter.Render(subset.Where, table.Contract.RowInfo);
-        if (subset.Limit is null && subset.Offset is null)
-        {
-            return await ReadMatchesAsync(filter.Text, token, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (filter.IsExact)
+        var parts = PostgrestFilter.Split(subset.Where, table.Contract.RowInfo);
+        var isSliced = subset.Limit is not null || subset.Offset is not null;
+        if (isSliced && parts.Count == 1 && PostgrestFilter.Render(subset.Where, table.Contract.RowInfo) is { IsExact: true } filter)
         {
             return await ReadSliceAsync(subset, filter.Text, token, cancellationToken).ConfigureAwait(false);
         }
 
-        // The server would cut the page from too many rows. Read them all and cut it here.
-        var rows = await ReadMatchesAsync(filter.Text, token, cancellationToken).ConfigureAwait(false);
-        if (rows.Count == 0)
+        var rows = await ReadPartsAsync(parts, subset.Where!, columns, hasEvents, token, cancellationToken).ConfigureAwait(false);
+        if (!isSliced || rows.Count == 0)
         {
             return rows;
         }
 
+        // The server would cut the page from too many rows, or only from a part of them. Cut it here.
         var keySelector = table.KeySelector;
         var byKey = Comparer<TRow>.Create((a, b) => Comparer<TKey>.Default.Compare(keySelector(a), keySelector(b)));
-        var start = rows[0].Start;
-        var end = rows[^1].End;
+        var start = rows.Min(static r => r.Start);
+        var end = rows.Max(static r => r.End);
         return [.. LiveSubsetEvaluator.Evaluate(rows.Select(static r => r.Row), subset, columns, byKey).Select(row => new PostgrestRead<TRow>(row, start, end))];
+    }
+
+    private async Task<List<PostgrestRead<TRow>>> ReadPartsAsync(
+        IReadOnlyList<LiveWhereNode?> parts, LiveWhereNode where, LiveColumnResolver<TRow> columns, Func<bool> hasEvents, string? token, CancellationToken cancellationToken)
+    {
+        if (parts.Count == 1)
+        {
+            return await ReadMatchesAsync(PostgrestFilter.Render(parts[0], table.Contract.RowInfo).Text, token, cancellationToken).ConfigureAwait(false);
+        }
+
+        // A row can move from a part still to come into one already read, and be in neither answer. Without events to tell,
+        // read once more, and look up by key what only the first pass saw. A key can't move.
+        var rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
+        if (!AreSplitByKey(parts) && !hasEvents())
+        {
+            var first = rows;
+            rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
+            foreach (var keys in first.Keys.Where(key => !rows.ContainsKey(key)).ToList().Chunk(KeysPerRead))
+            {
+                foreach (var read in await ReadKeysAsync([.. keys.Select(table.Contract.FormatKey)], token, cancellationToken).ConfigureAwait(false))
+                {
+                    if (LiveSubsetEvaluator.EvaluateNode(read.Row, where, columns))
+                    {
+                        rows[table.KeySelector(read.Row)] = read;
+                    }
+                }
+            }
+        }
+
+        return [.. rows.Values];
+    }
+
+    private async Task<Dictionary<TKey, PostgrestRead<TRow>>> ReadPassAsync(
+        IReadOnlyList<LiveWhereNode?> parts, string? token, CancellationToken cancellationToken)
+    {
+        // A row that moves the other way is in two answers. The later one is the newer row.
+        var rows = new Dictionary<TKey, PostgrestRead<TRow>>();
+        foreach (var part in parts)
+        {
+            var filter = PostgrestFilter.Render(part, table.Contract.RowInfo).Text;
+            foreach (var read in await ReadMatchesAsync(filter, token, cancellationToken).ConfigureAwait(false))
+            {
+                rows[table.KeySelector(read.Row)] = read;
+            }
+        }
+
+        return rows;
+    }
+
+    /// <summary>Whether the parts differ only in their keys.</summary>
+    private bool AreSplitByKey(IReadOnlyList<LiveWhereNode?> parts)
+    {
+        var first = ((LiveWhereAnd)parts[0]!).Clauses;
+        return parts.All(part => ((LiveWhereAnd)part!).Clauses.Zip(first).All(pair =>
+            ReferenceEquals(pair.First, pair.Second) || pair.First is LiveWhereIn list && list.Column == table.Contract.KeyColumn));
     }
 
     /// <summary>

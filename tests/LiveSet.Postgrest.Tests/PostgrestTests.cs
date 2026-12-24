@@ -43,6 +43,76 @@ public sealed class PostgrestTests
         await Eventually(() => app.Server.Requests.Count == requests && none.Count == 0);
     }
 
+    /// <summary>A join asks an on-demand table for all its parents by key, and servers refuse long URLs.</summary>
+    [Fact]
+    public async Task ManyKeysAreAskedForInSeveralRequests()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.Intercept = r => r.Url.Length > 8000 ? FakeSupabase.Error(HttpStatusCode.RequestUriTooLong, "PGRST100", "URI too long") : null;
+        Fill(app, 3000);
+        int[] ids = [.. Enumerable.Range(1, 2500)];
+        using var some = app.Todos.Where(t => t.ProjectId == 1 && ids.Contains(t.Id)).AsObservableCache();
+        await Eventually(() => some.Count == 2500 || app.Todos.Error is not null);
+        Assert.Null(app.Todos.Error);
+        Assert.Equal(2500, some.Count);
+
+        // A page is cut from all of them.
+        using var page = app.Todos.Where(t => ids.Contains(t.Id)).OrderByDescending(t => t.Id).Offset(1).Limit(3).AsObservableCache();
+        await Eventually(() => page.Keys.Order().SequenceEqual([2497, 2498, 2499]));
+        Assert.All(app.Server.Requests, r => Assert.Equal(1, r.Query["and"].Split("in.(").Length - 1));
+    }
+
+    /// <summary>No event tells of a row that moves from a part still to be read into one that already was.</summary>
+    [Fact]
+    public async Task ARowThatMovesBetweenThePartsOfALongListIsNotMissed()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.Set("todos", [.. Enumerable.Range(1, 1200).Select(i => Row(i, "t" + i, i))]);
+        var first = app.Server.Hold(r => r.IsRead);
+        int[] projects = [.. Enumerable.Range(1, 1000)];
+        using var some = app.Todos.Where(t => projects.Contains(t.ProjectId)).AsObservableCache();
+        await first.Run();
+        app.Server.Update("todos", 1000, r => r["project_id"] = 1);
+        await first.Release();
+        await Eventually(() => some.Count == 1000);
+        Assert.Equal(1, some.Lookup(1000).Value.ProjectId);
+
+        // A key can't move, so a list of keys is read once.
+        app.Server.Requests.Clear();
+        int[] ids = [.. Enumerable.Range(1, 1000)];
+        using var byKey = app.Todos.Where(t => ids.Contains(t.Id)).AsObservableCache();
+        await Eventually(() => byKey.Count == 1000);
+        Assert.Equal(app.Server.Requests.Count, app.Server.Requests.Select(r => r.Url).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task ARowThatOnlyTheFirstPassSawIsLookedUp()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.Set("todos", [.. Enumerable.Range(1, 1000).Select(i => Row(i, "t" + i, i))]);
+        var reads = 0;
+        app.Server.Intercept = r =>
+        {
+            // The second pass starts with the first URL again, and the rows move once it has been answered.
+            if (r.IsRead && r.Url == app.Server.Requests.First().Url && ++reads == 2)
+            {
+                app.Server.Update("todos", 1000, x => x["project_id"] = 1);
+                app.Server.Update("todos", 999, x => x["project_id"] = 5000);
+                var answer = FakeSupabase.Rows(app.Server.Read("todos", x => x["id"]!.GetValue<int>() < 100));
+                answer.Content.Headers.TryAddWithoutValidation("Content-Range", "0-98/99");
+                return answer;
+            }
+
+            return null;
+        };
+        int[] projects = [.. Enumerable.Range(1, 1000)];
+        using var some = app.Todos.Where(t => projects.Contains(t.ProjectId)).AsObservableCache();
+        await Eventually(() => some.Count > 0);
+        Assert.Equal(2, reads);
+        Assert.True(some.Lookup(1000).HasValue);
+        Assert.False(some.Lookup(999).HasValue);
+    }
+
     [Fact]
     public async Task AWholeTableIsReadInPages_AndPolled()
     {

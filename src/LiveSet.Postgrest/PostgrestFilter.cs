@@ -11,6 +11,9 @@ namespace LiveSet.Postgrest;
 /// </summary>
 internal static class PostgrestFilter
 {
+    /// <summary>Servers and the proxies in front of them refuse URLs from about 8000 characters. This leaves room for the rest of it.</summary>
+    private const int MaxReadCharacters = 6000;
+
     /// <summary>A rendered condition. Null text means "every row".</summary>
     /// <param name="Text">The condition, not URL-encoded.</param>
     /// <param name="IsExact">Whether it matches exactly the rows the node matches, so the server may cut a page from them.</param>
@@ -27,6 +30,57 @@ internal static class PostgrestFilter
     {
         return where is null ? new(null, true, false) : Node(where, rowContract);
     }
+
+    /// <summary>
+    /// Splits a condition whose URL would be too long at its lists of values, so that each part fits and together they
+    /// match the same rows. A list inside an "or" or a "not" can't be split. If that alone is too long, the condition stays whole.
+    /// </summary>
+    public static IReadOnlyList<LiveWhereNode?> Split(LiveWhereNode? where, JsonTypeInfo? rowContract)
+    {
+        if (where is null || Fits(where, rowContract))
+        {
+            return [where];
+        }
+
+        IReadOnlyList<LiveWhereNode> clauses = where is LiveWhereAnd and ? and.Clauses : [where];
+        LiveWhereNode[] shortest = [.. clauses.Select(static c => c is LiveWhereIn { Values.Count: > 1 } list ? list with { Values = [list.Values[0]] } : c)];
+        if (!Fits(new LiveWhereAnd(shortest), rowContract))
+        {
+            return [where];
+        }
+
+        var parts = new List<LiveWhereNode?>();
+        SplitInto(parts, [.. clauses], rowContract);
+        return parts;
+    }
+
+    private static void SplitInto(List<LiveWhereNode?> parts, LiveWhereNode[] clauses, JsonTypeInfo? rowContract)
+    {
+        var where = new LiveWhereAnd(clauses);
+        var longest = Fits(where, rowContract)
+            ? -1
+            : Enumerable.Range(0, clauses.Length)
+                .Where(i => clauses[i] is LiveWhereIn { Values.Count: > 1 })
+                .OrderByDescending(i => Node(clauses[i], rowContract).Text?.Length ?? 0)
+                .FirstOrDefault(-1);
+        if (longest < 0)
+        {
+            parts.Add(where);
+            return;
+        }
+
+        var list = (LiveWhereIn)clauses[longest];
+        var half = list.Values.Count / 2;
+        foreach (var values in new object[][] { [.. list.Values.Take(half)], [.. list.Values.Skip(half)] })
+        {
+            LiveWhereNode[] part = [.. clauses];
+            part[longest] = list with { Values = values };
+            SplitInto(parts, part, rowContract);
+        }
+    }
+
+    private static bool Fits(LiveWhereNode where, JsonTypeInfo? rowContract) =>
+        Node(where, rowContract).Text is not { } text || Uri.EscapeDataString(text).Length <= MaxReadCharacters;
 
     /// <summary>The <c>order</c> parameter, with nulls where .NET sorts them and the key last so that pages don't overlap.</summary>
     public static string Order(IReadOnlyList<LiveOrderClause> clauses, string keyColumn)
