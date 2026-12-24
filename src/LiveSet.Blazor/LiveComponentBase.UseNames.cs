@@ -4,7 +4,7 @@ using DynamicData;
 
 namespace LiveSet.Blazor;
 
-// The hook-style names from before 0.1.5, kept so that existing components compile and run unchanged.
+// The hook-style names from earlier versions, kept so that existing components compile and run unchanged.
 public abstract partial class LiveComponentBase
 {
     /// <summary>The earlier name of <c>LiveQuery</c>; both do the same.</summary>
@@ -114,4 +114,39 @@ public abstract partial class LiveComponentBase
         [CallerArgumentExpression(nameof(initial))] string? callerInitial = null,
         [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null) =>
         LiveValue(value, initial, dependencies, key, callerFile, callerLine, callerValue, callerInitial, callerDependencies);
+
+    /// <summary>The earlier name of <c>ReactiveVar</c>; both do the same.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    protected ReactiveVar<T> UseReactiveVar<T>(
+        T value,
+        IEqualityComparer<T>? comparer = null,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(value))] string? callerValue = null,
+        [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null) =>
+        ReactiveVar(value, comparer, key, callerFile, callerLine, callerValue, callerComparer);
+
+    /// <summary>The earlier name of <c>PacedMutations</c>; both do the same.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    protected LivePacedMutations<TInput> UsePacedMutations<TInput>(
+        ILiveTransactions transactions,
+        Action<TInput, ILiveTransactionBuilder> onMutate,
+        Func<LivePacedContext, Task> persist,
+        LivePacingStrategy strategy,
+        string? key = null,
+        [CallerFilePath] string callerFile = "",
+        [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(transactions))] string? callerTransactions = null,
+        [CallerArgumentExpression(nameof(onMutate))] string? callerOnMutate = null,
+        [CallerArgumentExpression(nameof(persist))] string? callerPersist = null,
+        [CallerArgumentExpression(nameof(strategy))] string? callerStrategy = null) =>
+        PacedMutations(transactions, onMutate, persist, strategy, key, callerFile, callerLine, callerTransactions, callerOnMutate, callerPersist, callerStrategy);
+
+    /// <summary>The earlier name of <c>PrerenderSeed</c>; both do the same.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    protected bool UsePersistedTable<TRow, TKey>(ILiveTable<TRow, TKey> table)
+        where TRow : notnull
+        where TKey : notnull =>
+        PrerenderSeed(table);
 }

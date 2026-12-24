@@ -22,8 +22,8 @@ public sealed class PacedMutationHookTests
         var later = LivePacingStrategy.Debounce(TimeSpan.FromHours(1));
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
 
-        (LivePacedMutations<string> A, LivePacedMutations<string> B) Persists() => (binder.UsePacedMutations(tx, edit, first, now), binder.UsePacedMutations(tx, edit, second, now));
-        (LivePacedMutations<string> A, LivePacedMutations<string> B) Strategies() => (binder.UsePacedMutations(tx, edit, first, now), binder.UsePacedMutations(tx, edit, first, later));
+        (LivePacedMutations<string> A, LivePacedMutations<string> B) Persists() => (binder.UsePacedMutations(tx, edit, first, now), binder.PacedMutations(tx, edit, second, now));
+        (LivePacedMutations<string> A, LivePacedMutations<string> B) Strategies() => (binder.UsePacedMutations(tx, edit, first, now), binder.PacedMutations(tx, edit, first, later));
         var persists = Persists();
         var strategies = Strategies();
         Assert.Equal(persists, Persists());

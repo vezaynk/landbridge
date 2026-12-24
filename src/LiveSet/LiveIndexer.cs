@@ -186,7 +186,10 @@ public interface ILiveMultiValueIndexStore<in TElement, TKey>
     void Clear();
 }
 
-/// <summary>The kind of string pattern operation accelerated by an <see cref="ILiveTextIndexer"/>.</summary>
+/// <summary>
+/// The kind of string pattern operation accelerated by an <see cref="ILiveTextIndexer"/>. <see cref="LiveStringOperator"/> is
+/// the same choice in a filter sent to a connector; convert by name, because the numbers differ.
+/// </summary>
 public enum LiveTextMatchKind
 {
     /// <summary>Full-string equality (<c>string.Equals</c> / <c>==</c>).</summary>

@@ -39,11 +39,11 @@ services.AddLiveSet()
         .AddIndex(row => row.Title, LiveIndexer.Prefix)
         .AddIndex(row => row.Title, LiveIndexer.Trigram)
         .AddIndex(row => row.Tags, LiveIndexer.Elements<string>())
-        .Persist(AotJson.Default.Item)
+        .PrerenderSeed(AotJson.Default.Item)
         .OnUpdate(async context => await context.WaitForTxAsync(42L)))
     .AddTable<Project, int>(row => row.Id, table => table
         .InMemory(projects)
-        .Persist(AotJson.Default.Project))
+        .PrerenderSeed(AotJson.Default.Project))
     .AddTable<Draft, int>(row => row.Id, table => table.Local([new Draft(1, "draft")]))
     .AddTable<Draft, int>("secondaryDrafts", row => row.Id, table => table.Local([new Draft(2, "keyed-draft")]))
     .AddTable<Note, int>(row => row.Id, table => table.LocalStorage("notes", AotJson.Default.Note))
@@ -140,7 +140,7 @@ if (indexed.Count != 1
 }
 
 using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => { });
-var boundVar = binder.UseReactiveVar("a");
+var boundVar = binder.ReactiveVar("a");
 var boundTop = binder.LiveQuery(
     () => todos.Where(boundVar, (row, q) => row.Title.Contains(q, StringComparison.OrdinalIgnoreCase)),
     order: LiveOrder.By((Item i) => i.Id),
@@ -346,7 +346,7 @@ using (var http = new HttpClient())
 await proxyApp.StopAsync();
 
 // Prerender seeding under Native AOT (JsonSerializer.IsReflectionEnabledByDefault == false):
-// exercises both LiveComponentBase.UsePersistedTable and LiveSeedState.Persist/Release end to end.
+// exercises both LiveComponentBase.PrerenderSeed and LiveSeedState.Persist/Release end to end.
 if (JsonSerializer.IsReflectionEnabledByDefault)
 {
     throw new InvalidOperationException("Expected reflection-based JSON serialization to be disabled under PublishAot.");
@@ -356,7 +356,7 @@ var prerenderComponent = new AotSeededComponent(scope.ServiceProvider, todos);
 prerenderComponent.Initialize();
 if (!prerenderComponent.Enabled)
 {
-    throw new InvalidOperationException("UsePersistedTable returned false under Native AOT.");
+    throw new InvalidOperationException("PrerenderSeed returned false under Native AOT.");
 }
 
 var seedState = scope.ServiceProvider.GetRequiredService<LiveSeedState>();
@@ -367,7 +367,7 @@ if (!seedState.Persist(rawProbe, projectTable))
 }
 
 // Capture the table's seed through the same PersistentComponentState byte path used during OnPersisting, then restore
-// it into a cold client scope via ComponentStatePersistenceManager.RestoreStateAsync + UsePersistedTable.
+// it into a cold client scope via ComponentStatePersistenceManager.RestoreStateAsync + PrerenderSeed.
 var serverSeed = ((ILiveTableSeeding<Item>)todos).CreateSeed()
     ?? throw new InvalidOperationException("Synced table did not produce a LiveSeed under Native AOT.");
 var serverState = scope.ServiceProvider.GetRequiredService<PersistentComponentState>();
@@ -420,7 +420,7 @@ clientServices.AddScoped(_ => new ComponentStatePersistenceManager(NullLogger<Co
 clientServices.AddScoped(sp => sp.GetRequiredService<ComponentStatePersistenceManager>().State);
 clientServices.AddLiveSet()
     .AddBlazor()
-    .AddTable<Item, int>(row => row.Id, table => table.InMemory(coldItems).Persist(AotJson.Default.Item));
+    .AddTable<Item, int>(row => row.Id, table => table.InMemory(coldItems).PrerenderSeed(AotJson.Default.Item));
 await using (var clientProvider = clientServices.BuildServiceProvider())
 {
     using var clientScope = clientProvider.CreateScope();
@@ -484,7 +484,7 @@ internal sealed class AotSeededComponent : LiveComponentBase
 
     public void Initialize() => OnInitialized();
 
-    protected override void OnInitialized() => Enabled = UsePersistedTable(_todos);
+    protected override void OnInitialized() => Enabled = PrerenderSeed(_todos);
 }
 
 internal sealed class AotRawSeedProbe : IComponent

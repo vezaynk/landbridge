@@ -1,4 +1,6 @@
 using System.Collections;
+using System.Diagnostics;
+using System.Globalization;
 using LiveSet.Blazor.Internal;
 
 namespace LiveSet.Blazor;
@@ -14,6 +16,7 @@ namespace LiveSet.Blazor;
 /// new instance whenever the rows change, whereas the query stays the same object.
 /// </remarks>
 /// <typeparam name="TView">The row or view type the pipeline produces.</typeparam>
+[DebuggerDisplay("{DebuggerDisplay,nq}")]
 #pragma warning disable CA1710 // A query that can be read as a list, not a collection type.
 public abstract class LiveQuery<TView> : IReadOnlyList<TView>
 #pragma warning restore CA1710
@@ -22,6 +25,10 @@ public abstract class LiveQuery<TView> : IReadOnlyList<TView>
     private protected LiveQuery()
     {
     }
+
+    // The last snapshot built: building one is left to the app, so looking doesn't change what it does.
+    private string DebuggerDisplay => string.Create(
+        CultureInfo.InvariantCulture, $"{_items.Count}{(_itemsStale ? "+ changes" : "")} rows{(IsLoading ? ", loading" : "")}{(Error is { } error ? $", {error.GetType().Name}: {error.Message}" : "")}");
 
     private readonly Lock _itemsGate = new();
     private IReadOnlyList<TView> _items = Array.Empty<TView>();
@@ -124,6 +131,7 @@ public abstract class LiveQuery<TView> : IReadOnlyList<TView>
 
 /// <summary>The value of an <see cref="IObservable{T}"/>, kept up to date on the component's renderer (spec §8.1).</summary>
 /// <typeparam name="T">The value type.</typeparam>
+[DebuggerDisplay("{Value}")]
 public abstract class LiveValue<T>
 {
     private protected LiveValue(T initial) => Value = initial;

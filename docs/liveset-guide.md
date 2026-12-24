@@ -110,7 +110,7 @@ builder.Services.AddLiveSet()
     .AddBlazor()
     .AddTable<Issue, Guid>(i => i.Id, table => table
         .Shape(ShapeDefinition.ForTable("issues", typeInfo: AppJson.Default.Issue))
-        .Persist(AppJson.Default.Issue)            // enables prerender seeding + JSON column resolution
+        .PrerenderSeed(AppJson.Default.Issue)      // enables prerender seeding + JSON column resolution
         .FenceTimeout(TimeSpan.FromSeconds(15))    // default 15s for WaitForTxAsync
         .Progressive(o =>
         {
@@ -134,7 +134,7 @@ builder.Services.AddLiveSet()
 - **Column Name Resolution (`.JsonContract`, `.Persist`, `.Column`, `.KeyColumn`):**
   - When pushing `LiveSubset` queries to a backend, LiveSet resolves C# properties to wire/database column names in this order:
     1. Explicit `.Column(x => x.UpdatedAt, "updated_at")` mapping.
-    2. `[JsonPropertyName]` metadata from `.JsonContract(AppJson.Default.Issue)` or `.Persist(AppJson.Default.Issue)` (or the connector's own `JsonTypeInfo<TRow>`, such as `ShapeDefinition.TypeInfo`).
+    2. `[JsonPropertyName]` metadata from `.JsonContract(AppJson.Default.Issue)` or `.PrerenderSeed(AppJson.Default.Issue)` (or the connector's own `JsonTypeInfo<TRow>`, such as `ShapeDefinition.TypeInfo`).
     3. Exact C# property name.
   - `.KeyColumn(x => x.Id)` or `.KeyColumn("id")` overrides automatic primary-key discovery for deterministic `Limit`/`Offset` tie-breaking.
 - **Dynamic Dictionary Columns (`.DynamicColumns`):**
@@ -324,10 +324,10 @@ LiveTransaction tx1 = issues.Insert(newIssue);
 LiveTransaction tx2 = issues.Update(issueId, issue => issue with { Priority = issue.Priority + 1 });
 LiveTransaction tx3 = issues.Delete(issueId);
 
-await tx2.IsPersisted; // optional: await server confirmation + fence handoff
+await tx2.WaitForPersistAsync(); // optional: await server confirmation + fence handoff
 ```
 
-If saving fails, the change is rolled back and `IsPersisted` faults. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx.IsPersisted` throws it. The analyzer suggests this (`LIVESET002`) where a transaction is ignored; `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
+If saving fails, the change is rolled back and `IsPersisted` faults. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx.WaitForPersistAsync()` throws it. The analyzer suggests this (`LIVESET002`) where a transaction is ignored; `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
 
 **Why `Update` takes `Func<TRow, TRow>` instead of a replacement row:**
 1. While `tx2` is in flight to your server, a real-time batch may arrive updating `issue.Title`. LiveSet replays your lambda against the newly synced row so `EffectiveRow` has *both* the server's new `Title` and your pending `Priority + 1`.
@@ -438,7 +438,7 @@ Components simply inject `LiveAction<AssignIssueCommand>` and call `TrackMutatio
 
 ### Paced Mutations (`LivePacedMutations<TInput>`)
 
-High-frequency UI gestures (typing into a live-synced title, dragging a slider, rapid Kanban card nudges) shouldn't fire 30 concurrent HTTP requests. `CreatePacedMutations` (and Blazor's `UsePacedMutations` hook) applies every optimistic update immediately on `Mutate(input)` while pacing persistence according to one of three strategies:
+High-frequency UI gestures (typing into a live-synced title, dragging a slider, rapid Kanban card nudges) shouldn't fire 30 concurrent HTTP requests. `CreatePacedMutations` (and Blazor's `PacedMutations` hook) applies every optimistic update immediately on `Mutate(input)` while pacing persistence according to one of three strategies:
 
 | Strategy | Factory | Persistence Behavior |
 |---|---|---|
@@ -454,7 +454,7 @@ When using `.Fetch(...)`, you don't need to re-download an entire collection aft
 
 - **Inside single-table `OnInsert` / `OnUpdate` / `OnDelete` / `OnBatch` handlers:**
   Call `ctx.WriteUpsert(authoritativeRow)`, `ctx.WriteDelete(key)`, or `ctx.WriteBatch(b => ...)` (or `await ctx.RefetchAsync()`). LiveSet skips the post-handler full-table refetch, retires the optimistic transaction seamlessly in the same turn, and stamps the written key with a monotonic sequence fence so an already-in-flight background poll cannot overwrite your fresher mutation with a stale response.
-- **Inside multi-table `ILiveTransactions` (`Execute` / `AddAction`) and `LivePacedMutations` (`CreatePacedMutations` / `UsePacedMutations`) `persist` callbacks:**
+- **Inside multi-table `ILiveTransactions` (`Execute` / `AddAction`) and `LivePacedMutations` (`CreatePacedMutations` / `PacedMutations`) `persist` callbacks:**
   Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefetchAsync(table)`.
 - **Outside handlers (e.g., SignalR/WebSocket push listener):**
   Create a writer when you subscribe to the push channel, `var writer = table.BindWriter();`, and call `writer.WriteUpsert(row)`, `writer.WriteDelete(key)`, or `writer.WriteBatch(b => ...)` for each push. The writer is tied to the source the table reads now: once the user or tenant changes, it writes nothing and returns `false`. (`table.WriteUpsert(row)` writes to whatever source is current when it runs, so a late push could put the previous user's row into the next one's shared rows.) Or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
@@ -518,11 +518,11 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 
 `RunAnswers` is the component above. It follows the selection and a new `RunId` on the selected scan, keeps its query while neither changes, and ends it when the scan is deleted.
 
-**Shorthand: query in the markup.** The same methods can be called while rendering. Every render makes the call again, and LiveSet recognises it by its place in the source and returns the same query. `UseReactiveVar(_search)` does the same for a plain field or parameter.
+**Shorthand: query in the markup.** The same methods can be called while rendering. Every render makes the call again, and LiveSet recognises it by its place in the source and returns the same query. `ReactiveVar(_search)` does the same for a plain field or parameter.
 
 ```razor
 @{
-    var search = UseReactiveVar(_search);
+    var search = ReactiveVar(_search);
     var answers = LiveQuery(() => Answers.Where(a => a.Text.Contains(search.Value)));
 }
 ```
@@ -531,7 +531,7 @@ This also works for a query that depends on another query's rows, with the value
 
 It is shorter, with rules of its own (see *Call-site identity* below). The two styles can be mixed in one component.
 
-> `LiveQuery`, `LiveRow` and `LiveValue` were called `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` up to 0.1.4. The old names still work and do the same.
+> Earlier versions had these methods with a `Use` prefix (`UseLiveQuery`, `UseReactiveVar`, `UsePacedMutations`), and `PrerenderSeed` was `UsePersistedTable` here and `Persist` on the table registration. The old names still work and do the same.
 
 | Method | Purpose |
 |---|---|
@@ -539,11 +539,11 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 | `LiveQuery(() => stream, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
 | `LiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when a later call passes another `rowKey` (so call it in `OnParametersSet` if the key is a parameter). |
 | `LiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`). |
-| `UseReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
-| `UsePacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
+| `ReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
+| `PacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
 | `TrackMutation(transaction, onError?)` | Observes `transaction.IsPersisted` safely without `async void`, storing any rollback failure on `MutationError` (`ClearMutationError()` resets it) and triggering `StateHasChanged`. |
 | `ObserveStatus(table1, table2)` | Re-renders the component when `IsSynced`, `Error`, or `PendingCount` changes on tables not already observed via `LiveQuery`. |
-| `UsePersistedTable(table)` | Persists/restores synced rows across SSR prerendering and interactive startup (`OnInitialized`). |
+| `PrerenderSeed(table)` | Persists/restores synced rows across SSR prerendering and interactive startup (`OnInitialized`). |
 
 > **Call-site identity & loops:** Calls are keyed by `[CallerFilePath]` + `[CallerLineNumber]`. The expression you pass counts too, so two different calls may share a line or a `a ? b : c`. Repeats of the *same* call can't be told apart: pass `key: itemId.ToString()` when a call runs inside a `@foreach` loop or in a helper method you call more than once per render. The key adds to the call site, so several calls in one loop body can use the same item key.
 
@@ -551,14 +551,14 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 
 `LiveSet.Blazor` bundles a Roslyn analyzer (`LIVESET001`) modeled on React's `exhaustive-deps`. Because `LiveQuery(() => ...)` builds the reactive pipeline **once** (unless `dependencies:` changes), capturing a plain mutable field or `[Parameter]` directly inside the lambda would freeze its initial value.
 
-- **Preferred fix (zero pipeline rebuilds):** Wrap the parameter or field in `var filter = UseReactiveVar(_filter);` and either reference `filter.Value` inside an expression-backed `table.Where(x => x.Tag == filter.Value)` or pass `filter` as a reactive stream (`stream.Where(filter, (x, f) => ...)`). LiveSet updates the filter dynamically without tearing down joins or subset leases!
+- **Preferred fix (zero pipeline rebuilds):** Wrap the parameter or field in `var filter = ReactiveVar(_filter);` and either reference `filter.Value` inside an expression-backed `table.Where(x => x.Tag == filter.Value)` or pass `filter` as a reactive stream (`stream.Where(filter, (x, f) => ...)`). LiveSet updates the filter dynamically without tearing down joins or subset leases!
 - **Alternative fix (pipeline rebuild on change):** Pass `dependencies: _selectedTab` (or a tuple `dependencies: (_tab, _includeArchived)`), which tears down and recreates the query pipeline whenever the dependency tuple changes.
 
 **Choosing between them on `.OnDemand()` tables.** When the new rows have to be fetched, the two differ in what the user sees meanwhile:
 
 | | While the new rows load | Use it for |
 |---|---|---|
-| `UseReactiveVar(_runId)` | The **old** rows stay, and `IsLoading` stays `false` | Search boxes, sorting, filters: no flicker |
+| `ReactiveVar(_runId)` | The **old** rows stay, and `IsLoading` stays `false` | Search boxes, sorting, filters: no flicker |
 | `dependencies: _runId` | `IsLoading` is `true` at once, and the old rows are gone (rows for the new value that are already loaded show immediately) | Switching to another record, where the old rows would be wrong |
 
 ```csharp
@@ -572,7 +572,7 @@ else if (answers.IsLoading) { /* spinner */ }
 
 ```csharp
 var runId = _runId;
-var search = UseReactiveVar(_search);
+var search = ReactiveVar(_search);
 var answers = LiveQuery(
     () => Answers.Where(a => a.RunId == runId && a.Text.Contains(search.Value)),
     dependencies: runId);
@@ -582,8 +582,8 @@ var answers = LiveQuery(
 
 To eliminate loading flashes when transitioning from Blazor Static SSR prerendering to Interactive Server, WebAssembly, or Auto mode:
 
-1. Configure `.Persist(AppJson.Default.Todo)` on the table registration.
-2. In your **interactive** component (the component bearing `@rendermode`), call `UsePersistedTable(Todos)` in `OnInitialized` *before* evaluating queries, and await `WaitForLoadAsync()` in `OnInitializedAsync`:
+1. Configure `.PrerenderSeed(AppJson.Default.Todo)` on the table registration.
+2. In your **interactive** component (the component bearing `@rendermode`), call `PrerenderSeed(Todos)` in `OnInitialized` *before* evaluating queries, and await `WaitForLoadAsync()` in `OnInitializedAsync`:
 
 ```razor
 @rendermode InteractiveAuto
@@ -595,7 +595,7 @@ To eliminate loading flashes when transitioning from Blazor Static SSR prerender
 
     protected override void OnInitialized()
     {
-        UsePersistedTable(Todos);
+        PrerenderSeed(Todos);
         _todos = LiveQuery(() => Todos.OrderBy(t => t.CreatedAt));
     }
 
@@ -822,7 +822,7 @@ Assert.Equal(1, todos.PendingCount);
 
 // 3. Deliver the replicated server batch carrying token 1 — retires overlay cleanly:
 source.Default.Upsert([todos.Lookup(id).Value], txTokens: 1);
-await tx.IsPersisted;
+await tx.WaitForPersistAsync();
 Assert.Equal(0, todos.PendingCount);
 ```
 

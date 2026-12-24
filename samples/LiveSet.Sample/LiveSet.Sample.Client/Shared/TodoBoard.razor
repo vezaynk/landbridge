@@ -81,8 +81,8 @@
     protected override async Task OnInitializedAsync()
     {
         // Prerender seeding (spec §8.3), before any query so the interactive side is seeded before it connects.
-        UsePersistedTable(Projects);
-        UsePersistedTable(Todos);
+        PrerenderSeed(Projects);
+        PrerenderSeed(Todos);
 
         // Search + many-to-one LeftJoin todo → project, carrying the optimistic flag from QueryWithMetadata().
         // LiveStream tracks both tables automatically, so IsLoading and Error follow Todos and Projects with no manual waitFor.

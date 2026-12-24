@@ -76,7 +76,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         Assert.Equal(ExhaustiveDependenciesAnalyzer.DiagnosticId, diag.Id);
         Assert.Equal(DiagnosticSeverity.Warning, diag.Severity);
         Assert.Equal(
-            "Live query captures 'ProjectId' without tracking it; wrap it in UseReactiveVar(...) for incremental updates or pass it in 'dependencies' to rebuild when it changes",
+            "Live query captures 'ProjectId' without tracking it; wrap it in ReactiveVar(...) for incremental updates or pass it in 'dependencies' to rebuild when it changes",
             diag.GetMessage());
         Assert.Equal("ProjectId", GetHighlightedText(source, diag));
     }
@@ -2092,7 +2092,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         string source,
         string filePath = "/src/TestComponent.cs")
     {
-        var renamed = System.Text.RegularExpressions.Regex.Replace(source, @"\bUseLive(Query|Row|Value)\b", "Live$1");
+        var renamed = System.Text.RegularExpressions.Regex.Replace(source, @"\bUse(LiveQuery|LiveRow|LiveValue|ReactiveVar|PacedMutations)\b", "$1");
         var results = await Task.WhenAll(AnalyzeAsync(source, filePath), AnalyzeAsync(renamed, filePath));
         Assert.Equal(results[0].Select(static d => d.GetMessage()), results[1].Select(static d => d.GetMessage()));
         return results[0];

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -253,14 +254,22 @@ public sealed class LiveTableBuilder<TRow, TKey>
         }
     }
 
-    /// <summary>Enables prerender seeding (spec §8.3) with this JSON contract for rows.</summary>
-    public LiveTableBuilder<TRow, TKey> Persist(JsonTypeInfo<TRow> typeInfo)
+    /// <summary>
+    /// Lets a Blazor component carry the table's prerendered rows over to the interactive page (spec §8.3), written with
+    /// this JSON contract. The component opts in with its own <c>PrerenderSeed(table)</c>. It saves nothing else: to keep
+    /// rows in the browser or in memory, use <c>BrowserStorage</c> or <c>Local</c>.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> PrerenderSeed(JsonTypeInfo<TRow> typeInfo)
     {
         ArgumentNullException.ThrowIfNull(typeInfo);
         Options.PersistTypeInfo = typeInfo;
         Options.RowTypeInfo ??= typeInfo;
         return this;
     }
+
+    /// <summary>The earlier name of <see cref="PrerenderSeed"/>; both do the same.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public LiveTableBuilder<TRow, TKey> Persist(JsonTypeInfo<TRow> typeInfo) => PrerenderSeed(typeInfo);
 
     /// <summary>
     /// Supplies the <see cref="JsonTypeInfo{T}"/> contract used to resolve property names for query-driven subset pushdown
