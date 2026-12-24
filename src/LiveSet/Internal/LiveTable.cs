@@ -5072,6 +5072,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             // full-table reset batches on Batches must not populate unrequested rows or wipe loaded subset snapshots.
             if (mode == LiveSyncMode.OnDemand && Created.SubsetLoader is not null && batch.IsReset)
             {
+                // The source starts over, and loads the subsets again. Their rows stay on screen, but don't answer new queries.
+                foreach (var entry in ActiveSubsets.Values)
+                {
+                    entry.IsMissingRows |= entry.HasLoaded;
+                }
+
                 _streamSynced = batch.IsSynced;
                 HasDelivered = true;
                 return changed;
@@ -5949,7 +5955,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         public bool IsWindowed => Subset.Limit is not null || Subset.Offset is > 0;
 
-        /// <summary>A row went that only the server can replace, so what is retained is not the window until the next snapshot.</summary>
+        /// <summary>What is retained is not the result until the next snapshot: a row of a window is gone, or the source starts over.</summary>
         public bool IsMissingRows { get; set; }
 
         public void MarkLoaded()

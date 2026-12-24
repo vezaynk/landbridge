@@ -672,6 +672,7 @@ public sealed class ElectricSubsetTests
     [InlineData("no longer matches", false)]
     [InlineData("no longer matches", true)]
     [InlineData("must-refetch", false)]
+    [InlineData("must-refetch", true)]
     public async Task OnDemand_AQueryOpenedWhileASharedSubsetRefills_WaitsForTheRefill(string change, bool sameTable)
     {
         var mustRefetch = change == "must-refetch";
