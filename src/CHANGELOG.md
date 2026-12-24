@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.7](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.6...nuget-v0.1.7) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **liveset:** remove duplicate and earlier names ([#484](https://github.com/vezaynk/landbridge/issues/484))
+* **liveset:** transactions can be awaited, TryGet, and fewer missing overloads ([#483](https://github.com/vezaynk/landbridge/issues/483))
+* **liveset:** one set of names for all connectors ([#482](https://github.com/vezaynk/landbridge/issues/482))
+
+### Features
+
+* **liveset:** one set of names for all connectors ([#482](https://github.com/vezaynk/landbridge/issues/482)) ([2972b1c](https://github.com/vezaynk/landbridge/commit/2972b1c06f0d7ee1cc781b2462f10b3b5ca31436))
+* **liveset:** remove duplicate and earlier names ([#484](https://github.com/vezaynk/landbridge/issues/484)) ([2c5e98b](https://github.com/vezaynk/landbridge/commit/2c5e98bf287c7782e266ce7bd513d9b2b48e7507))
+* **liveset:** transactions can be awaited, TryGet, and fewer missing overloads ([#483](https://github.com/vezaynk/landbridge/issues/483)) ([24ad8e4](https://github.com/vezaynk/landbridge/commit/24ad8e46e67c0eb7423608311fa2dc52a5728e32))
+
+
+### Bug Fixes
+
+* **liveset:** the order of query and registration calls no longer changes their meaning ([#481](https://github.com/vezaynk/landbridge/issues/481)) ([5700305](https://github.com/vezaynk/landbridge/commit/5700305e4232f4861a1aa48e6c7cf48acb0363ad))
+
 ## [0.1.6](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.5...nuget-v0.1.6) (2026-12-24)
 
 
