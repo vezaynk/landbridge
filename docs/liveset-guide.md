@@ -593,6 +593,86 @@ create policy "own todos" on public.todos for all to authenticated
   shortly before it expires. A new token of the same user is passed on to Realtime. When the user changes, return the
   new token before you announce the change, for example through `AuthenticationStateProvider`.
 
+**Sign in with Supabase's own client.** The connector doesn't depend on it, but works with the
+[`Supabase`](https://www.nuget.org/packages/Supabase) package:
+
+```csharp
+builder.Services.AddScoped(_ => new Supabase.Client(url, key));   // scoped: on a server, each user has their own
+builder.Services.AddScoped<AuthenticationStateProvider, SupabaseAuthenticationState>();
+builder.Services.AddLiveSet()
+    .AddBlazor()   // follows the AuthenticationStateProvider
+    .AddSupabase(o =>
+    {
+        o.Url = new Uri(url);
+        o.ApiKey = key;
+        o.AccessToken = (sp, ct) => ValueTask.FromResult(sp.GetRequiredService<Supabase.Client>().Auth.CurrentSession?.AccessToken);
+    });
+```
+
+```csharp
+using System.Security.Claims;
+using Microsoft.AspNetCore.Components.Authorization;
+using Supabase.Gotrue;
+using Supabase.Gotrue.Interfaces;
+
+/// <summary>Tells Blazor, and so LiveSet, who is signed in.</summary>
+public sealed class SupabaseAuthenticationState : AuthenticationStateProvider, IDisposable
+{
+    private readonly Supabase.Client _supabase;
+    private string? _userId;
+
+    public SupabaseAuthenticationState(Supabase.Client supabase)
+    {
+        _supabase = supabase;
+        _userId = supabase.Auth.CurrentUser?.Id;
+        _supabase.Auth.AddStateChangedListener(OnChanged);
+    }
+
+    public override Task<AuthenticationState> GetAuthenticationStateAsync()
+    {
+        var identity = _supabase.Auth.CurrentUser?.Id is { } id
+            ? new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, id)], "Supabase")
+            : new ClaimsIdentity();
+        return Task.FromResult(new AuthenticationState(new ClaimsPrincipal(identity)));
+    }
+
+    public void Dispose() => _supabase.Auth.RemoveStateChangedListener(OnChanged);
+
+    private void OnChanged(IGotrueClient<User, Session> sender, Constants.AuthState state)
+    {
+        // Also raised when a token is refreshed, which changes nothing here.
+        if (sender.CurrentUser?.Id != _userId)
+        {
+            _userId = sender.CurrentUser?.Id;
+            NotifyAuthenticationStateChanged(GetAuthenticationStateAsync());
+        }
+    }
+}
+```
+
+`await supabase.Auth.SignIn(email, password)` then shows the user's rows, and `SignOut()` removes them. The client refreshes
+the token itself. To stay signed in after a reload, set `SupabaseOptions.SessionHandler` to something that stores the session, and call
+`await supabase.InitializeAsync()` before the first render: that loads the stored session and refreshes it.
+
+**Row level security needs no counterpart in LiveSet.** Postgres applies the policies to every read, write and live
+change, however complex they are, and LiveSet shows what it gets. (The one exception: Realtime tells every subscriber the
+key of a deleted row, but nothing else about it.) What to do when a policy depends on more than the row:
+
+- *Access changes without the row changing*, for example when a user joins or leaves a team. Realtime reports nothing for the
+  rows this shows or hides, so read them again. If the user can read the table that decides it, follow that table:
+
+  ```csharp
+  memberships.Connect().Skip(1).Subscribe(changes => todos.ResyncAsync());
+  ```
+
+  Otherwise set `o.ResyncInterval`. Until the next read, rows the user already has stay on screen.
+- *Hide a button the user may not use.* LiveSet doesn't know what a policy allows. It shows the change, and rolls it back
+  when the database refuses. To know beforehand, let the database say so: a function called with `SupabaseRpc`, or a column.
+- *The rule is easier to write as a function.* Save through it from `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch` with
+  `SupabaseRpc`. A `security definer` function skips the policies and has to check the user itself.
+- *Rows come from a view or a function.* Realtime reports only tables. Read a view with `.Postgrest(...)` and `PollEvery`, and
+  a function's rows with `.Fetch(...)`.
+
 **What it guarantees:**
 
 - Nothing is lost between the first read and the live changes. After any interruption everything is read again, while
