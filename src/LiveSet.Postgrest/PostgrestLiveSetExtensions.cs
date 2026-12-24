@@ -78,18 +78,13 @@ public static class PostgrestLiveSetExtensions
         builder.JsonContract(rowInfo);
         PostgrestTable<TRow, TKey>? settings = null;
         var createKey = PostgrestTable<TRow, TKey>.KeyFactory(typeof(TKey));
-        object? source = null;
 
         // Before Fetch's own step, which adds a pull after the handlers it finds.
         builder.AfterConfigure(configured =>
         {
-            // Another connector may have been set after this one.
-            if (ReferenceEquals(configured.Options.SourceFactory, source))
-            {
-                settings = PostgrestTable<TRow, TKey>.Create(
-                    configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties);
-                SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, () => FetchLiveSetExtensions.IsPublic(configured)));
-            }
+            settings = PostgrestTable<TRow, TKey>.Create(
+                configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties);
+            SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, () => FetchLiveSetExtensions.IsPublic(configured)));
         });
         builder.Fetch(
             async Task<IEnumerable<TRow>> (request, ct) =>
@@ -111,7 +106,6 @@ public static class PostgrestLiveSetExtensions
 
         // A policy can read any claim of the token, so nobody else's rows are safe to show, not even the same user's.
         FetchLiveSetExtensions.PerScope(builder);
-        source = builder.Options.SourceFactory;
         return builder;
     }
 

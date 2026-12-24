@@ -84,17 +84,13 @@ public static class SupabaseLiveSetExtensions
         builder.Source(factory);
         builder.AfterConfigure(configured =>
         {
-            // Another connector may have been set after this one.
-            if (ReferenceEquals(configured.Options.SourceFactory, factory))
-            {
-                settings = new SupabaseSourceSettings<TRow, TKey>(
-                    PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties),
-                    options.ResyncInterval,
-                    options.IsPublic,
-                    configured.Options.SyncMode,
-                    configured.Options.Comparer);
-                SetHandlers(configured);
-            }
+            settings = new SupabaseSourceSettings<TRow, TKey>(
+                PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties),
+                options.ResyncInterval,
+                options.IsPublic,
+                configured.Options.SyncMode,
+                configured.Options.Comparer);
+            SetHandlers(configured);
         });
         return builder;
     }

@@ -88,9 +88,29 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
     public LiveTableQuery<TRow, TKey> Where(Expression<Func<TRow, bool>> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
-        var nextWhere = _where is null ? PreparedPredicate<TRow>.From(predicate) : _where.And(predicate);
-        return new LiveTableQuery<TRow, TKey>(_table, nextWhere, _inMemoryFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
+        return And(PreparedPredicate<TRow>.From(predicate));
     }
+
+    /// <summary>
+    /// Adds a conjunctive (<c>&amp;&amp;</c>) filter over a reactive parameter, pushed down to the source like
+    /// <see cref="Where(Expression{Func{TRow, bool}})"/>.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Where<TVar>(IObservable<TVar> variable, Expression<Func<TRow, TVar, bool>> predicate) =>
+        And(PreparedPredicate<TRow>.From(variable, predicate));
+
+    /// <summary>
+    /// Adds a conjunctive (<c>&amp;&amp;</c>) filter over two reactive parameters, pushed down to the source like
+    /// <see cref="Where(Expression{Func{TRow, bool}})"/>.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Where<T1, T2>((IObservable<T1> First, IObservable<T2> Second) variables, Expression<Func<TRow, T1, T2, bool>> predicate) =>
+        And(PreparedPredicate<TRow>.From(variables, predicate));
+
+    /// <summary>
+    /// Adds a conjunctive (<c>&amp;&amp;</c>) filter over three reactive parameters, pushed down to the source like
+    /// <see cref="Where(Expression{Func{TRow, bool}})"/>.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Where<T1, T2, T3>((IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables, Expression<Func<TRow, T1, T2, T3, bool>> predicate) =>
+        And(PreparedPredicate<TRow>.From(variables, predicate));
 
     /// <summary>
     /// Adds a reactive stream of runtime-built <see cref="Expression{TDelegate}"/> filter predicates to this table query
@@ -115,6 +135,46 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         ArgumentNullException.ThrowIfNull(predicate);
         var nextFilter = _inMemoryFilter is null ? predicate : row => _inMemoryFilter(row) && predicate(row);
         return new LiveTableQuery<TRow, TKey>(_table, _where, nextFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
+    }
+
+    /// <summary>
+    /// Adds a filter over a reactive parameter that always runs in memory, like <see cref="Filter(Func{TRow, bool})"/>. It
+    /// applies before <c>Limit</c> and <c>Offset</c>.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Filter<TVar>(IObservable<TVar> variable, Func<TRow, TVar, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(variable);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return WithReactiveFilter(variable.InScope(QueryScope).Select(value => (Func<TRow, bool>)(row => predicate(row, value))));
+    }
+
+    /// <summary>
+    /// Adds a filter over two reactive parameters that always runs in memory, like <see cref="Filter(Func{TRow, bool})"/>. It
+    /// applies before <c>Limit</c> and <c>Offset</c>.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Filter<T1, T2>((IObservable<T1> First, IObservable<T2> Second) variables, Func<TRow, T1, T2, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(variables.First);
+        ArgumentNullException.ThrowIfNull(variables.Second);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return WithReactiveFilter(variables.First.InScope(QueryScope).CombineLatest(
+            variables.Second.InScope(QueryScope),
+            (a, b) => (Func<TRow, bool>)(row => predicate(row, a, b))));
+    }
+
+    /// <summary>
+    /// Adds a filter over three reactive parameters that always runs in memory, like <see cref="Filter(Func{TRow, bool})"/>. It
+    /// applies before <c>Limit</c> and <c>Offset</c>.
+    /// </summary>
+    public LiveTableQuery<TRow, TKey> Filter<T1, T2, T3>((IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables, Func<TRow, T1, T2, T3, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(variables.First);
+        ArgumentNullException.ThrowIfNull(variables.Second);
+        ArgumentNullException.ThrowIfNull(variables.Third);
+        ArgumentNullException.ThrowIfNull(predicate);
+        return WithReactiveFilter(variables.First.InScope(QueryScope).CombineLatest(
+            variables.Second.InScope(QueryScope), variables.Third.InScope(QueryScope),
+            (a, b, c) => (Func<TRow, bool>)(row => predicate(row, a, b, c))));
     }
 
     /// <summary>Orders the query ascending by <paramref name="keySelector"/> (replacing any previous primary sort).</summary>
@@ -188,6 +248,17 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     private LiveTableQuery<TRow, TKey> WithOrders(IReadOnlyList<OrderSpec> orders) =>
         new(_table, _where, _inMemoryFilter, _reactiveInMemoryFilter, orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
+
+    private LiveTableQuery<TRow, TKey> And(PreparedPredicate<TRow> next) =>
+        new(_table, _where is null ? next : _where.And(next), _inMemoryFilter, _reactiveInMemoryFilter, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
+
+    private LiveTableQuery<TRow, TKey> WithReactiveFilter(IObservable<Func<TRow, bool>> next)
+    {
+        var combined = _reactiveInMemoryFilter is null
+            ? next
+            : _reactiveInMemoryFilter.InScope(QueryScope).CombineLatest(next, (first, second) => (Func<TRow, bool>)(row => first(row) && second(row)));
+        return new LiveTableQuery<TRow, TKey>(_table, _where, _inMemoryFilter, combined, _orders, _limit, _offset, _directSubset, _reactiveSubset, _explicitOrder, _reactiveWhere);
+    }
 
     private static Expression<Func<TRow, bool>>? CombineNullablePredicates(
         Expression<Func<TRow, bool>>? first,

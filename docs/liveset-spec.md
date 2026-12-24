@@ -396,8 +396,8 @@ query operators so `LiveQuery` automatically infers which tables or subset loads
 
 - **Table-head `Filter` (in-memory delegate) vs `Where` (expression pushdown + in-memory filter):**
   - Because C# cannot disambiguate `Func<TRow, bool>` and `Expression<Func<TRow, bool>>` overloads for lambdas on the same receiver, `ILiveTable<TRow, TKey>` splits them cleanly by name:
-    - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.
-    - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression, and `table.Where(IObservable<Expression<Func<TRow, bool>>?>)` / `LiveTableQuery.Where(IObservable<Expression<Func<TRow, bool>>?>)` for runtime-built reactive expression trees where `null` matches all rows) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), switches reactive subsets with stale-while-revalidate continuity, and **always** evaluates the full C# predicate in memory as well.
+    - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads, also on `LiveTableQuery`) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.
+    - `table.Where(Expression<Func<TRow, bool>>)` (plus 1–3 explicit `IObservable<TVar>` / `ReactiveVar<T>` expression overloads, also on `LiveTableQuery`, automatic detection of captured `ReactiveVar<T>.Value` reads inside the expression, and `table.Where(IObservable<Expression<Func<TRow, bool>>?>)` / `LiveTableQuery.Where(IObservable<Expression<Func<TRow, bool>>?>)` for runtime-built reactive expression trees where `null` matches all rows) inspects the expression tree, translates pushable clauses into a normalized `LiveSubset` (`LiveWhereNode`, `LiveOrderClause`, `Limit`, `Offset`), switches reactive subsets with stale-while-revalidate continuity, and **always** evaluates the full C# predicate in memory as well.
     - Past the table head (on `LiveStream<T, TKey>` and `IObservable<IChangeSet<T, TKey>>`), both `Where(Func<T, bool>)` and `Filter(Func<T, bool>)` remain pure in-memory operators.
   - `LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>` composes fluent `.Where(...)`, `.Filter(...)`, `.OrderBy(...)` / `.OrderByDescending(...)`, `.ThenBy(...)` / `.ThenByDescending(...)`, `.Limit(n)` (`.Take(n)`), and `.Offset(n)` (`.Skip(n)`).
   - **Direct `LiveSubset` AST queries, `.DynamicColumns(...)`, and `TrustSourceOrdering`:**
@@ -770,7 +770,7 @@ TanStack DB's `localOnlyCollectionOptions` and `localStorageCollectionOptions` a
 LiveSet's.
 
 - **`.Local(initialData)`** (core): a scoped source over rows held in memory. It sets the table's insert, update and
-  delete handlers, which apply the change to the local rows and publish it as the synced batch, so the overlay hands off
+  delete handlers (setting your own is an error, in any order: saved rows would be lost), which apply the change to the local rows and publish it as the synced batch, so the overlay hands off
   with no fence. An update applies its own `change` to the stored row (not `Modified`, which folds in other pending
   updates that may still roll back). The rows belong to the scope: a table releasing its source never ends them, only the
   scope's end does. An insert of an existing key or an update of a missing key fails the transaction; deleting a missing

@@ -102,13 +102,7 @@ public static class FetchLiveSetExtensions
         builder.Source(factory);
         if (refetchAfterMutations)
         {
-            builder.AfterConfigure(b =>
-            {
-                if (ReferenceEquals(b.Options.SourceFactory, factory))
-                {
-                    WrapHandlers(b);
-                }
-            });
+            builder.AfterConfigure(WrapHandlers);
         }
 
         return builder;

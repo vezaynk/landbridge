@@ -724,21 +724,14 @@ public sealed class FetchSourceTests
     }
 
     [Fact]
-    public async Task Fetch_OverriddenByLocal_DoesNotWrapHandlersWithRefetch()
+    public void Fetch_ThenAnotherConnector_IsRefused()
     {
-        var services = new ServiceCollection();
-        services.AddLiveSet()
+        var error = Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddLiveSet()
             .AddTable<Todo, int>(t => t.Id, t => t
                 .Fetch((_, _) => Task.FromResult<IEnumerable<Todo>>([]))
-                .Local([new Todo(1, "local")]));
+                .Local([new Todo(1, "local")])));
 
-        using var root = services.BuildServiceProvider();
-        using var scope = root.CreateScope();
-        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
-        using var cache = table.Connect().AsObservableCache();
-
-        await Within(table.Insert(new Todo(2, "second")).IsPersisted);
-        Assert.Equal(2, cache.Count);
+        Assert.Contains("already has a source", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

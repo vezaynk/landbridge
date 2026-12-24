@@ -44,8 +44,29 @@ public sealed class LiveIndexQuery<TRow, TKey> : LiveStream<TRow, TKey>
         return new LiveIndexQuery<TRow, TKey>(_matches.Where(predicate), Sources, _rowComparer, _order, _offset, _limit);
     }
 
-    /// <summary>The same as <see cref="Where"/>.</summary>
+    /// <summary>Keeps the rows that also match <paramref name="predicate"/> and a reactive parameter. It applies before the page is cut.</summary>
+    public LiveIndexQuery<TRow, TKey> Where<TVar>(IObservable<TVar> variable, Func<TRow, TVar, bool> predicate) =>
+        new(_matches.Where(variable, predicate), Sources, _rowComparer, _order, _offset, _limit);
+
+    /// <summary>Keeps the rows that also match <paramref name="predicate"/> and two reactive parameters. It applies before the page is cut.</summary>
+    public LiveIndexQuery<TRow, TKey> Where<T1, T2>((IObservable<T1> First, IObservable<T2> Second) variables, Func<TRow, T1, T2, bool> predicate) =>
+        new(_matches.Where(variables, predicate), Sources, _rowComparer, _order, _offset, _limit);
+
+    /// <summary>Keeps the rows that also match <paramref name="predicate"/> and three reactive parameters. It applies before the page is cut.</summary>
+    public LiveIndexQuery<TRow, TKey> Where<T1, T2, T3>((IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables, Func<TRow, T1, T2, T3, bool> predicate) =>
+        new(_matches.Where(variables, predicate), Sources, _rowComparer, _order, _offset, _limit);
+
+    /// <summary>The same as <see cref="Where(Func{TRow, bool})"/>.</summary>
     public LiveIndexQuery<TRow, TKey> Filter(Func<TRow, bool> predicate) => Where(predicate);
+
+    /// <summary>The same as <see cref="Where{TVar}(IObservable{TVar}, Func{TRow, TVar, bool})"/>.</summary>
+    public LiveIndexQuery<TRow, TKey> Filter<TVar>(IObservable<TVar> variable, Func<TRow, TVar, bool> predicate) => Where(variable, predicate);
+
+    /// <summary>The same as <see cref="Where{T1, T2}(ValueTuple{IObservable{T1}, IObservable{T2}}, Func{TRow, T1, T2, bool})"/>.</summary>
+    public LiveIndexQuery<TRow, TKey> Filter<T1, T2>((IObservable<T1> First, IObservable<T2> Second) variables, Func<TRow, T1, T2, bool> predicate) => Where(variables, predicate);
+
+    /// <summary>The same as <see cref="Where{T1, T2, T3}(ValueTuple{IObservable{T1}, IObservable{T2}, IObservable{T3}}, Func{TRow, T1, T2, T3, bool})"/>.</summary>
+    public LiveIndexQuery<TRow, TKey> Filter<T1, T2, T3>((IObservable<T1> First, IObservable<T2> Second, IObservable<T3> Third) variables, Func<TRow, T1, T2, T3, bool> predicate) => Where(variables, predicate);
 
     /// <summary>Orders the query ascending by <paramref name="keySelector"/> (replacing any previous order).</summary>
     public LiveIndexQuery<TRow, TKey> OrderBy<TProp>(Func<TRow, TProp> keySelector, IComparer<TProp>? comparer = null) =>
