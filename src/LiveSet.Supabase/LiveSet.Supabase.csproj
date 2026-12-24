@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Package.props" />
+  <PropertyGroup>
+    <RootNamespace>LiveSet.Supabase</RootNamespace>
+    <PackageId>LiveSet.Supabase</PackageId>
+    <Description>Supabase connector for LiveSet: snapshots and writes through PostgREST, live changes through Realtime postgres_changes, query subsets on demand, and optimistic writes handed over to the row the server returned.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageTags>supabase;postgrest;realtime;postgres;sync;reactive;liveset</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiveSet.Supabase.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.0" />
+  </ItemGroup>
+</Project>
