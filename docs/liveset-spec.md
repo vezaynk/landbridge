@@ -248,7 +248,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   mutation's kind. Local tables (§9.6) always provide their handlers.
 - **Persist the intent, not the row.** Because updates stack (§6.3), `Modified` can include another pending
   transaction's change that later fails. Handlers write only the fields their own mutation changes (for example
-  `api.SetDone(ctx.Key, ctx.Modified.Done)`), never `Modified` as a whole row. Documented prominently; a
+  `api.SetDone(ctx.Key, ctx.Row.Done)`), never `Modified` as a whole row. Documented prominently; a
   source-generated change diff that makes this automatic is a v1.1 candidate.
 - **Atomic batches, multi-table transactions, and actions.** `table.Batch(mutate, persist = null)` stages one or more
   mutations on a table as a single atomic `LiveTransaction`, persisted with `persist` when supplied, otherwise `OnBatch`
@@ -511,12 +511,13 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   `LiveStream`, `LiveIndex<TRow, TValue>`, `LiveIndexMatch<TRow, TValue>`, `ReactiveVar<T>`, `IObservable<T>`, DynamicData caches/lists, and observable status
   members such as `IsSyncedChanged` / `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when
   subscribed directly, whereas synchronous snapshot reads (`Value`, `IsSynced`, `PendingCount`, `Error`) warn unless
-  listed in `dependencies`, and so does reading a `LiveQuery` as a list (enumerating, indexing, LINQ), which reads its
-  `Items`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
+  listed in `dependencies`, and so does any use of a `LiveQuery` that reads its rows (all but a null check or a call to its
+  own methods), reported as its `Items`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
   parameters whose scope contains the binder and that are never reassigned are exempt too: they outlive its queries.
 - **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
   statement; a discard (`_ =`) is silent.
-- `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items`, `int Count`, `bool IsLoading` and `Exception? Error`. When
+- `LiveQuery<TView>` is an `IReadOnlyList<TView>` of its current rows and exposes the same rows as `Items` (a new instance
+  whenever they change), `int Count`, `bool IsLoading` and `Exception? Error`. When
   `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.
 - Every query overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`
   (§7.1). Projections usually produce a view type the table's row comparer doesn't cover, so the comparer is per query;
@@ -697,7 +698,7 @@ builder.Services.AddLiveSet()
             "todos", where: "owner_id = $1", whereParams: [context.User.GetUserId().ToString()], AppJson.Default.Todo))
         .OnUpdate(async ctx =>
         {
-            var result = await api.SetDone(ctx.Key, ctx.Modified.Done);                         // persist the intent
+            var result = await api.SetDone(ctx.Key, ctx.Row.Done);                         // persist the intent
             await ctx.WaitForTxAsync(result.TxId);
         }));
 ```
