@@ -45,7 +45,7 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     IObservable<IReadOnlySet<TKey>> PendingKeys { get; }
 
     /// <summary>
-    /// The optional keyed service name when registered via <see cref="LiveSetBuilder.AddTable{TRow, TKey}(string, Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}})"/>,
+    /// The optional keyed service name when registered via <see cref="LiveSetBuilder.AddTable{TRow, TKey}(string, Func{TRow, TKey}, Action{LiveTableBuilder{TRow, TKey}}, string)"/>,
     /// or <see langword="null"/> for an unnamed table.
     /// </summary>
     string? Name { get; }
