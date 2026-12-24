@@ -100,45 +100,13 @@ public sealed class RelayPairRegistry
                 pairCts.CancelAfter(TimeSpan.FromSeconds(15));
                 var producer = await slot.ProducerReady.Task.WaitAsync(pairCts.Token);
 
-                using var spliceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var p2c = PumpWebSocketsAsync(producer, ws, spliceCts.Token);
-                var c2p = PumpWebSocketsAsync(ws, producer, spliceCts.Token);
-
-                await Task.WhenAny(p2c, c2p);
-                await spliceCts.CancelAsync();
-                try
-                {
-                    await Task.WhenAll(p2c, c2p);
-                }
-                catch
-                {
-                    // Normal close
-                }
+                await TunnelSplice.RunAsync(SpliceEnd.Of(producer), SpliceEnd.Of(ws), ct);
             }
             finally
             {
                 slot.SpliceDone.TrySetResult();
                 _slots.TryRemove(tunnelId, out _);
             }
-        }
-    }
-
-    private static async Task PumpWebSocketsAsync(WebSocket source, WebSocket dest, CancellationToken ct)
-    {
-        var buf = new byte[32 * 1024];
-        while (!ct.IsCancellationRequested && source.State == WebSocketState.Open && dest.State == WebSocketState.Open)
-        {
-            var res = await source.ReceiveAsync(buf, ct);
-            if (res.MessageType == WebSocketMessageType.Close)
-            {
-                if (dest.State == WebSocketState.Open)
-                {
-                    await dest.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "peer closed", CancellationToken.None);
-                }
-                break;
-            }
-
-            await dest.SendAsync(buf.AsMemory(0, res.Count), res.MessageType, res.EndOfMessage, ct);
         }
     }
 
