@@ -70,8 +70,8 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
 @code { private string _search = ""; }
 ```
 
-(`LiveQuery`, `LiveRow` and `LiveValue` were `UseLiveQuery`, `UseLiveRow` and `UseLiveValue` up to 0.1.4; those names
-still work.)
+(Earlier versions had these methods with a `Use` prefix, such as `UseLiveQuery` and `UseReactiveVar`, and called
+`PrerenderSeed` `UsePersistedTable`; those names still work.)
 
 - `LiveQuery(table, order?, limit?)` and `LiveQuery(() => LiveStream, order?, limit?)` discover every table (or
   per-query subset load on `.OnDemand()` / `.Progressive()` tables) the query touches (`Where`, `Filter`, `Select`,
@@ -114,7 +114,7 @@ Call `PrerenderSeed(table)` (or `LiveSeedState.Persist(this, table)` from compon
 `@rendermode` sits on a child) before any query over the table. Each registration is bound to that component and its
 render mode, so each persisting callback writes only the tables that component opted into. While prerendering, the
 table's seed is persisted with `PersistentComponentState`; on the interactive side it is offered to the table
-(`TrySeed`) before the table connects. Rows are serialized through the table's `Persist(JsonTypeInfo)` contract.
+(`TrySeed`) before the table connects. Rows are serialized through the table's `PrerenderSeed(JsonTypeInfo)` contract.
 `PersistentComponentState`'s public API is JSON-only, so the seed travels as a JSON string (a built-in converter, no
 reflection over app types), making `PrerenderSeed` and `LiveSeedState.Persist` trim- and AOT-safe with no
 `[RequiresUnreferencedCode]` / `[RequiresDynamicCode]` warnings. When a client disables reflection-based

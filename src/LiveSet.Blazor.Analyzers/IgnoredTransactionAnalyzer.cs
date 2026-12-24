@@ -20,7 +20,7 @@ public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
     public static readonly DiagnosticDescriptor Rule = new(
         id: DiagnosticId,
         title: "Ignored LiveSet transaction",
-        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await its IsPersisted, or discard it with '_ ='",
+        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await its WaitForPersistAsync(), or discard it with '_ ='",
         category: "LiveSet.Blazor",
         defaultSeverity: DiagnosticSeverity.Info,
         isEnabledByDefault: true,

@@ -131,7 +131,7 @@ builder.Services.AddLiveSet()
       .AddTable<Issue, Guid>("archive", i => i.Id, t => t.Fetch(...));
   ```
   Inject with `[FromKeyedServices("inbox")] ILiveTable<Issue, Guid>` (or `tx.Table<Issue, Guid>("inbox")` inside transactions). `table.Name` exposes the registered name.
-- **Column Name Resolution (`.JsonContract`, `.Persist`, `.Column`, `.KeyColumn`):**
+- **Column Name Resolution (`.JsonContract`, `.PrerenderSeed`, `.Column`, `.KeyColumn`):**
   - When pushing `LiveSubset` queries to a backend, LiveSet resolves C# properties to wire/database column names in this order:
     1. Explicit `.Column(x => x.UpdatedAt, "updated_at")` mapping.
     2. `[JsonPropertyName]` metadata from `.JsonContract(AppJson.Default.Issue)` or `.PrerenderSeed(AppJson.Default.Issue)` (or the connector's own `JsonTypeInfo<TRow>`, such as `ShapeDefinition.TypeInfo`).
