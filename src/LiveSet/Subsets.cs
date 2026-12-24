@@ -50,14 +50,23 @@ public sealed class LiveSubsetOptions
 public sealed record LiveUntranslatedFragment(Expression Expression, string Reason);
 
 /// <summary>
-/// Thrown when <see cref="LiveSubsetOptions.Strict"/> is enabled and a table-head <c>Where</c> or <c>OrderBy</c>
-/// contains an expression fragment that cannot be pushed down to the sync source.
+/// Thrown when <see cref="LiveSubsetOptions.Strict"/> is enabled and a part of a query cannot be pushed down to the sync
+/// source: a fragment of a table-head <c>Where</c> or <c>OrderBy</c>, or a <c>Limit</c>, <c>Offset</c>, <c>Watch</c> or
+/// join that needs a key the source can use.
 /// </summary>
 public sealed class LiveSubsetTranslationException : NotSupportedException
 {
     /// <summary>Creates the exception for <paramref name="fragment"/> and <paramref name="reason"/>.</summary>
     public LiveSubsetTranslationException(Expression fragment, string reason)
-        : base($"Cannot translate expression '{fragment}' to a pushed-down LiveSubset ({reason}). Use table.Filter(...) for in-memory-only C# predicates, or disable strict mode to broaden conservatively.")
+        : this(fragment, reason, isCondition: true)
+    {
+    }
+
+    /// <summary>Only a condition can move to <c>Filter</c>. For an order, a limit or a key, the reason says what to do.</summary>
+    internal LiveSubsetTranslationException(Expression fragment, string reason, bool isCondition)
+        : base($"Cannot translate expression '{fragment}' to a pushed-down LiveSubset ({reason}). " + (isCondition
+            ? "Use table.Filter(...) for in-memory-only C# predicates, or disable strict mode to broaden conservatively."
+            : "Disable strict mode to load more rows and do this part in memory."))
     {
         ArgumentNullException.ThrowIfNull(fragment);
         ArgumentNullException.ThrowIfNull(reason);
