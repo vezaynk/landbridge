@@ -86,7 +86,7 @@ public static class CircuitSimulationBenchmark
                 static r => r.Id,
                 t => t.Fetch(
                         (_, _) => Task.FromResult<IEnumerable<PublicWorkItem>>(publicRows),
-                        refetchAfterMutations: false)
+                        o => o.RefreshAfterMutations = false)
                     .Public()
                     .FenceTimeout(TimeSpan.FromMinutes(2)))
             .AddTable<UserNotification, Guid>(
@@ -99,7 +99,7 @@ public static class CircuitSimulationBenchmark
                         IEnumerable<UserNotification> rows = DatasetGenerator.CreateUserNotifications(userId, idx, userRowsPerCircuit);
                         return Task.FromResult(rows);
                     },
-                    refetchAfterMutations: false));
+                    o => o.RefreshAfterMutations = false));
 
         await using var provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
@@ -1071,10 +1071,10 @@ public static class CircuitSimulationBenchmark
             .AddBlazor()
             .AddTable<PublicWorkItem, Guid>(
                 static r => r.Id,
-                t => t.Fetch((_, _) => Task.FromResult<IEnumerable<PublicWorkItem>>(rows), refetchAfterMutations: false).Public())
+                t => t.Fetch((_, _) => Task.FromResult<IEnumerable<PublicWorkItem>>(rows), o => o.RefreshAfterMutations = false).Public())
             .AddTable<UserNotification, Guid>(
                 static n => n.Id,
-                t => t.Fetch((_, _) => Task.FromResult<IEnumerable<UserNotification>>(DatasetGenerator.CreateUserNotifications("u0", 0, 10)), refetchAfterMutations: false));
+                t => t.Fetch((_, _) => Task.FromResult<IEnumerable<UserNotification>>(DatasetGenerator.CreateUserNotifications("u0", 0, 10)), o => o.RefreshAfterMutations = false));
 
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
