@@ -9,7 +9,7 @@ internal static class LiveSetRegistration
     {
         services.TryAddSingleton(_ => new LiveSetContainer());
         services.TryAddSingleton(TimeProvider.System);
-        services.TryAddScoped(_ => new LiveScope());
+        services.TryAddScoped(sp => new LiveScope { Log = LiveSetLog.Create(sp) });
         services.TryAddScoped<ILiveUser>(_ => new AnonymousLiveUser());
         services.TryAddScoped<ILiveContext>(sp => new ComposedLiveContext(
             sp.GetRequiredService<ILiveUser>(),

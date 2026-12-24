@@ -367,6 +367,8 @@ public sealed class LiveDraftTransaction : IDisposable
         _abortCts = CancellationTokenSource.CreateLinkedTokenSource(scopeToken);
         Transaction = new LiveTransaction(LiveSequence.Next(), time.GetUtcNow())
         {
+            Log = scope.Log,
+            Operation = "ILiveTransactions.BeginDraft(...)",
             IsMultiTable = true,
         };
         Transaction.SetState(LiveTransactionState.Pending);
@@ -428,7 +430,10 @@ public sealed class LiveDraftTransaction : IDisposable
             try
             {
                 builder = new LiveTransactionRunner.Builder(_services);
-                mutate(builder);
+                using (_scope.BeginCollecting("LiveDraftTransaction.Mutate(...)"))
+                {
+                    mutate(builder);
+                }
             }
             finally
             {
@@ -1313,7 +1318,13 @@ public static class LiveBatchExtensions
         }
 
         var collector = new SingleTableBatchCollector<TRow, TKey>(target.KeySelector);
-        mutate(collector);
+        var scope = (table as ILiveScopedTable)?.Scope;
+        scope?.ThrowIfCollecting($"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>.Batch(...)");
+        using (scope?.BeginCollecting("Batch(...)"))
+        {
+            mutate(collector);
+        }
+
         return target.ExecuteBatch(collector.Operations, persist);
     }
 
@@ -1435,6 +1446,7 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
     private static readonly ClaimsPrincipal Anonymous = new(new ClaimsIdentity());
     private readonly CancellationTokenSource _scopeCts = new();
     private readonly LiveScope _scope = scope;
+    private const string ExecuteOperation = "ILiveTransactions.Execute(...)";
     private bool _disposed;
 
     /// <summary>The scope's gate, the same instance the scope's tables use.</summary>
@@ -1473,13 +1485,27 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
 
     public LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null)
     {
+        _scope.ThrowIfCollecting(ExecuteOperation);
+        return ExecuteAs(ExecuteOperation, mutate, persist);
+    }
+
+    /// <summary><see cref="Execute"/> for a caller that may nest: a paced call made inside another's callback joins its run.</summary>
+    internal LiveTransaction ExecuteAs(string operation, Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist)
+    {
         ArgumentNullException.ThrowIfNull(mutate);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var builder = new Builder(services);
-        mutate(builder);
+        using (_scope.BeginCollecting(operation))
+        {
+            mutate(builder);
+        }
 
-        var transaction = new LiveTransaction(LiveSequence.Next(), time.GetUtcNow());
+        var transaction = new LiveTransaction(LiveSequence.Next(), time.GetUtcNow())
+        {
+            Log = _scope.Log,
+            Operation = operation,
+        };
         if (builder.Plans.Count == 0 && persist is null)
         {
             transaction.TryComplete();

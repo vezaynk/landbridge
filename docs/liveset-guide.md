@@ -171,7 +171,7 @@ What happens under the hood:
    ```
 2. **Subset translation:** Supported fragments (`==`, `!=`, relational `<`, `<=`, `>`, `>=` on numeric, temporal, `bool`, and `Guid` types, `null` checks, `&&`, `||`, `!`, `bool` members, `string.StartsWith`/`Contains`/`EndsWith`/`Equals`, and `collection.Contains(i.Col)`) normalize into a structural `LiveSubset` value record. Relational `<`, `<=`, `>`, `>=` comparisons on `string`, `char`, `enum`, `float`, and `double` broaden conservatively and evaluate in memory so database collation, enum representation, or IEEE 754 `NaN` differences never drop matching rows (equality `==`/`!=` still pushes down).
 3. **Conservative broadening vs. Strict mode:** If part of a `Where` expression calls a custom C# helper method that cannot be pushed down, LiveSet safely broadens the pushed-down `LiveSubset` (for example, dropping the untranslatable `AND` conjunct from the server request) and enforces the full C# predicate in memory.
-   - Set `o.OnUntranslated = frag => logger.LogDebug(...)` in `.OnDemand(o => ...)` to log broadened fragments.
+   - Each such fragment is logged once as a warning (category `LiveSet`). Set `o.OnUntranslated = frag => ...` in `.OnDemand(o => ...)` to handle it yourself instead, or use `Filter(...)` if filtering in memory is intended.
    - Set `o.Strict = true` to throw `LiveSubsetTranslationException` whenever a `Where` or `OrderBy` fragment cannot be pushed down.
    - String and `enum` `OrderBy` clauses default to client-side sorting because database collations can differ from .NET ordinal/culture sorting; set `o.TrustSourceOrdering = true` to push string/enum `ORDER BY` and `LIMIT`/`OFFSET` slices to your source.
 
@@ -327,6 +327,8 @@ LiveTransaction tx3 = issues.Delete(issueId);
 await tx2.IsPersisted; // optional: await server confirmation + fence handoff
 ```
 
+If saving fails, the change is rolled back and `IsPersisted` faults. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx.IsPersisted` throws it. The analyzer suggests this (`LIVESET002`) where a transaction is ignored; `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
+
 **Why `Update` takes `Func<TRow, TRow>` instead of a replacement row:**
 1. While `tx2` is in flight to your server, a real-time batch may arrive updating `issue.Title`. LiveSet replays your lambda against the newly synced row so `EffectiveRow` has *both* the server's new `Title` and your pending `Priority + 1`.
 2. Inside your `OnUpdate(ctx => ...)` handler, persist the **intent** (e.g., `PATCH /issues/{id}` with `{ priority: ctx.Modified!.Priority }`) rather than overwriting every column of the database row with `ctx.Modified`, because `ctx.Modified` reflects all currently pending optimistic mutations on that key.
@@ -372,6 +374,8 @@ var tx = transactions.Execute(
             ctx.WaitForTxAsync(auditEntries, result.TxId));
     });
 ```
+
+Make every change through the callback's argument (`b.Update(issues, …)`). Calling `issues.Update(…)` directly in the callback would save on its own, outside the transaction, so it throws.
 
 > **Local & BrowserStorage cross-table transactions:** When every table mutated in `transactions.Execute(b => ...)` (or `transactions.BeginDraft()`) uses `.Local()` or `LiveSet.BrowserStorage`, you can omit `persist:` — LiveSet automatically runs a two-phase local commit across all touched tables and rolls all of them back if any store save fails.
 
@@ -469,7 +473,8 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 
 <input @bind="_search.Value" @bind:event="oninput" />
 
-@if (_answers is null or { IsLoading: true }) { <p>Loading…</p> }
+@if (_answers?.Error is { } error) { <p>Couldn't load: @error.Message</p> }
+else if (_answers is null or { IsLoading: true }) { <p>Loading…</p> }
 else { @foreach (var answer in _answers.Items) { <AnswerRow Answer="answer" /> } }
 
 @code {
@@ -491,6 +496,7 @@ else { @foreach (var answer in _answers.Items) { <AnswerRow Answer="answer" /> }
 - `OnParametersSet` runs often, but the query is only rebuilt when `dependencies` changes. Otherwise the call returns the same query.
 - What the user changes inside the component goes in a `ReactiveVar` field: the rows update without restarting the query.
 - Queries re-render the component when their result changes, and end when the component is disposed.
+- Check `Error` before `IsLoading`: a query whose first load fails keeps `IsLoading` set, because it has nothing to show and the source may still recover.
 - The `null` check matters if the component also has an `OnInitializedAsync` that awaits something: Blazor then renders once before `OnParametersSet` runs.
 
 **Shorthand: query in the markup.** The same methods can be called while rendering. Every render makes the call again, and LiveSet recognises it by its place in the source and returns the same query. `UseReactiveVar(_search)` does the same for a plain field or parameter.
@@ -537,7 +543,8 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 ```csharp
 var runId = _runId;
 var answers = LiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
-if (answers.IsLoading) { /* spinner */ }
+if (answers.Error is { } error) { /* message */ }
+else if (answers.IsLoading) { /* spinner */ }
 ```
 
 **Using both in one query.** They combine: `dependencies` for the record being viewed, a `ReactiveVar` for what the user adjusts within it. Switching runs shows the spinner; typing in the search box keeps the current rows until the new ones arrive.

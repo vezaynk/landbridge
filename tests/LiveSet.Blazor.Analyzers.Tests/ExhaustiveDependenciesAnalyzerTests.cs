@@ -2071,7 +2071,7 @@ public sealed class ExhaustiveDependenciesAnalyzerTests
         return source.Substring(span.Start, span.Length);
     }
 
-    private static ImmutableArray<MetadataReference> BuildMetadataReferences()
+    internal static ImmutableArray<MetadataReference> BuildMetadataReferences()
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 

@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Microsoft.Extensions.Logging;
 
 namespace LiveSet;
 
@@ -46,10 +47,16 @@ public sealed class LiveTransaction
     /// <summary>Current state.</summary>
     public LiveTransactionState State => (LiveTransactionState)Volatile.Read(ref _state);
 
-    /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>.</summary>
+    /// <summary>Completes when persisted; faults with the handler's exception, <see cref="TimeoutException"/> or <see cref="LiveContextChangedException"/>. A failure is also logged as a warning, for a caller that doesn't look.</summary>
     public Task IsPersisted => _persisted.Task;
 
     internal void SetState(LiveTransactionState state) => Volatile.Write(ref _state, (int)state);
+
+    /// <summary>Where a failure is logged, or <see langword="null"/> for one reported elsewhere (a draft's steps).</summary>
+    internal ILogger? Log { get; init; }
+
+    /// <summary>What the caller called, for the log.</summary>
+    internal string? Operation { get; init; }
 
     internal bool IsMultiTable { get; set; }
 
@@ -94,10 +101,7 @@ public sealed class LiveTransaction
             _onAborted?.Invoke(effective, initiatingParticipant);
         }
 
-        if (_persisted.TrySetException(effective))
-        {
-            _ = _persisted.Task.Exception;
-        }
+        Fault(effective);
     }
 
     /// <summary>Moves to <see cref="LiveTransactionState.Completed"/> unless already completed or failed.</summary>
@@ -110,13 +114,24 @@ public sealed class LiveTransaction
         var transitioned = TryFinish(LiveTransactionState.Failed);
         CancelPersistence();
         var effective = Volatile.Read(ref _abortError) ?? error;
-        if ((transitioned || State == LiveTransactionState.Failed) && _persisted.TrySetException(effective))
+        return (transitioned || State == LiveTransactionState.Failed) && Fault(effective);
+    }
+
+    private bool Fault(Exception error)
+    {
+        if (!_persisted.TrySetException(error))
         {
-            _ = _persisted.Task.Exception;
-            return true;
+            return false;
         }
 
-        return false;
+        // Observed here: a caller may ignore the task, so the failure is logged instead.
+        _ = _persisted.Task.Exception;
+        if (Log is { } log)
+        {
+            LiveSetLog.TransactionFailed(log, Operation, Id, error);
+        }
+
+        return true;
     }
 
     private bool TryFinish(LiveTransactionState final)

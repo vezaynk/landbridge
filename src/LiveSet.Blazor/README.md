@@ -26,7 +26,8 @@ Keep each query in a field and create it in `OnInitialized`, or in `OnParameters
 @inject ILiveTable<Todo, Guid> Todos
 
 <input @bind="_search.Value" @bind:event="oninput" />
-@if (_todos is null or { IsLoading: true }) { <p>Loading…</p> }
+@if (_todos?.Error is { } error) { <p>Couldn't load: @error.Message</p> }
+else if (_todos is null or { IsLoading: true }) { <p>Loading…</p> }
 else { @foreach (var todo in _todos.Items) { <TodoRow Todo="todo" /> } }
 
 @code {
@@ -60,7 +61,8 @@ markup, hook style, where every render's call returns the same query:
             .LeftJoin(Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
         order: LiveOrder.By(((Todo Todo, string? ProjectName) v) => v.Todo.Title));
 }
-@if (todos.IsLoading) { <p>Loading…</p> }
+@if (todos.Error is { } error) { <p>Couldn't load: @error.Message</p> }
+else if (todos.IsLoading) { <p>Loading…</p> }
 else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName="row.ProjectName" /> } }
 @code { private string _search = ""; }
 ```
@@ -76,6 +78,8 @@ still work.)
 - `UseReactiveVar(value)` turns component parameters or state into a call-site-scoped `ReactiveVar<T>` with no
   `OnParametersSet` or `Dispose` boilerplate.
 - `UsePacedMutations(transactions, onMutate, persist, strategy)` creates a component-lifetime `LivePacedMutations<TInput>` (`Debounce`, `Throttle`, `Queue`) that updates callbacks across renders and flushes pending edits on unmount.
+- **Ignored transactions (`LIVESET002`, a suggestion).** Points out a mutation whose `LiveTransaction` is dropped: if saving
+  fails, the change disappears without the user seeing why. Use `TrackMutation(...)`, or `_ =` if that is intended.
 - **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
   `LiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue`
   (`value`, `initial`) and warns

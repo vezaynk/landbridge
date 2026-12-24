@@ -29,7 +29,8 @@ public sealed class LiveSubsetOptions
 
     /// <summary>
     /// Optional diagnostic callback invoked whenever a fragment of a table-head <c>Where</c> or <c>OrderBy</c> expression
-    /// cannot be pushed down and is broadened conservatively for in-memory evaluation.
+    /// cannot be pushed down and is broadened conservatively for in-memory evaluation. When not set (and
+    /// <see cref="Strict"/> is off), each such fragment is logged once as a warning.
     /// </summary>
     public Action<LiveUntranslatedFragment>? OnUntranslated { get; set; }
 

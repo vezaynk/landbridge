@@ -513,6 +513,8 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   subscribed directly, whereas synchronous snapshot reads (`Value`, `IsSynced`, `PendingCount`, `Error`) warn unless
   listed in `dependencies`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
   parameters whose scope contains the binder and that are never reassigned are exempt too: they outlive its queries.
+- **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
+  statement; a discard (`_ =`) is silent.
 - `LiveQuery<TView>` exposes `IReadOnlyList<TView> Items`, `int Count`, `bool IsLoading` and `Exception? Error`. When
   `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.
 - Every query overload takes an optional `IEqualityComparer<TView>? comparer` for the post-projection `DistinctRecords`
@@ -526,6 +528,10 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   parameter changes. When `order` is omitted on `LiveQuery`, it automatically inherits `LiveStream.Order` from fluent
   `OrderBy` / `ThenBy` clauses.
 - `LiveRow` binds a single key via `Watch(key)` and exposes `Value`, `HasValue`, `IsLoading` and `Error`.
+- **Failures are logged** under the category `LiveSet`, from the thread pool and never under the scope's gate: a rolled
+  back transaction, a table or on-demand query that can't load, the first failed refresh of an outage, a filter fragment
+  the source can't run (once per fragment), and a signed-in user ignored because `AddBlazor()` is missing. Deliberate
+  rollbacks (a discarded draft, a context switch, a requested cancellation) are `Debug`.
 - `TrackMutation` observes `LiveTransaction.IsPersisted` without `async void`, surfacing the latest fault in
   `MutationError` (cleared by newer settled mutations or `ClearMutationError()`).
 - `LiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)

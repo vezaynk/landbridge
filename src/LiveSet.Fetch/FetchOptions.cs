@@ -46,7 +46,10 @@ public sealed class LiveFetchOptions
     /// </summary>
     public bool RevalidateSeed { get; set; } = true;
 
-    /// <summary>Called when a poll or refetch fails while <see cref="KeepStaleOnPollError"/> keeps the stale rows.</summary>
+    /// <summary>
+    /// Called when a poll or refetch fails while <see cref="KeepStaleOnPollError"/> keeps the stale rows. When not set,
+    /// the first failure of an outage is logged as a warning.
+    /// </summary>
     public Action<Exception>? OnPollError { get; set; }
 
     /// <summary>Polls while the table is in use.</summary>

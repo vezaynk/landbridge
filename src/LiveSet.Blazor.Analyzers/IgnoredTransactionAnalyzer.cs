@@ -1,0 +1,63 @@
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace LiveSet.Blazor.Analyzers;
+
+/// <summary>
+/// Reports <c>LIVESET002</c> when the <c>LiveTransaction</c> a mutation returns is ignored: if the save fails, the change
+/// disappears from the screen and the component can't say why. Assigning it to a discard (<c>_ = table.Update(...)</c>)
+/// says that is intended.
+/// </summary>
+[DiagnosticAnalyzer(LanguageNames.CSharp)]
+public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
+{
+    /// <summary>Diagnostic ID for ignored transactions.</summary>
+    public const string DiagnosticId = "LIVESET002";
+
+    /// <summary>Descriptor for <c>LIVESET002</c>.</summary>
+    public static readonly DiagnosticDescriptor Rule = new(
+        id: DiagnosticId,
+        title: "Ignored LiveSet transaction",
+        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await its IsPersisted, or discard it with '_ ='",
+        category: "LiveSet.Blazor",
+        defaultSeverity: DiagnosticSeverity.Info,
+        isEnabledByDefault: true,
+        description: "A mutation shows at once and is rolled back if saving it fails. The transaction it returns is the only way for the component to learn of the failure (it is also logged).");
+
+    /// <inheritdoc />
+    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(Rule);
+
+    /// <inheritdoc />
+    public override void Initialize(AnalysisContext context)
+    {
+        if (context is null) { throw new ArgumentNullException(nameof(context)); }
+
+        context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.Analyze | GeneratedCodeAnalysisFlags.ReportDiagnostics);
+        context.EnableConcurrentExecution();
+        context.RegisterCompilationStartAction(static start =>
+        {
+            if (start.Compilation.GetTypeByMetadataName("LiveSet.LiveTransaction") is not { } transaction)
+            {
+                return;
+            }
+
+            start.RegisterOperationAction(
+                operation =>
+                {
+                    var expression = ((IExpressionStatementOperation)operation.Operation).Operation;
+                    if (expression is IConditionalAccessOperation conditional)
+                    {
+                        expression = conditional.WhenNotNull;
+                    }
+
+                    if (expression is IInvocationOperation call && SymbolEqualityComparer.Default.Equals(call.Type, transaction))
+                    {
+                        operation.ReportDiagnostic(Diagnostic.Create(Rule, call.Syntax.GetLocation(), call.TargetMethod.Name));
+                    }
+                },
+                OperationKind.ExpressionStatement);
+        });
+    }
+}

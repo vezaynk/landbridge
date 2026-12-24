@@ -19,7 +19,8 @@ namespace LiveSet.Blazor;
 /// @inherits LiveComponentBase
 /// @inject ILiveTable&lt;Todo, Guid&gt; Todos
 /// &lt;input @bind="_search.Value" @bind:event="oninput" /&gt;
-/// @if (_todos is null or { IsLoading: true }) { &lt;p&gt;Loading…&lt;/p&gt; }
+/// @if (_todos?.Error is { } error) { &lt;p&gt;Couldn't load: @error.Message&lt;/p&gt; }
+/// else if (_todos is null or { IsLoading: true }) { &lt;p&gt;Loading…&lt;/p&gt; }
 /// else { @foreach (var todo in _todos.Items) { &lt;TodoRow Todo="todo" /&gt; } }
 /// @code {
 ///     [Parameter] public Guid ProjectId { get; set; }
@@ -50,7 +51,13 @@ public abstract partial class LiveComponentBase : ComponentBase, IDisposable
         get
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return _binder ??= new LiveBinder(InvokeAsync, StateHasChanged);
+            if (_binder is null)
+            {
+                IgnoredSignIn.Check(Services);
+                _binder = new LiveBinder(InvokeAsync, StateHasChanged);
+            }
+
+            return _binder;
         }
     }
 

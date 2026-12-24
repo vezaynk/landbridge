@@ -22,6 +22,10 @@
         <input class="new-todo" placeholder="What needs to be done?" autofocus
                @ref="_newTodo" @bind="_newTitle" @bind:event="oninput" @onkeydown="OnNewTodoKeyDown" />
     </header>
+    @if (MutationError is { } error)
+    {
+        <p role="alert">Couldn't save: @error.Message</p>
+    }
     @if (all.Count > 0)
     {
         <section class="main">
@@ -71,31 +75,31 @@
         _newTitle = "";
         if (title.Length > 0)
         {
-            Todos.Insert(new Todo(Guid.CreateVersion7(), title, false, DateTimeOffset.UtcNow));
+            TrackMutation(Todos.Insert(new Todo(Guid.CreateVersion7(), title, false, DateTimeOffset.UtcNow)));
         }
     }
 
     private void ToggleAll(IReadOnlyList<Todo> todos, bool completed) =>
-        Todos.Batch(batch =>
+        TrackMutation(Todos.Batch(batch =>
         {
             foreach (var todo in todos.Where(t => t.Completed != completed))
             {
                 batch.Update(todo.Id, t => t with { Completed = completed });
             }
-        });
+        }));
 
-    private void Toggle(Todo todo) => Todos.Update(todo.Id, t => t with { Completed = !t.Completed });
+    private void Toggle(Todo todo) => TrackMutation(Todos.Update(todo.Id, t => t with { Completed = !t.Completed }));
 
-    private void Rename((Todo Todo, string Title) edit) => Todos.Update(edit.Todo.Id, t => t with { Title = edit.Title });
+    private void Rename((Todo Todo, string Title) edit) => TrackMutation(Todos.Update(edit.Todo.Id, t => t with { Title = edit.Title }));
 
-    private void Destroy(Todo todo) => Todos.Delete(todo.Id);
+    private void Destroy(Todo todo) => TrackMutation(Todos.Delete(todo.Id));
 
     private void ClearCompleted(IReadOnlyList<Todo> todos) =>
-        Todos.Batch(batch =>
+        TrackMutation(Todos.Batch(batch =>
         {
             foreach (var todo in todos.Where(t => t.Completed))
             {
                 batch.Delete(todo.Id);
             }
-        });
+        }));
 }

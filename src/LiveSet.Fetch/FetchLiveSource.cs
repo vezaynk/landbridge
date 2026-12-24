@@ -432,6 +432,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
 
     // A pull is running whose result every current subscriber will get (success or failure). Guarded by _gate.
     private bool _fetching;
+    private bool _refreshFailureLogged;
     private SyncLifecycle _lifecycle = new SyncLifecycle.NotStarted();
 
     public FetchLiveSync(
@@ -1307,6 +1308,7 @@ internal sealed class FetchLiveSync<TRow, TKey>
 
                 snapshot = MergeAndPruneDirectWritesUnderGate(start, rows, out wakeForFollowUp);
                 _syncedRows = snapshot;
+                _refreshFailureLogged = false;
                 _deliveringStart = start;
                 observers = [.. _observers];
             }
@@ -1413,7 +1415,16 @@ internal sealed class FetchLiveSync<TRow, TKey>
 
             try
             {
-                _options.OnPollError?.Invoke(error);
+                if (_options.OnPollError is { } onPollError)
+                {
+                    onPollError(error);
+                }
+                else if (!_refreshFailureLogged)
+                {
+                    // Once per outage: nothing else shows that the rows are getting old.
+                    _refreshFailureLogged = true;
+                    LiveSetLog.RefreshFailed(LiveSetLog.Create(_request().Services), $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>", error);
+                }
             }
             catch (Exception)
             {

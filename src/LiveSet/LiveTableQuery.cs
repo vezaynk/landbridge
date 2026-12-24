@@ -2742,6 +2742,11 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
                 observers = [.. _errorObservers];
             }
 
+            if (error is not null)
+            {
+                LiveSetLog.TableFailed(table.Scope.Log, $"A query on ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>", error);
+            }
+
             foreach (var o in observers)
             {
                 o.OnNext(error);
