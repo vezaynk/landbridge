@@ -1,3 +1,4 @@
+using LiveSet.Postgrest;
 using static LiveSet.LiveWhereNode;
 
 namespace LiveSet.Supabase.Tests;

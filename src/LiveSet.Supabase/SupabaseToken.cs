@@ -1,6 +1,7 @@
 using System.Buffers.Text;
 using System.Text;
 using System.Text.Json;
+using LiveSet.Postgrest;
 
 namespace LiveSet.Supabase;
 
@@ -15,7 +16,7 @@ internal sealed class SupabaseToken
         Value = value;
         Subject = subject;
         Claims = claims;
-        Sequence = SupabaseClock.Next();
+        Sequence = PostgrestClock.Next();
     }
 
     public static SupabaseToken Anonymous { get; } = new(null, "anonymous", string.Empty);

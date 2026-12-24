@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>LiveSet.Postgrest.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.0.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+    <Using Include="LiveSet.Postgrest.Tests" />
+    <Using Include="LiveSet.Supabase.Tests" />
+    <Compile Include="..\LiveSet.Supabase.Tests\FakeSupabase.cs;..\LiveSet.Supabase.Tests\FakeFilter.cs;..\LiveSet.Supabase.Tests\RandomFilters.cs" LinkBase="Shared" />
+    <Compile Include="..\LiveSet.Tests\LogCapture.cs" Link="LogCapture.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\LiveSet.Postgrest\LiveSet.Postgrest.csproj" />
+  </ItemGroup>
+</Project>

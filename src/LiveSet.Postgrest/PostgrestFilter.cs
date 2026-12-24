@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
-namespace LiveSet.Supabase;
+namespace LiveSet.Postgrest;
 
 /// <summary>
 /// Writes a <see cref="LiveWhereNode"/> in PostgREST's logic syntax (<c>and=(a.eq."x",or(b.is.null,b.gt."3"))</c>). What
@@ -66,6 +66,10 @@ internal static class PostgrestFilter
 
     public static string In(string column, IEnumerable<string> values) =>
         $"{Column(column)}.in.({string.Join(',', values.Select(Quote))})";
+
+    /// <summary>The rows with these keys.</summary>
+    public static string Keys(string column, IReadOnlyList<string> keys) =>
+        keys.Count == 1 ? $"{Column(column)}.eq.{Quote(keys[0])}" : In(column, keys);
 
     private static Rendered Node(LiveWhereNode node, JsonTypeInfo? contract)
     {

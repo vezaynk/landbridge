@@ -2,10 +2,10 @@ using System.Buffers;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
-namespace LiveSet.Supabase;
+namespace LiveSet.Postgrest;
 
 /// <summary>Reads and writes rows and keys with the app's JSON contract, whose property names are the column names.</summary>
-internal sealed class SupabaseRowContract<TRow, TKey>
+internal sealed class PostgrestRowContract<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
@@ -13,7 +13,7 @@ internal sealed class SupabaseRowContract<TRow, TKey>
     private readonly HashSet<string> _writable = new(StringComparer.Ordinal);
     private readonly List<string> _required = [];
 
-    public SupabaseRowContract(JsonTypeInfo<TRow> rowInfo, string keyColumn, IReadOnlySet<string> readOnlyColumns)
+    public PostgrestRowContract(JsonTypeInfo<TRow> rowInfo, string keyColumn, IReadOnlySet<string> readOnlyColumns)
     {
         RowInfo = rowInfo;
         KeyColumn = keyColumn;
@@ -114,7 +114,7 @@ internal sealed class SupabaseRowContract<TRow, TKey>
     /// <summary>The key a returned row holds, exactly as the server wrote it.</summary>
     public string KeyText(JsonElement row) => row.TryGetProperty(KeyColumn, out var key)
         ? Text(key)
-        : throw new SupabaseException($"The server's rows have no '{KeyColumn}' column, which is the key of {typeof(TRow).Name}.");
+        : throw new PostgrestException($"The server's rows have no '{KeyColumn}' column, which is the key of {typeof(TRow).Name}.");
 
     /// <summary>The columns of a new row.</summary>
     public Dictionary<string, JsonElement> InsertColumns(TRow row)

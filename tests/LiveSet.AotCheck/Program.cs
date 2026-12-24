@@ -7,6 +7,7 @@ using LiveSet.Blazor;
 using LiveSet.BrowserStorage;
 using LiveSet.Fetch;
 using LiveSet.ElectricSql;
+using LiveSet.Postgrest;
 using LiveSet.Supabase;
 using LiveSet.Testing;
 using Microsoft.AspNetCore.Builder;
@@ -31,8 +32,13 @@ services.AddScoped(_ => new ComponentStatePersistenceManager(NullLogger<Componen
 services.AddScoped(sp => sp.GetRequiredService<ComponentStatePersistenceManager>().State);
 services.AddElectricSql(options => options.BaseUri = new Uri("http://127.0.0.1:9"));
 services.AddHttpClient(SupabaseLiveSetExtensions.HttpClientName).ConfigurePrimaryHttpMessageHandler(static () => new AotPostgrest());
+services.AddHttpClient(PostgrestLiveSetExtensions.HttpClientName).ConfigurePrimaryHttpMessageHandler(static () => new AotPostgrest());
 services.AddLiveSet()
     .AddBlazor()
+    .AddPostgrest(o => o.Url = new Uri("http://127.0.0.1:9"))
+    .AddTable<SupabaseItem, Guid>("postgrest", row => row.Id, table => table
+        .Postgrest("items", AotJson.Default.SupabaseItem, o => o.ReadOnlyColumns(row => row.Version))
+        .OnDemand())
     .AddSupabase(o =>
     {
         // No server: the rows are read without a live subscription.
@@ -280,9 +286,13 @@ using (var pullCache = pulled.Connect().AsObservableCache())
     }
 }
 
-var supabaseItems = scope.ServiceProvider.GetRequiredService<ILiveTable<SupabaseItem, Guid>>();
-using (var supabaseCache = supabaseItems.Where(row => row.Text != null && row.Rank >= 1).OrderBy(row => row.Rank).AsObservableCache())
+foreach (var supabaseItems in new[]
 {
+    scope.ServiceProvider.GetRequiredService<ILiveTable<SupabaseItem, Guid>>(),
+    scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<SupabaseItem, Guid>>("postgrest"),
+})
+{
+    using var supabaseCache = supabaseItems.Where(row => row.Text != null && row.Rank >= 1).OrderBy(row => row.Rank).AsObservableCache();
     for (var i = 0; i < 500 && supabaseCache.Count == 0; i++)
     {
         await Task.Delay(10);
@@ -291,7 +301,7 @@ using (var supabaseCache = supabaseItems.Where(row => row.Text != null && row.Ra
     await supabaseItems.Update(SupabaseItem.First, row => row with { Text = "changed" }).IsPersisted;
     if (supabaseCache.Lookup(SupabaseItem.First).Value is not { Text: "changed", Rank: 1, Version: 2 })
     {
-        throw new InvalidOperationException("Supabase table failed under Native AOT.");
+        throw new InvalidOperationException("A PostgREST table failed under Native AOT.");
     }
 }
 

@@ -3,14 +3,24 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
-namespace LiveSet.Supabase;
+namespace LiveSet.Postgrest;
 
-/// <summary>Sends requests to PostgREST and turns its errors into <see cref="SupabaseException"/>.</summary>
-internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string apiKey)
+/// <summary>An error PostgREST answered with.</summary>
+internal sealed record PostgrestError(string Message, HttpStatusCode StatusCode, string? Code, string? Details)
 {
-    /// <summary>The old anon and service_role keys are JWTs that name the role. The new keys are not, and belong in <c>apikey</c> only.</summary>
-    private readonly string? _legacyKey = apiKey.Count(static c => c == '.') == 2 ? apiKey : null;
+    /// <summary>Whether the same request can succeed later. An expired token is replaced by the next one the app returns.</summary>
+    public bool IsTransient => (int)StatusCode >= 500 || StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests;
+}
 
+/// <summary>Sends requests to PostgREST and turns its errors into exceptions.</summary>
+/// <param name="http">Creates the client for a request.</param>
+/// <param name="root">The API's root, ending in a slash.</param>
+/// <param name="server">What error messages call the server.</param>
+/// <param name="sign">Adds the user's token, if there is one, and whatever else a gateway asks for.</param>
+/// <param name="createError">The exception for an error.</param>
+internal sealed class PostgrestClient(
+    Func<HttpClient> http, Uri root, string server, Action<HttpRequestHeaders, string?> sign, Func<PostgrestError, PostgrestException> createError)
+{
     /// <param name="Rows">The body, or null when it is empty. Dispose the response to release it.</param>
     /// <param name="Total">The number of rows that match, if the server counted them.</param>
     internal sealed record Response(JsonDocument? Rows, long? Total) : IDisposable
@@ -19,15 +29,10 @@ internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string ap
     }
 
     public async Task<Response> SendAsync(
-        HttpMethod method, string path, string query, string schema, SupabaseToken token, string? prefer, byte[]? body, CancellationToken cancellationToken)
+        HttpMethod method, string path, string query, string schema, string? token, string? prefer, byte[]? body, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(method, new Uri(root, path + (query.Length > 0 ? "?" + query : string.Empty)));
-        request.Headers.TryAddWithoutValidation("apikey", apiKey);
-        if ((token.Value ?? _legacyKey) is { } jwt)
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
-        }
-
+        sign(request.Headers, token);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (prefer is not null)
         {
@@ -68,7 +73,7 @@ internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string ap
         return new Response(content.Length == 0 ? null : JsonDocument.Parse(content), total);
     }
 
-    private static SupabaseException Error(HttpStatusCode status, byte[] content)
+    private PostgrestException Error(HttpStatusCode status, byte[] content)
     {
         string? message = null, code = null, details = null, hint = null;
         try
@@ -87,16 +92,9 @@ internal sealed class PostgrestClient(Func<HttpClient> http, Uri root, string ap
             // A proxy's error page.
         }
 
-        var text = $"Supabase answered {(int)status}" + (code is null ? string.Empty : $" ({code})")
+        var text = $"{server} answered {(int)status}" + (code is null ? string.Empty : $" ({code})")
             + (message is null ? "." : $": {message}") + (hint is null ? string.Empty : $" Hint: {hint}");
-        return new SupabaseException(text)
-        {
-            StatusCode = status,
-            Code = code,
-            Details = details,
-            // An expired token is replaced by the next one the app returns.
-            IsTransient = (int)status >= 500 || status is HttpStatusCode.Unauthorized or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests,
-        };
+        return createError(new PostgrestError(text, status, code, details));
 
         static string? Read(JsonElement json, string name) =>
             json.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;

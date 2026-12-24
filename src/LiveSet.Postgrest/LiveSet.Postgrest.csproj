@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Package.props" />
+  <PropertyGroup>
+    <RootNamespace>LiveSet.Postgrest</RootNamespace>
+    <PackageId>LiveSet.Postgrest</PackageId>
+    <Description>PostgREST connector for LiveSet: tables read and saved through a PostgREST API, with filters, order and pages applied by the server, polling, and optimistic writes replaced by the row the server returned.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageTags>postgrest;postgres;rest;sync;reactive;liveset</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\LiveSet.Fetch\LiveSet.Fetch.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiveSet.Supabase" />
+    <InternalsVisibleTo Include="LiveSet.Postgrest.Tests" />
+    <InternalsVisibleTo Include="LiveSet.Supabase.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.0" />
+  </ItemGroup>
+</Project>

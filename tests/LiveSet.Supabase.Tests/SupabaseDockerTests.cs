@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using LiveSet.Postgrest;
 using LiveSet.Tests;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -388,6 +389,53 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         await Until(() => screen.Keys is [2] && screen[2]!.Title == "missed");
         await containers.ExecuteAsync("insert into todos (id, title) values (3, 'live again');");
         await Until(() => screen.Keys is [2, 3]);
+    }
+
+    /// <summary><c>LiveSet.Postgrest</c> alone, against the same PostgREST.</summary>
+    [SkippableFact]
+    public async Task ThePostgrestConnectorReadsAndSaves()
+    {
+        Skip.IfNot(SupabaseContainers.IsEnabled, "Set SUPABASE_DOCKER_TESTS=1 to run against Supabase's Docker images.");
+        await containers.ExecuteAsync("truncate todos; insert into todos(id, title, project_id) select i, 't' || i, i % 2 from generate_series(1, 130) i");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddHttpClient(PostgrestLiveSetExtensions.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(static () => new HttpClientHandler { UseProxy = false });
+        services.AddLiveSet()
+            .AddPostgrest(o =>
+            {
+                o.Url = containers.Rest;
+                o.AccessToken = static (_, _) => ValueTask.FromResult<string?>(SupabaseContainers.Token("ada"));
+            })
+            .AddTable<DockerTodo, int>(t => t.Id, t => t
+                .Postgrest("todos", DockerJson.Default.DockerTodo, o => o.ReadOnlyColumns(x => x.UpdatedAt))
+                .OnDemand());
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var todos = scope.ServiceProvider.GetRequiredService<ILiveTable<DockerTodo, int>>();
+        using var odd = new Screen<DockerTodo>(todos.Where(t => t.ProjectId == 1));
+        await Until(() => odd.Rows.Count == 65);
+
+        await todos.Update(1, t => t with { Title = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.True(odd.Rows.Single(t => t.Id == 1) is { Title: "ours" } updated && updated.UpdatedAt > DateTimeOffset.UnixEpoch);
+        await todos.Batch(b =>
+        {
+            b.Insert(new DockerTodo(201, "a", 1, 1.25m, default));
+            b.Insert(new DockerTodo(203, "b", 1, 1, default, Tags: ["x"]));
+        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.True(odd.Rows.Single(t => t.Id == 201).UpdatedAt > DateTimeOffset.UnixEpoch);
+        await todos.Delete(3).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(66, odd.Rows.Count);
+
+        var error = await Assert.ThrowsAsync<PostgrestException>(
+            () => todos.Insert(new DockerTodo(5, "duplicate", 1, 1, default)).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.Equal("23505", error.Code);
+        Assert.Equal("t5", odd.Rows.Single(t => t.Id == 5).Title);
+
+        // Deleted elsewhere: the update says so, and the row goes.
+        await containers.ExecuteAsync("delete from todos where id = 7");
+        await Assert.ThrowsAsync<PostgrestException>(() => todos.Update(7, t => t with { Title = "x" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        await Until(() => odd.Rows.All(t => t.Id != 7));
     }
 
     [SkippableFact]

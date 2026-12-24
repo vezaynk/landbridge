@@ -1,0 +1,320 @@
+using System.Net;
+using System.Reactive.Subjects;
+using System.Security.Claims;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using DynamicData;
+using LiveSet.Fetch;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
+
+namespace LiveSet.Postgrest.Tests;
+
+internal sealed record Todo(int Id, string? Title, int ProjectId = 0, bool Done = false, string? Note = null, int Version = 1);
+
+internal sealed record Document(int Id, string Title, string? Owner);
+
+internal sealed record RenameArguments(int Id, string Title);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
+[JsonSerializable(typeof(Todo))]
+[JsonSerializable(typeof(Document))]
+[JsonSerializable(typeof(FilterRow))]
+[JsonSerializable(typeof(RenameArguments))]
+[JsonSerializable(typeof(Todo[]))]
+internal sealed partial class TestJson : JsonSerializerContext;
+
+/// <summary>Tables that read, poll and save through a PostgREST API.</summary>
+public sealed class PostgrestTests
+{
+    [Fact]
+    public async Task AQueryIsAnsweredByTheServer_WhateverItsRowCap()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.MaxRows = 2;
+        app.Server.EstimatedRows = 1;
+        Fill(app, 9);
+        using var page = app.Todos.Where(t => t.ProjectId == 1).OrderByDescending(t => t.Id).Offset(1).Limit(5).AsObservableCache();
+        await Eventually(() => page.Keys.Order().SequenceEqual([4, 5, 6, 7, 8]));
+        Assert.All(app.Server.Requests, r => Assert.Equal(("""(project_id.eq."1")""", "id.desc.nullslast"), (r.Filter, r.Query["order"])));
+
+        var requests = app.Server.Requests.Count;
+        using var none = app.Todos.Where(t => Array.Empty<int>().Contains(t.Id)).AsObservableCache();
+        await Eventually(() => app.Server.Requests.Count == requests && none.Count == 0);
+    }
+
+    [Fact]
+    public async Task AWholeTableIsReadInPages_AndPolled()
+    {
+        await using var app = new App(fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)));
+        app.Server.MaxRows = 2;
+        Fill(app, 5);
+        using var all = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => all.Count == 5);
+        app.Server.Update("todos", 3, r => r["title"] = "theirs");
+        app.Time.Advance(TimeSpan.FromSeconds(30));
+        await Eventually(() => all.Lookup(3).Value.Title == "theirs");
+        app.Server.Delete("todos", 4);
+        await app.Todos.RefreshAsync();
+        Assert.Equal([1, 2, 3, 5], all.Keys.Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheReturnedRowReplacesTheOptimisticOne_WithoutARead(bool onDemand)
+    {
+        await using var app = new App(t => _ = onDemand ? t.OnDemand() : t);
+        Fill(app, 1);
+        using var rows = app.Todos.Where(t => t.ProjectId == 1).AsObservableCache();
+        await Eventually(() => rows.Count == 1);
+        var reads = app.Server.Requests.Count(r => r.IsRead);
+
+        // The database counts versions.
+        await Saved(app.Todos.Update(1, t => t with { Title = "ours" }));
+        Assert.Equal(new Todo(1, "ours", 1, Version: 2), rows.Lookup(1).Value);
+        await Saved(app.Todos.Insert(new Todo(2, "new", 1, Version: 99)));
+        Assert.Equal(1, rows.Lookup(2).Value.Version);
+        await Saved(app.Todos.Delete(1));
+        Assert.Equal([2], rows.Keys);
+        await Saved(app.Todos.Update(2, t => t with { }));
+        Assert.Equal(reads, app.Server.Requests.Count(r => r.IsRead));
+        Assert.Equal("""{"title":"ours"}""", app.Server.Requests.Single(r => r.Method == "PATCH").Body!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task ARefusedWriteIsRolledBackWithTheDatabasesError()
+    {
+        await using var app = new App();
+        Fill(app, 2);
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 2);
+        app.Server.Intercept = r => r.Method == "PATCH" ? FakeSupabase.Error(HttpStatusCode.BadRequest, "23514", "violates check constraint") : null;
+        var error = await Assert.ThrowsAsync<PostgrestException>(() => Saved(app.Todos.Update(1, t => t with { Title = "x" })));
+        Assert.Equal(("23514", HttpStatusCode.BadRequest), (error.Code, error.StatusCode));
+        Assert.Contains("PostgREST answered 400", error.Message);
+        Assert.Equal("t1", rows.Lookup(1).Value.Title);
+
+        // Gone without us hearing of it: the update says so, and the row goes.
+        app.Server.Intercept = null;
+        app.Server.Delete("todos", 1);
+        error = await Assert.ThrowsAsync<PostgrestException>(() => Saved(app.Todos.Update(1, t => t with { Title = "x" })));
+        Assert.Contains("changed nothing", error.Message);
+        Assert.Equal([2], rows.Keys);
+
+        // A policy that lets the user see the row but not delete it answers with no rows.
+        app.Server.Intercept = r => r.Method == "DELETE" ? FakeSupabase.Rows([]) : null;
+        error = await Assert.ThrowsAsync<PostgrestException>(() => Saved(app.Todos.Delete(2)));
+        Assert.Contains("left the row in place", error.Message);
+        Assert.Equal([2], rows.Keys);
+
+        // Deleted by someone else already is as good as deleted.
+        app.Server.Intercept = null;
+        app.Server.Delete("todos", 2);
+        await Saved(app.Todos.Delete(2));
+        Assert.Empty(rows.Keys);
+    }
+
+    [Fact]
+    public async Task AWriteWhoseAnswerIsLost_ShowsWhatWasSaved()
+    {
+        await using var app = new App();
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await app.Todos.RefreshAsync();
+        app.Server.Intercept = r =>
+        {
+            if (r.Method != "POST")
+            {
+                return null;
+            }
+
+            app.Server.Set("todos", Row(1, "saved", 0));
+            throw new HttpRequestException("The connection was reset.");
+        };
+        await Assert.ThrowsAsync<HttpRequestException>(() => Saved(app.Todos.Insert(new Todo(1, "new"))));
+        Assert.Equal("saved", Assert.Single(rows.Items).Title);
+    }
+
+    [Fact]
+    public async Task ABatchIsOneRequest_OrRefused()
+    {
+        await using var app = new App();
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await app.Todos.RefreshAsync();
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Insert(new Todo(1, "a"));
+            b.Insert(new Todo(2, "b"));
+        }));
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Update(1, t => t with { Done = true });
+            b.Update(2, t => t with { Done = true });
+        }));
+        Assert.All(rows.Items, t => Assert.Equal((true, 2), (t.Done, t.Version)));
+        Assert.Equal(2, app.Server.Requests.Count(r => !r.IsRead));
+        var error = await Assert.ThrowsAsync<NotSupportedException>(() => Saved(app.Todos.Batch(b =>
+        {
+            b.Insert(new Todo(3, "c"));
+            b.Delete(1);
+        })));
+        Assert.Contains("PostgrestRpc", error.Message);
+        Assert.Equal(2, app.Server.Requests.Count(r => !r.IsRead));
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Delete(1);
+            b.Delete(2);
+        }));
+        Assert.Empty(rows.Items);
+    }
+
+    [Fact]
+    public async Task ReadsAndWritesAreMadeAsTheUser()
+    {
+        await using var app = new App();
+        app.Server.Set("documents", Doc(1, "a's", "ada"), Doc(2, "b's", "bob"));
+        app.User.SignIn("ada");
+        using var rows = app.Documents.Connect().AsObservableCache();
+        await Eventually(() => rows.Keys.SequenceEqual([1]));
+        app.User.SignIn("bob");
+        await Eventually(() => rows.Keys.SequenceEqual([2]));
+        await Saved(app.Documents.Update(2, d => d with { Title = "x" }));
+        Assert.Equal(["ada", "bob", "bob"], app.Server.Requests.Select(r => r.User));
+        Assert.All(app.Server.Requests, r => Assert.Null(r.ApiKey));
+    }
+
+    /// <summary>Everyone shares the rows, so none may enter that only the writer may see.</summary>
+    [Fact]
+    public async Task APublicTableIsReadWithoutAToken_AndNeverShowsWhatOnlyTheWriterMaySee()
+    {
+        await using var app = new App(documents: t => t.Public());
+        app.Server.Set("documents", Doc(1, "a's", "ada"), new JsonObject { ["id"] = 2, ["title"] = "all", ["owner"] = null });
+        app.User.SignIn("ada");
+        using var rows = app.Documents.Connect().AsObservableCache();
+        await Eventually(() => rows.Keys.SequenceEqual([2]));
+        await Saved(app.Documents.Insert(new Document(3, "secret", "ada")));
+        await Eventually(() => rows.Keys.SequenceEqual([2]));
+        Assert.All(app.Server.Requests.Where(r => r.IsRead), r => Assert.Null(r.User));
+        Assert.Equal("ada", app.Server.Requests.Single(r => r.Method == "POST").User);
+    }
+
+    [Fact]
+    public async Task OwnHandlersCanCallAFunction()
+    {
+        await using var app = new App(t => t.OnUpdate(async ctx =>
+        {
+            var saved = await ctx.Services.GetRequiredService<PostgrestRpc>().CallAsync(
+                "rename", new RenameArguments(ctx.Key, ctx.Row.Title!), TestJson.Default.RenameArguments, TestJson.Default.TodoArray, cancellationToken: ctx.CancellationToken);
+            ctx.WriteUpsert(Assert.Single(saved!));
+        }));
+        Fill(app, 1);
+        app.User.SignIn("ada");
+        app.Server.Intercept = r => r.Path == "rpc/rename" ? FakeSupabase.Rows([Row(1, r.Body!["title"] + "!", 1)]) : null;
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 1);
+        await Saved(app.Todos.Update(1, t => t with { Title = "x" }));
+        Assert.Equal("x!", rows.Lookup(1).Value.Title);
+        Assert.Equal("ada", app.Server.Requests.Single(r => r.Path == "rpc/rename").User);
+
+        // Deletes still go to the table.
+        await Saved(app.Todos.Delete(1));
+        Assert.Empty(rows.Keys);
+    }
+
+    [Fact]
+    public async Task MissingSettingsAreNamed()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            new ServiceCollection().AddLiveSet().AddTable<Todo, (int, int)>(t => (t.Id, t.ProjectId), t => t.Postgrest("todos", TestJson.Default.Todo)));
+        Assert.Contains("one column", error.Message);
+
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t.Postgrest("todos", TestJson.Default.Todo));
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var changes = table.Connect().Subscribe(_ => { }, _ => { });
+        await Eventually(() => table.Error is not null);
+        Assert.Contains("AddPostgrest", table.Error!.Message);
+    }
+
+    private static Task Saved(LiveTransaction transaction) => transaction.IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+
+    private static void Fill(App app, int count) =>
+        app.Server.Set("todos", [.. Enumerable.Range(1, count).Select(i => Row(i, "t" + i, 1))]);
+
+    private static JsonObject Row(int id, string title, int project) =>
+        new() { ["id"] = id, ["title"] = title, ["project_id"] = project, ["done"] = false, ["note"] = null, ["version"] = 1 };
+
+    private static JsonObject Doc(int id, string title, string owner) => new() { ["id"] = id, ["title"] = title, ["owner"] = owner };
+
+    private static async Task Eventually(Func<bool> condition, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(condition))] string? what = null)
+    {
+        for (var i = 0; !condition(); i++)
+        {
+            Assert.True(i < 1000, $"Timed out waiting for: {what}");
+            await Task.Delay(5);
+        }
+    }
+
+    private sealed class SignedIn : ILiveUser
+    {
+        private readonly BehaviorSubject<ClaimsPrincipal> _user = new(new ClaimsPrincipal(new ClaimsIdentity()));
+
+        public IObservable<ClaimsPrincipal> User => _user;
+
+        public void SignIn(string name) => _user.OnNext(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, name)], "test")));
+    }
+
+    private sealed class App : IAsyncDisposable
+    {
+        private readonly ServiceProvider _provider;
+        private readonly AsyncServiceScope _scope;
+
+        public App(
+            Action<LiveTableBuilder<Todo, int>>? todos = null, Action<LiveFetchOptions>? fetch = null, Action<LiveTableBuilder<Document, int>>? documents = null)
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddSingleton<TimeProvider>(Time);
+            services.AddScoped<SignedIn>();
+            services.AddScoped<ILiveUser>(sp => sp.GetRequiredService<SignedIn>());
+            services.AddHttpClient(PostgrestLiveSetExtensions.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => Server);
+            services.AddLiveSet()
+                .AddPostgrest(o =>
+                {
+                    o.Url = new Uri("https://test.example/rest/v1");
+                    o.AccessToken = (request, _) => ValueTask.FromResult(
+                        request.User.FindFirst(ClaimTypes.NameIdentifier) is { } id ? Jwt.For(id.Value) : null);
+                })
+                .AddTable<Todo, int>(t => t.Id, t =>
+                {
+                    t.Postgrest("todos", TestJson.Default.Todo, o => o.ReadOnlyColumns(x => x.Version), fetch);
+                    todos?.Invoke(t);
+                })
+                .AddTable<Document, int>(d => d.Id, t =>
+                {
+                    t.Postgrest("documents", TestJson.Default.Document);
+                    documents?.Invoke(t);
+                });
+            _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+            _scope = _provider.CreateAsyncScope();
+        }
+
+        public FakeSupabase Server { get; } = new();
+
+        public FakeTimeProvider Time { get; } = new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+
+        public SignedIn User => _scope.ServiceProvider.GetRequiredService<SignedIn>();
+
+        public ILiveTable<Todo, int> Todos => _scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+
+        public ILiveTable<Document, int> Documents => _scope.ServiceProvider.GetRequiredService<ILiveTable<Document, int>>();
+
+        public async ValueTask DisposeAsync()
+        {
+            await _scope.DisposeAsync();
+            await _provider.DisposeAsync();
+        }
+    }
+}

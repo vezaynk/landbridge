@@ -16,6 +16,7 @@
     { "type": "liveset.browserstorage", "section": "LiveSet.BrowserStorage" },
     { "type": "liveset.electricsql", "section": "LiveSet.ElectricSql" },
     { "type": "liveset.fetch", "section": "LiveSet.Fetch" },
+    { "type": "liveset.postgrest", "section": "LiveSet.Postgrest" },
     { "type": "liveset.supabase", "section": "LiveSet.Supabase" },
     { "type": "electricsql", "section": "ElectricSql" },
     { "type": "electricsql.aspnetcore", "section": "ElectricSql.AspNetCore" },

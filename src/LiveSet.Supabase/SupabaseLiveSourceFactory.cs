@@ -15,12 +15,12 @@ internal sealed class SupabaseLiveSourceFactory<TRow, TKey>(SupabaseSession sess
 
     public bool IsRequestDependent => !settings.IsPublic;
 
-    public JsonTypeInfo<TRow>? RowTypeInfo => settings.Contract.RowInfo;
+    public JsonTypeInfo<TRow>? RowTypeInfo => settings.Table.Contract.RowInfo;
 
     public LiveSourceRef Resolve(LiveSourceRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var name = $"supabase:{session.Options.ResolveRest().Authority}:{settings.Schema}.{settings.Table}:";
+        var name = $"supabase:{session.Options.ResolveRest().Authority}:{settings.Table.Schema}.{settings.Table.Name}:";
         if (settings.IsPublic)
         {
             return new LiveSourceRef(name + "public");

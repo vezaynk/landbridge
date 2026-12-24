@@ -41,7 +41,8 @@ directly (`ElectricSql.Blazor` was retired; §11).
 | `LiveSet.ElectricSql` | `LiveSet`, `ElectricSql`, `Microsoft.JSInterop` (10.0) | Electric connector, `ITxFence<ulong>`, DI registration, `BrowserVisibility` (WebAssembly) |
 | `LiveSet.BrowserStorage` | `LiveSet`, `Microsoft.JSInterop` (10.0) | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB (§9.6) |
 | `LiveSet.Fetch` | `LiveSet` | Pull snapshots from an async delegate, polling, refetch after mutations (§9.7) |
-| `LiveSet.Supabase` | `LiveSet`, `Microsoft.Extensions.Http` (10.0) | PostgREST snapshots, subsets and writes, Realtime `postgres_changes` (§9.8) |
+| `LiveSet.Postgrest` | `LiveSet.Fetch`, `Microsoft.Extensions.Http` (10.0) | Reads, subsets and writes through a PostgREST API (§9.9) |
+| `LiveSet.Supabase` | `LiveSet.Postgrest` | PostgREST as in §9.9, kept live by Realtime `postgres_changes` (§9.8) |
 
 Repository conventions: projects live under `src/` and `tests/`; `Directory.Build.props` already enables nullable,
 implicit usings, `TreatWarningsAsErrors` and XML docs. Packable projects import `src/Package.props`
@@ -909,6 +910,20 @@ is the same user. If not, the rows are dropped at once, requests under way are i
 `LiveContextChangedException`, and the socket is replaced. `.Public()` tables are read with the API key only and shared
 through `LiveSourceSharing.ByKey`. Writes to them still use the user's token, so their response isn't shared: the row is
 read again with the API key.
+
+### 9.9 PostgREST connector (`LiveSet.Postgrest`)
+
+`.Postgrest(table, rowInfo, configure, fetch)` is a `.Fetch(...)` table with a delegate that turns `FetchRequest.Subset`
+into a PostgREST query, and with default handlers. Partitions, polling, `Public()`, seeds and direct writes are Fetch's.
+
+Its internals are what `LiveSet.Supabase` is built on: the filter writer (widens what PostgREST can't express, never
+narrows it), the reader (pages by key, and past the server's row cap), the row contract, the write requests and RPC.
+Supabase has its own source on top of them instead of Fetch's, because it has to order responses against Realtime events
+and keeps each scope's rows apart.
+
+A default handler sends one request with `return=representation` and hands the returned rows to `WriteBatch`. It pulls
+the table instead when the rows are shared (`Public()`: the writer may see more than everyone may), when nothing was
+returned, and before it reports a failure that may have been saved (a lost answer) or an update that matched no row.
 
 ## 10. Non-goals for v1
 
