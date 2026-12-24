@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace LiveSet;
 
@@ -46,6 +48,43 @@ internal sealed class LiveScope
 
     // Set while a background turn has been scheduled to pick up work a delivery left behind.
     private int _turnScheduled;
+
+    // The mutate callbacks running on this thread, innermost first (of any scope: a callback may use another scope's).
+    [ThreadStatic]
+    private static Collecting? t_collecting;
+
+    /// <summary>The scope's log.</summary>
+    public ILogger Log { get; init; } = NullLogger.Instance;
+
+    /// <summary>Whether <c>LiveSet.Blazor</c> has looked for a signed-in user this scope ignores.</summary>
+    public bool SignInChecked { get; set; }
+
+    /// <summary>
+    /// Marks the current thread as running a callback that only collects changes (<paramref name="operation"/>, such as
+    /// <c>Execute(...)</c>), until disposed. See <see cref="ThrowIfCollecting"/>.
+    /// </summary>
+    public Collecting BeginCollecting(string operation) => t_collecting = new Collecting(this, operation, CurrentDepth, t_collecting);
+
+    /// <summary>
+    /// Throws if <paramref name="call"/>, which saves on its own, is made directly in a callback that collects changes:
+    /// it would not be part of the transaction, and would stay saved if the transaction failed. A call from a
+    /// notification that happens to run during the callback (deeper in the gate) isn't the callback's own.
+    /// </summary>
+    public void ThrowIfCollecting(string call)
+    {
+        for (var current = t_collecting; current is not null; current = current.Outer)
+        {
+            if (ReferenceEquals(current.Scope, this) && current.Depth == CurrentDepth)
+            {
+                throw new InvalidOperationException(
+                    $"{call} was called inside the callback of {current.Operation}. It would save on its own, outside that " +
+                    "transaction, and stay saved if the transaction failed. Use the callback's argument to make the change " +
+                    "(for example tx.Update(table, key, change)).");
+            }
+        }
+    }
+
+    private int CurrentDepth => IsEntered ? _depth : 0;
 
     /// <summary>Whether the current thread is inside the gate.</summary>
     public bool IsEntered => _lock.IsHeldByCurrentThread;
@@ -307,5 +346,19 @@ internal sealed class LiveScope
     public readonly struct Entered(LiveScope scope) : IDisposable
     {
         public void Dispose() => scope.Exit();
+    }
+
+    /// <summary>One running callback; dispose on the thread that began it.</summary>
+    internal sealed class Collecting(LiveScope scope, string operation, int depth, Collecting? outer) : IDisposable
+    {
+        public LiveScope Scope => scope;
+
+        public string Operation => operation;
+
+        public int Depth => depth;
+
+        public Collecting? Outer => outer;
+
+        public void Dispose() => t_collecting = outer;
     }
 }

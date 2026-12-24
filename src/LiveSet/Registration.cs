@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Reactive.Linq;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace LiveSet;
 
@@ -642,6 +643,41 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     /// <summary>Translation and strictness options for query-driven subset pushdown.</summary>
     public LiveSubsetOptions SubsetOptions { get; } = new();
+
+    private const int MaxReportedFragments = 256;
+    private readonly HashSet<string> _reportedFragments = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// <see cref="SubsetOptions"/>, reporting to <paramref name="log"/> when the app neither set
+    /// <see cref="LiveSubsetOptions.OnUntranslated"/> nor chose <see cref="LiveSubsetOptions.Strict"/>: each fragment once
+    /// for the app's lifetime, however many scopes and renders run the query.
+    /// </summary>
+    internal LiveSubsetOptions GetReportingSubsetOptions(ILogger log, string table)
+    {
+        var options = SubsetOptions;
+        if (SyncMode == LiveSyncMode.Eager || options.Strict || options.OnUntranslated is not null || !log.IsEnabled(LogLevel.Warning))
+        {
+            return options;
+        }
+
+        return new LiveSubsetOptions
+        {
+            TrustSourceOrdering = options.TrustSourceOrdering,
+            OnUntranslated = fragment =>
+            {
+                var text = fragment.Expression.ToString();
+                lock (_reportedFragments)
+                {
+                    if (_reportedFragments.Count >= MaxReportedFragments || !_reportedFragments.Add(text))
+                    {
+                        return;
+                    }
+                }
+
+                LiveSetLog.FilterNotPushedDown(log, table, text, fragment.Reason);
+            },
+        };
+    }
 
     internal LiveColumnResolver<TRow> GetColumnResolver(JsonTypeInfo<TRow>? fallbackTypeInfo = null)
     {

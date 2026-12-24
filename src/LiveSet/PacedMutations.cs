@@ -325,11 +325,14 @@ public sealed class LivePacedMutations<TInput> : IDisposable
             Exception? failure = null;
             try
             {
-                transaction = _transactions.Execute(builder => _onMutate(input, builder), context =>
+                Func<LiveTransactionContext, Task> join = context =>
                 {
                     joined = context;
                     return group.Join(context);
-                });
+                };
+                transaction = _transactions is LiveTransactionRunner runner
+                    ? runner.ExecuteAs("LivePacedMutations.Mutate(...)", builder => _onMutate(input, builder), join)
+                    : _transactions.Execute(builder => _onMutate(input, builder), join);
             }
             catch (Exception ex)
             {

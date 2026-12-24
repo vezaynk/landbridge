@@ -108,7 +108,11 @@ Components re-render **only** when a query's final projected output (or observed
 
 <input @bind="_search" @bind:event="oninput" placeholder="Search…" />
 
-@if (todos.IsLoading)
+@if (todos.Error is { } error)
+{
+    <p>Couldn't load: @error.Message</p>
+}
+else if (todos.IsLoading)
 {
     <p>Loading…</p>
 }

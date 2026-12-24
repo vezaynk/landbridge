@@ -178,6 +178,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private bool _reconnectTerminated;
     private List<(Attachment Attachment, TaskCompletionSource<Exception?> Done)>? _endedWaits;
 
+    // What the log and messages call this table and its operations (one string each per table type).
+    private static readonly string Label = $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>";
+    private static readonly string InsertOperation = Label + ".Insert(...)";
+    private static readonly string UpdateOperation = Label + ".Update(...)";
+    private static readonly string DeleteOperation = Label + ".Delete(...)";
+    private static readonly string BatchOperation = Label + ".Batch(...)";
+
     public LiveTable(LiveTableRegistration<TRow, TKey> registration, ILiveContext context, IServiceProvider services, TimeProvider time, LiveScope? scope = null)
     {
         _scope = scope ?? new LiveScope();
@@ -231,7 +238,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     public LiveSyncMode SyncMode => _options.SyncMode;
 
-    public LiveSubsetOptions SubsetOptions => _options.SubsetOptions;
+    public LiveSubsetOptions SubsetOptions => _subsetOptions ??= _options.GetReportingSubsetOptions(_scope.Log, Label);
+
+    private LiveSubsetOptions? _subsetOptions;
 
     public IEqualityComparer<TRow> RowComparer => _options.Comparer;
 
@@ -401,7 +410,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         var attachment = IsCurrent(_attachment) ? _attachment : null;
         _isSynced.Set(attachment is not null && attachment.IsSynced);
-        _error.Set(_contextError ?? _attachError ?? attachment?.Error ?? _localError);
+        var error = _contextError ?? _attachError ?? attachment?.Error ?? _localError;
+        if (_error.Set(error) && error is not null)
+        {
+            LiveSetLog.TableFailed(_scope.Log, Name is null ? Label : $"{Label} '{Name}'", error);
+        }
     }
 
     /// <summary>Whether <paramref name="attachment"/> reads the source the current context resolves to.</summary>
@@ -525,7 +538,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
         }
 
-        var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
+        var transaction = NewTransaction(BatchOperation);
         if (operations.Count == 0 && persist is null)
         {
             transaction.TryComplete();
@@ -1697,9 +1710,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         _ => _options.OnDelete,
     };
 
+    private LiveTransaction NewTransaction(string operation) => new(LiveSequence.Next(), _time.GetUtcNow())
+    {
+        Log = _scope.Log,
+        Operation = operation,
+    };
+
     private static LiveMissingHandlerException MissingHandler(LiveMutationKind kind, bool viaBatch)
     {
-        var table = $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>";
+        var table = Label;
         return new LiveMissingHandlerException(kind, viaBatch
             ? $"A batched {kind.ToString().ToLowerInvariant()} on {table} has nothing to persist it: the table has no OnBatch or On{kind} handler and no " +
               "persist callback was passed. Pass persist to Batch(...) / Execute(...), or configure the table's handlers."
@@ -1724,6 +1743,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             MutationKind.Update => LiveMutationKind.Update,
             _ => LiveMutationKind.Delete,
         };
+        var operation = kind switch
+        {
+            MutationKind.Insert => InsertOperation,
+            MutationKind.Update => UpdateOperation,
+            _ => DeleteOperation,
+        };
+        _scope.ThrowIfCollecting(operation);
         if (HandlerFor(publicKind) is null)
         {
             // As in TanStack DB: checked before any optimistic change, so nothing shows and then silently reverts.
@@ -1747,7 +1773,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 // A context switch (or fail-close) is underway inside a notification callback: reject by returning a
                 // transaction already faulted so no synchronous exception escapes into Rx/DynamicData AutoDetachObserver
                 // (which would dispose downstream Watch or Filter subscriptions).
-                var rejected = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
+                var rejected = NewTransaction(operation);
                 rejected.SetState(LiveTransactionState.Persisting);
                 rejected.TryFail(attachment is null && _switchingContextDepth == 0
                     ? (_contextError ?? _attachError ?? new LiveContextChangedException())
@@ -1806,7 +1832,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     break;
             }
 
-            var transaction = new LiveTransaction(LiveSequence.Next(), _time.GetUtcNow());
+            var transaction = NewTransaction(operation);
             transaction.SetState(LiveTransactionState.Persisting);
             TRow syncedBase = default!;
             var hasSyncedBase = kind == MutationKind.Update &&
