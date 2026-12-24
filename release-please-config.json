@@ -3,8 +3,7 @@
   "bootstrap-sha": "5b0a3c05f209354b69518bc8389b0cb7d78fc100",
   "include-component-in-tag": true,
   "tag-separator": "-",
-  "bump-minor-pre-major": true,
-  "bump-patch-for-minor-pre-major": true,
+  "versioning": "always-bump-patch",
   "changelog-sections": [
     { "type": "feat", "section": "Features" },
     { "type": "fix", "section": "Bug Fixes" },
