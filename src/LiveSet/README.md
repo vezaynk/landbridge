@@ -340,7 +340,7 @@ using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(
 
         // LiveSet.Fetch direct write (or await ctx.RefreshAsync(todos)):
         ctx.WriteUpsert(todos, saved);
-        // On LiveSet.ElectricSql (.Shape) tables, await the Postgres txid instead:
+        // On LiveSet.ElectricSql (.Electric) tables, await the Postgres txid instead:
         // await ctx.WaitForTxAsync(todos, saved.TxId);
     },
     strategy: LivePacingStrategy.Debounce(TimeSpan.FromMilliseconds(300)));

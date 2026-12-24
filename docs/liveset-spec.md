@@ -122,7 +122,7 @@ partition (the source's `where` / the request) is the access control.
 
 `VisibleWhen((context, row) => bool)` is defence in depth, not access control. It only filters rows already on the
 client, including optimistic rows: rules a shape's `where` can't express, or a narrowing of a shared shape. It applies
-to every way of reaching a row, not only `Connect()`: `Lookup` returns `Optional.None` for an invisible row;
+to every way of reaching a row, not only `Connect()`: `TryGet` returns `false` for an invisible row;
 `Update`/`Delete` throw `KeyNotFoundException` before any optimistic change or handler runs; `Insert` of a row the
 context couldn't see is rejected the same way. Each scope filters its whole table: O(N) on connect and every write
 evaluated per scope.
@@ -567,7 +567,7 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   shared source's delivery to other circuits. Entering the gate first runs whatever was posted before, so posted work
   is never overtaken. Work a section defers (timers) runs after that section, never inside it and never on a source's
   thread. The gate is the first lock taken: a table subscribes to its caches inside it, so a callback that reads
-  another table (a `Transform` calling `Lookup`) re-enters the gate instead of deadlocking with a delivery. A table's
+  another table (a `Transform` calling `TryGet`) re-enters the gate instead of deadlocking with a delivery. A table's
   status arrives in order with its rows, so it is never synced before the rows that made it synced.
   Switching a table's source (identity change, first subscriber, release) runs inside the gate (`ILiveSourceFactory.Create`
   is non-blocking and starts any I/O asynchronously when `Batches` is subscribed), so creating the new source, subscribing
@@ -964,7 +964,7 @@ Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` t
    - Handoff: `Connect()` emits 0 changes when synced equals optimistic; `ConnectWithMetadata()` flips `IsOptimistic`.
    - Stacked transactions on one key; failure rolls back only its own entry and replays the survivors (the §6.3
      example); fence timeout rolls back; an upstream change to an untouched column shows through a pending update.
-   - `VisibleWhen`: `Lookup`/`Update`/`Delete`/`Insert` against an invisible row behave as a missing key and never
+   - `VisibleWhen`: `TryGet`/`Update`/`Delete`/`Insert` against an invisible row behave as a missing key and never
      reach a handler.
    - Context: an equal source ref after a token refresh changes nothing; a different ref switches sources as one diff
      with no empty intermediate state and fails pending transactions with `LiveContextChangedException`. A value only
@@ -990,7 +990,7 @@ Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` t
    rotation, version gap, a key changed several times in one version (collapsed correctly), re-subscription to a
    re-created shape, fence ordering and timeout, a txid resolved by snapshot visibility (write committed before the
    snapshot, and before a 409), one stream shared by tables on equal `ShapeStreamOptions` (a late table gets the cached rows without a request), reconnecting a released table from the cached shape,
-   identity isolation (two users, two shapes, neither ever observes the other's rows through `Connect()`, `Lookup`,
+   identity isolation (two users, two shapes, neither ever observes the other's rows through `Connect()`, `TryGet`,
    mutations, optimistic or seeded paths), and requests sent with the client's configured HTTP version. One live test
    against the Docker Electric container.
 6. **AOT and trimming.** `tests/LiveSet.AotCheck`: a Native AOT publish of a console app exercising all packages

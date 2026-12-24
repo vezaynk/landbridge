@@ -10,8 +10,8 @@ namespace ElectricSql.AspNetCore;
 /// entries for the requested table are evaluated.
 /// </summary>
 /// <remarks>
-/// Pass the same definitions and delegates the app uses elsewhere (for example in LiveSet's <c>.Electric(...)</c>), so
-/// the browser and the server build the same shape for a user.
+/// Build the definitions with the same methods the app uses elsewhere (for example in LiveSet's <c>.Electric(...)</c>), so
+/// the browser and the server get the same shape for a user.
 /// </remarks>
 public sealed class ElectricShapeAllowList
 {
@@ -56,8 +56,8 @@ public sealed class ElectricShapeAllowList
 
     /// <summary>
     /// Adds a per-user shape on <paramref name="table"/>, named after it. <paramref name="factory"/> receives
-    /// <c>HttpContext.User</c> on every request for that table; pass the same delegate as LiveSet's
-    /// <c>.Shape(Func&lt;ClaimsPrincipal, ShapeDefinition&lt;TRow&gt;&gt;)</c>. Throw
+    /// <c>HttpContext.User</c> on every request for that table; build the same definition
+    /// as LiveSet's <c>.Electric(context =&gt; ...)</c> does from <c>context.User</c>. Throw
     /// <see cref="UnauthorizedAccessException"/> to deny the user (403). The result is validated per request; a
     /// definition for another table is a 500.
     /// </summary>
