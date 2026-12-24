@@ -53,6 +53,29 @@ public sealed class SubsetTests
     }
 
     [Fact]
+    public async Task ALongListOfKeysIsReadInParts_AndChangesInBetweenAreSeen()
+    {
+        await using var app = OnDemand();
+        app.Server.Set("todos", [.. Enumerable.Range(1, 1200).Select(i => Row(i, "t" + i, i))]);
+        var first = app.Server.Hold(r => r.IsRead);
+        int[] projects = [.. Enumerable.Range(1, 1000)];
+        using var screen = new Screen<Todo>(app.Todos.Where(t => projects.Contains(t.ProjectId)));
+        await first.Run();
+
+        // The first part is answered already. One row moves out of the parts still to come and into it, one the other way.
+        app.Server.Update("todos", 1000, r => r["project_id"] = 1);
+        app.Server.Update("todos", 1, r => r["project_id"] = 1000);
+        app.Server.Update("todos", 999, r => r["project_id"] = 1200);
+        await Settle();
+        await first.Release();
+        await Eventually(() => screen.Rows.Count == 999);
+        Assert.Equal(1000, screen.Rows.Single(t => t.Id == 1).ProjectId);
+        Assert.Equal(1, screen.Rows.Single(t => t.Id == 1000).ProjectId);
+        Assert.All(app.Server.Requests, r => Assert.True(r.Url.Length < 8000));
+        Assert.True(app.Server.Requests.Count > 1);
+    }
+
+    [Fact]
     public async Task ALimitedQueryIsRefilledFromTheServer()
     {
         await using var app = OnDemand();

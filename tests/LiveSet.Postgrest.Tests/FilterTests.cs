@@ -55,6 +55,38 @@ public sealed class FilterTests
     }
 
     [Fact]
+    public void ALongListIsSplit_AndThePartsAreTheSameRows()
+    {
+        var codes = Enumerable.Range(0, 400).Select(i => (object)Guid.NewGuid()).ToList();
+        var ranks = Enumerable.Range(0, 1500).Select(i => (object)i).ToList();
+        var where = And(Compare("done", LiveComparisonOperator.Equal, true), In("code", codes), In("rank", ranks))!;
+        var parts = PostgrestFilter.Split(where, TestJson.Default.FilterRow);
+
+        var pairs = new HashSet<(object, object)>();
+        foreach (var part in parts)
+        {
+            var filter = PostgrestFilter.Render(part, TestJson.Default.FilterRow);
+            Assert.True(filter.IsExact);
+            Assert.True(Uri.EscapeDataString(filter.Text!).Length <= 6000);
+            var clauses = Assert.IsType<LiveWhereAnd>(part).Clauses;
+            Assert.Equal(((LiveWhereAnd)where).Clauses[0], clauses[0]);
+            Assert.All(((LiveWhereIn)clauses[1]).Values.SelectMany(c => ((LiveWhereIn)clauses[2]).Values.Select(r => (c, r))), pair => Assert.True(pairs.Add(pair)));
+        }
+
+        Assert.Equal(codes.Count * ranks.Count, pairs.Count);
+    }
+
+    [Fact]
+    public void WhatCannotBeSplitStaysWhole()
+    {
+        var list = In("rank", Enumerable.Range(0, 3000).Select(i => (object)i));
+        foreach (var where in new[] { null, In("rank", [1, 2]), Not(list), Or(list, IsNull("name")), And(list, Not(list)) })
+        {
+            Assert.Same(where, Assert.Single(PostgrestFilter.Split(where, TestJson.Default.FilterRow)));
+        }
+    }
+
+    [Fact]
     public void AWidenedConditionIsNotNegated()
     {
         Assert.Null(Render(Not(StringMatch("name", LiveStringOperator.Contains, "a*b"))));

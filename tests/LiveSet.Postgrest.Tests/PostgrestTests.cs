@@ -43,6 +43,25 @@ public sealed class PostgrestTests
         await Eventually(() => app.Server.Requests.Count == requests && none.Count == 0);
     }
 
+    /// <summary>A join asks an on-demand table for all its parents by key, and servers refuse long URLs.</summary>
+    [Fact]
+    public async Task ManyKeysAreAskedForInSeveralRequests()
+    {
+        await using var app = new App(t => t.OnDemand());
+        app.Server.Intercept = r => r.Url.Length > 8000 ? FakeSupabase.Error(HttpStatusCode.RequestUriTooLong, "PGRST100", "URI too long") : null;
+        Fill(app, 3000);
+        int[] ids = [.. Enumerable.Range(1, 2500)];
+        using var some = app.Todos.Where(t => t.ProjectId == 1 && ids.Contains(t.Id)).AsObservableCache();
+        await Eventually(() => some.Count == 2500 || app.Todos.Error is not null);
+        Assert.Null(app.Todos.Error);
+        Assert.Equal(2500, some.Count);
+
+        // A page is cut from all of them.
+        using var page = app.Todos.Where(t => ids.Contains(t.Id)).OrderByDescending(t => t.Id).Offset(1).Limit(3).AsObservableCache();
+        await Eventually(() => page.Keys.Order().SequenceEqual([2497, 2498, 2499]));
+        Assert.All(app.Server.Requests, r => Assert.Equal(1, r.Query["and"].Split("in.(").Length - 1));
+    }
+
     [Fact]
     public async Task AWholeTableIsReadInPages_AndPolled()
     {
