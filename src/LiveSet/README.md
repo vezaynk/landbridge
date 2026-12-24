@@ -58,13 +58,13 @@ builder.Services.AddLiveSet()
         .OnInsert(async ctx =>
         {
             var saved = await ctx.Services.GetRequiredService<ApiClient>()
-                .CreateTodoAsync(ctx.Modified!, ctx.CancellationToken);
+                .CreateTodoAsync(ctx.Row, ctx.CancellationToken);
             ctx.WriteUpsert(saved); // direct synced handoff without re-pulling the table
         })
         .OnUpdate(async ctx =>
         {
             var saved = await ctx.Services.GetRequiredService<ApiClient>()
-                .UpdateTodoAsync(ctx.Key, ctx.Modified!, ctx.CancellationToken);
+                .SetTodoDoneAsync(ctx.Key, ctx.Row.Done, ctx.CancellationToken); // what changed, not the whole row
             ctx.WriteUpsert(saved);
         })
         .OnDelete(async ctx =>
@@ -92,8 +92,8 @@ builder.Services.AddLiveSet()
         .OnUpdate(async ctx =>
         {
             var result = await ctx.Services.GetRequiredService<ApiClient>()
-                .SetTodoDoneAsync(ctx.Key, ctx.Modified!.Done, ctx.CancellationToken);
-            await ctx.WaitForTxAsync(result.TxId); // ulong pg_current_xact_id()
+                .SetTodoDoneAsync(ctx.Key, ctx.Row.Done, ctx.CancellationToken);
+            await ctx.WaitForTxAsync(result.TxId); // pg_current_xact_id(), as long or ulong
         }));
 ```
 
@@ -118,7 +118,7 @@ else if (todos.IsLoading)
 }
 else
 {
-    @foreach (var item in todos.Items)
+    @foreach (var item in todos)
     {
         <div>
             <input type="checkbox"
@@ -334,7 +334,7 @@ using var rename = transactions.CreatePacedMutations<(Guid Id, string Title)>(
     {
         // Debounce merges rapid edits into one persist call:
         var latest = ctx.MutationsFor(todos)[^1];
-        var saved = await api.RenameTodoAsync(latest.Key, latest.Modified!.Title, ctx.CancellationToken);
+        var saved = await api.RenameTodoAsync(latest.Key, latest.Row.Title, ctx.CancellationToken);
 
         // LiveSet.Fetch direct write (or await ctx.RefetchAsync(todos)):
         ctx.WriteUpsert(todos, saved);

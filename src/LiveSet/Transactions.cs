@@ -187,6 +187,16 @@ public sealed class MutationContext<TRow, TKey>
     /// <summary>The effective row right after the mutation (default for a delete). May include other pending changes.</summary>
     public TRow? Modified { get; }
 
+    /// <summary>Whether this is an insert, an update or a delete.</summary>
+    public LiveMutationKind Kind { get; internal init; }
+
+    /// <summary>
+    /// The row this mutation is about, never <see langword="null"/>: <see cref="Modified"/> for an insert or update, and
+    /// <see cref="Original"/>, the deleted row, for a delete. For an update, send the fields that changed, not the whole row.
+    /// </summary>
+    public TRow Row => (Kind == LiveMutationKind.Delete ? Original : Modified)
+        ?? throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{Key}' is no longer visible.");
+
     /// <summary>
     /// The update's change function (<see langword="null"/> for inserts and deletes). Local sources apply it to their own
     /// stored row, so they persist this mutation's intent and not other pending changes folded into <see cref="Modified"/>.
@@ -248,8 +258,9 @@ public sealed class MutationContext<TRow, TKey>
 
     /// <summary>
     /// Waits until the write identified by <paramref name="token"/> has been synced into the collection, with the
-    /// table's fence timeout. Throws <see cref="InvalidOperationException"/> if the source has no fence for
-    /// <typeparamref name="TTxToken"/>.
+    /// table's fence timeout. An id may be any of <see cref="int"/>, <see cref="uint"/>, <see cref="long"/> and
+    /// <see cref="ulong"/>, whichever the source uses. Throws <see cref="InvalidOperationException"/> if the source has no
+    /// fence for <typeparamref name="TTxToken"/>.
     /// </summary>
     public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
     {
@@ -259,17 +270,13 @@ public sealed class MutationContext<TRow, TKey>
             return participant.WaitForFenceAsync(Transaction, token, effectiveToken);
         }
 
-        if (_fence is not ITxFence<TTxToken> fence)
+        var fence = TxFence.Resolve(_fence, token, $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>");
+        if (fence.IsDeliveringOrSeen is { } probe)
         {
-            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+            RegisterFenceProbe?.Invoke(probe);
         }
 
-        if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
-        {
-            RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
-        }
-
-        return fence.WaitForTxAsync(token, _fenceTimeout, effectiveToken);
+        return fence.WaitAsync(_fenceTimeout, effectiveToken);
     }
 }
 

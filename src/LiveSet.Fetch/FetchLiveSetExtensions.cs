@@ -110,11 +110,31 @@ public static class FetchLiveSetExtensions
         return builder;
     }
 
+    /// <inheritdoc cref="Fetch{TRow, TKey}(LiveTableBuilder{TRow, TKey}, Func{FetchRequest, CancellationToken, Task{IEnumerable{TRow}}}, Action{LiveFetchOptions}?, bool)"/>
+    /// <remarks>For a call that returns an array, a list or another collection, such as <c>http.GetFromJsonAsync&lt;List&lt;Todo&gt;&gt;(url, ct)</c>.</remarks>
+    /// <typeparam name="TRow">The row type.</typeparam>
+    /// <typeparam name="TKey">The row key type.</typeparam>
+    /// <typeparam name="TRows">The collection <paramref name="fetch"/> returns. <see langword="null"/> is a failed pull.</typeparam>
+    public static LiveTableBuilder<TRow, TKey> Fetch<TRow, TKey, TRows>(
+        this LiveTableBuilder<TRow, TKey> builder,
+        Func<FetchRequest, CancellationToken, Task<TRows>> fetch,
+        Action<LiveFetchOptions>? configure = null,
+        bool refetchAfterMutations = true)
+        where TRow : notnull
+        where TKey : notnull
+        where TRows : IEnumerable<TRow>?
+    {
+        ArgumentNullException.ThrowIfNull(fetch);
+
+        // A null result is reported by the pull itself.
+        return builder.Fetch(async (request, ct) => (IEnumerable<TRow>)(await fetch(request, ct).ConfigureAwait(false))!, configure, refetchAfterMutations);
+    }
+
     /// <summary>
     /// One poll for every scope, not one per partition. The pull sees an anonymous user. The table's source key is
-    /// <see cref="DefaultKey"/>. Call it after <see cref="Fetch{TRow, TKey}"/>.
+    /// <see cref="DefaultKey"/>. Call it after <see cref="Fetch{TRow, TKey}(LiveTableBuilder{TRow, TKey}, Func{FetchRequest, CancellationToken, Task{IEnumerable{TRow}}}, Action{LiveFetchOptions}?, bool)"/>.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The table is not a <see cref="Fetch{TRow, TKey}"/> table.</exception>
+    /// <exception cref="InvalidOperationException">The table is not a <see cref="Fetch{TRow, TKey}(LiveTableBuilder{TRow, TKey}, Func{FetchRequest, CancellationToken, Task{IEnumerable{TRow}}}, Action{LiveFetchOptions}?, bool)"/> table.</exception>
     public static LiveTableBuilder<TRow, TKey> Public<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder)
         where TRow : notnull
         where TKey : notnull
@@ -697,7 +717,7 @@ public static class FetchLiveSetExtensions
             }
             else
             {
-                batch.Upsert(mutation.Modified!);
+                batch.Upsert(mutation.Row);
             }
         }
     }
@@ -713,7 +733,7 @@ public static class FetchLiveSetExtensions
                 await (insert(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
                 if (!ctx.HasDirectSourceWrite)
                 {
-                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Modified!), ctx.CancellationToken).ConfigureAwait(false);
+                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Row), ctx.CancellationToken).ConfigureAwait(false);
                 }
             });
         }
@@ -725,7 +745,7 @@ public static class FetchLiveSetExtensions
                 await (update(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
                 if (!ctx.HasDirectSourceWrite)
                 {
-                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Modified!), ctx.CancellationToken).ConfigureAwait(false);
+                    await RefetchOrKeepAsync(ctx.RefetchAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Row), ctx.CancellationToken).ConfigureAwait(false);
                 }
             });
         }

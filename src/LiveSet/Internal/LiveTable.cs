@@ -912,21 +912,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             await waiting.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (fence is not ITxFence<TTxToken> typed)
+        var typed = TxFence.Resolve(fence, token, Label);
+        if (transactions is { Count: > 0 } && typed.IsDeliveringOrSeen is { } check)
         {
-            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
-        }
-
-        if (transactions is { Count: > 0 } && fence is ITxFenceDeliveryProbe<TTxToken> probe)
-        {
-            Func<bool> check = () => probe.IsDeliveringOrSeen(token);
             for (var i = 0; i < transactions.Count; i++)
             {
                 AddFenceProbe(transactions[i], check);
             }
         }
 
-        var wait = typed.WaitForTxAsync(token, timeout, cancellationToken);
+        var wait = typed.WaitAsync(timeout, cancellationToken);
         var ended = ArmTermination(attachment);
         _ = await Task.WhenAny(wait, ended).ConfigureAwait(false);
         bool sourceEnded;
@@ -1662,6 +1657,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 _options.FenceTimeout,
                 cancellationToken)
             {
+                Kind = mutation.Kind,
                 Change = mutation.Change,
                 Context = batch.Context,
                 BeforeLocalPublish = () => BeginLocalHandoff(batch.Transaction),
@@ -1931,6 +1927,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 modified.HasValue ? modified.Value : default,
                 _services, mutationContext?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
+                Kind = publicKind,
                 Change = change,
                 Context = mutationContext,
                 BeforeLocalPublish = () => BeginLocalHandoff(transaction),

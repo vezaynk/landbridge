@@ -28,7 +28,7 @@ Keep each query in a field and create it in `OnInitialized`, or in `OnParameters
 <input @bind="_search.Value" @bind:event="oninput" />
 @if (_todos?.Error is { } error) { <p>Couldn't load: @error.Message</p> }
 else if (_todos is null or { IsLoading: true }) { <p>Loading…</p> }
-else { @foreach (var todo in _todos.Items) { <TodoRow Todo="todo" /> } }
+else { @foreach (var todo in _todos) { <TodoRow Todo="todo" /> } }
 
 @code {
     [Parameter] public Guid ProjectId { get; set; }
@@ -47,7 +47,8 @@ else { @foreach (var todo in _todos.Items) { <TodoRow Todo="todo" /> } }
 ```
 
 The query is rebuilt only when `dependencies` changes, and ends with the component. The same methods can be called in the
-markup, hook style, where every render's call returns the same query:
+markup, hook style, where every render's call returns the same query. Do that for a query that depends on another query's
+rows (the answers of the selected scan): new rows render the component but don't run `OnParametersSet`.
 
 ```razor
 @inherits LiveComponentBase
@@ -63,7 +64,7 @@ markup, hook style, where every render's call returns the same query:
 }
 @if (todos.Error is { } error) { <p>Couldn't load: @error.Message</p> }
 else if (todos.IsLoading) { <p>Loading…</p> }
-else { @foreach (var row in todos.Items) { <TodoRow Todo="row.Todo" ProjectName="row.ProjectName" /> } }
+else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.ProjectName" /> } }
 @code { private string _search = ""; }
 ```
 

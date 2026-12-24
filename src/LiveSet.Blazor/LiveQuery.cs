@@ -1,3 +1,4 @@
+using System.Collections;
 using LiveSet.Blazor.Internal;
 
 namespace LiveSet.Blazor;
@@ -7,8 +8,15 @@ namespace LiveSet.Blazor;
 /// <see cref="LiveComponentBase.LiveQuery{TView, TKey}(Func{IObservable{DynamicData.IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?)"/>
 /// or <see cref="LiveBinder"/>.
 /// </summary>
+/// <remarks>
+/// The query is a list of its current rows, so <c>@foreach (var row in query)</c> and LINQ work on it directly. To pass
+/// rows to a component that compares its parameters by reference (a grid's items, say), pass <see cref="Items"/>: it is a
+/// new instance whenever the rows change, whereas the query stays the same object.
+/// </remarks>
 /// <typeparam name="TView">The row or view type the pipeline produces.</typeparam>
-public abstract class LiveQuery<TView>
+#pragma warning disable CA1710 // A query that can be read as a list, not a collection type.
+public abstract class LiveQuery<TView> : IReadOnlyList<TView>
+#pragma warning restore CA1710
     where TView : notnull
 {
     private protected LiveQuery()
@@ -72,6 +80,14 @@ public abstract class LiveQuery<TView>
 
     /// <summary>The number of rows in <see cref="Items"/>.</summary>
     public int Count => Items.Count;
+
+    /// <summary>The row at <paramref name="index"/> in <see cref="Items"/>.</summary>
+    public TView this[int index] => Items[index];
+
+    /// <summary>Enumerates <see cref="Items"/> as it is now; later changes don't affect the enumeration.</summary>
+    public IEnumerator<TView> GetEnumerator() => Items.GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
     /// <summary>The pipeline's error, or else the first error reported by a <c>waitFor</c> table, or <see langword="null"/>.</summary>
     public Exception? Error { get; private protected set; }

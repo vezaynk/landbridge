@@ -45,10 +45,10 @@ public static class LocalLiveSetExtensions
         var tableName = builder.Options.TableName;
         builder
             .Source(create)
-            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).InsertAsync(ctx.Modified!, ctx.CancellationToken, ctx.BeforeLocalPublish))
+            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).InsertAsync(ctx.Row, ctx.CancellationToken, ctx.BeforeLocalPublish))
             .OnUpdate(ctx =>
             {
-                var modified = ctx.Modified!;
+                var modified = ctx.Row;
                 return SourceOf<TRow, TKey>(ctx.Services, tableName).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken, ctx.BeforeLocalPublish);
             })
             .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish))

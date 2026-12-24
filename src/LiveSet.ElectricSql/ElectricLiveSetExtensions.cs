@@ -31,12 +31,16 @@ public static class ElectricLiveSetExtensions
         }
 
         return builder.Source(sp => new ElectricLiveSourceFactory<TRow, TKey>(
-            sp.GetRequiredService<IElectricClient>(),
+            RequireClient<TRow>(sp),
             keySelector,
             shape,
             sp.GetService<TimeProvider>(),
             builder.Options.SyncMode));
     }
+
+    private static IElectricClient RequireClient<TRow>(IServiceProvider services) =>
+        services.GetService<IElectricClient>() ?? throw new InvalidOperationException(
+            $"The {typeof(TRow).Name} table uses Shape(...), which needs the Electric client. Register it: services.AddElectricSql(o => o.BaseUri = ...).");
 
     /// <summary>
     /// Syncs the table from a shape computed from the context (spec §9.3). Scopes whose contexts map to equal shapes share
@@ -55,7 +59,7 @@ public static class ElectricLiveSetExtensions
         ArgumentNullException.ThrowIfNull(shapeFactory);
         var keySelector = builder.Options.KeySelector;
         return builder.Source(sp => new ElectricLiveSourceFactory<TRow, TKey>(
-            sp.GetRequiredService<IElectricClient>(),
+            RequireClient<TRow>(sp),
             keySelector,
             shapeFactory,
             sp.GetService<TimeProvider>(),

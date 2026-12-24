@@ -44,6 +44,13 @@ public sealed class TableMutation<TRow, TKey>
     /// <summary>The effective row immediately after this mutation (<see langword="default"/> for a delete).</summary>
     public TRow? Modified { get; }
 
+    /// <summary>
+    /// The row this mutation is about, never <see langword="null"/>: <see cref="Modified"/> for an insert or update, and
+    /// <see cref="Original"/>, the deleted row, for a delete.
+    /// </summary>
+    public TRow Row => (Kind == LiveMutationKind.Delete ? Original : Modified)
+        ?? throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{Key}' is no longer visible.");
+
     /// <summary>The pure transform function for <see cref="LiveMutationKind.Update"/>, or <see langword="null"/>.</summary>
     public Func<TRow, TRow>? Change { get; }
 }
@@ -147,17 +154,13 @@ public sealed class BatchMutationContext<TRow, TKey>
             return participant.WaitForFenceAsync(AllTransactions, token, effective);
         }
 
-        if (_fence is not ITxFence<TTxToken> fence)
+        var fence = TxFence.Resolve(_fence, token, $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>");
+        if (fence.IsDeliveringOrSeen is { } probe)
         {
-            throw new InvalidOperationException($"This table's source has no ITxFence<{typeof(TTxToken).Name}>.");
+            RegisterFenceProbe?.Invoke(probe);
         }
 
-        if (_fence is ITxFenceDeliveryProbe<TTxToken> probe)
-        {
-            RegisterFenceProbe?.Invoke(() => probe.IsDeliveringOrSeen(token));
-        }
-
-        return fence.WaitForTxAsync(token, _fenceTimeout, effective);
+        return fence.WaitAsync(_fenceTimeout, effective);
     }
 }
 

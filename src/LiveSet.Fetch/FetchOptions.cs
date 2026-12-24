@@ -6,8 +6,11 @@ namespace LiveSet.Fetch;
 /// Fence token for a pull source. <see cref="Now"/> is a pull that starts after this value was created, not one already
 /// in flight.
 /// </summary>
-public readonly record struct FetchRefresh
+public readonly record struct FetchRefresh : IFenceToken
 {
+    string IFenceToken.DescribeMissingFence(string table) =>
+        $"{table} can't be refreshed: it isn't a Fetch table (register it with .Fetch(...)).";
+
     private static long _next;
 
     internal FetchRefresh(long minStart) => MinStart = minStart;

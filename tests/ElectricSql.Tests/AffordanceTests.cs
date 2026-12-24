@@ -556,7 +556,8 @@ public sealed class AffordanceTests
         System.Collections.Immutable.ImmutableDictionary<Guid, FakeRunnerRow>? latestIndex = null;
         using var indexSub = shape.IndexBy(r => r.Id).Subscribe(idx => latestIndex = idx);
 
-        await TestExtensions.WaitUntilAsync(() => shape.CurrentRows.Any(r => r.Id == rFresh));
+        // The index is published just after the rows it is built from, so wait for it, not for the rows.
+        await TestExtensions.WaitUntilAsync(() => Volatile.Read(ref latestIndex)?.ContainsKey(rFresh) == true);
         Assert.Single(shape.CurrentRows);
         Assert.Equal(rFresh, shape.CurrentRows[0].Id);
         Assert.NotNull(latestIndex);

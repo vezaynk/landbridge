@@ -21,7 +21,7 @@ namespace LiveSet.Blazor;
 /// &lt;input @bind="_search.Value" @bind:event="oninput" /&gt;
 /// @if (_todos?.Error is { } error) { &lt;p&gt;Couldn't load: @error.Message&lt;/p&gt; }
 /// else if (_todos is null or { IsLoading: true }) { &lt;p&gt;Loading…&lt;/p&gt; }
-/// else { @foreach (var todo in _todos.Items) { &lt;TodoRow Todo="todo" /&gt; } }
+/// else { @foreach (var todo in _todos) { &lt;TodoRow Todo="todo" /&gt; } }
 /// @code {
 ///     [Parameter] public Guid ProjectId { get; set; }
 ///     private readonly ReactiveVar&lt;string&gt; _search = new("");
