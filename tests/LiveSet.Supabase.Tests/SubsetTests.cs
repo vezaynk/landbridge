@@ -94,6 +94,23 @@ public sealed class SubsetTests
     }
 
     [Fact]
+    public async Task AReadInPartsMissesNoRowThatMovesAfterRealtimeDrops()
+    {
+        await using var app = OnDemand();
+        app.Server.Set("todos", [.. Enumerable.Range(1, 1000).Select(i => Row(i, "t" + i, i))]);
+        var first = app.Server.Hold(r => r.IsRead);
+        int[] projects = [.. Enumerable.Range(1, 1000)];
+        using var screen = new Screen<Todo>(app.Todos.Where(t => projects.Contains(t.ProjectId)));
+        await first.Run();
+        app.Server.RefusesConnections = true;
+        app.Server.Socket.Drop();
+        app.Server.Update("todos", 1000, r => r["project_id"] = 1);
+        await Settle();
+        await first.Release();
+        await Eventually(() => screen.Rows.Count == 1000);
+    }
+
+    [Fact]
     public async Task ALimitedQueryIsRefilledFromTheServer()
     {
         await using var app = OnDemand();

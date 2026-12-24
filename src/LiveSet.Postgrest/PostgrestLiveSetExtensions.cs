@@ -98,7 +98,7 @@ public static class PostgrestLiveSetExtensions
                 var token = FetchLiveSetExtensions.IsPublic(builder) ? null : await server.GetTokenAsync(request, ct).ConfigureAwait(false);
                 var reader = new PostgrestReader<TRow, TKey>(server.Rest, settings!);
                 var rows = request.Subset is { } subset
-                    ? await reader.ReadSubsetAsync(subset, settings!.Columns, hasEvents: false, token, ct).ConfigureAwait(false)
+                    ? await reader.ReadSubsetAsync(subset, settings!.Columns, static () => false, token, ct).ConfigureAwait(false)
                     : await reader.ReadAllAsync(token, ct).ConfigureAwait(false);
                 return rows.Select(static r => r.Row);
             },

@@ -29,9 +29,9 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     public Task<List<PostgrestRead<TRow>>> ReadKeysAsync(IReadOnlyList<string> keys, string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(PostgrestFilter.Keys(table.Contract.KeyColumn, keys), token, cancellationToken);
 
-    /// <param name="hasEvents">Whether the caller hears of rows that change meanwhile, and so notices one that a read in parts missed.</param>
+    /// <param name="hasEvents">Asked after a read in parts: whether the caller heard of every row that changed meanwhile, or will read again.</param>
     public async Task<IReadOnlyList<PostgrestRead<TRow>>> ReadSubsetAsync(
-        LiveSubset subset, LiveColumnResolver<TRow> columns, bool hasEvents, string? token, CancellationToken cancellationToken)
+        LiveSubset subset, LiveColumnResolver<TRow> columns, Func<bool> hasEvents, string? token, CancellationToken cancellationToken)
     {
         var parts = PostgrestFilter.Split(subset.Where, table.Contract.RowInfo);
         var isSliced = subset.Limit is not null || subset.Offset is not null;
@@ -55,7 +55,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     }
 
     private async Task<List<PostgrestRead<TRow>>> ReadPartsAsync(
-        IReadOnlyList<LiveWhereNode?> parts, bool hasEvents, string? token, CancellationToken cancellationToken)
+        IReadOnlyList<LiveWhereNode?> parts, Func<bool> hasEvents, string? token, CancellationToken cancellationToken)
     {
         if (parts.Count == 1)
         {
@@ -65,7 +65,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
         // A row can move from a part still to come into one already read, and be in neither answer. Without events to tell,
         // read until two passes agree. A key can't move.
         var rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
-        for (var pass = 1; pass < MaxPasses && !hasEvents && !AreSplitByKey(parts); pass++)
+        for (var pass = 1; pass < MaxPasses && !AreSplitByKey(parts) && !hasEvents(); pass++)
         {
             var previous = rows;
             rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
