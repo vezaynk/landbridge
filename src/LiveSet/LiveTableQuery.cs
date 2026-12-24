@@ -708,9 +708,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     private static LiveUntranslatedFragment WithheldSlice(LiveColumnResolver<TRow> resolver) => new(
         Expression.Parameter(typeof(int), "Limit/Offset"),
-        resolver.EqualityKeyColumn is null
-            ? "the source needs the key's property to put equal rows in a fixed order: write AddTable's key as r => r.Id, or name it with KeyColumn(r => r.Id)"
-            : $"the source may order {typeof(TKey).Name} keys differently than .NET: set TrustSourceOrdering if its order will do");
+        KeyPropertySource.WhyNoOrder(typeof(TKey), resolver.EqualityKeyColumn is not null));
 
     private bool TryResolveSingleInMemoryPrimaryOrder(
         ILiveSubsetTable<TRow, TKey>? subsetTable,

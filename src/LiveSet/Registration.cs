@@ -737,8 +737,7 @@ public sealed class LiveTableOptions<TRow, TKey>
 
     private string? EqualityKeyColumnFor(LiveColumnResolver<TRow> resolver)
     {
-        var keyType = Nullable.GetUnderlyingType(typeof(TKey)) ?? typeof(TKey);
-        if (keyType == typeof(float) || keyType == typeof(double))
+        if (KeyPropertySource.IsFloatingPoint(typeof(TKey)))
         {
             return null;
         }

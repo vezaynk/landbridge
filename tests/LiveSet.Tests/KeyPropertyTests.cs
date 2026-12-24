@@ -75,6 +75,85 @@ public sealed class KeyPropertyTests
         Assert.Empty(reported);
     }
 
+    /// <summary>What is reported has to help: some keys need another option, and some can't be ordered by the source at all.</summary>
+    [Fact]
+    public void AReportedLimitNamesAFixThatWorks()
+    {
+        Assert.Contains("TrustSourceOrdering", LimitReport<TextItem, string>(new("a"), r => r.Id));
+        Assert.Null(LimitReport<TextItem, string>(new("a"), r => r.Id, trust: true));
+        Assert.Contains("TrustSourceOrdering", LimitReport<EnumItem, DayOfWeek>(new(DayOfWeek.Friday), r => r.Id));
+        Assert.Null(LimitReport<EnumItem, DayOfWeek>(new(DayOfWeek.Friday), r => r.Id, trust: true));
+        foreach (var trust in (bool[])[false, true])
+        {
+            foreach (var reason in (string?[])[
+                LimitReport<LetterItem, char>(new('a'), r => r.Id, trust),
+                LimitReport<TimeItem, TimeSpan>(new(TimeSpan.Zero), r => r.Id, trust),
+                LimitReport<RatioItem, double>(new(1.5), r => r.Id, trust)])
+            {
+                Assert.NotNull(reason);
+                Assert.DoesNotContain("KeyColumn", reason);
+                Assert.DoesNotContain("TrustSourceOrdering", reason);
+                Assert.Contains("in memory", reason);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALookupTheSourceCantAnswer_IsReported(bool strict)
+    {
+        List<LiveUntranslatedFragment> reported = [];
+        using var unknown = Table(KeyMethod, strict, reported);
+        var table = unknown.GetRequiredService<ILiveTable<Item, int>>();
+        if (strict)
+        {
+            Assert.Contains("KeyColumn", Assert.Throws<LiveSubsetTranslationException>(() => table.Watch(1)).Message);
+            return;
+        }
+
+        using var watch = table.Watch(1).Subscribe(_ => { });
+        Assert.Contains("KeyColumn", Assert.Single(reported).Reason);
+        reported.Clear();
+        using var join = table.LeftJoin(table, r => r.Other, (l, r) => l).Subscribe(_ => { });
+        Assert.Contains("KeyColumn", Assert.Single(reported).Reason);
+
+        reported.Clear();
+        using var known = Table(KeyMethod, strict: true, reported, r => r.Id);
+        using var watchKnown = known.GetRequiredService<ILiveTable<Item, int>>().Watch(1).Subscribe(_ => { });
+        Assert.Empty(reported);
+    }
+
+    private static string? LimitReport<TRow, TKey>(TRow row, Func<TRow, TKey> key, bool trust = false)
+        where TRow : class
+        where TKey : notnull
+    {
+        // The compiler would pass on "key".
+        List<LiveUntranslatedFragment> reported = [];
+        var source = new InMemoryLiveSource<TRow, TKey>(key);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<TRow, TKey>(key, t => t.InMemory(source).OnDemand(o =>
+        {
+            o.TrustSourceOrdering = trust;
+            o.OnUntranslated = reported.Add;
+        }), "r => r.Id");
+        using var provider = services.BuildServiceProvider();
+        var limited = provider.GetRequiredService<ILiveTable<TRow, TKey>>().Limit(1);
+        Assert.Equal(reported.Count == 0 && trust ? 1 : null, limited.TranslateCurrentSubset().Limit);
+        using var changes = limited.Subscribe(_ => { });
+        return reported.DistinctBy(f => f.Reason).SingleOrDefault()?.Reason;
+    }
+
+    private sealed record TextItem(string Id);
+
+    private sealed record EnumItem(DayOfWeek Id);
+
+    private sealed record LetterItem(char Id);
+
+    private sealed record TimeItem(TimeSpan Id);
+
+    private sealed record RatioItem(double Id);
+
     private static int KeyMethod(Item row) => row.Id;
 
     private static void Configure(LiveTableBuilder<Item, int> table) => table.InMemory(new InMemoryLiveSource<Item, int>(r => r.Id));
