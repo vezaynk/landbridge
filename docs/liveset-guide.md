@@ -138,7 +138,7 @@ builder.Services.AddLiveSet()
     1. Explicit `.Column(x => x.UpdatedAt, "updated_at")` mapping.
     2. `[JsonPropertyName]` metadata from `.JsonContract(AppJson.Default.Issue)` or `.PrerenderSeed(AppJson.Default.Issue)` (or the connector's own `JsonTypeInfo<TRow>`, such as `ShapeDefinition.TypeInfo`).
     3. Exact C# property name.
-  - The key's column comes from `AddTable`'s key when you write it as `x => x.Id`. For any other form (a method, a `Func` variable), name it with `.KeyColumn(x => x.Id)` or `.KeyColumn("id")`. Without it, `Watch(key)`, `<LiveRow>` and joins to the table load the whole table, and a `Limit` loads every matching row. Each is logged as a warning.
+  - The key's column comes from `AddTable`'s key when you write it as `x => x.Id`. For any other form (a method, a `Func` variable), name it with `.KeyColumn(x => x.Id)` or `.KeyColumn("id")`. A key of several columns has to be written there, as `x => (x.TodoId, x.TagId)`. Without the columns, `Watch(key)`, `<LiveRow>` and joins to the table load the whole table, and a `Limit` loads every matching row. Each is logged as a warning. A join to a table whose key is several columns always loads that table.
 - **Dynamic Dictionary Columns (`.DynamicColumns`):**
   - For extensible or schema-driven entities carrying runtime fields in a dictionary, register `.DynamicColumns(row => row.Attributes)` (or `.DynamicColumns((row, col) => (found, value))`). Both server subset pushdown and LiveSet's in-memory 3-valued SQL `LiveSubset` evaluator will resolve unknown column names through your accessor.
 - **Custom Row Equality (`.Comparer`):**
@@ -536,7 +536,8 @@ builder.Services.AddLiveSet()
 
 This is a `.Fetch(...)` table with the requests already written: `Where`, `OrderBy`, `Limit` and `Offset` become PostgREST
 filters, and inserts, updates and deletes work without handlers. The JSON property names are the column names, and the
-table needs a primary key of one column.
+table needs a primary key, which may be several columns:
+`AddTable<TodoTag, (Guid TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), ...)`.
 
 - **Changes by others** appear with the next pull, because PostgREST doesn't report them: use `PollEvery`, or
   `RefreshAsync()` when you hear of a change some other way. For live changes, use Supabase or Electric.
@@ -583,7 +584,8 @@ create policy "own todos" on public.todos for all to authenticated
     using (owner_id = (select auth.uid())) with check (owner_id = (select auth.uid()));
 ```
 
-- The table needs a primary key of one column. The default replica identity is enough, so `replica identity full` isn't needed.
+- The table needs a primary key. If it is several columns, as in a join table, write the key as a tuple of them:
+  `AddTable<TodoTag, (Guid TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), ...)`. The default replica identity is enough, so `replica identity full` isn't needed.
 - The user needs a `select` policy as well as the write policies, because a write returns the saved row. The API key's
   role needs `select` on `.Public()` tables.
 - `AccessToken` is called before every request and on every heartbeat (25 s). Return a cached token and refresh it

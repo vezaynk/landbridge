@@ -45,6 +45,60 @@ public sealed class KeyPropertyTests
         Assert.Null(KeyOf(b => b.AddTable<Item, long>(r => r.Id, t => t.InMemory(new InMemoryLiveSource<Item, long>(r => r.Id)))));
     }
 
+    [Fact]
+    public void AKeyOfSeveralProperties_IsFoundInItsOrder()
+    {
+        Assert.Equal(["Other", "Id"], PartsOf<(int, int)>(r => (r.Other, r.Id)));
+        Assert.Equal(["Id", "Other"], PartsOf<(int Id, int Other)>(static (Item row) => (Id: row.Id, Other: row!.@Other!)));
+        Assert.Equal(["Id", "Other", "Id"], PartsOf<(int, int, int)>((r) =>
+            (
+                r.Id,
+                r.Other,
+                r.Id)));
+
+        // Anything else is not guessed.
+        var captured = new Item(7, 8);
+        Func<Item, (int, int)> variable = r => (r.Id, r.Other);
+        Assert.Empty(PartsOf<(int, int)>(variable));
+        Assert.Empty(PartsOf<(int, int)>(r => (r.Id, r.Other + 1)));
+        Assert.Empty(PartsOf<(int, int)>(r => (r.Id, r.Computed)));
+        Assert.Empty(PartsOf<(int, int)>(r => (r.Id, captured.Id)));
+        Assert.Empty(PartsOf<(int, long)>(r => (r.Id, r.Other)));
+        Assert.Empty(PartsOf<int>(r => (r.Id)));
+        Assert.Empty(PartsOf<(int, (int, int))>(r => (r.Id, (r.Id, r.Other))));
+    }
+
+    [Fact]
+    public void AKeyOfSeveralProperties_IsPushedDown()
+    {
+        List<LiveUntranslatedFragment> reported = [];
+        var source = new InMemoryLiveSource<Item, (int, int)>(r => (r.Other, r.Id));
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Item, (int, int)>(r => (r.Other, r.Id), t => t.InMemory(source).OnDemand(o => o.OnUntranslated = reported.Add));
+        using var provider = services.BuildServiceProvider();
+        var table = provider.GetRequiredService<ILiveTable<Item, (int, int)>>();
+        var page = table.OrderByDescending(r => r.Id).Limit(2).TranslateCurrentSubset();
+        Assert.Equal(2, page.Limit);
+        Assert.Equal([new LiveOrderClause("Id", LiveSortDirection.Descending), new LiveOrderClause("Other", LiveSortDirection.Ascending)], page.OrderBy);
+        using var watch = table.Watch((1, 2)).Subscribe(_ => { });
+        Assert.Empty(reported);
+
+        // A list of such keys can't be asked for, and the reason doesn't suggest a fix that doesn't exist.
+        using var join = table.LeftJoin(table, r => (r.Id, r.Other), (l, r) => l).Subscribe(_ => { });
+        var reason = Assert.Single(reported).Reason;
+        Assert.Contains("several columns", reason);
+        Assert.DoesNotContain("KeyColumn", reason);
+    }
+
+    private static string[] PartsOf<TKey>(Func<Item, TKey> key, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(key))] string? source = null)
+        where TKey : notnull
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Item, TKey>(key, t => t.InMemory(new InMemoryLiveSource<Item, TKey>(key)), source);
+        using var provider = services.BuildServiceProvider();
+        return [.. provider.GetRequiredService<LiveTableOptions<Item, TKey>>().DiscoveredKeyParts.Select(p => p.Name)];
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

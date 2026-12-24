@@ -78,6 +78,9 @@ internal sealed class FakeSupabase : HttpMessageHandler
 
     public bool CountsRows { get; set; } = true;
 
+    /// <summary>The key columns of tables whose key is not <c>id</c>.</summary>
+    public Dictionary<string, string[]> KeyColumns { get; } = [];
+
     /// <summary>What the planner expects a read to match. Reported when there are more matches than <see cref="MaxRows"/>.</summary>
     public int? EstimatedRows { get; set; }
 
@@ -177,6 +180,36 @@ internal sealed class FakeSupabase : HttpMessageHandler
             }
         }
     }
+
+    /// <summary>A change by someone else to the rows that match.</summary>
+    public void Update(string table, Func<JsonObject, bool> match, Action<JsonObject> change)
+    {
+        lock (_gate)
+        {
+            foreach (var row in Table(table).Where(match))
+            {
+                var old = KeyOf(table, row);
+                change(row);
+                Report(table, "UPDATE", row, old);
+            }
+        }
+    }
+
+    /// <summary>A delete by someone else of the rows that match.</summary>
+    public void Delete(string table, Func<JsonObject, bool> match)
+    {
+        lock (_gate)
+        {
+            foreach (var row in Table(table).Where(match).ToList())
+            {
+                Table(table).Remove(row);
+                Report(table, "DELETE", null, KeyOf(table, row));
+            }
+        }
+    }
+
+    private JsonObject KeyOf(string table, JsonObject row) =>
+        new(KeyColumns.GetValueOrDefault(table, ["id"]).Select(c => KeyValuePair.Create(c, row[c]?.DeepClone())));
 
     private List<JsonObject> Table(string name) => _tables.TryGetValue(name, out var rows) ? rows : _tables[name] = [];
 
@@ -361,7 +394,7 @@ internal sealed class FakeSupabase : HttpMessageHandler
                         .Select(n => (JsonObject)n.DeepClone()).ToList();
                     foreach (var row in added)
                     {
-                        if (rows.Exists(r => JsonNode.DeepEquals(r["id"], row["id"])))
+                        if (rows.Exists(r => JsonNode.DeepEquals(KeyOf(request.Path, r), KeyOf(request.Path, row))))
                         {
                             return Error(HttpStatusCode.Conflict, "23505", "duplicate key value violates unique constraint \"todos_pkey\"");
                         }
@@ -392,7 +425,7 @@ internal sealed class FakeSupabase : HttpMessageHandler
                             row["version"] = version.GetValue<int>() + 1;
                         }
 
-                        Report(request.Path, "UPDATE", row, new JsonObject { ["id"] = row["id"]!.DeepClone() });
+                        Report(request.Path, "UPDATE", row, KeyOf(request.Path, row));
                     }
 
                     return Json(HttpStatusCode.OK, matches);
@@ -402,7 +435,7 @@ internal sealed class FakeSupabase : HttpMessageHandler
                     foreach (var row in matches)
                     {
                         rows.Remove(row);
-                        Report(request.Path, "DELETE", null, new JsonObject { ["id"] = row["id"]!.DeepClone() });
+                        Report(request.Path, "DELETE", null, KeyOf(request.Path, row));
                     }
 
                     return Json(HttpStatusCode.OK, matches);

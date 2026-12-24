@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -9,26 +10,23 @@ internal sealed class PostgrestRowContract<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly JsonTypeInfo<TKey> _keyInfo;
+    private readonly JsonTypeInfo[] _keyInfos;
+    private readonly Func<object[], TKey>? _createKey;
     private readonly HashSet<string> _writable = new(StringComparer.Ordinal);
     private readonly List<string> _required = [];
 
-    public PostgrestRowContract(JsonTypeInfo<TRow> rowInfo, string keyColumn, IReadOnlySet<string> readOnlyColumns)
+    public PostgrestRowContract(
+        JsonTypeInfo<TRow> rowInfo, IReadOnlyList<string> keyColumns, Func<object[], TKey>? createKey, IReadOnlySet<string> readOnlyColumns)
     {
         RowInfo = rowInfo;
-        KeyColumn = keyColumn;
-        var options = rowInfo.Options;
+        KeyColumns = keyColumns;
+        _createKey = createKey;
+        _keyInfos = new JsonTypeInfo[keyColumns.Count];
         foreach (var property in rowInfo.Properties)
         {
             if (property.IsExtensionData)
             {
                 continue;
-            }
-
-            if (string.Equals(property.Name, keyColumn, StringComparison.Ordinal) && property.CustomConverter is { } converter)
-            {
-                options = new JsonSerializerOptions(options);
-                options.Converters.Insert(0, converter);
             }
 
             // A property that JSON can't set is computed in .NET: it is no column to read or write.
@@ -44,20 +42,34 @@ internal sealed class PostgrestRowContract<TRow, TKey>
             }
         }
 
-        try
+        for (var i = 0; i < _keyInfos.Length; i++)
         {
-            _keyInfo = (JsonTypeInfo<TKey>)options.GetTypeInfo(typeof(TKey));
-        }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
-        {
-            throw new InvalidOperationException(
-                $"The JSON context of {typeof(TRow).Name} has no contract for its key type {typeof(TKey).Name}. Add [JsonSerializable(typeof({typeof(TKey).Name}))] to it.", ex);
+            var property = rowInfo.Properties.FirstOrDefault(p => string.Equals(p.Name, keyColumns[i], StringComparison.Ordinal));
+            var type = keyColumns.Count == 1 ? typeof(TKey) : property?.PropertyType
+                ?? throw new InvalidOperationException($"The JSON contract of {typeof(TRow).Name} has no '{keyColumns[i]}', which is part of its key.");
+            var options = rowInfo.Options;
+            if (property?.CustomConverter is { } converter)
+            {
+                options = new JsonSerializerOptions(options);
+                options.Converters.Insert(0, converter);
+            }
+
+            try
+            {
+                _keyInfos[i] = options.GetTypeInfo(type);
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
+            {
+                throw new InvalidOperationException(
+                    $"The JSON context of {typeof(TRow).Name} has no contract for its key type {type.Name}. Add [JsonSerializable(typeof({type.Name}))] to it.", ex);
+            }
         }
     }
 
     public JsonTypeInfo<TRow> RowInfo { get; }
 
-    public string KeyColumn { get; }
+    /// <summary>The columns of the key, in its order.</summary>
+    public IReadOnlyList<string> KeyColumns { get; }
 
     public TRow ReadRow(JsonElement json) =>
         json.Deserialize(RowInfo) ?? throw new JsonException($"The server returned null for a {typeof(TRow).Name}.");
@@ -92,29 +104,44 @@ internal sealed class PostgrestRowContract<TRow, TKey>
     public bool TryReadKey(JsonElement json, out TKey key)
     {
         key = default!;
-        if (json.ValueKind != JsonValueKind.Object || !json.TryGetProperty(KeyColumn, out var value) || value.ValueKind == JsonValueKind.Null)
+        if (json.ValueKind != JsonValueKind.Object)
         {
             return false;
         }
 
+        var parts = new object[KeyColumns.Count];
         try
         {
-            key = value.Deserialize(_keyInfo)!;
-            return key is not null;
+            for (var i = 0; i < parts.Length; i++)
+            {
+                if (!json.TryGetProperty(KeyColumns[i], out var value) || value.Deserialize(_keyInfos[i]) is not { } part)
+                {
+                    return false;
+                }
+
+                parts[i] = part;
+            }
         }
         catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
         {
             return false;
         }
+
+        key = _createKey is null ? (TKey)parts[0] : _createKey(parts);
+        return true;
     }
 
-    /// <summary>The key as a filter value.</summary>
-    public string FormatKey(TKey key) => Text(JsonSerializer.SerializeToElement(key, _keyInfo));
+    /// <summary>The key's parts as filter values.</summary>
+    public string[] FormatKey(TKey key) =>
+        [.. _keyInfos.Select((info, i) => Text(JsonSerializer.SerializeToElement(_createKey is null ? key : ((ITuple)key)[i], info)))];
 
     /// <summary>The key a returned row holds, exactly as the server wrote it.</summary>
-    public string KeyText(JsonElement row) => row.TryGetProperty(KeyColumn, out var key)
-        ? Text(key)
-        : throw new PostgrestException($"The server's rows have no '{KeyColumn}' column, which is the key of {typeof(TRow).Name}.");
+    public string[] KeyText(JsonElement row) =>
+    [
+        .. KeyColumns.Select(column => row.TryGetProperty(column, out var part)
+            ? Text(part)
+            : throw new PostgrestException($"The server's rows have no '{column}' column, which is in the key of {typeof(TRow).Name}.")),
+    ];
 
     /// <summary>The columns of a new row.</summary>
     public Dictionary<string, JsonElement> InsertColumns(TRow row)

@@ -25,8 +25,8 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     public Task<List<PostgrestRead<TRow>>> ReadAllAsync(string? token, CancellationToken cancellationToken) =>
         ReadMatchesAsync(null, token, cancellationToken);
 
-    public Task<List<PostgrestRead<TRow>>> ReadKeysAsync(IReadOnlyList<string> keys, string? token, CancellationToken cancellationToken) =>
-        ReadMatchesAsync(PostgrestFilter.Keys(table.Contract.KeyColumn, keys), token, cancellationToken);
+    public Task<List<PostgrestRead<TRow>>> ReadKeysAsync(IReadOnlyList<string[]> keys, string? token, CancellationToken cancellationToken) =>
+        ReadMatchesAsync(PostgrestFilter.Keys(table.Contract.KeyColumns, keys), token, cancellationToken);
 
     /// <param name="hasEvents">Asked after a read in parts: whether the caller heard of every row that changed meanwhile, or will read again.</param>
     public async Task<IReadOnlyList<PostgrestRead<TRow>>> ReadSubsetAsync(
@@ -62,7 +62,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
         }
 
         // A row can move from a part still to come into one already read, and be in neither answer. Without events to tell,
-        // read once more, and look up by key what only the first pass saw. A key can't move.
+        // read once more, and look up by key what only the first pass saw. A key can't move, but one column of several can.
         var rows = await ReadPassAsync(parts, token, cancellationToken).ConfigureAwait(false);
         if (!AreSplitByKey(parts) && !hasEvents())
         {
@@ -105,7 +105,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     {
         var first = ((LiveWhereAnd)parts[0]!).Clauses;
         return parts.All(part => ((LiveWhereAnd)part!).Clauses.Zip(first).All(pair =>
-            ReferenceEquals(pair.First, pair.Second) || pair.First is LiveWhereIn list && list.Column == table.Contract.KeyColumn));
+            ReferenceEquals(pair.First, pair.Second) || pair.First is LiveWhereIn list && table.Contract.KeyColumns is [var key] && list.Column == key));
     }
 
     /// <summary>
@@ -115,11 +115,12 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     private async Task<List<PostgrestRead<TRow>>> ReadMatchesAsync(string? filter, string? token, CancellationToken cancellationToken)
     {
         var rows = new List<PostgrestRead<TRow>>();
-        var key = PostgrestFilter.Column(table.Contract.KeyColumn);
-        string? last = null;
+        var columns = table.Contract.KeyColumns;
+        var order = PostgrestFilter.Order([], columns);
+        string[]? last = null;
         while (true)
         {
-            var after = last is null ? null : $"{key}.gt.{PostgrestFilter.Quote(last)}";
+            var after = last is null ? null : PostgrestFilter.After(columns, last);
             var condition = (filter, after) switch
             {
                 (null, null) => null,
@@ -127,7 +128,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
                 (_, null) => filter,
                 _ => $"{filter},{after}",
             };
-            var (count, total, lastKey) = await ReadPageAsync(rows, condition, key + ".asc", table.PageSize, 0, token, cancellationToken).ConfigureAwait(false);
+            var (count, total, lastKey) = await ReadPageAsync(rows, condition, order, table.PageSize, 0, token, cancellationToken).ConfigureAwait(false);
             if (count == 0 || total <= count)
             {
                 return rows;
@@ -140,7 +141,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
     private async Task<List<PostgrestRead<TRow>>> ReadSliceAsync(LiveSubset subset, string? filter, string? token, CancellationToken cancellationToken)
     {
         var rows = new List<PostgrestRead<TRow>>();
-        var order = PostgrestFilter.Order(subset.OrderBy, table.Contract.KeyColumn);
+        var order = PostgrestFilter.Order(subset.OrderBy, table.Contract.KeyColumns);
         var offset = subset.Offset ?? 0;
         while (true)
         {
@@ -154,7 +155,7 @@ internal sealed class PostgrestReader<TRow, TKey>(PostgrestClient rest, Postgres
         }
     }
 
-    private async Task<(int Count, long? Total, string? LastKey)> ReadPageAsync(
+    private async Task<(int Count, long? Total, string[]? LastKey)> ReadPageAsync(
         List<PostgrestRead<TRow>> rows, string? condition, string order, int limit, int offset, string? token, CancellationToken cancellationToken)
     {
         var query = new StringBuilder("select=*");

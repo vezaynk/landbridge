@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using System.Text.Json.Serialization.Metadata;
@@ -50,14 +51,15 @@ public static class PostgrestLiveSetExtensions
     /// Reads the table through PostgREST, and saves inserts, updates and deletes through it unless the table sets its own
     /// handlers. It is a <c>.Fetch(...)</c> table: PostgREST doesn't report changes, so other people's appear with the
     /// next pull (<c>PollEvery</c>, <c>RefreshAsync</c>), and Fetch's <c>Public()</c> and direct writes work on it. The
-    /// JSON property names are the column names. Needs <see cref="AddPostgrest"/> and a single-column primary key.
+    /// JSON property names are the column names. Needs <see cref="AddPostgrest"/> and a primary key,
+    /// which is the table's key: <c>t =&gt; t.Id</c>, or <c>t =&gt; (t.A, t.B)</c> for several columns.
     /// </summary>
     /// <param name="builder">The table.</param>
     /// <param name="table">The name of the table or view in the database.</param>
     /// <param name="rowInfo">The row's JSON contract, from a source-generated context.</param>
     /// <param name="configure">The schema, columns the database fills in, and paging. Optional.</param>
     /// <param name="fetch">Polling and how failed pulls are handled. Optional.</param>
-    public static LiveTableBuilder<TRow, TKey> Postgrest<TRow, TKey>(
+    public static LiveTableBuilder<TRow, TKey> Postgrest<TRow, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TKey>(
         this LiveTableBuilder<TRow, TKey> builder,
         string table,
         JsonTypeInfo<TRow> rowInfo,
@@ -74,6 +76,7 @@ public static class PostgrestLiveSetExtensions
         options.Validate();
         builder.JsonContract(rowInfo);
         PostgrestTable<TRow, TKey>? settings = null;
+        var createKey = PostgrestTable<TRow, TKey>.KeyFactory(typeof(TKey));
         object? source = null;
 
         // Before Fetch's own step, which adds a pull after the handlers it finds.
@@ -82,7 +85,8 @@ public static class PostgrestLiveSetExtensions
             // Another connector may have been set after this one.
             if (ReferenceEquals(configured.Options.SourceFactory, source))
             {
-                settings = PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, options.Schema, options.PageSize, options.ReadOnlyProperties);
+                settings = PostgrestTable<TRow, TKey>.Create(
+                    configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties);
                 SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, () => FetchLiveSetExtensions.IsPublic(configured)));
             }
         });

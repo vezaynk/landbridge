@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using DynamicData;
 using LiveSet.Postgrest;
 using LiveSet.Tests;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,8 +19,11 @@ namespace LiveSet.Supabase.Tests;
 
 internal sealed record DockerTodo(int Id, string Title, int ProjectId, decimal Price, DateTimeOffset UpdatedAt, string? Owner = null, string[]? Tags = null);
 
+internal sealed record DockerTag(int TodoId, Guid TagId, string? Note = null);
+
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(DockerTodo))]
+[JsonSerializable(typeof(DockerTag))]
 internal sealed partial class DockerJson : JsonSerializerContext;
 
 /// <summary>Supabase's own Postgres, PostgREST and Realtime images, for this run only.</summary>
@@ -82,12 +86,13 @@ public sealed class SupabaseContainers : IAsyncLifetime
             alter table public.documents enable row level security;
             create policy own on public.documents for all to authenticated
                 using (owner = (select current_setting('request.jwt.claims', true)::jsonb ->> 'sub')) with check (owner = (select current_setting('request.jwt.claims', true)::jsonb ->> 'sub'));
+            create table public.todo_tags (todo_id int not null, tag_id uuid not null, note text, primary key (todo_id, tag_id));
             create table public.filters (
                 id int primary key, name text, rank int, done boolean not null, at timestamptz not null, kind int not null, code uuid not null, price numeric not null);
             create function public.touch() returns trigger language plpgsql as $$ begin new.updated_at := clock_timestamp(); return new; end $$;
             create trigger touch before insert or update on public.todos for each row execute function public.touch();
-            grant all on public.todos, public.documents, public.filters to anon, authenticated;
-            alter publication supabase_realtime add table public.todos, public.documents;
+            grant all on public.todos, public.todo_tags, public.documents, public.filters to anon, authenticated;
+            alter publication supabase_realtime add table public.todos, public.todo_tags, public.documents;
             """);
         await DockerAsync(
             "run", "-d", "--rm", "--name", _name + "-rest", "--network", _name, "-p", $"127.0.0.1:{_rest}:3000",
@@ -209,6 +214,8 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
 
         public ILiveTable<T, int> Table<T>()
             where T : notnull => _scope.ServiceProvider.GetRequiredService<ILiveTable<T, int>>();
+
+        public ILiveTable<DockerTag, (int TodoId, Guid TagId)> Tags => _scope.ServiceProvider.GetRequiredService<ILiveTable<DockerTag, (int TodoId, Guid TagId)>>();
 
         public async ValueTask DisposeAsync()
         {
@@ -392,6 +399,44 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
     }
 
     /// <summary><c>LiveSet.Postgrest</c> alone, against the same PostgREST.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AKeyOfTwoColumnsWorks(bool isOnDemand)
+    {
+        await using var app = new App(containers, live => live.AddTable<DockerTag, (int TodoId, Guid TagId)>(t => (t.TodoId, t.TagId), t =>
+        {
+            t.Supabase("todo_tags", DockerJson.Default.DockerTag);
+            if (isOnDemand)
+            {
+                t.OnDemand();
+            }
+        }));
+        await containers.ExecuteAsync(
+            "truncate todo_tags; insert into todo_tags(todo_id, tag_id) select i / 40, ('00000000-0000-0000-0000-' || lpad((i % 40)::text, 12, '0'))::uuid from generate_series(0, 199) i");
+        static Guid Tag(int i) => new($"00000000-0000-0000-0000-{i:D12}");
+        using var rows = app.Tags.Where(t => t.TodoId >= 0).AsObservableCache();
+
+        // More than the server returns at once.
+        await Until(() => rows.Count == 200);
+        await containers.ExecuteAsync($"""
+            delete from todo_tags where todo_id = 1 and tag_id = '{Tag(2)}';
+            update todo_tags set note = 'theirs' where todo_id = 2 and tag_id = '{Tag(2)}';
+            insert into todo_tags values (7, '{Tag(2)}', 'new');
+            """);
+        await Until(() => !rows.Lookup((1, Tag(2))).HasValue && rows.Lookup((2, Tag(2))).Value.Note == "theirs" && rows.Lookup((7, Tag(2))).HasValue);
+
+        await app.Tags.Update((3, Tag(5)), t => t with { Note = "ours" }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        await app.Tags.Insert(new DockerTag(8, Tag(1))).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        await app.Tags.Batch(b =>
+        {
+            b.Delete((0, Tag(0)));
+            b.Delete((4, Tag(39)));
+        }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(["new", "ours", "theirs"], rows.Items.Select(t => t.Note).Where(n => n is not null).Order());
+        Assert.Equal(199, rows.Count);
+    }
+
     [SkippableFact]
     public async Task ThePostgrestConnectorReadsAndSaves()
     {

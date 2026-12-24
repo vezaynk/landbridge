@@ -83,22 +83,20 @@ internal static class PostgrestFilter
         Node(where, rowContract).Text is not { } text || Uri.EscapeDataString(text).Length <= MaxReadCharacters;
 
     /// <summary>The <c>order</c> parameter, with nulls where .NET sorts them and the key last so that pages don't overlap.</summary>
-    public static string Order(IReadOnlyList<LiveOrderClause> clauses, string keyColumn)
+    public static string Order(IReadOnlyList<LiveOrderClause> clauses, IReadOnlyList<string> keyColumns)
     {
         var order = new StringBuilder();
-        var hasKey = false;
         foreach (var clause in clauses)
         {
             var descending = clause.Direction == LiveSortDirection.Descending;
-            hasKey |= clause.Column == keyColumn;
             order.Append(order.Length > 0 ? "," : string.Empty)
                 .Append(Column(clause.Column))
                 .Append(descending ? ".desc.nullslast" : ".asc.nullsfirst");
         }
 
-        if (!hasKey)
+        foreach (var column in keyColumns.Where(column => !clauses.Any(c => c.Column == column)))
         {
-            order.Append(order.Length > 0 ? "," : string.Empty).Append(Column(keyColumn)).Append(".asc");
+            order.Append(order.Length > 0 ? "," : string.Empty).Append(Column(column)).Append(".asc");
         }
 
         return order.ToString();
@@ -121,9 +119,29 @@ internal static class PostgrestFilter
     public static string In(string column, IEnumerable<string> values) =>
         $"{Column(column)}.in.({string.Join(',', values.Select(Quote))})";
 
-    /// <summary>The rows with these keys.</summary>
-    public static string Keys(string column, IReadOnlyList<string> keys) =>
-        keys.Count == 1 ? $"{Column(column)}.eq.{Quote(keys[0])}" : In(column, keys);
+    /// <summary>The rows with these keys. A key has a value for each column.</summary>
+    public static string Keys(IReadOnlyList<string> columns, IReadOnlyList<string[]> keys)
+    {
+        if (keys.Count == 1)
+        {
+            return string.Join(',', columns.Select((column, i) => $"{Column(column)}.eq.{Quote(keys[0][i])}"));
+        }
+
+        return columns.Count == 1
+            ? In(columns[0], keys.Select(static key => key[0]))
+            : $"or({string.Join(',', keys.Select(key => $"and({Keys(columns, [key])})"))})";
+    }
+
+    /// <summary>The rows after this key, in the order of the key's columns.</summary>
+    public static string After(IReadOnlyList<string> columns, string[] key)
+    {
+        var parts = columns.Select((column, i) =>
+        {
+            var after = $"{Column(column)}.gt.{Quote(key[i])}";
+            return i == 0 ? after : $"and({string.Join(',', columns.Take(i).Select((c, j) => $"{Column(c)}.eq.{Quote(key[j])}"))},{after})";
+        }).ToList();
+        return Join("or", parts);
+    }
 
     private static Rendered Node(LiveWhereNode node, JsonTypeInfo? contract)
     {

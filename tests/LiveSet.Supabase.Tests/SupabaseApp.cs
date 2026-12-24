@@ -17,9 +17,13 @@ internal sealed record Todo(int Id, string? Title, int ProjectId = 0, bool Done 
 
 internal sealed record Document(int Id, string Title, string Owner);
 
+/// <summary>A join table: its key is two columns.</summary>
+internal sealed record TodoTag(int TodoId, Guid TagId, string? Note = null, int Version = 1);
+
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(Todo))]
 [JsonSerializable(typeof(Document))]
+[JsonSerializable(typeof(TodoTag))]
 [JsonSerializable(typeof(FilterRow))]
 [JsonSerializable(typeof(RenameArguments))]
 [JsonSerializable(typeof(Todo[]))]

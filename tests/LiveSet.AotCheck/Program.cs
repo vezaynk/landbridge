@@ -50,6 +50,9 @@ services.AddLiveSet()
     .AddTable<SupabaseItem, Guid>(row => row.Id, table => table
         .Supabase("items", AotJson.Default.SupabaseItem, o => o.ReadOnlyColumns(row => row.Version))
         .OnDemand())
+    .AddTable<SupabaseItem, (Guid Id, int Rank)>("pair", row => (row.Id, row.Rank), table => table
+        .Postgrest("items", AotJson.Default.SupabaseItem, o => o.ReadOnlyColumns(row => row.Version))
+        .OnDemand())
     .AddTable<Item, int>(row => row.Id, table => table
         .InMemory(items)
         .AddIndex(row => row.ProjectId)
@@ -302,6 +305,22 @@ foreach (var supabaseItems in new[]
     if (supabaseCache.Lookup(SupabaseItem.First).Value is not { Text: "changed", Rank: 1, Version: 2 })
     {
         throw new InvalidOperationException("A PostgREST table failed under Native AOT.");
+    }
+}
+
+// A key of two columns.
+var pairs = scope.ServiceProvider.GetRequiredKeyedService<ILiveTable<SupabaseItem, (Guid Id, int Rank)>>("pair");
+using (var pairCache = pairs.Where(row => row.Rank == 1).AsObservableCache())
+{
+    for (var i = 0; i < 500 && pairCache.Count == 0; i++)
+    {
+        await Task.Delay(10);
+    }
+
+    await pairs.Update((SupabaseItem.First, 1), row => row with { Text = "changed" }).IsPersisted;
+    if (pairCache.Lookup((SupabaseItem.First, 1)).Value is not { Text: "changed", Version: 2 })
+    {
+        throw new InvalidOperationException("A key of two columns failed under Native AOT.");
     }
 }
 

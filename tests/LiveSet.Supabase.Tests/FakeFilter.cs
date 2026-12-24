@@ -137,7 +137,17 @@ internal sealed class FakeFilter
             }
             while (Take(","));
             Expect(")");
-            test = row => Get(row, column) is { } value ? values.Exists(v => Compare(value, v) == 0) : null;
+
+            // Parsed once: a long list is compared with every row.
+            var texts = values.ToHashSet(StringComparer.Ordinal);
+            var numbers = new Lazy<HashSet<decimal>>(() => [.. values.Select(v => decimal.Parse(v, CultureInfo.InvariantCulture))]);
+            test = row => Get(row, column) switch
+            {
+                null => null,
+                var value when value.GetValueKind() == System.Text.Json.JsonValueKind.Number =>
+                    numbers.Value.Contains(decimal.Parse(value.ToJsonString(), CultureInfo.InvariantCulture)),
+                var value => texts.Contains(Text(value)),
+            };
         }
         else
         {

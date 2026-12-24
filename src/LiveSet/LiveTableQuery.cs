@@ -639,35 +639,25 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         // was translated faithfully without broadening AND the table's primary key maps to a database-orderable column
         // for deterministic tie-breaking matching SliceWindow. Otherwise server-side Top-N could truncate rows before
         // client-side filtering or break equal sort-key ties differently from Comparer<TKey>.Default.
-        var keyColumn = _table is ILiveSubsetTable<TRow, TKey> kt ? kt.KeyColumn : null;
+        var keyColumns = _table is ILiveSubsetTable<TRow, TKey> kt ? kt.KeyColumns : [];
         var effectiveLimit = _limit ?? directSubset?.Limit;
         var effectiveOffset = _offset ?? directSubset?.Offset;
         var hasSlice = effectiveLimit is not null || effectiveOffset is > 0;
-        var canPushSlice = allOrdersPushable && !whereWasBroadened && (!hasSlice || keyColumn is not null);
-        if (hasSlice && keyColumn is null && allOrdersPushable && !whereWasBroadened)
+        var canPushSlice = allOrdersPushable && !whereWasBroadened && (!hasSlice || keyColumns.Count > 0);
+        if (hasSlice && keyColumns.Count == 0 && allOrdersPushable && !whereWasBroadened)
         {
             // Otherwise the rows of the whole table arrive without a word.
             LiveSubsetTranslator.ReportUntranslated([WithheldSlice(resolver)], options);
         }
 
-        if (canPushSlice && hasSlice && keyColumn is not null)
+        if (canPushSlice && hasSlice)
         {
-            var alreadyIncludesKey = false;
-            if (pushedOrders is not null)
+            foreach (var keyColumn in keyColumns)
             {
-                for (var i = 0; i < pushedOrders.Count; i++)
+                if (pushedOrders?.Exists(o => string.Equals(o.Column, keyColumn, StringComparison.Ordinal)) != true)
                 {
-                    if (string.Equals(pushedOrders[i].Column, keyColumn, StringComparison.Ordinal))
-                    {
-                        alreadyIncludesKey = true;
-                        break;
-                    }
+                    (pushedOrders ??= []).Add(new LiveOrderClause(keyColumn, LiveSortDirection.Ascending));
                 }
-            }
-
-            if (!alreadyIncludesKey)
-            {
-                (pushedOrders ??= []).Add(new LiveOrderClause(keyColumn, LiveSortDirection.Ascending));
             }
         }
 
@@ -708,7 +698,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
     private static LiveUntranslatedFragment WithheldSlice(LiveColumnResolver<TRow> resolver) => new(
         Expression.Parameter(typeof(int), "Limit/Offset"),
-        KeyPropertySource.WhyNoOrder(typeof(TKey), resolver.EqualityKeyColumn is not null));
+        KeyPropertySource.WhyNoOrder(typeof(TKey), resolver.EqualityKeyColumns.Count > 0));
 
     private bool TryResolveSingleInMemoryPrimaryOrder(
         ILiveSubsetTable<TRow, TKey>? subsetTable,
@@ -739,7 +729,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             && _orders[0].InMemoryOrderClause is { } first
             && _orders[1].InMemoryOrderClause is { Direction: LiveSortDirection.Ascending } second
             && _orders[1].CustomComparer is null
-            && subsetTable?.KeyColumn is { } pkCol
+            && subsetTable?.KeyColumns is [var pkCol]
             && string.Equals(second.Column, pkCol, StringComparison.Ordinal))
         {
             primaryOrder = first;
@@ -755,7 +745,7 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
 
         if (_orders.Count == 0
             && activeDirectSubset is { OrderBy: [var dsFirst, { Direction: LiveSortDirection.Ascending } dsSecond] }
-            && subsetTable?.KeyColumn is { } dsPkCol
+            && subsetTable?.KeyColumns is [var dsPkCol]
             && string.Equals(dsSecond.Column, dsPkCol, StringComparison.Ordinal))
         {
             primaryOrder = dsFirst;

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Linq.Expressions;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
+using System.Runtime.CompilerServices;
 using DynamicData;
 using DynamicData.Kernel;
 
@@ -324,10 +325,11 @@ public static class LiveQueryExtensions
         where TRow : notnull
         where TKey : notnull
     {
-        if (subsetTable.EqualityKeyColumn is { } keyCol)
+        if (subsetTable.EqualityKeyColumns is { Count: > 0 } columns)
         {
-            var subset = new LiveSubset(where: LiveWhereNode.Compare(keyCol, LiveComparisonOperator.Equal, key, columnCanBeNull: false));
-            return subsetTable.Query(subset);
+            var parts = columns.Select((column, i) => LiveWhereNode.Compare(
+                column, LiveComparisonOperator.Equal, columns.Count == 1 ? key : ((ITuple)key)[i], columnCanBeNull: false));
+            return subsetTable.Query(new LiveSubset(where: LiveWhereNode.And([.. parts])));
         }
 
         LiveSubsetTranslator.ReportUntranslated(
@@ -1641,13 +1643,12 @@ public static class LiveQueryExtensions
         where TRightKey : notnull
         where TResult : notnull
     {
-        var keyColumn = rightSubset.EqualityKeyColumn;
-        if (keyColumn is null)
+        if (rightSubset.EqualityKeyColumns is not [var keyColumn])
         {
             LiveSubsetTranslator.ReportUntranslated(
                 [new LiveUntranslatedFragment(
                     Expression.Constant(typeof(TRight).Name),
-                    $"Primary key of '{typeof(TRight).Name}' cannot be pushed down as an IN (...) subset: {KeyPropertySource.WhyNoLookup(typeof(TRightKey))}")],
+                    $"Primary key of '{typeof(TRight).Name}' cannot be pushed down as an IN (...) subset: {KeyPropertySource.WhyNoList(typeof(TRightKey), rightSubset.EqualityKeyColumns.Count > 0)}")],
                 rightSubset.SubsetOptions);
             var fallbackRight = rightSubset.Query();
             return new LiveStream<TResult, TLeftKey>(
