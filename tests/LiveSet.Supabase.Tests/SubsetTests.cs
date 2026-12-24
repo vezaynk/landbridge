@@ -193,6 +193,38 @@ public sealed class SubsetTests
         await Eventually(() => all.Keys.Count() == 12);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARowThatMovesOutOfAPageWhileItLoads_IsReplaced(bool isReload)
+    {
+        await using var app = OnDemand();
+        app.Server.Set("todos", Row(1, "a", 1), Row(2, "b", 2), Row(3, "c", 3), Row(4, "d", 20));
+        HeldRequest? held = null;
+        if (!isReload)
+        {
+            held = app.Server.Hold(r => r.Query.GetValueOrDefault("limit") == "2");
+        }
+
+        using var page = new Screen<Todo>(app.Todos.OrderBy(t => t.ProjectId).Limit(2));
+        using var watch = new Screen<Todo>(app.Todos.Where(t => t.Id == 1));
+        await Eventually(() => watch.Keys is [1]);
+        if (isReload)
+        {
+            await Eventually(() => page.Keys is [1, 2]);
+            held = app.Server.Hold(r => r.Query.GetValueOrDefault("limit") == "2");
+            app.Server.Insert("todos", Row(5, "e", 15));
+        }
+
+        // The page is read as it is now, and arrives after the change to its first row is known.
+        await held!.Arrived;
+        await held.Run();
+        app.Server.Update("todos", 1, r => r["project_id"] = 10);
+        await Eventually(() => watch[1]?.ProjectId == 10);
+        await held.Release();
+        await Eventually(() => page.Keys is [2, 3]);
+    }
+
     [Fact]
     public async Task APageThatHoldsEverythingTakesOneRequest()
     {

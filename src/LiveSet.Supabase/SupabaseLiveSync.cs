@@ -1102,17 +1102,14 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         {
             var key = _settings.KeySelector(read.Row);
 
-            // The database's idea of a match counts, unless something newer is held than what it returned.
-            if (TryRow(key, out var row) && (_settings.Comparer.Equals(row, read.Row) || Matches(slot, row)))
+            // The database's idea of a match counts, unless something newer is held than what it returned. A page was then
+            // cut by the older values: the row may still match, and belong elsewhere in the order.
+            var isHeld = TryRow(key, out var row);
+            var isSame = isHeld && _settings.Comparer.Equals(row!, read.Row);
+            isUnsettled |= !isSame;
+            if (isHeld && (isSame || Matches(slot, row!)) && next.Add(key))
             {
-                if (next.Add(key))
-                {
-                    delivered.Add(row);
-                }
-            }
-            else
-            {
-                isUnsettled = true;
+                delivered.Add(row!);
             }
         }
 
