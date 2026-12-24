@@ -8,7 +8,7 @@ This repository also hosts the standalone, AOT-compatible **`LiveSet`** and **`E
 
 - 📖 **[LiveSet User & Connector Guide](docs/liveset-guide.md)** — quickstart, connectors, `.OnDemand()` / `.Progressive()` query pushdown, `LiveSubset` ASTs, joins, `LiveIndex`, optimistic transactions, paced mutations, Blazor hooks, and custom connector authoring.
 - 📐 **[LiveSet Architecture Spec](docs/liveset-spec.md)** · **[ElectricSql.AspNetCore Spec](docs/electricsql-aspnetcore-spec.md)**
-- 📦 **Packages:** [`LiveSet`](src/LiveSet/README.md) · [`LiveSet.Blazor`](src/LiveSet.Blazor/README.md) · [`LiveSet.ElectricSql`](src/LiveSet.ElectricSql/README.md) · [`LiveSet.Fetch`](src/LiveSet.Fetch/README.md) · [`LiveSet.Supabase`](src/LiveSet.Supabase/README.md) · [`LiveSet.BrowserStorage`](src/LiveSet.BrowserStorage/README.md) · [`ElectricSql`](src/ElectricSql/README.md) · [`ElectricSql.AspNetCore`](src/ElectricSql.AspNetCore/README.md)
+- 📦 **Packages:** [`LiveSet`](src/LiveSet/README.md) · [`LiveSet.Blazor`](src/LiveSet.Blazor/README.md) · [`LiveSet.ElectricSql`](src/LiveSet.ElectricSql/README.md) · [`LiveSet.Fetch`](src/LiveSet.Fetch/README.md) · [`LiveSet.Postgrest`](src/LiveSet.Postgrest/README.md) · [`LiveSet.Supabase`](src/LiveSet.Supabase/README.md) · [`LiveSet.BrowserStorage`](src/LiveSet.BrowserStorage/README.md) · [`ElectricSql`](src/ElectricSql/README.md) · [`ElectricSql.AspNetCore`](src/ElectricSql.AspNetCore/README.md)
 - 🧪 **Samples:** [`LiveSet.TodoMvc`](samples/LiveSet.TodoMvc/README.md) · [`LiveSet.Sample`](samples/LiveSet.Sample/README.md) · [`LiveSet.Benchmarks`](benchmarks/LiveSet.Benchmarks/README.md)
 
 ## System Topology, Actors & Message Types
@@ -155,6 +155,7 @@ sequenceDiagram
 | `src/LiveSet.ElectricSql` | ElectricSQL connector for LiveSet (`Shape(...)`, `ITxFence<ulong>` read-your-writes handoff, `AddElectricBrowserVisibility` for Blazor WebAssembly). |
 | `src/LiveSet.BrowserStorage` | Local tables persisted in `localStorage`, `sessionStorage`, or IndexedDB with cross-tab sync. |
 | `src/LiveSet.Fetch` | Pull/polling table connector with shared per-partition fetches and post-mutation revalidation. |
+| `src/LiveSet.Postgrest` | PostgREST connector for LiveSet, on top of `LiveSet.Fetch`: filters, order and pages applied by the server, saves without handlers. |
 | `src/LiveSet.Supabase` | Supabase connector for LiveSet: PostgREST snapshots and writes, Realtime `postgres_changes`, query subsets, per-user RLS access. |
 | `src/Landbridge.Contracts` | Shared AOT-clean wire envelopes, shape row DTOs, Device OAuth DTOs, and `IRunnerModule` plugin contract. |
 | `src/Landbridge.Acp` | Isolated `IRunnerModule` driving ACP v1 agents over either local stdio (`StdioAcpTransport`) or concurrent outbound WebSockets (`WebSocketAcpTransport`, e.g. `grok-bot-acp`). |

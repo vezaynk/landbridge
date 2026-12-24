@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\LiveSet\LiveSet.csproj" />
+    <ProjectReference Include="..\LiveSet.Postgrest\LiveSet.Postgrest.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LiveSet.Supabase.Tests" />

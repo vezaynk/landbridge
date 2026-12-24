@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using static LiveSet.LiveWhereNode;
 
-namespace LiveSet.Supabase.Tests;
+namespace LiveSet.Postgrest.Tests;
 
 /// <summary>Filters in PostgREST's syntax: exact where possible, and otherwise wider than asked for, never narrower.</summary>
 public sealed class FilterTests

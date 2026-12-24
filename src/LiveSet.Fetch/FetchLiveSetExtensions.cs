@@ -149,6 +149,9 @@ public static class FetchLiveSetExtensions
         return builder;
     }
 
+    /// <summary>Whether everyone shares the table's rows. Ask once the table is configured.</summary>
+    internal static bool IsPublic(object builder) => ShareModes.TryGetValue(builder, out var mode) && mode.IsPublic;
+
     /// <summary>
     /// Pulls <paramref name="table"/> again (reconnecting first if the source has ended) and completes when that pull
     /// has been applied.

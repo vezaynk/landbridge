@@ -9,7 +9,7 @@ using System.Threading.Channels;
 namespace LiveSet.Supabase.Tests;
 
 /// <summary>One request as PostgREST got it.</summary>
-internal sealed record FakeRequest(string Method, string Path, IReadOnlyDictionary<string, string> Query, string? Prefer, string? User, string ApiKey, string? Bearer, JsonNode? Body)
+internal sealed record FakeRequest(string Method, string Path, IReadOnlyDictionary<string, string> Query, string? Prefer, string? User, string? ApiKey, string? Bearer, JsonNode? Body)
 {
     public string? Filter => Query.GetValueOrDefault("and");
 
@@ -272,7 +272,7 @@ internal sealed class FakeSupabase : HttpMessageHandler
             query,
             message.Headers.TryGetValues("Prefer", out var prefer) ? prefer.Single() : null,
             bearer is null or "legacy.anon.key" ? null : Jwt.User(bearer),
-            message.Headers.GetValues("apikey").Single(),
+            message.Headers.TryGetValues("apikey", out var apiKey) ? apiKey.Single() : null,
             bearer,
             string.IsNullOrEmpty(body) ? null : JsonNode.Parse(body));
         Requests.Enqueue(request);
@@ -373,7 +373,11 @@ internal sealed class FakeSupabase : HttpMessageHandler
                             row[name] = value?.DeepClone();
                         }
 
-                        row["version"] = row["version"]!.GetValue<int>() + 1;
+                        if (row["version"] is { } version)
+                        {
+                            row["version"] = version.GetValue<int>() + 1;
+                        }
+
                         Report(request.Path, "UPDATE", row, new JsonObject { ["id"] = row["id"]!.DeepClone() });
                     }
 
@@ -393,6 +397,9 @@ internal sealed class FakeSupabase : HttpMessageHandler
             }
         }
     }
+
+    /// <summary>An answer with these rows.</summary>
+    public static HttpResponseMessage Rows(IEnumerable<JsonObject> rows) => Json(HttpStatusCode.OK, rows);
 
     private static HttpResponseMessage Json(HttpStatusCode status, IEnumerable<JsonObject> rows) =>
         new(status) { Content = new StringContent(new JsonArray([.. rows.Select(r => r.DeepClone())]).ToJsonString(), Encoding.UTF8, "application/json") };

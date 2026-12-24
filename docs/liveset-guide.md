@@ -67,6 +67,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 |---|---|---|---|
 | **`.Shape(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`pg_current_xact_id()`, as `long` or `ulong`). |
 | **`.Fetch(...)`** | `LiveSet.Fetch` | Existing REST, RPC, or GraphQL endpoints with optional polling or SignalR/SSE invalidation. | Direct `ctx.WriteUpsert(row)` / `ctx.WriteDelete(key)` / `ctx.WriteBatch(...)`, or automatic post-mutation `RefetchAsync()`. |
+| **`.Postgrest(...)`** | `LiveSet.Postgrest` | A [PostgREST](https://postgrest.org) API, with optional polling. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.Supabase(...)`** | `LiveSet.Supabase` | A [Supabase](https://supabase.com) project, used directly from Blazor WebAssembly or Server with row level security. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)`** | `LiveSet.BrowserStorage` | Client-persisted preferences, offline drafts, or local-first browser data with automatic cross-tab sync. | Built-in local persistence (rolls back automatically on quota/storage failure). |
 | **`.Local(...)`** | `LiveSet` | Ephemeral per-scope UI state (selection, open drawers, wizard state) or custom `ILocalStore<TRow>` persistence. | Built-in synchronous/store persistence. |
@@ -459,6 +460,36 @@ When using `.Fetch(...)`, you don't need to re-download an entire collection aft
   Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefetchAsync(table)`.
 - **Outside handlers (e.g., SignalR/WebSocket push listener):**
   Create a writer when you subscribe to the push channel, `var writer = table.BindWriter();`, and call `writer.WriteUpsert(row)`, `writer.WriteDelete(key)`, or `writer.WriteBatch(b => ...)` for each push. The writer is tied to the source the table reads now: once the user or tenant changes, it writes nothing and returns `false`. (`table.WriteUpsert(row)` writes to whatever source is current when it runs, so a late push could put the previous user's row into the next one's shared rows.) Or call `await table.RefreshAsync(ct)` to trigger a coalesced partition refetch.
+
+### PostgREST (`LiveSet.Postgrest`)
+
+```csharp
+builder.Services.AddLiveSet()
+    .AddPostgrest(o =>
+    {
+        o.Url = new Uri("https://api.example.com/");
+        o.AccessToken = (request, ct) => tokens.GetAsync(request.User, ct);   // optional
+    })
+    .AddTable<Todo, Guid>(t => t.Id, t => t
+        .Postgrest("todos", AppJson.Default.Todo, o => o.ReadOnlyColumns(x => x.CreatedAt), fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)))
+        .OnDemand());
+```
+
+This is a `.Fetch(...)` table with the requests already written: `Where`, `OrderBy`, `Limit` and `Offset` become PostgREST
+filters, and inserts, updates and deletes work without handlers. The JSON property names are the column names, and the
+table needs a primary key of one column.
+
+- **Changes by others** appear with the next pull, because PostgREST doesn't report them: use `PollEvery`, or
+  `RefreshAsync()` when you hear of a change some other way. For live changes, use Supabase or Electric.
+- **`AccessToken`** runs for every request. Scopes with the same user share their reads, so a read doesn't run in the
+  services of the scope that wants the rows: take the token from `request.User`, `request.Context` or a singleton.
+- **`.Public()`** after `.Postgrest(...)` shares one read between everyone and makes it without a token. Writes still
+  carry the user's token, and the table is then read again instead of showing the row that the write returned.
+- **Batches and functions** work as described for Supabase below, with `PostgrestRpc` in place of `SupabaseRpc` and
+  `ctx.WriteUpsert(row)` in place of `ctx.ApplyServerRow(row)`.
+- **Errors** are `PostgrestException`, with the Postgres or PostgREST error code.
+- **A gateway's API key** goes on the HTTP client:
+  `services.AddHttpClient(PostgrestLiveSetExtensions.HttpClientName, c => c.DefaultRequestHeaders.Add("apikey", key))`.
 
 ### Supabase (`LiveSet.Supabase`)
 

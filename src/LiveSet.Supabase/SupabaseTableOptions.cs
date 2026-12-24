@@ -1,5 +1,5 @@
 using System.Linq.Expressions;
-using System.Reflection;
+using LiveSet.Postgrest;
 
 namespace LiveSet.Supabase;
 
@@ -51,23 +51,7 @@ public sealed class SupabaseTableOptions<TRow>
     /// <example><code>o.ReadOnlyColumns(t =&gt; t.CreatedAt, t =&gt; t.UpdatedAt)</code></example>
     public SupabaseTableOptions<TRow> ReadOnlyColumns(params Expression<Func<TRow, object?>>[] columns)
     {
-        ArgumentNullException.ThrowIfNull(columns);
-        foreach (var column in columns)
-        {
-            var body = column.Body;
-            while (body is UnaryExpression { NodeType: ExpressionType.Convert } convert)
-            {
-                body = convert.Operand;
-            }
-
-            if (body is not MemberExpression { Member: PropertyInfo property, Expression: ParameterExpression })
-            {
-                throw new ArgumentException("Each read-only column must be a direct property of the row.", nameof(columns));
-            }
-
-            _readOnlyProperties.Add(property.Name);
-        }
-
+        _readOnlyProperties.UnionWith(PostgrestTable<TRow, int>.PropertyNames(columns));
         return this;
     }
 

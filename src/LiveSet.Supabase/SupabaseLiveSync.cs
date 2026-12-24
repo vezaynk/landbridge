@@ -2,22 +2,18 @@ using System.Diagnostics.CodeAnalysis;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Text.Json;
+using LiveSet.Postgrest;
 using Microsoft.Extensions.Logging;
 
 namespace LiveSet.Supabase;
 
 /// <summary>What one <see cref="SupabaseLiveSync{TRow, TKey}"/> reads and how.</summary>
 internal sealed record SupabaseSourceSettings<TRow, TKey>(
-    string Schema,
-    string Table,
-    int PageSize,
+    PostgrestTable<TRow, TKey> Table,
     TimeSpan? ResyncInterval,
     bool IsPublic,
     LiveSyncMode Mode,
-    Func<TRow, TKey> KeySelector,
-    IEqualityComparer<TRow> Comparer,
-    SupabaseRowContract<TRow, TKey> Contract,
-    LiveColumnResolver<TRow> Columns)
+    IEqualityComparer<TRow> Comparer)
     where TRow : notnull
     where TKey : notnull;
 
@@ -55,7 +51,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
 
     private readonly SupabaseSession _session;
     private readonly SupabaseSourceSettings<TRow, TKey> _settings;
-    private readonly SupabaseReader<TRow, TKey> _reader;
+    private readonly PostgrestReader<TRow, TKey> _reader;
     private readonly Dictionary<TKey, KeyState> _states = [];
     private readonly HashSet<TKey> _stale = [];
     private readonly Dictionary<LiveSubset, Load> _slots = [];
@@ -93,8 +89,8 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         _session = session;
         _settings = settings;
         _seed = seed?.Rows;
-        _columns = settings.Columns;
-        _reader = new SupabaseReader<TRow, TKey>(session, settings);
+        _columns = settings.Table.Columns;
+        _reader = new PostgrestReader<TRow, TKey>(session.Rest, settings.Table);
         Batches = Observable.Create<SyncBatch<TRow, TKey>>(Subscribe);
     }
 
@@ -228,7 +224,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                         foreach (var seeded in _seed ?? [])
                         {
                             // Older than anything read from now on.
-                            _states[_settings.KeySelector(seeded.Row)] = new KeyState { IsKnown = true, Exists = true, Row = seeded.Row };
+                            _states[_settings.Table.KeySelector(seeded.Row)] = new KeyState { IsKnown = true, Exists = true, Row = seeded.Row };
                         }
                     }
 
@@ -252,7 +248,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         if (connects)
         {
             _session.TokenChanged += UseToken;
-            var subscription = _session.Realtime.Subscribe(_settings.Schema, _settings.Table, this);
+            var subscription = _session.Realtime.Subscribe(_settings.Table.Schema, _settings.Table.Name, this);
             lock (_gate)
             {
                 _subscription = subscription;
@@ -349,7 +345,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         lock (_gate)
         {
             return _full is { IsLoaded: true }
-                ? new LiveSeed<TRow>(string.Empty, null, [.. AllRows().Select(row => new LiveSeedRow<TRow>(_settings.Contract.FormatKey(_settings.KeySelector(row)), row))])
+                ? new LiveSeed<TRow>(string.Empty, null, [.. AllRows().Select(row => new LiveSeedRow<TRow>(_settings.Table.Contract.FormatKey(_settings.Table.KeySelector(row)), row))])
                 : null;
         }
     }
@@ -412,7 +408,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_isDisposed || IsTerminated, this);
-            var now = SupabaseClock.Next();
+            var now = PostgrestClock.Next();
             loads = Loads();
             foreach (var load in loads)
             {
@@ -443,16 +439,12 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
 
     public TimeProvider Time => _session.Time;
 
-    public Func<TRow, TKey> KeySelector => _settings.KeySelector;
+    public Func<TRow, TKey> KeySelector => _settings.Table.KeySelector;
 
-    public SupabaseRowContract<TRow, TKey> Contract => _settings.Contract;
+    public PostgrestTable<TRow, TKey> Table => _settings.Table;
 
     /// <summary>Rows are shared with everyone, so only what the API key alone can read may enter them.</summary>
     public bool IsPublic => _settings.IsPublic;
-
-    public string Schema => _settings.Schema;
-
-    public string Table => _settings.Table;
 
     /// <summary>
     /// Holds back re-reads of <paramref name="keys"/> while a write to them is under way: its echo usually arrives before
@@ -517,7 +509,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
     {
         Update(() =>
         {
-            var now = SupabaseClock.Next();
+            var now = PostgrestClock.Next();
             foreach (var key in keys)
             {
                 RequireRead(key, State(key), now);
@@ -543,7 +535,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         {
             var state = State(write.Key);
             Hold(write.Key, state, write.Exists, write.Row, state.Start, state.End, isNews: true);
-            RequireRead(write.Key, state, SupabaseClock.Next());
+            RequireRead(write.Key, state, PostgrestClock.Next());
             _publish.Add(write.Key);
         }
     });
@@ -611,7 +603,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
             else
             {
                 _graceOver = true;
-                SupabaseLog.SubscriptionRefused(_session.Log, $"{Schema}.{Table}", error);
+                SupabaseLog.SubscriptionRefused(_session.Log, $"{_settings.Table.Schema}.{_settings.Table.Name}", error);
             }
         }
 
@@ -625,7 +617,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         data.TryGetProperty("record", out var record);
         data.TryGetProperty("old_record", out var old);
         var hasErrors = data.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0;
-        var contract = _settings.Contract;
+        var contract = _settings.Table.Contract;
         var hasOld = contract.TryReadKey(old, out var oldKey);
         if (type == "DELETE")
         {
@@ -684,7 +676,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         }
 
         // Even a row that nobody wants is noted while a read is under way: the read may show it as it was before.
-        var now = SupabaseClock.Next();
+        var now = PostgrestClock.Next();
         state = State(key);
         state.EventAt = now;
         state.EventIsDelete = isDelete;
@@ -722,7 +714,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
             {
                 // Both were current at some point and nothing says which came last.
                 state.IsAmbiguous = true;
-                RequireRead(key, state, SupabaseClock.Next());
+                RequireRead(key, state, PostgrestClock.Next());
                 return;
             }
 
@@ -925,7 +917,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         {
             int epoch;
             LiveColumnResolver<TRow> columns;
-            var start = SupabaseClock.Next();
+            var start = PostgrestClock.Next();
             lock (_gate)
             {
                 if (!cancellationToken.IsCancellationRequested && !CanRead(load))
@@ -946,9 +938,9 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                 var token = await _session.GetTokenAsync(cancellationToken).ConfigureAwait(false);
                 UseToken(token);
                 var rows = load.Subset is { } subset
-                    ? await _reader.ReadSubsetAsync(subset, columns, token, cancellationToken).ConfigureAwait(false)
-                    : await _reader.ReadAllAsync(token, cancellationToken).ConfigureAwait(false);
-                var end = SupabaseClock.Next();
+                    ? await _reader.ReadSubsetAsync(subset, columns, token.Value, cancellationToken).ConfigureAwait(false)
+                    : await _reader.ReadAllAsync(token.Value, cancellationToken).ConfigureAwait(false);
+                var end = PostgrestClock.Next();
                 Update(() =>
                 {
                     if (epoch != _epoch)
@@ -1012,7 +1004,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
     /// <summary>Whether to try again.</summary>
     private bool OnLoadFailed(Load load, int epoch, Exception error)
     {
-        var isFinal = error is SupabaseException { IsTransient: false } or JsonException or NotSupportedException;
+        var isFinal = error is PostgrestException { IsTransient: false } or JsonException or NotSupportedException;
         lock (_gate)
         {
             if (epoch == _epoch)
@@ -1053,12 +1045,12 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         return false;
     }
 
-    private void ApplyAll(Load load, IReadOnlyList<SupabaseRead<TRow>> rows, long start, long end)
+    private void ApplyAll(Load load, IReadOnlyList<PostgrestRead<TRow>> rows, long start, long end)
     {
         var seen = new HashSet<TKey>();
         foreach (var read in rows)
         {
-            var key = _settings.KeySelector(read.Row);
+            var key = _settings.Table.KeySelector(read.Row);
             seen.Add(key);
             Observe(key, true, read.Row, read.Start, read.End, isNews: load.IsLoaded);
         }
@@ -1080,7 +1072,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         CompleteWaits(load, start);
     }
 
-    private void ApplySlot(Load slot, IReadOnlyList<SupabaseRead<TRow>> rows, long start, long end)
+    private void ApplySlot(Load slot, IReadOnlyList<PostgrestRead<TRow>> rows, long start, long end)
     {
         // What was learned about other rows while this was being read. Weighed before the result is applied.
         var concurrent = _states
@@ -1090,7 +1082,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         var result = new HashSet<TKey>();
         foreach (var read in rows)
         {
-            var key = _settings.KeySelector(read.Row);
+            var key = _settings.Table.KeySelector(read.Row);
             result.Add(key);
             Observe(key, true, read.Row, read.Start, read.End, isNews: false);
         }
@@ -1100,7 +1092,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         var isUnsettled = false;
         foreach (var read in rows)
         {
-            var key = _settings.KeySelector(read.Row);
+            var key = _settings.Table.KeySelector(read.Row);
 
             // The database's idea of a match counts, unless something newer is held than what it returned. A page was then
             // cut by the older values: the row may still match, and belong elsewhere in the order.
@@ -1132,7 +1124,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
             else if (isMatch && !slot.IsSliced)
             {
                 // Held as a match, and the server no longer lists it: deleted or changed without an event.
-                RequireRead(key, State(key), SupabaseClock.Next());
+                RequireRead(key, State(key), PostgrestClock.Next());
             }
         }
 
@@ -1198,7 +1190,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
             var keys = new List<TKey>();
             var texts = new List<string>();
             int epoch;
-            var start = SupabaseClock.Next();
+            var start = PostgrestClock.Next();
             lock (_gate)
             {
                 if (!cancellationToken.IsCancellationRequested)
@@ -1208,7 +1200,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                     {
                         if (CanReadKey(key))
                         {
-                            var text = _settings.Contract.FormatKey(key);
+                            var text = _settings.Table.Contract.FormatKey(key);
                             keys.Add(key);
                             texts.Add(text);
                             characters += text.Length;
@@ -1246,8 +1238,8 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
             {
                 var token = await _session.GetTokenAsync(cancellationToken).ConfigureAwait(false);
                 UseToken(token);
-                var rows = await _reader.ReadKeysAsync(texts, token, cancellationToken).ConfigureAwait(false);
-                var end = SupabaseClock.Next();
+                var rows = await _reader.ReadKeysAsync(texts, token.Value, cancellationToken).ConfigureAwait(false);
+                var end = PostgrestClock.Next();
                 failures = 0;
                 Update(() =>
                 {
@@ -1261,7 +1253,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                     var missing = keys.ToHashSet();
                     foreach (var read in rows)
                     {
-                        var key = _settings.KeySelector(read.Row);
+                        var key = _settings.Table.KeySelector(read.Row);
                         missing.Remove(key);
                         Observe(key, true, read.Row, start, end);
                     }
@@ -1321,7 +1313,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
         if (!_failureLogged && error is not OperationCanceledException { CancellationToken.IsCancellationRequested: true, InnerException: null })
         {
             _failureLogged = true;
-            LiveSetLog.RefreshFailed(_session.Log, $"{Schema}.{Table}", error);
+            LiveSetLog.RefreshFailed(_session.Log, $"{_settings.Table.Schema}.{_settings.Table.Name}", error);
         }
     }
 
@@ -1649,7 +1641,7 @@ internal sealed class SupabaseLiveSync<TRow, TKey>
                     }
                     catch (Exception ex)
                     {
-                        SupabaseLog.SubscriberFailed(_session.Log, $"{Schema}.{Table}", ex);
+                        SupabaseLog.SubscriberFailed(_session.Log, $"{_settings.Table.Schema}.{_settings.Table.Name}", ex);
                     }
                 }
             }

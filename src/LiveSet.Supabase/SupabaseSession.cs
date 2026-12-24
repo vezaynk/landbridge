@@ -1,5 +1,7 @@
+using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using LiveSet;
+using LiveSet.Postgrest;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -35,7 +37,23 @@ internal class SupabaseSession : IDisposable
         }
 
         var clients = services.GetRequiredService<IHttpClientFactory>();
-        Rest = new PostgrestClient(() => clients.CreateClient(SupabaseLiveSetExtensions.HttpClientName), Options.ResolveRest(), Options.RequireKey());
+        var apiKey = Options.RequireKey();
+
+        // The old anon and service_role keys are JWTs that name the role. The new keys are not, and belong in apikey only.
+        var legacyKey = apiKey.Count(static c => c == '.') == 2 ? apiKey : null;
+        Rest = new PostgrestClient(
+            () => clients.CreateClient(SupabaseLiveSetExtensions.HttpClientName),
+            Options.ResolveRest(),
+            "Supabase",
+            (headers, token) =>
+            {
+                headers.TryAddWithoutValidation("apikey", apiKey);
+                if ((token ?? legacyKey) is { } jwt)
+                {
+                    headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+                }
+            },
+            static error => new SupabaseException(error));
         Realtime = new RealtimeConnection(
             Options.ResolveRealtime, Options.ConnectWebSocket ?? ConnectAsync, GetTokenAsync, Options.Jitter, time, Log);
     }

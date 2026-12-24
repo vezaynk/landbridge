@@ -1,9 +1,9 @@
-using System.Net;
+using LiveSet.Postgrest;
 
 namespace LiveSet.Supabase;
 
 /// <summary>Supabase refused a request, a write or a live subscription.</summary>
-public sealed class SupabaseException : Exception
+public sealed class SupabaseException : PostgrestException
 {
     /// <summary>Creates the exception with a message.</summary>
     public SupabaseException(string message)
@@ -17,18 +17,8 @@ public sealed class SupabaseException : Exception
     {
     }
 
-    /// <summary>The HTTP status, when the API answered with an error.</summary>
-    public HttpStatusCode? StatusCode { get; init; }
-
-    /// <summary>The PostgREST (<c>PGRST…</c>) or Postgres error code (<c>23505</c> is a duplicate key), when there is one.</summary>
-    public string? Code { get; init; }
-
-    /// <summary>
-    /// The server's details. They can quote column values, so they are not part of <see cref="Exception.Message"/>, which
-    /// ends up in logs.
-    /// </summary>
-    public string? Details { get; init; }
-
-    /// <summary>Whether the same request can succeed later without a change to it or to the database.</summary>
-    internal bool IsTransient { get; init; }
+    internal SupabaseException(PostgrestError error)
+        : base(error)
+    {
+    }
 }

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization.Metadata;
 using DynamicData.Kernel;
 using LiveSet;
+using LiveSet.Postgrest;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -83,7 +84,12 @@ public static class SupabaseLiveSetExtensions
             // Another connector may have been set after this one.
             if (ReferenceEquals(configured.Options.SourceFactory, factory))
             {
-                settings = CreateSettings(configured, table, rowInfo, options);
+                settings = new SupabaseSourceSettings<TRow, TKey>(
+                    PostgrestTable<TRow, TKey>.Create(configured, table, rowInfo, options.Schema, options.PageSize, options.ReadOnlyProperties),
+                    options.ResyncInterval,
+                    options.IsPublic,
+                    configured.Options.SyncMode,
+                    configured.Options.Comparer);
                 SetHandlers(configured);
             }
         });
@@ -158,40 +164,6 @@ public static class SupabaseLiveSetExtensions
             ]),
             context.CancellationToken));
         context.HasDirectSourceWrite = true;
-    }
-
-    private static SupabaseSourceSettings<TRow, TKey> CreateSettings<TRow, TKey>(
-        LiveTableBuilder<TRow, TKey> builder, string table, JsonTypeInfo<TRow> rowInfo, SupabaseTableOptions<TRow> options)
-        where TRow : notnull
-        where TKey : notnull
-    {
-        var columns = builder.Options.GetColumnResolver(rowInfo);
-        foreach (var (property, column) in builder.Options.ColumnMappings ?? [])
-        {
-            if (!string.Equals(columns.ToJsonName(column), column, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    $"{typeof(TRow).Name}.{property} is mapped to the column '{column}' but is '{columns.ToJsonName(column)}' in JSON. PostgREST names JSON properties after columns, so use [JsonPropertyName(\"{column}\")] instead of Column(...).");
-            }
-        }
-
-        var key = columns.EqualityKeyColumn ?? throw new InvalidOperationException(
-            $"The Supabase table for {typeof(TRow).Name} needs a key that is one column (and not a floating-point number). Select it directly (t => t.Id), or name it with KeyColumn(...).");
-        var readOnly = builder.Options.QueryProperties
-            .Where(p => options.ReadOnlyProperties.Contains(p.Name))
-            .Select(columns.ResolveProperty)
-            .ToHashSet(StringComparer.Ordinal);
-        return new SupabaseSourceSettings<TRow, TKey>(
-            options.Schema,
-            table,
-            options.PageSize,
-            options.ResyncInterval,
-            options.IsPublic,
-            builder.Options.SyncMode,
-            builder.Options.KeySelector,
-            builder.Options.Comparer,
-            new SupabaseRowContract<TRow, TKey>(rowInfo, key, readOnly),
-            columns);
     }
 
     private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder)

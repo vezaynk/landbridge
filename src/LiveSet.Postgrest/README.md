@@ -1,0 +1,41 @@
+# LiveSet.Postgrest
+
+[PostgREST](https://postgrest.org) connector for [LiveSet](https://www.nuget.org/packages/LiveSet): optimistic tables in Blazor that read and
+save through a PostgREST API.
+
+```csharp
+builder.Services.AddLiveSet()
+    .AddPostgrest(o =>
+    {
+        o.Url = new Uri("https://api.example.com/");
+        o.AccessToken = (request, ct) => tokens.GetAsync(request.User, ct);
+    })
+    .AddTable<Todo, Guid>(t => t.Id, t => t
+        .Postgrest("todos", AppJson.Default.Todo, fetch: f => f.PollEvery(TimeSpan.FromSeconds(30)))
+        .OnDemand());
+```
+
+```csharp
+todos.Where(t => !t.Done).OrderBy(t => t.CreatedAt).Limit(50);   // ?and=(done.eq."false")&order=created_at...&limit=50
+todos.Update(id, t => t with { Done = true });                   // PATCH {"done":true}, shown at once
+```
+
+Name JSON properties after the columns, for example with `JsonKnownNamingPolicy.SnakeCaseLower`. The table needs a
+primary key of one column.
+
+## What to expect
+
+- Filters, order and pages run on the server where PostgREST can express them. Results are complete even if the server
+  caps its responses (`db-max-rows`).
+- The row that a write returns replaces the optimistic row in the same step. A refused write is rolled back, and its
+  `PostgrestException` has the database's error code.
+- PostgREST doesn't report changes, so other people's appear with the next poll or `RefreshAsync()`. For live changes, use
+  [LiveSet.Supabase](https://www.nuget.org/packages/LiveSet.Supabase), which is built on this package, or
+  [LiveSet.ElectricSql](https://www.nuget.org/packages/LiveSet.ElectricSql).
+- It is a `LiveSet.Fetch` table: scopes with the same user share their reads, and `.Public()`, `RefreshAsync()` and
+  direct writes work on it.
+- A batch must be all inserts, all deletes, or the same change to every row. For anything else, call a Postgres function
+  from `OnBatch` with `PostgrestRpc`.
+
+The [LiveSet guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md#postgrest-livesetpostgrest) has the details. The
+package is AOT- and trim-safe.

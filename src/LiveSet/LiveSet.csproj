@@ -13,9 +13,11 @@
     <InternalsVisibleTo Include="LiveSet.Blazor" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql" />
     <InternalsVisibleTo Include="LiveSet.Fetch" />
+    <InternalsVisibleTo Include="LiveSet.Postgrest" />
     <InternalsVisibleTo Include="LiveSet.Supabase" />
     <InternalsVisibleTo Include="LiveSet.Tests" />
     <InternalsVisibleTo Include="LiveSet.ElectricSql.Tests" />
+    <InternalsVisibleTo Include="LiveSet.Postgrest.Tests" />
     <InternalsVisibleTo Include="LiveSet.Supabase.Tests" />
     <InternalsVisibleTo Include="LiveSet.Blazor.Tests" />
   </ItemGroup>
