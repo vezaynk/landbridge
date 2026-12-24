@@ -111,6 +111,7 @@ public sealed class KeyPropertyTests
         {
             var error = Assert.Throws<LiveSubsetTranslationException>(() => table.OrderBy(r => r.Other).Limit(1).Subscribe(_ => { }));
             Assert.Contains("KeyColumn", error.Message);
+            Assert.DoesNotContain("Filter(", error.Message);
             return;
         }
 
@@ -162,7 +163,9 @@ public sealed class KeyPropertyTests
         var table = unknown.GetRequiredService<ILiveTable<Item, int>>();
         if (strict)
         {
-            Assert.Contains("KeyColumn", Assert.Throws<LiveSubsetTranslationException>(() => table.Watch(1)).Message);
+            var error = Assert.Throws<LiveSubsetTranslationException>(() => table.Watch(1));
+            Assert.Contains("KeyColumn", error.Message);
+            Assert.DoesNotContain("Filter(", error.Message);
             return;
         }
 

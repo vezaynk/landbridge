@@ -2,7 +2,7 @@
 
 Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanStack DB](https://tanstack.com/db), built on [`DynamicData`](https://github.com/reactivemarbles/DynamicData) and `System.Reactive`.
 
-- **Normalized live tables** kept in sync by pluggable connectors (ElectricSQL shapes, HTTP pull/poll, `localStorage`/`IndexedDB`, or in-memory local state).
+- **Normalized live tables** kept in sync by pluggable connectors (ElectricSQL shapes, Supabase, PostgREST, HTTP pull/poll, `localStorage`/`IndexedDB`, or in-memory local state).
 - **Incremental relational queries** — `Where`, `Filter`, `OrderBy`/`Limit`/`Offset`, `LeftJoin`/`LeftJoinOptional`/`InnerJoin` (with automatic batched foreign-key `IN (...)` pushdown on `.OnDemand()` / `.Progressive()` parent tables), and $O(1)$ `LiveIndex` / `.AddIndex(...)` lookups that recompute only on affected rows.
 - **Query-driven sync** — `Eager` (default), `.OnDemand()` (pushes predicates/sorts/slices and join foreign-key batches to the source and evicts unused rows), and `.Progressive()` (fast initial subset paint while full sync completes in the background).
 - **Optimistic transactions with exact rollback** — single-row mutations, multi-row batches, cross-table transactions, manual multi-step draft transactions (`BeginDraft`), reusable domain actions, and debounced/throttled/queued paced mutations with zero-flicker fence handoff.
