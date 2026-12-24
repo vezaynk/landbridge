@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Reactive.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -19,11 +20,17 @@ namespace LiveSet.Supabase.Tests;
 
 internal sealed record DockerTodo(int Id, string Title, int ProjectId, decimal Price, DateTimeOffset UpdatedAt, string? Owner = null, string[]? Tags = null);
 
+internal sealed record DockerPlan(int Id, string Title, string Team);
+
+internal sealed record DockerMember(int Id, string Team, string Name);
+
 internal sealed record DockerTag(int TodoId, Guid TagId, string? Note = null);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(DockerTodo))]
 [JsonSerializable(typeof(DockerTag))]
+[JsonSerializable(typeof(DockerPlan))]
+[JsonSerializable(typeof(DockerMember))]
 internal sealed partial class DockerJson : JsonSerializerContext;
 
 /// <summary>Supabase's own Postgres, PostgREST and Realtime images, for this run only.</summary>
@@ -86,13 +93,20 @@ public sealed class SupabaseContainers : IAsyncLifetime
             alter table public.documents enable row level security;
             create policy own on public.documents for all to authenticated
                 using (owner = (select current_setting('request.jwt.claims', true)::jsonb ->> 'sub')) with check (owner = (select current_setting('request.jwt.claims', true)::jsonb ->> 'sub'));
+            create table public.members (id int primary key, team text not null, name text not null);
+            alter table public.members enable row level security;
+            create policy own on public.members for select to authenticated using (name = (select current_setting('request.jwt.claims', true)::jsonb ->> 'sub'));
+            create table public.plans (id int primary key, title text not null, team text not null);
+            alter table public.plans enable row level security;
+            create policy team on public.plans for all to authenticated
+                using (exists (select from public.members m where m.team = plans.team and m.name = (select current_setting('request.jwt.claims', true)::jsonb ->> 'sub')));
             create table public.todo_tags (todo_id int not null, tag_id uuid not null, note text, primary key (todo_id, tag_id));
             create table public.filters (
                 id int primary key, name text, rank int, done boolean not null, at timestamptz not null, kind int not null, code uuid not null, price numeric not null);
             create function public.touch() returns trigger language plpgsql as $$ begin new.updated_at := clock_timestamp(); return new; end $$;
             create trigger touch before insert or update on public.todos for each row execute function public.touch();
-            grant all on public.todos, public.todo_tags, public.documents, public.filters to anon, authenticated;
-            alter publication supabase_realtime add table public.todos, public.todo_tags, public.documents;
+            grant all on public.members, public.plans, public.todos, public.todo_tags, public.documents, public.filters to anon, authenticated;
+            alter publication supabase_realtime add table public.members, public.plans, public.todos, public.todo_tags, public.documents;
             """);
         await DockerAsync(
             "run", "-d", "--rm", "--name", _name + "-rest", "--network", _name, "-p", $"127.0.0.1:{_rest}:3000",
@@ -380,6 +394,49 @@ public sealed class SupabaseDockerTests(SupabaseContainers containers) : IClassF
         await Until(() => screen.Keys is [2] && screen[2]!.Title == "bb");
         await containers.ExecuteAsync("insert into documents values (5, 'e', 'ada'), (6, 'f', 'bob');");
         await Until(() => screen.Keys is [2, 6]);
+    }
+
+    /// <summary>What a user may see depends on another table, which LiveSet knows nothing about.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APolicyOverAnotherTableHolds(bool isOnDemand)
+    {
+        await using var app = new App(containers, live => live
+            .AddTable<DockerMember, int>(m => m.Id, t => t.Supabase("members", DockerJson.Default.DockerMember))
+            .AddTable<DockerPlan, int>(p => p.Id, t =>
+            {
+                t.Supabase("plans", DockerJson.Default.DockerPlan);
+                if (isOnDemand)
+                {
+                    t.OnDemand();
+                }
+            }), "ada");
+        await containers.ExecuteAsync(
+            "truncate plans, members; insert into members values (1, 'red', 'ada'), (2, 'blue', 'bob'); insert into plans values (1, 'r', 'red'), (2, 'b', 'blue');");
+        var plans = app.Table<DockerPlan>();
+        using var screen = plans.Where(p => p.Id > 0).AsObservableCache();
+        await Until(() => screen.Keys.Order().SequenceEqual([1]));
+
+        await containers.ExecuteAsync("insert into plans values (3, 'b', 'blue'), (4, 'r', 'red');");
+        await Until(() => screen.Keys.Order().SequenceEqual([1, 4]));
+        await Assert.ThrowsAsync<SupabaseException>(() => plans.Insert(new DockerPlan(9, "x", "blue")).IsPersisted.WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.Equal([1, 4], screen.Keys.Order());
+
+        // Joining or leaving a team changes no plan, so only a read shows it.
+        await containers.ExecuteAsync("insert into members values (3, 'blue', 'ada');");
+        await Task.Delay(1500);
+        Assert.Equal([1, 4], screen.Keys.Order());
+        await plans.ResyncAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        await Until(() => screen.Keys.Order().SequenceEqual([1, 2, 3, 4]));
+
+        // The guide's example: read again when the memberships change.
+        using var memberships = app.Table<DockerMember>().Connect().Skip(1).Subscribe(changes => plans.ResyncAsync());
+        await Until(() => app.Table<DockerMember>().IsSynced);
+        await containers.ExecuteAsync("delete from members where id = 1;");
+        await Until(() => screen.Keys.Order().SequenceEqual([2, 3]));
+        await containers.ExecuteAsync("insert into members values (4, 'red', 'ada');");
+        await Until(() => screen.Keys.Order().SequenceEqual([1, 2, 3, 4]));
     }
 
     [SkippableFact]
