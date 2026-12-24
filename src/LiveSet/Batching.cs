@@ -114,7 +114,10 @@ public sealed class BatchMutationContext<TRow, TKey>
     internal bool HasDirectSourceWrite { get; set; }
 
     /// <summary>What the source said when the handler started (<see cref="ILiveWriteTarget{TRow, TKey}.BeginHandler"/>).</summary>
-    internal object? WriteOrigin { get; set; }
+    internal object? WriteOrigin { get; private set; }
+
+    /// <summary>Called right before the handler, so the source can tell how old the rows it writes may be.</summary>
+    internal void BeginHandler() => WriteOrigin = (_fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
 
     internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
 

@@ -83,8 +83,7 @@ internal static class SupabaseWrites
         where TKey : notnull => async context =>
     {
         var target = Target<TRow, TKey>(context.Fence);
-        var start = new SupabaseWriteStart(PostgrestClock.Next(), target.Subject);
-        context.WriteOrigin = start;
+        var start = (SupabaseWriteStart)context.WriteOrigin!;
         using var writing = target.BeginWrite([context.Key]);
         await (handler(context) ?? Task.CompletedTask).ConfigureAwait(false);
         if (!context.HasDirectSourceWrite)
@@ -99,8 +98,7 @@ internal static class SupabaseWrites
         where TKey : notnull => async context =>
     {
         var target = Target<TRow, TKey>(context.Fence);
-        var start = new SupabaseWriteStart(PostgrestClock.Next(), target.Subject);
-        context.WriteOrigin = start;
+        var start = (SupabaseWriteStart)context.WriteOrigin!;
         var last = context.Mutations.GroupBy(static m => m.Key).Select(static g => g.Last()).ToList();
         using var writing = target.BeginWrite([.. last.Select(static m => m.Key)]);
         await (handler(context) ?? Task.CompletedTask).ConfigureAwait(false);

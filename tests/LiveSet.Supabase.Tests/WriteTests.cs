@@ -361,6 +361,24 @@ public sealed class WriteTests
     }
 
     [Fact]
+    public async Task ABatchsPersistCallbackShowsTheRowItsServerReturned()
+    {
+        await using var app = WithTodos();
+        app.Server.Set("todos", Row(1, "one"));
+        using var screen = await OpenAsync(app);
+        app.Server.HoldEvents = true;
+        await app.Todos.Batch(
+            b => b.Update(1, t => t with { Title = "mine" }),
+            batch =>
+            {
+                batch.WriteUpsert(screen.Rows.Single() with { Title = "server's" });
+                return Task.CompletedTask;
+            }).IsPersisted.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(["one", "mine", "server's"], screen.History(1).Select(r => r!.Title));
+        Assert.DoesNotContain(app.Server.Requests, r => r.ReadsKeys);
+    }
+
+    [Fact]
     public async Task AMultiTableTransactionCanWaitForARefresh()
     {
         await using var app = WithTodos();
