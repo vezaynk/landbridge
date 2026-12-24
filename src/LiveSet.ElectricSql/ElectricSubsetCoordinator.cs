@@ -392,7 +392,15 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                     }
 
                     slot.Listeners.Add(listener);
-                    if (slot.HasLoaded)
+                    if (slot.IsMissingRows)
+                    {
+                        // What is left would pass for the whole result. The load on its way answers this listener too.
+                        if (!slot.IsLoading && TryClaimSlotLoadLocked(slot))
+                        {
+                            slotToStart = slot;
+                        }
+                    }
+                    else if (slot.HasLoaded)
                     {
                         cachedRows = BuildCachedRowsLocked(slot);
                     }
@@ -720,6 +728,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
                         ReplaceSlotKeysLocked(slot, nextKeys);
                         slot.HasLoaded = true;
+                        slot.IsMissingRows = false;
                         rowsToDeliver = rows;
                         callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
 
@@ -879,6 +888,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 }
 
                 slot.HasLoaded = true;
+                slot.IsMissingRows = false;
                 callbacks = [.. slot.Listeners.Select(static l => l.OnSnapshot)];
                 if (slot.LoadPhase == SlotLoadPhase.LoadingRefreshQueued)
                 {
@@ -989,6 +999,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                             foreach (var slot in _subsets.Values)
                             {
                                 slot.ElectricKeys.Clear();
+                                slot.IsMissingRows = true;
                             }
 
                             _materializedRows.Clear();
@@ -1242,9 +1253,12 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                         continue;
                     }
 
+                    var held = slot.ElectricKeys.Contains(key);
                     RemoveKeyFromSlotLocked(slot, key);
                     if (slot.IsWindowed)
                     {
+                        slot.IsMissingRows |= held;
+
                         // Backfill or shift the Limit/Offset window (including when a row before an Offset page is deleted).
                         _dirtySlots.Add(slot);
                     }
@@ -1634,6 +1648,9 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         public HashSet<string> LiveAddedDuringLoad { get; } = new(StringComparer.Ordinal);
 
         public bool HasLoaded { get; set; }
+
+        /// <summary>Rows were taken out that only the next load can replace, so what is held is not the result.</summary>
+        public bool IsMissingRows { get; set; }
 
         public SlotLoadPhase LoadPhase { get; set; }
 

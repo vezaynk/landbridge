@@ -666,6 +666,107 @@ public sealed class ElectricSubsetTests
         Assert.Equal([idHigh], top1.Items.Select(r => r.Id));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnDemand_AQueryOpenedWhileASharedSubsetRefills_WaitsForTheRefill(bool mustRefetch)
+    {
+        var first = new FakeRunnerRow(Guid.NewGuid(), "first", "busy", 9);
+        var second = new FakeRunnerRow(Guid.NewGuid(), "second", "busy", 5);
+        List<FakeRunnerRow> rows = [first, second];
+        var liveLog = new FakeElectricLiveLog("h-refill");
+        var refetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refilling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refill = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var loaded = false;
+
+        await using var server = await FakeElectric.StartAsync(async (ctx, _) =>
+        {
+            var handle = refetch.Task.IsCompleted ? "h-refill-2" : "h-refill";
+            if (ctx.Request.Query.ContainsKey("subset__limit"))
+            {
+                if (Volatile.Read(ref loaded))
+                {
+                    refilling.TrySetResult();
+                    await refill.Task;
+                }
+
+                var top = rows.OrderByDescending(r => r.ActiveCount).First();
+                ctx.Response.Headers["electric-handle"] = handle;
+                ctx.Response.Headers["electric-schema"] = FakeElectric.RunnerSchema;
+                ctx.Response.ContentType = "application/json";
+                var json = FakeElectric.Insert($"r/{top.Id}", top.Id, top.Label, top.Status, top.ActiveCount);
+                await ctx.Response.WriteAsync(
+                    $$$"""{"metadata":{"snapshot_mark":1,"database_lsn":"1","xmin":"1","xmax":"10","xip_list":[]},"data":[{{{json}}}]}""");
+                return;
+            }
+
+            if (!mustRefetch)
+            {
+                await liveLog.ServePollAsync(ctx);
+                return;
+            }
+
+            if (ctx.Request.Query["offset"].ToString() is "-1" or "now")
+            {
+                await FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]", handle: handle, offset: "0_1", cursor: "0_1");
+                return;
+            }
+
+            try
+            {
+                // The client pauses its poll for a snapshot: only the one that is still open gets the refetch.
+                await (handle == "h-refill-2" ? Task.Delay(Timeout.Infinite, ctx.RequestAborted) : refetch.Task.WaitAsync(ctx.RequestAborted));
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            ctx.Response.StatusCode = 409;
+            ctx.Response.Headers["electric-handle"] = "h-refill-2";
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync("""[{"headers":{"control":"must-refetch"}}]""");
+        });
+
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        var services = new ServiceCollection();
+        services.AddSingleton<IElectricClient>(client);
+        services.AddLiveSet().AddTable<FakeRunnerRow, Guid>(r => r.Id, t => t.Shape(Runners).OnDemand());
+        await using var sp = services.BuildServiceProvider();
+        await using var scopeA = sp.CreateAsyncScope();
+        await using var scopeB = sp.CreateAsyncScope();
+        using var a = Top(scopeA).AsObservableCache();
+        await TestExtensions.WaitUntilAsync(() => a.Count == 1);
+
+        // The first row goes, and the snapshot that brings in the second is on its way.
+        rows = [second];
+        Volatile.Write(ref loaded, true);
+        if (mustRefetch)
+        {
+            refetch.SetResult();
+        }
+        else
+        {
+            liveLog.Append(Msg.Delete($"r/{first.Id}", first.Id, 950UL));
+        }
+
+        await refilling.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var query = Top(scopeB);
+        var status = Assert.Single(query.Sources);
+        using var b = query.AsObservableCache();
+        Assert.False(status.IsSynced, "A window with a row missing was reported as loaded.");
+
+        refill.SetResult();
+        await TestExtensions.WaitUntilAsync(() => status.IsSynced && a.Count == 1 && b.Count == 1);
+        Assert.Equal(second.Id, a.Items.Single().Id);
+        Assert.Equal(second.Id, b.Items.Single().Id);
+
+        static LiveTableQuery<FakeRunnerRow, Guid> Top(AsyncServiceScope scope) => scope.ServiceProvider
+            .GetRequiredService<ILiveTable<FakeRunnerRow, Guid>>()
+            .Where(r => r.Status == "busy").OrderByDescending(r => r.ActiveCount).Limit(1);
+    }
+
     [Fact]
     public async Task OnStreamError_ClearsMaterializedRows_AndCancelsInFlightSubsetLoads()
     {
