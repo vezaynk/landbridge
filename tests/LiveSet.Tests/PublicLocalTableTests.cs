@@ -66,19 +66,46 @@ public sealed class PublicLocalTableTests
     }
 
     /// <summary>What a component does when it is disposed, right before its circuit's scope.</summary>
-    [Fact]
-    public void ADeleteRightBeforeTheScopeEnds_IsKept()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AChangeRightBeforeTheScopeEnds_IsKept(bool someoneElseIsWriting, bool batch)
     {
         using var root = Build();
         using var b = root.CreateScope();
         using var rowsB = Todos(b).Connect().AsObservableCache();
+        var other = someoneElseIsWriting ? await HoldWritesAsync(b) : null;
         using (var a = root.CreateScope())
         {
-            _ = Todos(a).Delete(1);
+            _ = batch ? Todos(a).Batch(tx => tx.Delete(1)) : Todos(a).Delete(1);
         }
 
-        Assert.Empty(rowsB.Items);
+        other?.PublishAndRelease();
+        Assert.True(SpinWait.SpinUntil(() => rowsB.Count == 0, Timeout));
     }
+
+    [Fact]
+    public async Task AnAbortedChange_IsNotMade()
+    {
+        using var root = Build();
+        using var a = root.CreateScope();
+        using var rows = Todos(a).Connect().AsObservableCache();
+        var other = await HoldWritesAsync(a);
+        var delete = Todos(a).Batch(tx => tx.Delete(1));
+        Assert.Empty(rows.Items);
+
+        delete.NotifyAborted(new InvalidOperationException("aborted"), null);
+        other.PublishAndRelease();
+        await Assert.ThrowsAnyAsync<Exception>(() => delete.AsTask().WaitAsync(Timeout));
+        await Todos(a).Insert(new Todo(2, "after")).AsTask().WaitAsync(Timeout);
+        Assert.Equal([1, 2], rows.Keys.Order());
+    }
+
+    private static Task<ILocalPreparedBatch> HoldWritesAsync(IServiceScope scope) =>
+        ((LocalLiveSource<Todo, int>)scope.ServiceProvider.GetRequiredService<LiveTableRegistration<Todo, int>>().Factory)
+            .PrepareBatchAsync([], null, CancellationToken.None);
 
     [Fact]
     public async Task UpdatesMadeAtOnce_AllCount()

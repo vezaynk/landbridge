@@ -780,7 +780,8 @@ LiveSet's.
 - **`.Local(initialData).Public()`** (core): one such source for the DI container instead of one per scope, so every scope of
   a server shares its rows: circuits, and also requests, such as the one that prerenders a page. A row written in a
   short-lived scope stays after it. Writes from all scopes run one at a time, each against the committed row, and a scope's end
-  doesn't end the source. A transaction over several local tables locks their sources in an order that belongs to the
+  doesn't end the source or take back a change to one table that waits for its turn (one over several tables is dropped
+  whole). A transaction over several local tables locks their sources in an order that belongs to the
   sources, so two scopes can't wait for each other. Nothing is shared between processes, and a store can't be combined
   with it.
 - **`.Local(services => ILocalStore<TRow>)`** (core): the same, backed by a store. `LoadAsync` runs when the table is

@@ -87,14 +87,14 @@ public static class LocalLiveSetExtensions
         where TKey : notnull
     {
         builder
-            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).InsertAsync(ctx.Row, ctx.CancellationToken, ctx.BeforeLocalPublish))
+            .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).InsertAsync(ctx.Row, ctx.CancellationToken, ctx.BeforeLocalPublish, ctx.Transaction))
             .OnUpdate(ctx =>
             {
                 var modified = ctx.Row;
-                return SourceOf<TRow, TKey>(ctx.Services, tableName).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken, ctx.BeforeLocalPublish);
+                return SourceOf<TRow, TKey>(ctx.Services, tableName).UpdateAsync(ctx.Key, ctx.Change ?? (_ => modified), ctx.CancellationToken, ctx.BeforeLocalPublish, ctx.Transaction);
             })
-            .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish))
-            .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken, ctx.BeforeLocalPublish));
+            .OnDelete(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).DeleteAsync(ctx.Key, ctx.CancellationToken, ctx.BeforeLocalPublish, ctx.Transaction))
+            .OnBatch(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).ApplyBatchAsync(ctx.Mutations, ctx.CancellationToken, ctx.BeforeLocalPublish, ctx.Transaction));
         builder.Options.IsBuiltInLocalPersistence = true;
     }
 

@@ -73,20 +73,20 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 
-    public Task InsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
+    public Task InsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) => WriteAsync(rows =>
     {
         var key = _keySelector(row);
         if (!rows.TryAdd(key, row))
         {
             throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{key}' already exists.");
         }
-    }, cancellationToken, beforePublish);
+    }, cancellationToken, beforePublish, transaction);
 
     /// <summary>
     /// Applies <paramref name="change"/> to the stored row: only this update's intent is saved, not other pending changes
     /// to the key (which may still fail and roll back).
     /// </summary>
-    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
+    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) => WriteAsync(rows =>
     {
         if (!rows.TryGetValue(key, out var current))
         {
@@ -100,17 +100,17 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
 
         rows[key] = updated;
-    }, cancellationToken, beforePublish);
+    }, cancellationToken, beforePublish, transaction);
 
-    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null) =>
-        WriteAsync(rows => rows.Remove(key), cancellationToken, beforePublish);
+    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) =>
+        WriteAsync(rows => rows.Remove(key), cancellationToken, beforePublish, transaction);
 
     /// <summary>
     /// Applies a sequence of mutations atomically, calling <see cref="ILocalStore{TRow}.SaveAsync"/> once and publishing
     /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
     /// </summary>
-    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null) =>
-        WriteAsync(rows => Apply(rows, mutations), cancellationToken, beforePublish);
+    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) =>
+        WriteAsync(rows => Apply(rows, mutations), cancellationToken, beforePublish, transaction);
 
     /// <summary>
     /// Phase 1 of a multi-table local commit: acquires the write lock and stages the changes without saving or
@@ -180,11 +180,24 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private async Task WriteAsync(
         Action<RowChanges> change,
         CancellationToken cancellationToken,
-        Action? beforePublish = null)
+        Action? beforePublish = null,
+        LiveTransaction? transaction = null)
     {
+        if (IsShared)
+        {
+            // The rows outlive the scope, so its end doesn't take back a change made just before it, such as removing the
+            // user's own row. An aborted transaction still stops here, once it is this write's turn.
+            cancellationToken = CancellationToken.None;
+        }
+
         await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (transaction is { State: LiveTransactionState.Failed })
+            {
+                throw transaction.AbortError ?? new OperationCanceledException();
+            }
+
             await EnsureLoading().ConfigureAwait(false);
             if (_loadError is { } loadError)
             {
