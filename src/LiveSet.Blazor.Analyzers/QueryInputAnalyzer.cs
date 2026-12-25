@@ -221,7 +221,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
 
     private static IOperation? Body(ISymbol symbol, IOperation use)
     {
-        if (symbol is not (IPropertySymbol { SetMethod: null } or IMethodSymbol { MethodKind: MethodKind.Ordinary }) ||
+        if (symbol is not (IPropertySymbol { SetMethod: null } or IMethodSymbol { MethodKind: MethodKind.Ordinary or MethodKind.LocalFunction }) ||
             symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not { } declaration ||
             declaration.SyntaxTree != use.Syntax.SyntaxTree)
         {
@@ -231,6 +231,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         SyntaxNode? body = declaration switch
         {
             MethodDeclarationSyntax method => (SyntaxNode?)method.ExpressionBody ?? method.Body,
+            LocalFunctionStatementSyntax local => (SyntaxNode?)local.ExpressionBody ?? local.Body,
             PropertyDeclarationSyntax { ExpressionBody: { } expression } => expression,
             PropertyDeclarationSyntax { AccessorList: { } accessors } when accessors.Accessors.FirstOrDefault() is { } getter => (SyntaxNode?)getter.ExpressionBody ?? getter.Body,
             _ => null,
@@ -249,6 +250,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
                 IParameterReferenceOperation parameter => parameter.Parameter,
                 IMemberReferenceOperation { Instance: IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } member => member.Member,
                 IInvocationOperation { Instance: IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } call => call.TargetMethod,
+                IInvocationOperation { TargetMethod.MethodKind: MethodKind.LocalFunction } call => call.TargetMethod,
                 _ => (ISymbol?)null,
             };
             if (root is null || IsDeclaredIn(root, code.Syntax))
@@ -270,7 +272,10 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    /// <summary>The property or field read from <paramref name="value"/>: <c>.Text</c> or <c>?.Text</c>.</summary>
+    /// <summary>
+    /// The property or field read from <paramref name="value"/>: <c>.Text</c> or <c>?.Text</c>, also when the value is one
+    /// side of a <c>??</c> or <c>? :</c>, or cast.
+    /// </summary>
     private static IMemberReferenceOperation? MemberOf(IOperation value) => value.Parent switch
     {
         IMethodReferenceOperation => null,
@@ -278,6 +283,8 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         IConditionalAccessOperation access when access.Operation == value => access.WhenNotNull.DescendantsAndSelf()
             .OfType<IMemberReferenceOperation>()
             .FirstOrDefault(static member => member.Instance is IConditionalAccessInstanceOperation),
+        IConversionOperation or IParenthesizedOperation or ICoalesceOperation => MemberOf(value.Parent),
+        IConditionalOperation choice when choice.Condition != value => MemberOf(choice),
         _ => null,
     };
 
@@ -300,7 +307,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
 
     /// <summary>A local set once, from things that can't change or are in the input.</summary>
     private static bool IsFixedLocal(ISymbol symbol, IOperation use, Read[] known) =>
-        Initializer(symbol, use) is { } value && !IsReassigned(symbol, use) && !Changing(value, use, known).Any();
+        Initializer(symbol, use) is { } value && !IsReassigned(symbol, use) && !ChangingWithin(value, use, known, new HashSet<ISymbol>(SymbolEqualityComparer.Default)).Any();
 
     private static IOperation? Initializer(ISymbol symbol, IOperation use) =>
         symbol is ILocalSymbol && symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: { } initializer }
