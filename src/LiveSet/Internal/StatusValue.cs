@@ -45,6 +45,8 @@ internal sealed class StatusValue<T> : IDisposable
 
     public IObservable<T> Changes { get; }
 
+    public bool HasObservers => _subject.HasObservers;
+
     /// <summary>Sets the value; returns whether it changed.</summary>
     public bool Set(T value)
     {
