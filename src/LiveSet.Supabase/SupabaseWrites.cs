@@ -31,7 +31,7 @@ internal static class SupabaseWrites
         where TKey : notnull
     {
         var target = Target<TRow, TKey>(context.Fence);
-        var sent = await SendUpsertAsync(target, context.Services, [new(context.Row, context.Original)], context.CancellationToken).ConfigureAwait(false);
+        var sent = await SendUpsertAsync(target, context.Services, [context.Row], context.CancellationToken).ConfigureAwait(false);
         await HandOverAsync(context, target, sent).ConfigureAwait(false);
     }
 
@@ -148,13 +148,13 @@ internal static class SupabaseWrites
             cancellationToken);
 
     private static Task<Sent<TRow, TKey>> SendUpsertAsync<TRow, TKey>(
-        SupabaseLiveSync<TRow, TKey> target, IServiceProvider services, IReadOnlyList<PostgrestUpsert<TRow>> rows, CancellationToken cancellationToken)
+        SupabaseLiveSync<TRow, TKey> target, IServiceProvider services, IReadOnlyList<TRow> rows, CancellationToken cancellationToken)
         where TRow : notnull
         where TKey : notnull =>
         SendAsync(
             target, services, PostgrestWrites.Upsert(target.Table, rows),
             returned => returned.Count == rows.Count ? returned : null,
-            () => [.. rows.Select(r => new LiveWrite<TRow, TKey>(target.KeySelector(r.Row), true, r.Row))],
+            () => [.. rows.Select(r => new LiveWrite<TRow, TKey>(target.KeySelector(r), true, r))],
             cancellationToken);
 
     private static async Task<Sent<TRow, TKey>> SendUpdateAsync<TRow, TKey>(

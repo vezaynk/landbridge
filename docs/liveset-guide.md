@@ -768,7 +768,8 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
   change (Realtime stays silent then). They show after the next full read. Set `o.PollInterval`, or call
   `await todos.RefreshAsync()` when you know of one.
 - *Upserts under row level security.* `Upsert` needs a policy that allows the insert and one that allows the update. If another user has a row
-  with that key, the database refuses. Columns marked `ReadOnlyColumns` keep their value, and a table whose key is one of them has no `Upsert`.
+  with that key, the database refuses. It sends every column, also nulls your JSON contract
+  leaves out of an insert, so a database default applies only to `ReadOnlyColumns`. Those keep their value in an existing row, and a table whose key is one of them has no `Upsert`.
 - *Mixed batches.* PostgREST can insert many rows, upsert many rows, delete many rows, or make the same change to many rows in one
   request. `Batch` accepts these, all or nothing. Any other batch fails with `NotSupportedException` before anything is
   sent. For those, write a Postgres function and call it from `OnBatch`:

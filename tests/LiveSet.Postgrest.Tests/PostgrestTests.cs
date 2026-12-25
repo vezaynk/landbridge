@@ -32,6 +32,10 @@ internal sealed partial class TestJson : JsonSerializerContext;
 [JsonSerializable(typeof(Todo))]
 internal sealed partial class IgnoringJson : JsonSerializerContext;
 
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault)]
+[JsonSerializable(typeof(Todo))]
+internal sealed partial class IgnoringDefaultsJson : JsonSerializerContext;
+
 /// <summary>Tables that read, poll and save through a PostgREST API.</summary>
 public sealed class PostgrestTests
 {
@@ -344,26 +348,47 @@ public sealed class PostgrestTests
         Assert.Equal(["POST", "DELETE"], app.Server.Requests.Select(r => r.Method));
     }
 
-    /// <summary>A contract that ignores nulls doesn't say that a value was cleared.</summary>
-    [Fact]
-    public async Task AnUpsertClearsWhatTheRowHad_ThoughTheContractIgnoresNulls()
+    /// <summary>A column that isn't sent keeps its value, so one the contract leaves out has to be sent anyway.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnUpsertClearsWhatTheRowHad_ThoughTheContractIgnoresNulls(bool isLoaded)
     {
         await using var app = new App(json: IgnoringJson.Default.Todo);
-        Fill(app, 1);
-        app.Server.Update("todos", 1, r => r["note"] = "x");
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await app.Todos.RefreshAsync();
+        Fill(app, 2);
+        app.Server.Update("todos", _ => true, r => r["note"] = "x");
+        if (isLoaded)
+        {
+            await app.Todos.RefreshAsync();
+        }
+
+        Assert.Equal(isLoaded, rows.Lookup(1).HasValue);
+        await Saved(app.Todos.Upsert(new Todo(1, "one")));
+        Assert.Equal(new Todo(1, "one", Version: 2), rows.Lookup(1).Value);
+
+        // One request writes the same columns of every row.
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Upsert(new Todo(1, "one", Note: "n"));
+            b.Upsert(new Todo(2, "two"));
+        }));
+        Assert.Equal([new Todo(1, "one", Note: "n", Version: 3), new Todo(2, "two", Version: 2)], rows.Items.OrderBy(t => t.Id));
+    }
+
+    [Fact]
+    public async Task ADefaultValueIsSavedAsItself_ThoughTheContractIgnoresIt()
+    {
+        await using var app = new App(json: IgnoringDefaultsJson.Default.Todo);
+        app.Server.Set("todos", Row(1, "one", 1));
+        app.Server.Update("todos", 1, r => r["done"] = true);
         using var rows = app.Todos.Connect().AsObservableCache();
         await Eventually(() => rows.Count == 1);
+        await Saved(app.Todos.Update(1, t => t with { Done = false }));
+        Assert.Equal("""{"done":false}""", app.Server.Requests.Single(r => r.Method == "PATCH").Body!.ToJsonString());
         await Saved(app.Todos.Upsert(new Todo(1, "one")));
-        Assert.Null(rows.Lookup(1).Value.Note);
-
-        // One request writes the same columns of every row, so this one would reset a note.
-        var error = await Assert.ThrowsAsync<NotSupportedException>(() => Saved(app.Todos.Batch(b =>
-        {
-            b.Upsert(new Todo(5, "a", Note: "n"));
-            b.Upsert(new Todo(6, "b"));
-        })));
-        Assert.Contains("leave out columns", error.Message);
-        Assert.Equal([1], rows.Keys);
+        Assert.Equal(0, rows.Lookup(1).Value.ProjectId);
     }
 
     [Fact]

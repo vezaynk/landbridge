@@ -7,15 +7,10 @@ internal sealed record PostgrestWrite<TKey>(HttpMethod Method, string Query, str
 
 /// <summary>What a batch comes down to: at most one of the four is set, because one request can't mix them.</summary>
 internal sealed record PostgrestBatch<TRow, TKey>(
-    IReadOnlyList<TRow> Inserts, IReadOnlyList<PostgrestUpsert<TRow>> Upserts, TKey[] Deletes, TKey[] Updates, Dictionary<string, JsonElement> Changes)
+    IReadOnlyList<TRow> Inserts, IReadOnlyList<TRow> Upserts, TKey[] Deletes, TKey[] Updates, Dictionary<string, JsonElement> Changes)
 {
     public bool IsEmpty => Inserts.Count + Upserts.Count + Deletes.Length + Updates.Length == 0;
 }
-
-/// <summary>A row to insert or update.</summary>
-/// <param name="Row">The row.</param>
-/// <param name="Original">The row it replaces, if the table had it.</param>
-internal readonly record struct PostgrestUpsert<TRow>(TRow Row, TRow? Original);
 
 /// <summary>Writes changes as PostgREST requests.</summary>
 internal static class PostgrestWrites
@@ -46,8 +41,8 @@ internal static class PostgrestWrites
             keys);
     }
 
-    /// <exception cref="NotSupportedException">One request can't upsert the rows.</exception>
-    public static PostgrestWrite<TKey> Upsert<TRow, TKey>(PostgrestTable<TRow, TKey> table, IReadOnlyList<PostgrestUpsert<TRow>> rows)
+    /// <exception cref="NotSupportedException">The database makes the rows' key up.</exception>
+    public static PostgrestWrite<TKey> Upsert<TRow, TKey>(PostgrestTable<TRow, TKey> table, IReadOnlyList<TRow> rows)
         where TRow : notnull
         where TKey : notnull
     {
@@ -57,21 +52,13 @@ internal static class PostgrestWrites
                 $"{typeof(TRow).Name} can't be upserted: its key is read-only, so the database would add a new row each time.");
         }
 
-        var bodies = rows.Select(r => table.Contract.UpsertColumns(r.Row, r.Original)).ToList();
-        if (bodies.Exists(b => b.Count != bodies[0].Count || !b.Keys.All(bodies[0].ContainsKey)))
-        {
-            // One request writes the same columns of every row, which would reset those a row leaves out.
-            throw new NotSupportedException(
-                $"These {typeof(TRow).Name} rows can't be upserted together: some leave out columns that others have, because the JSON contract ignores " +
-                "null or default values. Let the contract write them, or save the rows one by one.");
-        }
-
+        var bodies = rows.Select(table.Contract.AllColumns).ToList();
         return new(
             HttpMethod.Post,
             "select=*&on_conflict=" + Uri.EscapeDataString(string.Join(',', table.Contract.KeyColumns.Select(PostgrestFilter.Quote))),
             ReturnRows + ",resolution=merge-duplicates",
             bodies.Count == 1 ? PostgrestRowContract<TRow, TKey>.Write(bodies[0]) : PostgrestRowContract<TRow, TKey>.Write(bodies),
-            [.. rows.Select(r => table.KeySelector(r.Row))]);
+            [.. rows.Select(table.KeySelector)]);
     }
 
     public static PostgrestWrite<TKey> Update<TRow, TKey>(PostgrestTable<TRow, TKey> table, TKey[] keys, Dictionary<string, JsonElement> changes)
@@ -96,7 +83,7 @@ internal static class PostgrestWrites
         where TKey : notnull
     {
         var inserts = new List<TRow>();
-        var upserts = new List<PostgrestUpsert<TRow>>();
+        var upserts = new List<TRow>();
         var deletes = new List<TKey>();
         var updates = new List<(TKey Key, Dictionary<string, JsonElement> Changes)>();
         foreach (var steps in mutations.GroupBy(static m => m.Key))
@@ -114,7 +101,7 @@ internal static class PostgrestWrites
                     deletes.Add(first.Key);
                     break;
                 case var _ when steps.Any(static m => m.Kind == LiveMutationKind.Upsert):
-                    upserts.Add(new(last.Row, first.Original));
+                    upserts.Add(last.Row);
                     break;
                 default:
                     var changes = table.Contract.ChangedColumns(first.Original!, last.Row);

@@ -23,7 +23,7 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
 
     public async Task UpsertAsync(MutationContext<TRow, TKey> context)
     {
-        var write = PostgrestWrites.Upsert(table, [new(context.Row, context.Original)]);
+        var write = PostgrestWrites.Upsert(table, [context.Row]);
         var rows = await SendAsync(context.Services, context.RefreshAsync, write, context.CancellationToken).ConfigureAwait(false);
         if (rows.Count > 0 && !isPublic)
         {
