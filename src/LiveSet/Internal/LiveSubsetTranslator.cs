@@ -15,13 +15,15 @@ internal readonly record struct BoundPredicate<TRow>(
 
 /// <summary>
 /// Pre-analyzes one or more table-head <c>Where</c> expression trees: extracts captured <see cref="ReactiveVar{T}"/>s and
-/// explicit reactive parameters, precompiles a single tear-free <c>(TRow, object?[]) =&gt; bool</c> evaluator, and translates
+/// explicit reactive parameters, compiles a single tear-free evaluator (or reuses it, see
+/// <see cref="CompiledExpressions{TDelegate}"/>), and translates
 /// each parameter snapshot into a normalized, conservatively broadened <see cref="LiveWhereNode"/>.
 /// </summary>
 internal sealed class PreparedPredicate<TRow>
     where TRow : notnull
 {
-    private readonly Func<TRow, object?[], bool> _compiled;
+    private readonly Func<TRow, object?[], object?[], bool> _compiled;
+    private readonly object?[] _constants;
     private readonly Expression _body;
     private readonly ParameterExpression _rowParam;
     private readonly IReadOnlyDictionary<Expression, int> _reactiveNodeSlots;
@@ -30,7 +32,8 @@ internal sealed class PreparedPredicate<TRow>
     private readonly IReadOnlyList<IReactiveVar?> _initialVars;
 
     private PreparedPredicate(
-        Func<TRow, object?[], bool> compiled,
+        Func<TRow, object?[], object?[], bool> compiled,
+        object?[] constants,
         Expression body,
         ParameterExpression rowParam,
         IReadOnlyDictionary<Expression, int> reactiveNodeSlots,
@@ -39,6 +42,7 @@ internal sealed class PreparedPredicate<TRow>
         IReadOnlyList<IReactiveVar?> initialVars)
     {
         _compiled = compiled;
+        _constants = constants;
         _body = body;
         _rowParam = rowParam;
         _reactiveNodeSlots = reactiveNodeSlots;
@@ -183,7 +187,8 @@ internal sealed class PreparedPredicate<TRow>
         LiveSubsetTranslator.ReportUntranslated(untranslated, options, isCondition: true);
         var snapCopy = snapshot.Length == 0 ? Array.Empty<object?>() : snapshot;
         var compiled = _compiled;
-        return new BoundPredicate<TRow>(row => compiled(row, snapCopy), where, untranslated, extraClauses);
+        var constants = _constants;
+        return new BoundPredicate<TRow>(row => compiled(row, snapCopy, constants), where, untranslated, extraClauses);
     }
 
     private static PreparedPredicate<TRow> Build(
@@ -226,23 +231,14 @@ internal sealed class PreparedPredicate<TRow>
             reactiveNodeSlots[node] = slot;
         }
 
-        Func<TRow, object?[], bool> compiled;
-        var aotSafeBody = AotSafeRewriter.Instance.Visit(body);
-        if (streams.Count == 0)
-        {
-            var stateless = Expression.Lambda<Func<TRow, bool>>(aotSafeBody, rowParam).Compile();
-            compiled = (row, _) => stateless(row);
-        }
-        else
-        {
-            var stateParam = Expression.Parameter(typeof(object?[]), "__state");
-            var rewritten = new SnapshotRewriter(stateParam, reactiveNodeSlots, paramSlots).Visit(body);
-            var aotSafeRewritten = AotSafeRewriter.Instance.Visit(rewritten);
-            compiled = Expression.Lambda<Func<TRow, object?[], bool>>(aotSafeRewritten, rowParam, stateParam).Compile();
-        }
+        var stateParam = Expression.Parameter(typeof(object?[]), "__state");
+        var rewritten = streams.Count == 0 ? body : new SnapshotRewriter(stateParam, reactiveNodeSlots, paramSlots).Visit(body);
+        var compiled = CompiledExpressions<Func<TRow, object?[], object?[], bool>>.Get(
+            AotSafeRewriter.Instance.Visit(rewritten), [rowParam, stateParam], out var constants);
 
         return new PreparedPredicate<TRow>(
             compiled,
+            constants,
             body,
             rowParam,
             reactiveNodeSlots,
@@ -1269,7 +1265,7 @@ internal static class LiveSubsetTranslator
         var substituted = new ConstantSubstitutor(reactiveNodeSlots, paramSlots, snapshot).Visit(expression);
         var aotSafe = PreparedPredicate<object>.AotSafeRewriter.Instance.Visit(substituted);
         var boxed = aotSafe.Type.IsValueType ? Expression.Convert(aotSafe, typeof(object)) : aotSafe;
-        return Expression.Lambda<Func<object?>>(boxed).Compile()();
+        return CompiledExpressions<Func<object?[], object?>>.Get(boxed, [], out var constants)(constants);
     }
 
     internal static object? ConvertValue(object? value, Type targetType)
