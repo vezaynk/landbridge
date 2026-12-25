@@ -63,7 +63,9 @@ public sealed class DependentQueryTests : IAsyncDisposable
         cut.WaitForAssertion(() => Assert.Equal("none", cut.Markup));
         if (onDemand && inMarkup)
         {
-            // Skipping the call doesn't end the query, as the guide says: only the component does.
+            // Skipping the call doesn't end the query, as the guide says: only the component does. The query for the scan
+            // deleted before it may still be letting go.
+            Assert.True(SpinWait.SpinUntil(() => _answers.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
             Assert.Single(_answers.Default.ActiveSubsets);
         }
         else
