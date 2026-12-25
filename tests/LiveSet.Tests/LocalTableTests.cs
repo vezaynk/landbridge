@@ -49,6 +49,42 @@ public sealed class LocalTableTests
         Assert.Equal("seed", Assert.Single(cache.Items).Title);
     }
 
+    /// <summary>Its batch handler would skip one it doesn't know, so every way to stage one has to throw.</summary>
+    [Fact]
+    public void Local_Upsert_ThrowsWithNothingApplied()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "seed")]));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
+        using var cache = Watch(scope.ServiceProvider);
+        using var draft = transactions.BeginDraft();
+        foreach (var upsert in (Action[])
+        [
+            () => table.Upsert(new Todo(1, "x")),
+            () => table.Batch(b => b.Upsert(new Todo(1, "x"))),
+            () => transactions.Execute(b => b.Upsert(table, new Todo(1, "x"))),
+            () =>
+            {
+                draft.Mutate(b => b.Upsert(table, new Todo(1, "x")));
+                try
+                {
+                    draft.Commit();
+                }
+                finally
+                {
+                    draft.Rollback();
+                }
+            },
+        ])
+        {
+            var error = Assert.Throws<LiveMissingHandlerException>(upsert);
+            Assert.Equal(LiveMutationKind.Upsert, error.Kind);
+            Assert.Contains("local table", error.Message);
+            Assert.Equal("seed", Assert.Single(cache.Items).Title);
+        }
+    }
+
     [Fact]
     public async Task Local_ScopesAreIsolated()
     {

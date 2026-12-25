@@ -169,6 +169,8 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
 
     public LiveTransaction Insert(TRow row) => throw new NotSupportedException("Use Upsert in tests.");
 
+    LiveTransaction ILiveTable<TRow, TKey>.Upsert(TRow row) => throw new NotSupportedException("Use Upsert in tests.");
+
     public LiveTransaction Update(TKey key, Func<TRow, TRow> change) => throw new NotSupportedException("Use Upsert in tests.");
 
     public LiveTransaction Delete(TKey key) => throw new NotSupportedException("Use Remove in tests.");

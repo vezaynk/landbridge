@@ -12,7 +12,7 @@ builder.Services.AddLiveSet()
 
 - **A pull is a reset.** Each call returns the whole table. The table diffs it against its synced rows, so an unchanged
   row does not surface as an update.
-- **Refresh after mutations.** Insert, update, delete and batch handlers that do not call `WriteUpsert` / `WriteDelete` /
+- **Refresh after mutations.** Insert, upsert, update, delete and batch handlers that do not call `WriteUpsert` / `WriteDelete` /
   `WriteBatch` pull again after they return, unless `o.RefreshAfterMutations` is `false`. The
   optimistic row drops only once that pull is applied. If that automatic pull fails or outlasts the fence timeout, the
   mutation still succeeds, because the server accepted it: what you saved stays until the next pull that works, and
@@ -21,7 +21,7 @@ builder.Services.AddLiveSet()
   mutation already returns the authoritative row(s) (or when fanning out a nested GraphQL payload or a SignalR / SSE
   push event), write directly to the `.Fetch` synced store instead of re-pulling the entire table (calling `ctx.Write*`
   inside a handler automatically skips the pull after it):
-  - Inside `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch`: `ctx.WriteUpsert(savedRow)`, `ctx.WriteDelete(ctx.Key)`,
+  - Inside `OnInsert`, `OnUpsert`, `OnUpdate`, `OnDelete` or `OnBatch`: `ctx.WriteUpsert(savedRow)`, `ctx.WriteDelete(ctx.Key)`,
     `ctx.WriteBatch(b => { b.UpsertRange(saved); b.DeleteRange(deletedKeys); })`.
   - Inside `ILiveTransactions.Execute(..., persist: async ctx => ...)` or `CreatePacedMutations(..., persist: async ctx => ...)`:
     `ctx.WriteUpsert(projects, payload.Project)`, `ctx.WriteDelete(todos, deletedId)`, `ctx.WriteBatch(todos, b => ...)`,

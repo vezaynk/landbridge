@@ -158,6 +158,27 @@ internal sealed class PostgrestRowContract<TRow, TKey>
         return columns;
     }
 
+    /// <summary>Whether a new row is sent with its key. Not when the database makes the key up.</summary>
+    public bool WritesKey => KeyColumns.All(_writable.Contains);
+
+    /// <summary>
+    /// The columns of an upserted row. One the contract doesn't write (an ignored null) but <paramref name="original"/> has a
+    /// value for was set to null.
+    /// </summary>
+    public Dictionary<string, JsonElement> UpsertColumns(TRow row, TRow? original)
+    {
+        var columns = InsertColumns(row);
+        if (original is not null)
+        {
+            foreach (var name in InsertColumns(original).Keys)
+            {
+                columns.TryAdd(name, JsonElement.Parse("null"));
+            }
+        }
+
+        return columns;
+    }
+
     /// <summary>The columns an update changed. A value the contract no longer writes (an ignored null) was set to null.</summary>
     public Dictionary<string, JsonElement> ChangedColumns(TRow original, TRow modified)
     {

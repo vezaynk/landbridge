@@ -181,6 +181,18 @@ public static class FetchLiveSetExtensions
             });
         }
 
+        if (builder.Options.OnUpsert is { } upsert)
+        {
+            builder.OnUpsert(async ctx =>
+            {
+                await (upsert(ctx) ?? Task.CompletedTask).ConfigureAwait(false);
+                if (!ctx.HasDirectSourceWrite)
+                {
+                    await RefreshOrKeepAsync(ctx.RefreshAsync, ctx.Transaction, () => ctx.WriteUpsert(ctx.Row), ctx.CancellationToken).ConfigureAwait(false);
+                }
+            });
+        }
+
         if (builder.Options.OnUpdate is { } update)
         {
             builder.OnUpdate(async ctx =>

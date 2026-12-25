@@ -24,6 +24,8 @@ builder.Services.AddLiveSet()
 - Request-dependent shapes reject dynamic `RequestValue`s.
 - The fence (`ITxFence<ulong>`) resolves from change txids and from snapshot visibility. It only resolves for writes that
   touch a row in the shape.
+- For `Upsert`, have your API run `INSERT ... ON CONFLICT ... DO UPDATE` and wait for its txid in `OnUpsert`. After a
+  `DO NOTHING` that changed no row there is nothing to stream, so the wait times out.
 - `AddElectricBrowserVisibility()` registers `BrowserVisibility` (`IRuntimeVisibility`) in Blazor WebAssembly so streams
   pause while the tab is hidden and catch up when shown; it is a no-op outside the browser where streams are shared across users.
 - **Query-driven sync (`.OnDemand()` and `.Progressive()`):** `.OnDemand()` opens a shared `LogMode.ChangesOnly` stream

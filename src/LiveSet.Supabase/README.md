@@ -45,7 +45,9 @@ It needs a primary key. For several columns, write the key as a tuple: `t => (t.
 - Realtime doesn't report a `TRUNCATE`, or a row that a policy hides after a change. Use `RefreshAsync()` or
   `o.PollInterval` where that matters.
 - Row level security applies to every read, write and live change. LiveSet doesn't need to know the policies.
-- A batch must be all inserts, all deletes, or the same change to every row. For anything else, call a Postgres function
+- `Upsert(row)` saves the whole row whether or not one with its key exists. Row level security has to allow both the
+  insert and the update.
+- A batch must be all inserts, all upserts, all deletes, or the same change to every row. For anything else, call a Postgres function
   from `OnBatch` with `SupabaseRpc`.
 - Never use a secret or `service_role` key in Blazor WebAssembly.
 

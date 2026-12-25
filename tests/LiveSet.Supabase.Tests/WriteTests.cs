@@ -317,6 +317,48 @@ public sealed class WriteTests
     }
 
     [Fact]
+    public async Task AnUpsertAddsOrReplaces_AndBecomesTheReturnedRow()
+    {
+        await using var app = WithTodos();
+        app.Server.Set("todos", Row(1, "one", done: true, note: "x"));
+        using var screen = await OpenAsync(app);
+        await app.Todos.Upsert(new Todo(1, "ONE")).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        await app.Todos.Upsert(new Todo(2, "two")).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal([new Todo(1, "ONE", Version: 2), new Todo(2, "two")], screen.Rows.OrderBy(t => t.Id));
+
+        // Someone else added the row, and we haven't heard of it.
+        app.Server.HoldEvents = true;
+        app.Server.Set("todos", Row(1, "ONE", version: 2), Row(2, "two"), Row(3, "theirs"));
+        await app.Todos.Batch(b =>
+        {
+            b.Upsert(new Todo(3, "ours"));
+            b.Upsert(new Todo(4, "four"));
+        }).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        app.Server.SendEvents();
+        await Settle();
+        Assert.Equal((2, "ours"), (screen[3]!.Version, screen[3]!.Title));
+        Assert.Equal([1, 2, 3, 4], screen.Keys);
+        var posts = app.Server.Requests.Where(r => r.Method == "POST").ToList();
+        Assert.Equal(3, posts.Count);
+        Assert.All(posts, r => Assert.Contains("resolution=merge-duplicates", r.Prefer));
+    }
+
+    [Fact]
+    public async Task AnUpsertRunsTheAppsOwnHandler_AndThenReadsTheRow()
+    {
+        FakeSupabase? server = null;
+        await using var app = WithTodos(t => t.OnUpsert(ctx =>
+        {
+            server!.Set("todos", Row(ctx.Key, ctx.Row.Title + "!"));
+            return Task.CompletedTask;
+        }));
+        server = app.Server;
+        using var screen = await OpenAsync(app);
+        await app.Todos.Upsert(new Todo(1, "one")).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("one!", screen[1]!.Title);
+    }
+
+    [Fact]
     public async Task AMixedBatchIsRefusedBeforeAnythingIsSent()
     {
         await using var app = WithTodos();

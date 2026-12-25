@@ -392,6 +392,11 @@ internal sealed class FakeSupabase : HttpMessageHandler
                 {
                     var added = (request.Body is JsonArray many ? many.Select(n => n!.AsObject()) : [request.Body!.AsObject()])
                         .Select(n => (JsonObject)n.DeepClone()).ToList();
+                    if (request.Prefer?.Contains("resolution=merge-duplicates") == true)
+                    {
+                        return Upsert(request, rows, added);
+                    }
+
                     foreach (var row in added)
                     {
                         if (rows.Exists(r => JsonNode.DeepEquals(KeyOf(request.Path, r), KeyOf(request.Path, row))))
@@ -399,11 +404,7 @@ internal sealed class FakeSupabase : HttpMessageHandler
                             return Error(HttpStatusCode.Conflict, "23505", "duplicate key value violates unique constraint \"todos_pkey\"");
                         }
 
-                        foreach (var column in (string[])["title", "project_id", "done", "note", "version"])
-                        {
-                            row.TryAdd(column, column switch { "version" => 1, "project_id" => 0, "done" => false, _ => null });
-                        }
-
+                        FillDefaults(row);
                         rows.Add(row);
                         Report(request.Path, "INSERT", row, null);
                     }
@@ -442,6 +443,53 @@ internal sealed class FakeSupabase : HttpMessageHandler
                 default:
                     return Error(HttpStatusCode.MethodNotAllowed, "PGRST117", "Unsupported HTTP method");
             }
+        }
+    }
+
+    /// <summary>INSERT ... ON CONFLICT (key) DO UPDATE SET each column that was sent.</summary>
+    private HttpResponseMessage Upsert(FakeRequest request, List<JsonObject> rows, List<JsonObject> sent)
+    {
+        var target = request.Query["on_conflict"].Split(',').Select(c => c.Trim('"'));
+        if (!target.SequenceEqual(KeyColumns.GetValueOrDefault(request.Path) ?? ["id"]))
+        {
+            return Error(HttpStatusCode.BadRequest, "42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
+        }
+
+        var saved = new List<JsonObject>();
+        foreach (var row in sent)
+        {
+            if (rows.Find(r => JsonNode.DeepEquals(KeyOf(request.Path, r), KeyOf(request.Path, row))) is not { } existing)
+            {
+                FillDefaults(row);
+                rows.Add(row);
+                saved.Add(row);
+                Report(request.Path, "INSERT", row, null);
+                continue;
+            }
+
+            if (!CanSee(existing, request.User))
+            {
+                return Error(HttpStatusCode.Forbidden, "42501", "new row violates row-level security policy (USING expression)");
+            }
+
+            foreach (var (name, value) in row)
+            {
+                existing[name] = value?.DeepClone();
+            }
+
+            existing["version"] = existing["version"]!.GetValue<int>() + 1;
+            saved.Add(existing);
+            Report(request.Path, "UPDATE", existing, KeyOf(request.Path, existing));
+        }
+
+        return Json(HttpStatusCode.OK, saved);
+    }
+
+    private static void FillDefaults(JsonObject row)
+    {
+        foreach (var column in (string[])["title", "project_id", "done", "note", "version"])
+        {
+            row.TryAdd(column, column switch { "version" => 1, "project_id" => 0, "done" => false, _ => null });
         }
     }
 

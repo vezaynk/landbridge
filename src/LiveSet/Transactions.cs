@@ -205,24 +205,24 @@ public sealed class MutationContext<TRow, TKey>
     /// <summary>The row key.</summary>
     public TKey Key { get; }
 
-    /// <summary>The effective row the mutation was made against (<see langword="null"/>/default for an insert of a new key).</summary>
+    /// <summary>The effective row the mutation was made against (<see langword="null"/>/default for an insert or upsert of a key the table doesn't show).</summary>
     public TRow? Original { get; }
 
     /// <summary>The effective row right after the mutation (default for a delete). May include other pending changes.</summary>
     public TRow? Modified { get; }
 
-    /// <summary>Whether this is an insert, an update or a delete.</summary>
+    /// <summary>Whether this is an insert, an update, a delete or an upsert.</summary>
     public LiveMutationKind Kind { get; internal init; }
 
     /// <summary>
-    /// The row this mutation is about, never <see langword="null"/>: <see cref="Modified"/> for an insert or update, and
+    /// The row this mutation is about, never <see langword="null"/>: <see cref="Modified"/> for an insert, update or upsert, and
     /// <see cref="Original"/>, the deleted row, for a delete. For an update, send the fields that changed, not the whole row.
     /// </summary>
     public TRow Row => (Kind == LiveMutationKind.Delete ? Original : Modified)
         ?? throw new InvalidOperationException($"The {typeof(TRow).Name} with key '{Key}' is no longer visible.");
 
     /// <summary>
-    /// The update's change function (<see langword="null"/> for inserts and deletes). Local sources apply it to their own
+    /// The update's change function (<see langword="null"/> for the others). Local sources apply it to their own
     /// stored row, so they persist this mutation's intent and not other pending changes folded into <see cref="Modified"/>.
     /// </summary>
     internal Func<TRow, TRow>? Change { get; init; }
@@ -356,9 +356,9 @@ public sealed class MutationContext<TRow, TKey>
 
 /// <summary>
 /// Thrown synchronously, before any optimistic change, when a mutation has no way to be persisted: a direct
-/// <see cref="ILiveTable{TRow, TKey}.Insert"/>, <see cref="ILiveTable{TRow, TKey}.Update"/> or
-/// <see cref="ILiveTable{TRow, TKey}.Delete"/> on a table without the matching <c>OnInsert</c> / <c>OnUpdate</c> /
-/// <c>OnDelete</c> handler, or a <c>Batch</c> / <see cref="ILiveTransactions.Execute"/> without a <c>persist</c> callback
+/// <see cref="ILiveTable{TRow, TKey}.Insert"/>, <see cref="ILiveTable{TRow, TKey}.Update"/>,
+/// <see cref="ILiveTable{TRow, TKey}.Delete"/> or <see cref="ILiveTable{TRow, TKey}.Upsert"/> on a table without the matching
+/// <c>OnInsert</c> / <c>OnUpdate</c> / <c>OnDelete</c> / <c>OnUpsert</c> handler, or a <c>Batch</c> / <see cref="ILiveTransactions.Execute"/> without a <c>persist</c> callback
 /// that stages such a mutation on a table without an <c>OnBatch</c> handler. Mirrors TanStack DB's
 /// <c>MissingInsertHandlerError</c> / <c>MissingUpdateHandlerError</c> / <c>MissingDeleteHandlerError</c>: without it the
 /// change would show optimistically and then silently revert.

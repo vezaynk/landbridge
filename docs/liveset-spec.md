@@ -229,6 +229,7 @@ public interface ILiveTable<TRow, TKey> where TKey : notnull
     bool TryGet(TKey key, out TRow row);
 
     LiveTransaction Insert(TRow row);
+    LiveTransaction Upsert(TRow row);                            // replaces the whole row, or adds it
     LiveTransaction Update(TKey key, Func<TRow, TRow> change);   // must be pure (§6.3)
     LiveTransaction Delete(TKey key);
 }
@@ -236,18 +237,19 @@ public interface ILiveTable<TRow, TKey> where TKey : notnull
 public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
 ```
 
-- **Persistence handlers** are configured on the table (`OnInsert`, `OnUpdate`, `OnDelete`), as in TanStack. A handler
+- **Persistence handlers** are configured on the table (`OnInsert`, `OnUpdate`, `OnDelete`, `OnUpsert`), as in TanStack, which has no upsert. A handler
   receives a `MutationContext<TRow, TKey>` with the key, `Original` (the effective row the mutation was made against),
   `Modified` (the result at that moment) and the table's fence, performs the write and, when the source supports it,
   awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. Returning without awaiting drops the optimistic row
   as soon as the handler completes (documented, same as TanStack).
 - **Missing handlers throw.** As in TanStack DB (`MissingInsertHandlerError` / `MissingUpdateHandlerError` /
-  `MissingDeleteHandlerError`), a direct `Insert`, `Update` or `Delete` on a table without the matching handler throws
+  `MissingDeleteHandlerError`), a direct `Insert`, `Update`, `Delete` or `Upsert` on a table without the matching handler throws
   `LiveMissingHandlerException` synchronously, before any optimistic change and before the key is checked; otherwise the
   change would show and then silently revert. The check is per operation (a table with only `OnUpdate` accepts updates).
   `Batch` and `ILiveTransactions.Execute` without a `persist` callback (TanStack's transactions require a `mutationFn`)
   throw the same way when a staged mutation's table has no `OnBatch`, isn't a local table, and has no handler for that
-  mutation's kind. Local tables (§9.6) always provide their handlers.
+  mutation's kind. Local tables (§9.6) always provide their handlers, except for upserts, which throw on every path.
+  An upsert never falls back to `OnInsert` or `OnUpdate`. Its overlay is an insert's: the whole row.
 - **Persist the intent, not the row.** Because updates stack (§6.3), `Modified` can include another pending
   transaction's change that later fails. Handlers write only the fields their own mutation changes (for example
   `api.SetDone(ctx.Key, ctx.Row.Done)`), never `Modified` as a whole row. Documented prominently; a
@@ -255,7 +257,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
 - **Atomic batches, multi-table transactions, and actions.** `table.Batch(mutate, persist = null)` stages one or more
   mutations on a table as a single atomic `LiveTransaction`, persisted with `persist` when supplied, otherwise `OnBatch`
   (which `.Local()` and browser-storage tables wire to one store save followed by publish); when `OnBatch` is absent, a
-  single staged mutation falls back to `OnInsert` / `OnUpdate` / `OnDelete`, whereas staging multiple mutations with only
+  single staged mutation falls back to `OnInsert` / `OnUpdate` / `OnDelete` / `OnUpsert`, whereas staging multiple mutations with only
   item handlers throws `InvalidOperationException` synchronously (since item handlers cannot roll back an earlier write).
   `ILiveTransactions.Execute(mutate, persist = null)` stages mutations atomically across one or more tables and rolls
   every touched table back together on failure or context switch: when `persist` is `null`, a single mutated table uses

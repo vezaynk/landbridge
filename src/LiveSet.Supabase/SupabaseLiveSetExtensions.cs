@@ -89,18 +89,27 @@ public static class SupabaseLiveSetExtensions
                 builder.Options.IsPublic,
                 configured.Options.SyncMode,
                 configured.Options.Comparer);
-            SetHandlers(configured);
+            SetHandlers(configured, settings.Table.Contract.WritesKey);
         });
         return builder;
     }
 
-    private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder)
+    private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder, bool writesKey)
         where TRow : notnull
         where TKey : notnull
     {
         var options = builder.Options;
-        var isDefault = options is { OnInsert: null, OnUpdate: null, OnDelete: null };
+        var isDefault = options is { OnInsert: null, OnUpsert: null, OnUpdate: null, OnDelete: null };
         builder.OnInsert(options.OnInsert is { } insert ? SupabaseWrites.Wrap(insert) : SupabaseWrites.InsertAsync);
+        if (options.OnUpsert is { } upsert)
+        {
+            builder.OnUpsert(SupabaseWrites.Wrap(upsert));
+        }
+        else if (writesKey)
+        {
+            builder.OnUpsert(SupabaseWrites.UpsertAsync);
+        }
+
         builder.OnUpdate(options.OnUpdate is { } update ? SupabaseWrites.Wrap(update) : SupabaseWrites.UpdateAsync);
         builder.OnDelete(options.OnDelete is { } delete ? SupabaseWrites.Wrap(delete) : SupabaseWrites.DeleteAsync);
         if (options.OnBatch is { } batch)

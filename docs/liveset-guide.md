@@ -53,7 +53,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
    - Define row DTOs as `sealed record` types with value equality (or supply `.Comparer(...)` when rows contain arrays/collections).
    - LiveSet suppresses no-op updates (`DistinctRecords`) at the table boundary and at the view boundary, preventing phantom component re-renders.
 3. **Zero-flicker optimistic handoff.**
-   - When you call `table.Insert`, `table.Update`, `table.Delete`, `table.Batch`, or `ILiveTransactions.Execute`, the optimistic change appears synchronously in every query over that table.
+   - When you call `table.Insert`, `table.Update`, `table.Delete`, `table.Upsert`, `table.Batch`, or `ILiveTransactions.Execute`, the optimistic change appears synchronously in every query over that table.
    - Your persistence handler writes to your backend and awaits read-your-writes confirmation (`ctx.WaitForTxAsync(txid)` on ElectricSQL, or `ctx.WriteUpsert(savedRow)` / automatic refetch on `LiveSet.Fetch`). The optimistic overlay retires in the exact same turn that the synced row lands — no intermediate revert or flash.
    - If persistence throws or a fence times out, LiveSet rolls back *only* that transaction and keeps any still-pending ones on top of the current synced state. If the user's identity or context switches to a different `LiveSourceRef.Key`, LiveSet aborts *all* pending transactions on that table with `LiveContextChangedException` before attaching the new source.
 
@@ -450,6 +450,41 @@ issues.Batch(
     });
 ```
 
+### Upserts
+
+`table.Upsert(row)` is for when the app can't tell whether the row exists, such as a setting saved for the first time or
+an import. The row shows at once, in place of the one with its key if there is one, and `OnUpsert` saves it:
+
+| Table | `Upsert` |
+|---|---|
+| `.Postgrest(...)`, `.Supabase(...)` | Built in, matched on the table's key. |
+| `.Electric(...)`, `.Fetch(...)`, custom sources | Your `OnUpsert` handler. |
+| `.Local(...)`, browser storage | Not supported: all the rows are there, so `TryGet` tells which of `Insert` and `Update` to call. |
+
+A table without an implementation throws `LiveMissingHandlerException` from the call, with nothing applied. It never tries an
+insert or an update instead. That goes for `b.Upsert(...)` in a batch, `Execute` or draft too, unless you pass `persist` or the table has your own `OnBatch`.
+
+With Electric, let your API run one statement and return its transaction ID:
+
+```csharp
+.OnUpsert(async ctx =>
+{
+    var result = await api.SaveSettingAsync(ctx.Row, ctx.CancellationToken);
+    await ctx.WaitForTxAsync(result.TxId);
+})
+```
+
+```sql
+INSERT INTO settings (id, value) VALUES ($1, $2)
+ON CONFLICT (id) DO UPDATE SET value = excluded.value
+RETURNING pg_current_xact_id()::text;
+```
+
+Don't use `DO NOTHING`: if the row exists, nothing changes, so Electric has nothing to stream and the wait times out.
+
+An upsert saves the whole row and overwrites what others changed in it. To change a row you know exists, use `Update`, which
+can save just what changed. `Upsert` is also not `WriteUpsert`, which only shows a row the server already has.
+
 ### Cross-Table Atomic Transactions (`ILiveTransactions`)
 
 Inject `ILiveTransactions` to stage changes across multiple tables (including named tables via `tx.Table<TRow, TKey>("name")`) as one atomic unit. If validation or persistence fails, every participating table rolls back together:
@@ -551,7 +586,7 @@ On `.Fetch(...)`, `.Postgrest(...)` and `.Supabase(...)` tables the methods are 
 an entire collection after a `POST`/`PATCH`/`DELETE` or when an out-of-band SignalR/SSE notification arrives. An Electric
 table gets the row by itself, so there you wait for it with `WaitForTxAsync(txid)`, and these methods say so in their error.
 
-- **Inside single-table `OnInsert` / `OnUpdate` / `OnDelete` / `OnBatch` handlers:**
+- **Inside single-table `OnInsert` / `OnUpsert` / `OnUpdate` / `OnDelete` / `OnBatch` handlers:**
   Call `ctx.WriteUpsert(authoritativeRow)`, `ctx.WriteDelete(key)`, or `ctx.WriteBatch(b => ...)` (or `await ctx.RefreshAsync()`). LiveSet skips the post-handler full-table refetch, retires the optimistic transaction seamlessly in the same turn, and stamps the written key with a monotonic sequence fence so an already-in-flight background poll cannot overwrite your fresher mutation with a stale response.
 - **Inside multi-table `ILiveTransactions` (`Execute` / `AddAction`) and `LivePacedMutations` (`CreatePacedMutations` / `PacedMutations`) `persist` callbacks:**
   Pass the target table explicitly — `ctx.WriteUpsert(table, authoritativeRow)`, `ctx.WriteDelete(table, key)`, `ctx.WriteBatch(table, b => ...)`, or `await ctx.RefreshAsync(table)`.
@@ -709,7 +744,7 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
   Otherwise set `o.PollInterval`. Until the next read, rows the user already has stay on screen.
 - *Hide a button the user may not use.* LiveSet doesn't know what a policy allows. It shows the change, and rolls it back
   when the database refuses. To know beforehand, let the database say so: a function called with `SupabaseRpc`, or a column.
-- *The rule is easier to write as a function.* Save through it from `OnInsert`, `OnUpdate`, `OnDelete` or `OnBatch` with
+- *The rule is easier to write as a function.* Save through it from `OnInsert`, `OnUpsert`, `OnUpdate`, `OnDelete` or `OnBatch` with
   `SupabaseRpc`. A `security definer` function skips the policies and has to check the user itself.
 - *Rows come from a view or a function.* Realtime reports only tables. Read a view with `.Postgrest(...)` and `PollInterval`, and
   a function's rows with `.Fetch(...)`.
@@ -732,7 +767,9 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
 - *Changes that Realtime doesn't report.* These are a `TRUNCATE`, and a row that a policy hides from the user after a
   change (Realtime stays silent then). They show after the next full read. Set `o.PollInterval`, or call
   `await todos.RefreshAsync()` when you know of one.
-- *Mixed batches.* PostgREST can insert many rows, delete many rows, or make the same change to many rows in one
+- *Upserts under row level security.* `Upsert` needs a policy that allows the insert and one that allows the update. If another user has a row
+  with that key, the database refuses. Columns marked `ReadOnlyColumns` keep their value, and a table whose key is one of them has no `Upsert`.
+- *Mixed batches.* PostgREST can insert many rows, upsert many rows, delete many rows, or make the same change to many rows in one
   request. `Batch` accepts these, all or nothing. Any other batch fails with `NotSupportedException` before anything is
   sent. For those, write a Postgres function and call it from `OnBatch`:
 
@@ -746,7 +783,7 @@ key of a deleted row, but nothing else about it.) What to do when a policy depen
   })
   ```
 
-  An app that replaces `OnInsert`, `OnUpdate` or `OnDelete` also has to set `OnBatch` to save batches of several changes.
+  An app that replaces `OnInsert`, `OnUpsert`, `OnUpdate` or `OnDelete` also has to set `OnBatch` to save batches of several changes.
 - *Few requests on busy tables.* A change by someone else costs a read by key. Changes that arrive during a read share
   the next one. Every subscriber hears about every change its user may see, also in `.OnDemand()` mode, so a very busy
   table is better served by Electric.
