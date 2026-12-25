@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.9](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.8...nuget-v0.1.9) (2026-12-25)
+
+
+### Features
+
+* **liveset:** load rows once with ToListAsync ([#492](https://github.com/vezaynk/landbridge/issues/492)) ([9e8b6a8](https://github.com/vezaynk/landbridge/commit/9e8b6a8ac5bbeddec50318b481c43114f1cca9c8))
+
+
+### Performance Improvements
+
+* **liveset:** many changes at once no longer slow each other down ([#491](https://github.com/vezaynk/landbridge/issues/491)) ([ae5eba8](https://github.com/vezaynk/landbridge/commit/ae5eba8001b74b3f09ac283f1d43c54e6563ea3b))
+
 ## [0.1.8](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.7...nuget-v0.1.8) (2026-12-25)
 
 
