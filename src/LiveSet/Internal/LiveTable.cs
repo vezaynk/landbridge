@@ -490,7 +490,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     Func<TRow, TKey> ILiveTableBatchTarget<TRow, TKey>.KeySelector => _options.KeySelector;
 
-    public long ParticipantOrderId => _participantOrderId;
+    public long ParticipantOrderId => _registration.Factory is LocalLiveSource<TRow, TKey> local ? local.LockOrder : _participantOrderId;
 
     // A table with no handlers can't persist anything (LiveMissingHandlerException), so it supports neither.
     public bool SupportsAtomicCrossTableDefaultPersist => _options.IsBuiltInLocalPersistence;

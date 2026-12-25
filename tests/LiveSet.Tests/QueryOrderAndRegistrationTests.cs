@@ -155,9 +155,9 @@ public sealed class QueryOrderAndRegistrationTests
     }
 
     [Fact]
-    public void ALocalTableCantBePublic() =>
+    public void ALocalTableWithAStoreCantBePublic() =>
         Assert.Contains("can't be Public()", Assert.Throws<InvalidOperationException>(() =>
-            new ServiceCollection().AddLiveSet().AddTable<Item, int>(i => i.Id, t => t.Public().Local())).Message, StringComparison.Ordinal);
+            new ServiceCollection().AddLiveSet().AddTable<Item, int>(i => i.Id, t => t.Public().Local(_ => null!))).Message, StringComparison.Ordinal);
 
     [Fact]
     public void ATableHasOneSource()

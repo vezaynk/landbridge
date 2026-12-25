@@ -197,10 +197,11 @@ public sealed class LiveTableBuilder<TRow, TKey>
 
     /// <summary>
     /// Everyone shares the table's rows, and they are read once, without a user: an anonymous pull for <c>Fetch</c>, no
-    /// token for <c>Postgrest</c>, the API key alone for <c>Supabase</c>. Only for rows that anyone may read.
+    /// token for <c>Postgrest</c>, the API key alone for <c>Supabase</c>. A <c>Local()</c> table's rows are kept once for the
+    /// whole server, and anyone can change them too. Only for rows that anyone may read.
     /// </summary>
     /// <remarks>
-    /// Not for Electric tables, which share by shape already, nor for local ones. A custom connector reads
+    /// Not for Electric tables, which share by shape already, nor for ones kept in the browser. A custom connector reads
     /// <see cref="LiveTableOptions{TRow, TKey}.IsPublic"/>.
     /// </remarks>
     public LiveTableBuilder<TRow, TKey> Public()

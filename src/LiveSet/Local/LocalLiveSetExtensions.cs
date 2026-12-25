@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet;
@@ -6,7 +7,8 @@ namespace LiveSet;
 /// Local tables: rows that live in the app, not on a server (TanStack DB's <c>localOnlyCollectionOptions</c>). Queries,
 /// optimistic mutations and rollback work as for any table; mutations apply to the local rows (and the optional
 /// <see cref="ILocalStore{TRow}"/>) instead of calling a backend. The source is
-/// per scope: one set of rows per WebAssembly app, per Server circuit, or per test scope.
+/// per scope: one set of rows per WebAssembly app, per Server circuit, or per test scope. With
+/// <see cref="LiveTableBuilder{TRow, TKey}.Public"/> everyone on the server shares one set.
 /// </summary>
 public static class LocalLiveSetExtensions
 {
@@ -14,19 +16,31 @@ public static class LocalLiveSetExtensions
     /// Makes the table local and in-memory: rows start as <paramref name="initialData"/> and are lost when the scope ends.
     /// The table saves its own rows, so it can't have handlers such as <c>OnInsert</c>.
     /// </summary>
+    /// <remarks>
+    /// <c>.Local().Public()</c> shares the rows between all users of a server: each sees the others' changes at once. Any of
+    /// them can read and change every row, since no handler checks who makes a change. The rows are in this process's
+    /// memory: other servers have their own, and a restart loses them. In WebAssembly every tab is an app of its own, so
+    /// there it changes nothing.
+    /// </remarks>
     public static LiveTableBuilder<TRow, TKey> Local<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, IEnumerable<TRow>? initialData = null)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
         var rows = initialData is null ? null : initialData.ToArray();
-        return Configure(builder, _ => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store: null, rows, () => builder.Options.Comparer));
+        var shared = new ConditionalWeakTable<LiveSetContainer, LocalLiveSource<TRow, TKey>>();
+        return Configure(builder, services => builder.Options.IsPublic
+            ? shared.GetValue(services.GetRequiredService<LiveSetContainer>(), _ => Create(isShared: true))
+            : Create(isShared: false));
+
+        LocalLiveSource<TRow, TKey> Create(bool isShared) =>
+            new(builder.Options.KeySelector, store: null, rows, () => builder.Options.Comparer) { IsShared = isShared };
     }
 
     /// <summary>
     /// Makes the table local, backed by <paramref name="store"/> (resolved per scope): rows are loaded from it when the
     /// table is first used and saved to it after each mutation. A failed save rolls the mutation back. The table can't have
-    /// handlers such as <c>OnInsert</c>. Storage connectors build on this overload.
+    /// handlers such as <c>OnInsert</c>, and can't be <c>Public()</c>. Storage connectors build on this overload.
     /// </summary>
     public static LiveTableBuilder<TRow, TKey> Local<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, ILocalStore<TRow>> store)
         where TRow : notnull
@@ -34,6 +48,14 @@ public static class LocalLiveSetExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(store);
+        builder.AfterConfigure(static configured =>
+        {
+            if (configured.Options.IsPublic)
+            {
+                throw new InvalidOperationException(
+                    $"The LiveSet table for {typeof(TRow).Name} saves its rows in a store that belongs to one user, such as the browser's, so it can't be Public(). Only Local() without a store can.");
+            }
+        });
         return Configure(builder, services => new LocalLiveSource<TRow, TKey>(builder.Options.KeySelector, store(services), initialData: null, () => builder.Options.Comparer));
     }
 
@@ -51,11 +73,6 @@ public static class LocalLiveSetExtensions
                 throw new InvalidOperationException(
                     $"The LiveSet table for {typeof(TRow).Name} is local and saves its own rows, so it can't have OnInsert, OnUpdate, OnDelete or OnBatch: " +
                     "they would replace that, and saved rows would be lost. To save somewhere else, pass an ILocalStore to Local(...) or use another connector.");
-            }
-
-            if (configured.Options.IsPublic)
-            {
-                throw new InvalidOperationException($"The LiveSet table for {typeof(TRow).Name} is local, so its rows belong to one scope and it can't be Public().");
             }
 
             SetHandlers(configured, tableName);
@@ -79,7 +96,7 @@ public static class LocalLiveSetExtensions
         builder.Options.IsBuiltInLocalPersistence = true;
     }
 
-    // The handlers are registered once, but the source is per scope: find this scope's through the table's registration.
+    // The handlers are registered once, but a source is per scope or per container: find it through the table's registration.
     private static LocalLiveSource<TRow, TKey> SourceOf<TRow, TKey>(IServiceProvider services, string? tableName)
         where TRow : notnull
         where TKey : notnull =>
