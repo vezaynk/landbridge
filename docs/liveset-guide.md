@@ -71,6 +71,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 | **`.Supabase(...)`** | `LiveSet.Supabase` | A [Supabase](https://supabase.com) project, used directly from Blazor WebAssembly or Server with row level security. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.LocalStorage(...)` / `.SessionStorage(...)` / `.IndexedDB(...)`** | `LiveSet.BrowserStorage` | Client-persisted preferences, offline drafts, or local-first browser data with automatic cross-tab sync. | Built-in local persistence (rolls back automatically on quota/storage failure). |
 | **`.Local(...)`** | `LiveSet` | Ephemeral per-scope UI state (selection, open drawers, wizard state) or custom `ILocalStore<TRow>` persistence. | Built-in synchronous/store persistence. |
+| **`.Local(...).Public()`** | `LiveSet` | Rows that all users of a Blazor Server app share without a database: who is online, a shared board, a demo. | Built in: everyone sees a change at once. |
 
 ### Sync Modes
 
@@ -81,6 +82,23 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 | **`Progressive`** | `.Progressive(o => ...)` | Requests active query subsets immediately for fast first paint while syncing the full source in the background, then transitions to in-memory `Eager` mode once caught up. | Medium tables (thousands of rows) where you want sub-50ms initial render *and* zero-latency local filtering afterwards. |
 
 > **Note:** `.Local()` and `LiveSet.BrowserStorage` tables hold their rows in scope and always use `Eager` mode.
+
+### Rows shared by everyone, without a database
+
+A `.Local()` table belongs to one user's circuit or tab. Add `.Public()`, and the whole server has one set of rows, prerendered pages included:
+
+```csharp
+services.AddLiveSet()
+    .AddTable<Presence, Guid>(p => p.UserId, t => t.Local().Public());
+```
+
+Components use it like any other table, and a change by one user appears for all others at once. Changes are applied one at a time to the current row, so when two users do `Update(id, c => c with { Count = c.Count + 1 })` together, both count.
+
+- **Anyone can change everything.** There is no handler on a server that could refuse a change, so check permissions in your own code before you make it. `VisibleWhen` can hide rows from a user, but doesn't protect them.
+- **Rows stay when the component or the user is gone.** Remove what belongs to one visit yourself, for example a presence row in the component's `Dispose(bool disposing)`: `_ = Presence.Delete(id);`. And don't add a row in `OnInitialized` of a prerendered page: Blazor runs that once for the first HTML and again in the circuit, and the first row would stay (or make the second insert fail). Add it in `OnAfterRender(firstRender: true)`, which runs only in the circuit.
+- **The rows are in this process's memory.** A restart loses them, and with several servers each has its own. For anything that should last, use a database behind one of the other connectors.
+- **In WebAssembly it changes nothing,** because every tab is an app of its own.
+- A table with a store (`.Local(services => store)`, `.LocalStorage(...)`, `.IndexedDB(...)`) can't be `.Public()`.
 
 ---
 

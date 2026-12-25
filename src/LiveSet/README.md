@@ -76,7 +76,9 @@ builder.Services.AddLiveSet()
             ctx.WriteDelete(ctx.Key);
         }))
     // Local UI state works with the exact same query & transaction APIs:
-    .AddTable<DraftFilter, string>(d => d.Id, table => table.Local());
+    .AddTable<DraftFilter, string>(d => d.Id, table => table.Local())
+    // Shared by every user of this server, in memory (anyone can change it):
+    .AddTable<Presence, Guid>(p => p.UserId, table => table.Local().Public());
 ```
 
 With **ElectricSQL** (`LiveSet.ElectricSql`), register `AddElectricSql(...)` and configure `.Electric(...)`; persistence handlers send mutations to your API and await the Postgres `txid` on the shape stream so the optimistic overlay retires on the exact frame the replicated row lands:

@@ -4,8 +4,9 @@ namespace LiveSet;
 
 /// <summary>
 /// The source behind <see cref="LocalLiveSetExtensions"/>: rows held in memory for one scope, optionally loaded from and
-/// saved to an <see cref="ILocalStore{TRow}"/>. Created per scope and never shared,
-/// so each scope (a WebAssembly app, a Server circuit, a test scope) has its own rows.
+/// saved to an <see cref="ILocalStore{TRow}"/>. Created per scope, so each scope (a WebAssembly app, a Server circuit, a test
+/// scope) has its own rows, unless the table is public: then every scope of the container uses the same source
+/// (<see cref="IsShared"/>). Writes run one at a time against the committed rows, whichever scope they come from.
 /// </summary>
 internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKey>, IDisposable
     where TRow : notnull
@@ -47,6 +48,15 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
 
     public bool IsRequestDependent => false;
 
+    /// <summary>Whether several scopes use this source, so that the end of one must not end it.</summary>
+    public bool IsShared { get; init; }
+
+    /// <summary>
+    /// The order in which a transaction locks several local tables. It belongs to the source and not to a scope's table:
+    /// two scopes that lock the same shared tables in different orders would wait for each other forever.
+    /// </summary>
+    public long LockOrder { get; } = LiveSequence.Next();
+
     public LiveSourceRef Resolve(LiveSourceRequest request) => Ref;
 
     /// <summary>How many sources this scope has created. A local table that stays attached creates one.</summary>
@@ -57,26 +67,26 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         CreateCount++;
         EnsureLoading();
 
-        // The rows belong to the scope, not to one connection: the table may drop a source and create the next one while
+        // The rows belong to the scope (or to everyone), not to one connection: the table may drop a source and create the next one while
         // the old one is still being torn down, so a created source must not end the shared sync. Only Dispose (end of
         // scope) does.
         return new LiveSource<TRow, TKey>(new ScopeOwnedSync(_sync));
     }
 
-    public Task InsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
+    public Task InsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) => WriteAsync(rows =>
     {
         var key = _keySelector(row);
         if (!rows.TryAdd(key, row))
         {
             throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{key}' already exists.");
         }
-    }, cancellationToken, beforePublish);
+    }, cancellationToken, beforePublish, transaction);
 
     /// <summary>
     /// Applies <paramref name="change"/> to the stored row: only this update's intent is saved, not other pending changes
     /// to the key (which may still fail and roll back).
     /// </summary>
-    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken, Action? beforePublish = null) => WriteAsync(rows =>
+    public Task UpdateAsync(TKey key, Func<TRow, TRow> change, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) => WriteAsync(rows =>
     {
         if (!rows.TryGetValue(key, out var current))
         {
@@ -90,17 +100,17 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
 
         rows[key] = updated;
-    }, cancellationToken, beforePublish);
+    }, cancellationToken, beforePublish, transaction);
 
-    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null) =>
-        WriteAsync(rows => rows.Remove(key), cancellationToken, beforePublish);
+    public Task DeleteAsync(TKey key, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) =>
+        WriteAsync(rows => rows.Remove(key), cancellationToken, beforePublish, transaction);
 
     /// <summary>
     /// Applies a sequence of mutations atomically, calling <see cref="ILocalStore{TRow}.SaveAsync"/> once and publishing
     /// one combined <see cref="SyncBatch{TRow, TKey}"/>. Any failure leaves the stored rows untouched so the batch rolls back.
     /// </summary>
-    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null) =>
-        WriteAsync(rows => Apply(rows, mutations), cancellationToken, beforePublish);
+    public Task ApplyBatchAsync(IReadOnlyList<TableMutation<TRow, TKey>> mutations, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) =>
+        WriteAsync(rows => Apply(rows, mutations), cancellationToken, beforePublish, transaction);
 
     /// <summary>
     /// Phase 1 of a multi-table local commit: acquires the write lock and stages the changes without saving or
@@ -170,11 +180,24 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
     private async Task WriteAsync(
         Action<RowChanges> change,
         CancellationToken cancellationToken,
-        Action? beforePublish = null)
+        Action? beforePublish = null,
+        LiveTransaction? transaction = null)
     {
+        if (IsShared)
+        {
+            // The rows outlive the scope, so its end doesn't take back a change made just before it, such as removing the
+            // user's own row. An aborted transaction still stops here, once it is this write's turn.
+            cancellationToken = CancellationToken.None;
+        }
+
         await _writes.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (transaction is { State: LiveTransactionState.Failed })
+            {
+                throw transaction.AbortError ?? new OperationCanceledException();
+            }
+
             await EnsureLoading().ConfigureAwait(false);
             if (_loadError is { } loadError)
             {
