@@ -81,7 +81,7 @@ public sealed class IgnoredTransactionAnalyzerTests
         var compilation = CSharpCompilation.Create(
             "IgnoredTransactionTest",
             [CSharpSyntaxTree.ParseText(source)],
-            ExhaustiveDependenciesAnalyzerTests.BuildMetadataReferences(),
+            TestReferences.All,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var compiler = compilation.GetDiagnostics();
         Assert.Empty(compiler.Where(d => d.Severity == DiagnosticSeverity.Error));

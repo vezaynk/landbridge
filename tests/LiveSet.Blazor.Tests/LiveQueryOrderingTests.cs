@@ -29,8 +29,8 @@ public sealed class LiveQueryOrderingTests : IDisposable
         // must agree on the full order, ties included, whichever path the batched query takes.
         var random = new Random(seed);
         using var reference = new FakeLiveTable<Row, int>(r => r.Id);
-        var query = _binder.LiveQuery(() => _table.Connect(), order: ByTitle);
-        var perRow = _binder.LiveQuery(() => reference.Connect(), order: ByTitle);
+        var query = _binder.LiveQuery(_table, static t => t.Connect(), order: ByTitle);
+        var perRow = _binder.LiveQuery(reference, static t => t.Connect(), order: ByTitle);
         var model = new Dictionary<int, Row>();
 
         for (var step = 0; step < 60; step++)
@@ -102,7 +102,7 @@ public sealed class LiveQueryOrderingTests : IDisposable
     [Fact]
     public void LargeBatch_RowMovedTwice_TakesItsPlaceFromTheLastMove()
     {
-        var query = _binder.LiveQuery(() => _table.Connect(), order: ByTitle);
+        var query = _binder.LiveQuery(_table, static t => t.Connect(), order: ByTitle);
         _table.Upsert([new Row(1, "a"), .. Enumerable.Range(2, 30).Select(i => new Row(i, "m"))]);
 
         // One change set over the merge threshold: 100 enters as "z", 200 joins the "a" ties, then 100 moves to "a".
@@ -120,7 +120,7 @@ public sealed class LiveQueryOrderingTests : IDisposable
     [Fact]
     public void LargeBatch_EditThatKeepsItsSortKey_KeepsItsPlaceAmongTies()
     {
-        var query = _binder.LiveQuery(() => _table.Connect(), order: ByTitle);
+        var query = _binder.LiveQuery(_table, static t => t.Connect(), order: ByTitle);
         _table.Upsert([.. Enumerable.Range(0, 50).Select(i => new Row(i, "same"))]);
         var before = query.Items.Select(r => r.Id).ToArray();
 
@@ -140,7 +140,7 @@ public sealed class LiveQueryOrderingTests : IDisposable
     [Fact]
     public void Items_IsOneSnapshotUntilTheNextChange()
     {
-        var query = _binder.LiveQuery(() => _table.Connect(), order: ByTitle);
+        var query = _binder.LiveQuery(_table, static t => t.Connect(), order: ByTitle);
         _table.Upsert(new Row(1, "a"), new Row(2, "b"));
 
         var first = query.Items;

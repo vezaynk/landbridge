@@ -10,7 +10,7 @@
     // route variable. Each query updates only when its own output changes.
     var filter = ReactiveVar(TodoFilterExtensions.FromRoute(Filter));
     var all = LiveQuery(Todos, order: Todo.Order);
-    var visible = LiveQuery(() => Todos.Filter(filter, static (todo, f) => f.Includes(todo)), order: Todo.Order);
+    var visible = LiveQuery((Todos, filter), static x => x.Todos.Filter(x.filter, static (todo, f) => f.Includes(todo)), order: Todo.Order);
     var activeCount = all.Items.Count(t => !t.Completed);
 }
 

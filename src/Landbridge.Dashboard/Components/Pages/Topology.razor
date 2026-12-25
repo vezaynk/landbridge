@@ -5,13 +5,16 @@
 
 @{
     var scopes = LiveQuery(
-        () => Db.Scopes.Filter(static s => s.ArchivedAt is null),
+        Db.Scopes,
+        static scopes => scopes.Filter(static s => s.ArchivedAt is null),
         order: LiveOrder.By(static (ScopeShapeRow s) => s.Label, StringComparer.Ordinal));
     var runners = LiveQuery(
-        () => Db.Runners.Select(static r => new TopologyRunnerSummary(r.Id, r.Label, r.Connected)));
+        Db.Runners,
+        static runners => runners.Select(static r => new TopologyRunnerSummary(r.Id, r.Label, r.Connected)));
     var sessions = LiveQuery(
-        () => Db.Sessions.LeftJoin(
-            Db.Runners,
+        (Db.Sessions, Db.Runners),
+        static x => x.Sessions.LeftJoin(
+            x.Runners,
             static s => s.RunnerId,
             static (s, r) => new TopologySessionItem(
                 s.Id,
@@ -24,7 +27,8 @@
                 s.CreatedAt)),
         order: LiveOrder.ByDescending(static (TopologySessionItem s) => s.CreatedAt));
     var edgeSpans = LiveQuery(
-        () => Db.Spans
+        Db.Spans,
+        static spans => spans
             .Filter(static s => !string.IsNullOrEmpty(s.SourceNode) && !string.IsNullOrEmpty(s.TargetNode))
             .Select(static s => new SpanEdgeSample(s.SpanId, s.SourceNode!, s.TargetNode!, s.StartTime)));
     var previews = LiveQuery(

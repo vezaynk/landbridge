@@ -63,7 +63,9 @@ public sealed class DependentQueryTests : IAsyncDisposable
         cut.WaitForAssertion(() => Assert.Equal("none", cut.Markup));
         if (onDemand && inMarkup)
         {
-            // Skipping the call doesn't end the query, as the guide says: only the component does.
+            // Skipping the call doesn't end the query, as the guide says: only the component does. The query for the scan
+            // deleted before it may still be letting go.
+            Assert.True(SpinWait.SpinUntil(() => _answers.Default.ActiveSubsets.Count == 1, TimeSpan.FromSeconds(30)));
             Assert.Single(_answers.Default.ActiveSubsets);
         }
         else
@@ -121,7 +123,7 @@ public sealed class DependentQueryTests : IAsyncDisposable
             StateHasChanged();
         }
 
-        protected override void OnInitialized() => Scans = LiveQuery(() => ScanTable.OrderBy(s => s.Id));
+        protected override void OnInitialized() => Scans = LiveQuery(ScanTable, static scans => scans.OrderBy(s => s.Id));
 
         protected override void OnParametersSet() => ParametersSet++;
 
@@ -143,8 +145,7 @@ public sealed class DependentQueryTests : IAsyncDisposable
                 return;
             }
 
-            var runId = selected.RunId;
-            var answers = LiveQuery(() => AnswerTable.Where(a => a.RunId == runId), dependencies: runId);
+            var answers = LiveQuery((AnswerTable, selected.RunId), static x => x.AnswerTable.Where(a => a.RunId == x.RunId));
             Answers = answers;
             builder.AddContent(4, string.Join(',', answers.Select(a => a.Id)));
         }
@@ -160,11 +161,8 @@ public sealed class DependentQueryTests : IAsyncDisposable
         [Parameter, EditorRequired]
         public int RunId { get; set; }
 
-        protected override void OnParametersSet()
-        {
-            var runId = RunId;
-            _answers = LiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
-        }
+        protected override void OnParametersSet() =>
+            _answers = LiveQuery((Answers, RunId), static x => x.Answers.Where(a => a.RunId == x.RunId));
 
         protected override void BuildRenderTree(RenderTreeBuilder builder) =>
             builder.AddContent(0, string.Join(',', _answers!.Select(a => a.Id)));

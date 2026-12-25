@@ -164,7 +164,8 @@ if (indexed.Count != 1
 using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => { });
 var boundVar = binder.ReactiveVar("a");
 var boundTop = binder.LiveQuery(
-    () => todos.Where(boundVar, (row, q) => row.Title.Contains(q, StringComparison.OrdinalIgnoreCase)),
+    (todos, boundVar),
+    static x => x.todos.Where(x.boundVar, (row, q) => row.Title.Contains(q, StringComparison.OrdinalIgnoreCase)),
     order: LiveOrder.By((Item i) => i.Id),
     limit: 1);
 var boundRow = binder.LiveRow(todos, 1);
@@ -212,6 +213,30 @@ var (aotEmpty, aotElectricParams) = ElectricSubsetTranslator.Translate(subsetQue
 if (aotEmpty || aotElectricParams.WhereExpr is null || aotElectricParams.Limit != 1)
 {
     throw new InvalidOperationException("ElectricSubsetTranslator failed under Native AOT.");
+}
+
+// A query's input: the expression reads a plain value, an array and a ReactiveVar from the tuple.
+var inputGroup = 10;
+using var inputText = new ReactiveVar<string>("");
+LiveQuery<SubsetPullItem> FromInput() => binder.LiveQuery(
+    (subsetPulled, inputGroup, candidateIds, inputText),
+    static x => x.subsetPulled.Where(r => r.GroupId == x.inputGroup && x.candidateIds.Contains(r.Id) && r.Text.Contains(x.inputText.Value)));
+var beforeSwitch = FromInput();
+await beforeSwitch.WaitForLoadAsync().WaitAsync(TimeSpan.FromSeconds(5));
+var sameInput = ReferenceEquals(beforeSwitch, FromInput());
+var groupsBefore = beforeSwitch.Count > 0 && beforeSwitch.All(r => r.GroupId == 10);
+inputGroup = 20;
+await FromInput().WaitForLoadAsync().WaitAsync(TimeSpan.FromSeconds(5));
+var groupsAfter = FromInput().Count > 0 && FromInput().All(r => r.GroupId == 20);
+inputText.Value = "no such text";
+for (var i = 0; i < 50 && FromInput().Count != 0; i++)
+{
+    await Task.Delay(10); // The old rows stay until the new ones have loaded.
+}
+
+if (!sameInput || !groupsBefore || !groupsAfter || FromInput().Count != 0)
+{
+    throw new InvalidOperationException($"Query input failed under Native AOT: same={sameInput}, before={groupsBefore}, after={groupsAfter}, left={FromInput().Count}.");
 }
 
 // Keyed table + direct table.Query(LiveSubset, filter) under Native AOT.

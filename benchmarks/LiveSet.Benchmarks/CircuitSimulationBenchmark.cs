@@ -49,7 +49,6 @@ public sealed record BatchFanOutResult(
 
 // Synthetic benchmark circuits instantiate one-shot LiveBinders inside setup loops without re-rendering or
 // allocating 'dependencies' boxes so per-circuit heap measurements reflect pure LiveBinder/pipeline footprint.
-#pragma warning disable LIVESET001
 public static class CircuitSimulationBenchmark
 {
     public static async Task<CircuitMemoryAndJoinResult> RunMemoryAndLateJoinAsync(
@@ -162,7 +161,7 @@ public static class CircuitSimulationBenchmark
                 },
                 () => dirtyFlags[circuitIdx] = true);
             var query = binder.LiveQuery(
-                () => table.Where(r => r.BucketId == bucket),
+                (table, bucket), static x => x.table.Where(r => r.BucketId == x.bucket),
                 order: PublicWorkItem.Order,
                 key: "public-selective");
             if (query.Items.Count != DatasetGenerator.TargetSelectiveRows)
@@ -222,7 +221,7 @@ public static class CircuitSimulationBenchmark
                     },
                     static () => { });
                 var query = binder.LiveQuery(
-                    () => table.Where(bucketVar, static (r, b) => r.BucketId == b),
+                    (table, bucketVar), static x => x.table.Where(x.bucketVar, static (r, b) => r.BucketId == b),
                     order: PublicWorkItem.Order,
                     key: "public-reactive");
                 if (query.Items.Count != DatasetGenerator.TargetSelectiveRows)
@@ -267,7 +266,7 @@ public static class CircuitSimulationBenchmark
                     },
                     static () => { });
                 var query = binder.LiveQuery(
-                    () => table.Where(static r => r.Status != WorkItemStatus.Archived),
+                    table, static t => t.Where(static r => r.Status != WorkItemStatus.Archived),
                     order: PublicWorkItem.Order,
                     limit: limitSize,
                     key: "public-unselective-limit50");
@@ -310,7 +309,7 @@ public static class CircuitSimulationBenchmark
                     },
                     static () => { });
                 var query = binder.LiveQuery(
-                    () => table.Where(static r => r.Status != WorkItemStatus.Archived),
+                    table, static t => t.Where(static r => r.Status != WorkItemStatus.Archived),
                     order: PublicWorkItem.Order,
                     key: "public-unselective");
                 if (query.Items.Count != expectedUnselectiveRows)
@@ -360,7 +359,7 @@ public static class CircuitSimulationBenchmark
                 },
                 static () => { });
             var pubQuery = binder.LiveQuery(
-                () => pubTable.Where(r => r.BucketId == bucket),
+                (pubTable, bucket), static x => x.pubTable.Where(r => r.BucketId == x.bucket),
                 order: PublicWorkItem.Order,
                 key: "public-selective-final");
             if (pubQuery.Items.Count != DatasetGenerator.TargetSelectiveRows)
@@ -558,7 +557,7 @@ public static class CircuitSimulationBenchmark
                     }
                 });
             var q = binder.LiveQuery(
-                () => table.Where(r => r.BucketId == bucket),
+                (table, bucket), static x => x.table.Where(r => r.BucketId == x.bucket),
                 order: PublicWorkItem.Order,
                 key: "fanout-selective");
             if (q.Items.Count != DatasetGenerator.TargetSelectiveRows)
@@ -633,7 +632,7 @@ public static class CircuitSimulationBenchmark
                         }
                     });
                 var q = binder.LiveQuery(
-                    () => table.Where(static r => r.Status != WorkItemStatus.Archived),
+                    table, static t => t.Where(static r => r.Status != WorkItemStatus.Archived),
                     order: PublicWorkItem.Order,
                     key: "fanout-unselective");
                 if (q.Items.Count != expectedUnselectiveRows)
@@ -978,11 +977,11 @@ public static class CircuitSimulationBenchmark
             var bucket = joinerIndex % bucketCount;
             var query = selective
                 ? binder.LiveQuery(
-                    () => table.Where(r => r.BucketId == bucket),
+                    (table, bucket), static x => x.table.Where(r => r.BucketId == x.bucket),
                     order: PublicWorkItem.Order,
                     key: "late-selective")
                 : binder.LiveQuery(
-                    () => table.Where(static r => r.Status != WorkItemStatus.Archived),
+                    table, static t => t.Where(static r => r.Status != WorkItemStatus.Archived),
                     order: PublicWorkItem.Order,
                     key: "late-unselective");
 
@@ -1082,8 +1081,8 @@ public static class CircuitSimulationBenchmark
         using var hold = pub.IsSyncedChanged.Subscribe(NoOpObserver<bool>.Instance);
         using var rv = new ReactiveVar<int>(0);
         using var binder = new LiveBinder(static a => { a(); return Task.CompletedTask; }, static () => { });
-        var q1 = binder.LiveQuery(() => pub.Where(static r => r.BucketId == 0), order: PublicWorkItem.Order, key: "w1");
-        var q2 = binder.LiveQuery(() => pub.Where(rv, static (r, b) => r.BucketId == b), order: PublicWorkItem.Order, key: "w2");
+        var q1 = binder.LiveQuery(pub, static t => t.Where(static r => r.BucketId == 0), order: PublicWorkItem.Order, key: "w1");
+        var q2 = binder.LiveQuery((pub, rv), static x => x.pub.Where(x.rv, static (r, b) => r.BucketId == b), order: PublicWorkItem.Order, key: "w2");
         var q3 = binder.LiveQuery(usr, order: UserNotification.Order, key: "w3");
         await BenchmarkHelpers.WaitUntilSyncedAsync(pub).ConfigureAwait(false);
         await BenchmarkHelpers.WaitUntilSyncedAsync(usr).ConfigureAwait(false);
@@ -1107,7 +1106,7 @@ public static class CircuitSimulationBenchmark
         using var scope = sp.CreateScope();
         var table = scope.ServiceProvider.GetRequiredService<ILiveTable<PublicWorkItem, Guid>>();
         using var binder = new LiveBinder(static a => { a(); return Task.CompletedTask; }, static () => { });
-        var q = binder.LiveQuery(() => table.Where(static r => r.BucketId == 0), order: PublicWorkItem.Order, key: "wp");
+        var q = binder.LiveQuery(table, static t => t.Where(static r => r.BucketId == 0), order: PublicWorkItem.Order, key: "wp");
         _ = q.Items;
         inner.Default.Upsert(rows[0] with { SequenceNumber = 999 });
         _ = q.Items;
@@ -1119,4 +1118,3 @@ public static class CircuitSimulationBenchmark
     public static string SerializeFanOutJson(BatchFanOutResult result) =>
         JsonSerializer.Serialize(result);
 }
-#pragma warning restore LIVESET001

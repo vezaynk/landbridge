@@ -7,7 +7,7 @@ namespace LiveSet.Blazor;
 
 /// <summary>
 /// The live result of a query pipeline, kept up to date on the component's renderer (spec §8.1). Created by
-/// <see cref="LiveComponentBase.LiveQuery{TView, TKey}(Func{IObservable{DynamicData.IChangeSet{TView, TKey}}}, IComparer{TView}?, object?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?)"/>
+/// <see cref="LiveComponentBase.LiveQuery{TInput, TView, TKey}(TInput, Func{TInput, IObservable{DynamicData.IChangeSet{TView, TKey}}}, IComparer{TView}?, IEqualityComparer{TView}?, string?, string, int, string?, string?, string?, string?)"/>
 /// or <see cref="LiveBinder"/>.
 /// </summary>
 /// <remarks>
@@ -102,7 +102,7 @@ public abstract class LiveQuery<TView> : IReadOnlyList<TView>
     /// <summary>
     /// <see langword="true"/> until every table or on-demand subset the query reads has loaded once (it clears for empty
     /// tables too, because it follows their status rather than the rows). Once cleared it stays cleared until
-    /// <c>dependencies</c> changes, which starts a new query: a <see cref="ReactiveVar{T}"/> parameter keeps the old rows
+    /// <c>input</c> changes, which starts a new query: a <see cref="ReactiveVar{T}"/> parameter keeps the old rows
     /// while the new ones load, without setting it. Queries built from a raw change stream follow the tables in
     /// <c>waitFor</c>, and are never loading without it: a pipeline alone can't tell an empty source from one loading.
     /// </summary>

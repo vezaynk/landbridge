@@ -24,20 +24,15 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
     public ValueTask DisposeAsync() => _ctx.DisposeAsync();
 
     [Fact]
-    public async Task SwitchingWithDependencies_ShowsLoadingAndNeverTheOldRows_WhileAReactiveVarKeepsThem()
+    public async Task ChangingTheInput_ShowsLoadingAndNeverTheOldRows_WhileAReactiveVarKeepsThem()
     {
         _source.Default.Reset([new Item(1, "p1-task", ProjectId: 1), new Item(2, "p2-task", ProjectId: 2)]);
         var table = _ctx.Services.GetRequiredService<ILiveTable<Item, int>>();
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
         var project = 1;
         using var reactive = new ReactiveVar<int>(1);
-        LiveQuery<Item> Rebuilt()
-        {
-            var id = project;
-            return binder.LiveQuery(() => table.Where(r => r.ProjectId == id), dependencies: id);
-        }
-
-        LiveQuery<Item> Reactive() => binder.LiveQuery(() => table.Where(r => r.ProjectId == reactive.Value));
+        LiveQuery<Item> Rebuilt() => binder.LiveQuery((table, project), static x => x.table.Where(r => r.ProjectId == x.project));
+        LiveQuery<Item> Reactive() => binder.LiveQuery((table, reactive), static x => x.table.Where(r => r.ProjectId == x.reactive.Value));
         Assert.Equal(["p1-task"], Rebuilt().Items.Select(i => i.Title));
         Assert.Equal(["p1-task"], Reactive().Items.Select(i => i.Title));
 
@@ -58,7 +53,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task DependenciesAndAReactiveVar_InOneQuery_LoadForTheRecordAndKeepRowsForTheSearch()
+    public async Task AValueAndAReactiveVar_InOneInput_LoadForTheRecordAndKeepRowsForTheSearch()
     {
         // The guide's combined example.
         _source.Default.Reset([
@@ -68,11 +63,9 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
         var project = 1;
         using var search = new ReactiveVar<string>("red");
-        LiveQuery<Item> Render()
-        {
-            var id = project;
-            return binder.LiveQuery(() => table.Where(r => r.ProjectId == id && r.Title.Contains(search.Value)), dependencies: id);
-        }
+        LiveQuery<Item> Render() => binder.LiveQuery(
+            (table, project, search),
+            static x => x.table.Where(r => r.ProjectId == x.project && r.Title.Contains(x.search.Value)));
 
         Assert.Equal(["p1-red"], Render().Items.Select(i => i.Title));
 
@@ -246,7 +239,7 @@ public sealed class QueryDrivenBlazorTests : IAsyncDisposable
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
             var project = ReactiveVar(ProjectId);
-            var query = Last = LiveQuery(() => Table.Where(r => r.ProjectId == project.Value));
+            var query = Last = LiveQuery((Table, project), static x => x.Table.Where(r => r.ProjectId == x.project.Value));
             LoadingHistory.Add(query.IsLoading);
             ItemCountHistory.Add(query.Items.Count);
             builder.OpenElement(0, "div");

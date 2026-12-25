@@ -91,9 +91,10 @@
         // Search + many-to-one LeftJoin todo → project, carrying the optimistic flag from QueryWithMetadata().
         // LiveStream tracks both tables automatically, so IsLoading and Error follow Todos and Projects with no manual waitFor.
         _todos = LiveQuery(
-            () => Todos.QueryWithMetadata()
-                .Where(_search, static (item, text) => text.Length == 0 || item.Value.Title.Contains(text, StringComparison.OrdinalIgnoreCase))
-                .LeftJoin(Projects, static item => item.Value.ProjectId, static (item, project) => new TodoView(item.Value, project?.Name, item.IsOptimistic)),
+            (Todos, Projects, _search),
+            static x => x.Todos.QueryWithMetadata()
+                .Where(x._search, static (item, text) => text.Length == 0 || item.Value.Title.Contains(text, StringComparison.OrdinalIgnoreCase))
+                .LeftJoin(x.Projects, static item => item.Value.ProjectId, static (item, project) => new TodoView(item.Value, project?.Name, item.IsOptimistic)),
             order: TodoView.Order);
         _projects = LiveQuery(Projects, order: LiveOrder.By((Project p) => p.Name, StringComparer.Ordinal));
         ObserveStatus(Todos, Projects);
