@@ -174,6 +174,9 @@ using var subscription = todos
         // Incremental DynamicData adds, updates, moves, and removes
     });
 
+// Load the rows once, for example in an endpoint or a job:
+IReadOnlyList<Todo> open = await todos.Where(t => !t.Done).OrderBy(t => t.Title).ToListAsync(cancellationToken);
+
 // Point reads & single-key streams:
 if (todos.TryGet(todoId, out var current)) { /* ... */ }
 IReadOnlyList<Todo> allVisible = todos.Snapshot();

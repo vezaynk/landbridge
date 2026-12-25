@@ -378,10 +378,25 @@ On an `.OnDemand()` table this loads every row with that value. Write the filter
 
 > **Expression vs. delegate indexes & `null` semantics:** `LiveIndex.By(Expression<Func<TRow, TValue>>)` works across `Eager`, `.Progressive()`, and `.OnDemand()` tables — sharing one $O(1)$ in-memory hash bucket dictionary per table while also pushing down `column = value` `LiveSubset` leases on `.OnDemand()` / Phase-1 `.Progressive()` tables. Automatic `Where(r => r.AssigneeId == null)` / `LiveWhereNode.IsNull(...)` routing matches `null`-valued rows in $O(1)$, whereas explicit `index.Is(null)` continues to match nothing (spec §7.4). The delegate constructor `new LiveIndex<TRow, TValue>(Func<TRow, TValue>)` supports arbitrary computed C# keys on `Eager` / `.Progressive()` tables and throws `InvalidOperationException` on `.OnDemand()` tables so missing pushdown never silently returns empty results.
 
+### Reading the Rows Once (`ToListAsync`)
+
+Code outside components, such as an endpoint, a background job or a test, often needs the rows once:
+
+```csharp
+IReadOnlyList<Issue> open = await issues
+    .Where(i => i.Status == "open")
+    .OrderBy(i => i.Title)
+    .ToListAsync(cancellationToken);
+```
+
+It waits until the rows have loaded and returns them in the query's order, with unsaved changes included. If they can't be loaded, it throws the source's error. It works on tables, queries and joins, and on `.OnDemand()` tables it loads only what the query asks for.
+
+A table keeps its rows only while something is subscribed to it, so each call can ask the server again. In a component use `LiveQuery` instead: it stays subscribed, and its `WaitForLoadAsync()` waits for the first load.
+
 ### Point Lookups, Single-Row Streams, Optimistic Metadata & DynamicData Escape Hatch
 
 - **Point read:** `if (issues.TryGet(issueId, out var issue)) { ... }` (reads currently materialized effective rows in memory without leasing subsets).
-- **In-memory snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();` (returns currently materialized effective rows in memory without leasing `LiveSubset.All`; on `.OnDemand()` tables, subscribe to `issues.Query()` when you want to fetch all rows).
+- **In-memory snapshot:** `IReadOnlyList<Issue> all = issues.Snapshot();` (doesn't wait or load anything, unlike `ToListAsync`: returns currently materialized effective rows in memory without leasing `LiveSubset.All`; on `.OnDemand()` tables, subscribe to `issues.Query()` when you want to fetch all rows).
 - **Reactive single-row watch:** `IObservable<Optional<Issue>> stream = issues.Watch(issueId);` (on `.OnDemand()` / `.Progressive()` tables, automatically pushes down a `key == issueId` subset query for mapped non-floating-point primary keys, falling back to `LiveSubset.All` for computed or `float`/`double` keys).
 - **Optimistic row metadata:** `issues.QueryWithMetadata()` (or `issues.ConnectWithMetadata()` on `Eager` / synced `Progressive` tables; on `.OnDemand()` tables use `QueryWithMetadata()`, which leases `LiveSubset.All`, since raw `ConnectWithMetadata()` observes only in-memory rows) streams `LiveItem<Issue>(Value, IsOptimistic)` so UI rows can render a subtle saving indicator while `IsOptimistic` is `true`.
 - **Full DynamicData operators:** Any `LiveStream<T, TKey>` exposes `.Changes` (and implements `IObservable<IChangeSet<T, TKey>>` directly). After applying custom DynamicData operators (`GroupOn`, `TransformMany`, `DistinctValues`, aggregations), wrap back into a source-tracked stream with `.ToLiveStream(issues, projects)` so Blazor's `LiveQuery` continues tracking loading and error states.

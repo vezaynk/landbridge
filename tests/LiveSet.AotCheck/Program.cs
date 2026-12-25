@@ -144,6 +144,11 @@ if (ordered is not [(1, "alpha", "One"), (2, "beta", "One")])
 
 var byProject = new LiveIndex<Item, int>(row => row.ProjectId);
 using var projectPick = new ReactiveVar<int>(1);
+if ((await todos.Where(row => row.Id >= 1).OrderByDescending(row => row.Id).ToListAsync()) is not [var newest, ..] list || newest.Id != list.Max(row => row.Id))
+{
+    throw new InvalidOperationException("ToListAsync returned the wrong rows.");
+}
+
 using var indexed = todos.Where(byProject.Is(projectPick)).AsObservableCache();
 using var autoIndexed = todos.Where(row => row.ProjectId == projectPick.Value).AsObservableCache();
 using var rangeIndexed = todos.Where(row => row.Id >= 2).OrderByDescending(row => row.Id).Take(1).AsObservableCache();

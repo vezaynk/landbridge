@@ -54,6 +54,18 @@ public class LiveStream<T, TKey> : IObservable<IChangeSet<T, TKey>>
     internal LiveStream<T, TKey> WithFilteredChanges(IObservable<IChangeSet<T, TKey>> filteredChanges) =>
         new(filteredChanges, Sources, _order, DynamicOrderGetter, OrderChanges);
 
+    /// <summary>
+    /// Loads the rows once and returns them as they are then: in the query's order and with unsaved changes. For code
+    /// outside components, such as endpoints, background jobs and tests; a component shows live rows with <c>LiveQuery</c>.
+    /// </summary>
+    /// <remarks>
+    /// Throws the source's error if the rows can't be loaded, and <see cref="OperationCanceledException"/> if
+    /// <paramref name="cancellationToken"/> is cancelled first. A table keeps its rows only while something is subscribed
+    /// to it, so each call can load them again.
+    /// </remarks>
+    public Task<IReadOnlyList<T>> ToListAsync(CancellationToken cancellationToken = default) =>
+        LoadedRows<T, TKey>.ReadAsync(this, cancellationToken);
+
     /// <inheritdoc />
     public IDisposable Subscribe(IObserver<IChangeSet<T, TKey>> observer) => Changes.Subscribe(observer);
 

@@ -394,6 +394,10 @@ implemented on DynamicData's `Filter(IObservable<Func<T, bool>>)`.
 `LiveStream<T, TKey>` wraps `IObservable<IChangeSet<T, TKey>>` while carrying `IReadOnlyList<ILiveStatus> Sources` (and optional `IComparer<T>? Order`) across
 query operators so `LiveQuery` automatically infers which tables or subset loads govern loading, error status, and ordering.
 
+`LiveStream.ToListAsync(ct)` and `ILiveTable.ToListAsync(ct)` read the rows once. They subscribe, wait until every source is
+synced, and return the rows sorted by `Order`. They throw a source's error if it comes before that, `OperationCanceledException`
+when cancelled and `ObjectDisposedException` when the scope ends first.
+
 - **Table-head `Filter` (in-memory delegate) vs `Where` (expression pushdown + in-memory filter):**
   - Because C# cannot disambiguate `Func<TRow, bool>` and `Expression<Func<TRow, bool>>` overloads for lambdas on the same receiver, `ILiveTable<TRow, TKey>` splits them cleanly by name:
     - `table.Filter(Func<TRow, bool>)` (and 1–3 reactive parameter overloads, also on `LiveTableQuery`) runs strictly in memory with any C# syntax (including statement lambdas and `static` lambdas); on an `OnDemand` table it conservatively requests `LiveSubset.All` without pushing down a `Where` clause.

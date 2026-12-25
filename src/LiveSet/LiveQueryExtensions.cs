@@ -82,6 +82,15 @@ public static class LiveQueryExtensions
         return new LiveTableQuery<TRow, TKey>(table);
     }
 
+    /// <summary>Loads all rows of <paramref name="table"/> once and returns them: <c>table.Query().ToListAsync()</c>.</summary>
+    /// <remarks><inheritdoc cref="LiveStream{T, TKey}.ToListAsync" path="/remarks"/></remarks>
+    public static Task<IReadOnlyList<TRow>> ToListAsync<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        CancellationToken cancellationToken = default)
+        where TRow : notnull
+        where TKey : notnull =>
+        table.Query().ToListAsync(cancellationToken);
+
     /// <summary>
     /// Starts a source-tracked query over <paramref name="table"/> driven directly by a pre-built <see cref="LiveSubset"/>
     /// AST (filtering, ordering, and <c>Take</c>/<c>Skip</c> slicing), with an optional additional in-memory

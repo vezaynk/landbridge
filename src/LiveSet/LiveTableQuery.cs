@@ -2554,8 +2554,10 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
             }
         }
 
+        /// <summary>Ends with the table, so that whoever waits for this query to load knows it won't.</summary>
         public IObservable<Exception?> ErrorChanged =>
-            ObserveLocalError().CombineLatest(table.ErrorChanged, static (local, tbl) => local ?? tbl)
+            table.ErrorChanged.Publish(tableErrors => ObserveLocalError().TakeUntil(tableErrors.LastOrDefaultAsync())
+                    .CombineLatest(tableErrors, static (local, tbl) => local ?? tbl))
                 .DistinctUntilChanged((IEqualityComparer<Exception?>)ReferenceEqualityComparer.Instance);
 
         public int PendingCount => table.PendingCount;
