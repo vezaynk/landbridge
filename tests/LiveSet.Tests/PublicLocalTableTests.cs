@@ -65,6 +65,21 @@ public sealed class PublicLocalTableTests
         Assert.Null(((ILiveStatus)Todos(b)).Error);
     }
 
+    /// <summary>What a component does when it is disposed, right before its circuit's scope.</summary>
+    [Fact]
+    public void ADeleteRightBeforeTheScopeEnds_IsKept()
+    {
+        using var root = Build();
+        using var b = root.CreateScope();
+        using var rowsB = Todos(b).Connect().AsObservableCache();
+        using (var a = root.CreateScope())
+        {
+            _ = Todos(a).Delete(1);
+        }
+
+        Assert.Empty(rowsB.Items);
+    }
+
     [Fact]
     public async Task UpdatesMadeAtOnce_AllCount()
     {

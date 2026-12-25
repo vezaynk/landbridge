@@ -777,8 +777,9 @@ LiveSet's.
   the handler's save, in TanStack DB's order (save first, then the synced write). Once attached, a local table stays
   attached for the rest of its scope even when nothing observes it, so a write to an unobserved table doesn't reload
   every row.
-- **`.Local(initialData).Public()`** (core): one such source for the DI container instead of one per scope, so all circuits
-  of a server share its rows. Writes from all scopes run one at a time, each against the committed row, and a scope's end
+- **`.Local(initialData).Public()`** (core): one such source for the DI container instead of one per scope, so every scope of
+  a server shares its rows: circuits, and also requests, such as the one that prerenders a page. A row written in a
+  short-lived scope stays after it. Writes from all scopes run one at a time, each against the committed row, and a scope's end
   doesn't end the source. A transaction over several local tables locks their sources in an order that belongs to the
   sources, so two scopes can't wait for each other. Nothing is shared between processes, and a store can't be combined
   with it.

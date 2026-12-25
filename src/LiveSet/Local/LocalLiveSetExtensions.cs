@@ -13,13 +13,15 @@ namespace LiveSet;
 public static class LocalLiveSetExtensions
 {
     /// <summary>
-    /// Makes the table local and in-memory: rows start as <paramref name="initialData"/> and are lost when the scope ends.
+    /// Makes the table local and in-memory: rows start as <paramref name="initialData"/> and are lost when the scope ends
+    /// (or, if the table is <c>Public()</c>, when the app does).
     /// The table saves its own rows, so it can't have handlers such as <c>OnInsert</c>.
     /// </summary>
     /// <remarks>
     /// <c>.Local().Public()</c> shares the rows between all users of a server: each sees the others' changes at once. Any of
     /// them can read and change every row, since no handler checks who makes a change. The rows are in this process's
-    /// memory: other servers have their own, and a restart loses them. In WebAssembly every tab is an app of its own, so
+    /// memory: other servers have their own, and a restart loses them. They outlive the scope that wrote them, so a row added
+    /// while a page is prerendered stays. In WebAssembly every tab is an app of its own, so
     /// there it changes nothing.
     /// </remarks>
     public static LiveTableBuilder<TRow, TKey> Local<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, IEnumerable<TRow>? initialData = null)
