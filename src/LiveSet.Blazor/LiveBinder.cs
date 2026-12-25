@@ -13,7 +13,7 @@ namespace LiveSet.Blazor;
 /// <remarks>
 /// <para>Each call site owns one subscription, identified by the caller's file and line, or by an explicit
 /// <c>key</c> when one call site serves several queries (a fixed loop). A subscription lasts until the binder is
-/// disposed or the same call site passes different <c>dependencies</c>, even if later renders stop calling it; for a
+/// disposed or the same call site passes a different <c>input</c>, even if later renders stop calling it; for a
 /// changing list, render a child component per item instead.</para>
 /// <para>Rendering follows spec §8.2: results are immutable snapshots swapped on the renderer's dispatcher; a change
 /// raised on the dispatcher (an event handler, a synchronously replaying source) shows in the same render; background
@@ -56,7 +56,10 @@ public sealed partial class LiveBinder : IDisposable
     public int ActiveBindings => _slots.Count + _statuses.Count;
 
     internal const string QueryNeedsLambda =
-        "Pass a lambda, so that the query is built once and not on every render: LiveQuery(() => Todos.Where(...)).";
+        "Pass what the query uses, then a static lambda that builds it: LiveQuery(Todos, static todos => todos.Where(...)), or LiveQuery((Todos, projectId), static x => x.Todos.Where(t => t.ProjectId == x.projectId)). The query is rebuilt when an input changes.";
+
+    internal const string ValueNeedsInput =
+        "Pass what the value uses, then a static lambda that builds it: LiveValue(Todos, static todos => todos.Connect().Count(), 0). The value is rebuilt when an input changes.";
 
     /// <summary>The error from the most recent faulted mutation passed to <see cref="TrackMutation"/>, or <see langword="null"/>.</summary>
     public Exception? MutationError { get; private set; }
@@ -76,7 +79,6 @@ public sealed partial class LiveBinder : IDisposable
         ILiveTable<TRow, TKey> table,
         IComparer<TRow>? order = null,
         int? limit = null,
-        object? dependencies = null,
         IEqualityComparer<TRow>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
@@ -84,15 +86,14 @@ public sealed partial class LiveBinder : IDisposable
         [CallerArgumentExpression(nameof(table))] string? callerTable = null,
         [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
         [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
-        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(table);
-        object bindingDeps = (table, limit, dependencies);
+        object bindingDeps = (table, limit);
         return Bind<LiveQueryBinding<TRow, TKey>>(
-            new HookSlot(typeof(LiveQueryBinding<TRow, TKey>), key, callerFile, callerLine, callerTable, callerOrder, callerLimit, callerDependencies, callerComparer),
+            new HookSlot(typeof(LiveQueryBinding<TRow, TKey>), key, callerFile, callerLine, callerTable, callerOrder, callerLimit, callerComparer),
             bindingDeps,
             () =>
             {
@@ -107,46 +108,67 @@ public sealed partial class LiveBinder : IDisposable
     }
 
     /// <summary>
-    /// Binds all visible rows of a table, for symmetry with a query: <c>LiveQuery(() =&gt; Todos)</c> is
+    /// Binds all visible rows of the table that <paramref name="query"/> returns, for rows whose
+    /// <paramref name="order"/> or <paramref name="limit"/> depends on <paramref name="input"/>. Otherwise use
     /// <c>LiveQuery(Todos)</c>.
     /// </summary>
-    public LiveQuery<TRow> LiveQuery<TRow, TKey>(
-        Func<ILiveTable<TRow, TKey>> query,
+    public LiveQuery<TRow> LiveQuery<TInput, TRow, TKey>(
+        TInput input,
+        Func<TInput, ILiveTable<TRow, TKey>> query,
         IComparer<TRow>? order = null,
         int? limit = null,
-        object? dependencies = null,
         IEqualityComparer<TRow>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(input))] string? callerInput = null,
         [CallerArgumentExpression(nameof(query))] string? callerQuery = null,
         [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
         [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
-        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TRow : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(query);
         return LiveQuery(
-            () =>
+            input,
+            input =>
             {
-                var source = query() ?? throw new InvalidOperationException("The query factory returned null.");
+                var source = query(input) ?? throw new InvalidOperationException("The query factory returned null.");
                 return order is null && limit is { } max && source is ILiveSubsetTable<TRow, TKey> { SyncMode: not LiveSyncMode.Eager }
                     ? source.Take(max)
                     : source.Query();
             },
-            order, limit, dependencies, comparer, key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer);
+            order, limit, comparer, key, callerFile, callerLine, callerInput, callerQuery, callerOrder, callerLimit, callerComparer);
     }
 
-    /// <summary>Not available: pass a lambda, <c>LiveQuery(() =&gt; query)</c>.</summary>
+    /// <summary>Not available: pass what the query uses first, <c>LiveQuery(Todos, static todos =&gt; todos.Where(...))</c>.</summary>
+    [Obsolete(QueryNeedsLambda, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public LiveQuery<TRow> LiveQuery<TRow, TKey>(
+        Func<IObservable<IChangeSet<TRow, TKey>>> query,
+        object? order = null,
+        object? limit = null,
+        IReadOnlyList<ILiveStatus>? waitFor = null,
+        object? comparer = null,
+        string? key = null)
+        where TRow : notnull
+        where TKey : notnull =>
+        throw new NotSupportedException(QueryNeedsLambda);
+
+    /// <summary>Not available: pass what the value uses first, <c>LiveValue(Todos, static todos =&gt; ..., 0)</c>.</summary>
+    [Obsolete(ValueNeedsInput, error: true)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public LiveValue<T> LiveValue<T>(Func<IObservable<T>> value, T initial, string? key = null) =>
+        throw new NotSupportedException(ValueNeedsInput);
+
+    /// <summary>Not available: a query has to be built by a lambda, <c>LiveQuery(Todos, static todos =&gt; todos.Where(...))</c>.</summary>
     [Obsolete(QueryNeedsLambda, error: true)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     public LiveQuery<TRow> LiveQuery<TRow, TKey>(
         IObservable<IChangeSet<TRow, TKey>> query,
         IComparer<TRow>? order = null,
         int? limit = null,
-        object? dependencies = null,
         IEqualityComparer<TRow>? comparer = null,
         string? key = null)
         where TRow : notnull
@@ -158,31 +180,47 @@ public sealed partial class LiveBinder : IDisposable
     /// <c>LeftJoin</c>, <c>InnerJoin</c> or <c>Query()</c>), automatically wiring <see cref="LiveQuery{TView}.IsLoading"/>
     /// and <see cref="LiveQuery{TView}.Error"/> to every table the query touches.
     /// </summary>
-    public LiveQuery<TView> LiveQuery<TView, TKey>(
-        Func<LiveStream<TView, TKey>> query,
+    /// <param name="input">Everything the query uses: a table, or a tuple such as <c>(Todos, projectId, _search)</c>. When a
+    /// later call passes a different input (<see cref="object.Equals(object?, object?)"/>), the query starts over. A
+    /// <see cref="ReactiveVar{T}"/> in it updates the running query instead. Pass values, not an object that is changed in place
+    /// or a new list on every render.</param>
+    /// <param name="query">A <c>static</c> lambda that builds the query from <paramref name="input"/>.</param>
+    /// <param name="order">Orders <see cref="LiveQuery{TView}.Items"/>. Read when the query is built, so what it depends on belongs in <paramref name="input"/>.</param>
+    /// <param name="limit">The most rows to keep.</param>
+    /// <param name="comparer">View equality: an update that leaves the view equal doesn't render. Read when the query is built.</param>
+    /// <param name="key">Identifies the call site explicitly (loops).</param>
+    /// <param name="callerFile">Filled in by the compiler.</param>
+    /// <param name="callerLine">Filled in by the compiler.</param>
+    /// <param name="callerInput">Filled in by the compiler.</param>
+    /// <param name="callerQuery">Filled in by the compiler.</param>
+    /// <param name="callerOrder">Filled in by the compiler.</param>
+    /// <param name="callerLimit">Filled in by the compiler.</param>
+    /// <param name="callerComparer">Filled in by the compiler.</param>
+    public LiveQuery<TView> LiveQuery<TInput, TView, TKey>(
+        TInput input,
+        Func<TInput, LiveStream<TView, TKey>> query,
         IComparer<TView>? order = null,
         int? limit = null,
-        object? dependencies = null,
         IEqualityComparer<TView>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(input))] string? callerInput = null,
         [CallerArgumentExpression(nameof(query))] string? callerQuery = null,
         [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
         [CallerArgumentExpression(nameof(limit))] string? callerLimit = null,
-        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(query);
-        object bindingDeps = (limit, dependencies);
+        object bindingDeps = (limit, input);
         return Bind<LiveQueryBinding<TView, TKey>>(
-            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerQuery, callerOrder, callerLimit, callerDependencies, callerComparer),
+            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerInput, callerQuery, callerOrder, callerLimit, callerComparer),
             bindingDeps,
             () =>
             {
-                var stream = query() ?? throw new InvalidOperationException("The query factory returned null.");
+                var stream = query(input) ?? throw new InvalidOperationException("The query factory returned null.");
                 return new LiveQueryBinding<TView, TKey>(
                     () => stream.Changes,
                     stream.Sources,
@@ -198,37 +236,37 @@ public sealed partial class LiveBinder : IDisposable
 
     /// <summary>
     /// Binds a query pipeline and returns its live result. The pipeline runs once per call site and is rebuilt only
-    /// when <paramref name="dependencies"/> changes; pass reactive parameters through <see cref="ReactiveVar{T}"/>.
+    /// when <paramref name="input"/> changes; pass reactive parameters through <see cref="ReactiveVar{T}"/>.
     /// The result applies <c>DistinctRecords</c> with <paramref name="comparer"/> after the pipeline, so updates that
     /// don't change the projected view never render.
     /// </summary>
-    /// <param name="pipeline">Builds the change stream, for example <c>() =&gt; Todos.Connect().Filter(search, ...)</c>.</param>
+    /// <param name="input">Everything the pipeline uses. The pipeline is rebuilt when it changes (<see cref="object.Equals(object?, object?)"/>).</param>
+    /// <param name="pipeline">Builds the change stream, for example <c>static todos =&gt; todos.Connect().Filter(...)</c>.</param>
     /// <param name="order">Orders <see cref="LiveQuery{TView}.Items"/>. Captured when the pipeline is built.</param>
-    /// <param name="dependencies">Rebuilds the pipeline when this value changes (<see cref="object.Equals(object?, object?)"/>).</param>
     /// <param name="comparer">View equality for the post-projection <c>DistinctRecords</c> (spec §7.1). Captured when the pipeline is built.</param>
     /// <param name="key">Identifies the call site explicitly (loops).</param>
     /// <param name="callerFile">Filled in by the compiler.</param>
     /// <param name="callerLine">Filled in by the compiler.</param>
-    public LiveQuery<TView> LiveQuery<TView, TKey>(
-        Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
+    public LiveQuery<TView> LiveQuery<TInput, TView, TKey>(
+        TInput input,
+        Func<TInput, IObservable<IChangeSet<TView, TKey>>> pipeline,
         IComparer<TView>? order = null,
-        object? dependencies = null,
         IEqualityComparer<TView>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(input))] string? callerInput = null,
         [CallerArgumentExpression(nameof(pipeline))] string? callerPipeline = null,
         [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
-        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(pipeline);
         return Bind<LiveQueryBinding<TView, TKey>>(
-            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerPipeline, callerOrder, callerDependencies, callerComparer),
-            dependencies,
-            () => new LiveQueryBinding<TView, TKey>(pipeline, null, order, comparer, dependencies, _invokeAsync, _stateHasChanged));
+            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerInput, callerPipeline, callerOrder, callerComparer),
+            input,
+            () => new LiveQueryBinding<TView, TKey>(() => pipeline(input), null, order, comparer, input, _invokeAsync, _stateHasChanged));
     }
 
     /// <summary>
@@ -236,27 +274,27 @@ public sealed partial class LiveBinder : IDisposable
     /// table in <paramref name="waitFor"/> has reported <see cref="ILiveStatus.IsSynced"/> (it clears for empty tables
     /// too). <see cref="LiveQuery{TView}.Error"/> also reports those tables' errors.
     /// </summary>
-    /// <param name="pipeline">Builds the change stream.</param>
+    /// <param name="input">Everything the pipeline uses. The pipeline is rebuilt when it changes.</param>
+    /// <param name="pipeline">A <c>static</c> lambda that builds the change stream.</param>
     /// <param name="waitFor">The tables the result depends on, for example <c>[Db.Todos, Db.Projects]</c>. Captured when the pipeline is built.</param>
     /// <param name="order">Orders <see cref="LiveQuery{TView}.Items"/>. Captured when the pipeline is built.</param>
-    /// <param name="dependencies">Rebuilds the pipeline when this value changes.</param>
     /// <param name="comparer">View equality for the post-projection <c>DistinctRecords</c>.</param>
     /// <param name="key">Identifies the call site explicitly (loops).</param>
     /// <param name="callerFile">Filled in by the compiler.</param>
     /// <param name="callerLine">Filled in by the compiler.</param>
-    public LiveQuery<TView> LiveQuery<TView, TKey>(
-        Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
+    public LiveQuery<TView> LiveQuery<TInput, TView, TKey>(
+        TInput input,
+        Func<TInput, IObservable<IChangeSet<TView, TKey>>> pipeline,
         IReadOnlyList<ILiveStatus> waitFor,
         IComparer<TView>? order = null,
-        object? dependencies = null,
         IEqualityComparer<TView>? comparer = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(input))] string? callerInput = null,
         [CallerArgumentExpression(nameof(pipeline))] string? callerPipeline = null,
         [CallerArgumentExpression(nameof(waitFor))] string? callerWaitFor = null,
         [CallerArgumentExpression(nameof(order))] string? callerOrder = null,
-        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null,
         [CallerArgumentExpression(nameof(comparer))] string? callerComparer = null)
         where TView : notnull
         where TKey : notnull
@@ -264,9 +302,9 @@ public sealed partial class LiveBinder : IDisposable
         ArgumentNullException.ThrowIfNull(pipeline);
         ArgumentNullException.ThrowIfNull(waitFor);
         return Bind<LiveQueryBinding<TView, TKey>>(
-            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerPipeline, callerWaitFor, callerOrder, callerDependencies, callerComparer),
-            dependencies,
-            () => new LiveQueryBinding<TView, TKey>(pipeline, waitFor, order, comparer, dependencies, _invokeAsync, _stateHasChanged));
+            new HookSlot(typeof(LiveQueryBinding<TView, TKey>), key, callerFile, callerLine, callerInput, callerPipeline, callerWaitFor, callerOrder, callerComparer),
+            input,
+            () => new LiveQueryBinding<TView, TKey>(() => pipeline(input), waitFor, order, comparer, input, _invokeAsync, _stateHasChanged));
     }
 
     /// <summary>
@@ -299,28 +337,28 @@ public sealed partial class LiveBinder : IDisposable
     /// Binds an observable value, for example a DynamicData aggregate (<c>Todos.Connect().Count()</c>) or a status stream.
     /// Renders only when the value changes under <see cref="EqualityComparer{T}.Default"/>.
     /// </summary>
-    /// <param name="value">Builds the observable. Runs once per call site; rebuilt only when <paramref name="dependencies"/> changes.</param>
+    /// <param name="input">Everything the observable uses: a table, or a tuple of values.</param>
+    /// <param name="value">A <c>static</c> lambda that builds the observable. Runs once per call site; rebuilt only when <paramref name="input"/> changes.</param>
     /// <param name="initial">The value until the observable emits.</param>
-    /// <param name="dependencies">Rebuilds the observable when this value changes.</param>
     /// <param name="key">Identifies the call site explicitly (loops).</param>
     /// <param name="callerFile">Filled in by the compiler.</param>
     /// <param name="callerLine">Filled in by the compiler.</param>
-    public LiveValue<T> LiveValue<T>(
-        Func<IObservable<T>> value,
+    public LiveValue<T> LiveValue<TInput, T>(
+        TInput input,
+        Func<TInput, IObservable<T>> value,
         T initial,
-        object? dependencies = null,
         string? key = null,
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0,
+        [CallerArgumentExpression(nameof(input))] string? callerInput = null,
         [CallerArgumentExpression(nameof(value))] string? callerValue = null,
-        [CallerArgumentExpression(nameof(initial))] string? callerInitial = null,
-        [CallerArgumentExpression(nameof(dependencies))] string? callerDependencies = null)
+        [CallerArgumentExpression(nameof(initial))] string? callerInitial = null)
     {
         ArgumentNullException.ThrowIfNull(value);
         return Bind<LiveValueBinding<T>>(
-            new HookSlot(typeof(LiveValueBinding<T>), key, callerFile, callerLine, callerValue, callerInitial, callerDependencies),
-            dependencies,
-            () => new LiveValueBinding<T>(value, initial, dependencies, _invokeAsync, _stateHasChanged));
+            new HookSlot(typeof(LiveValueBinding<T>), key, callerFile, callerLine, callerInput, callerValue, callerInitial),
+            input,
+            () => new LiveValueBinding<T>(() => value(input), initial, input, _invokeAsync, _stateHasChanged));
     }
 
     /// <summary>

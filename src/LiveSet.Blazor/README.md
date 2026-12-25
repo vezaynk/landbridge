@@ -36,17 +36,16 @@ else { @foreach (var todo in _todos) { <TodoRow Todo="todo" /> } }
     private readonly ReactiveVar<string> _search = new("");
     private LiveQuery<Todo>? _todos;
 
-    protected override void OnParametersSet()
-    {
-        var projectId = ProjectId;
+    protected override void OnParametersSet() =>
         _todos = LiveQuery(
-            () => Todos.Where(t => t.ProjectId == projectId && t.Title.Contains(_search.Value)),
-            dependencies: projectId);
-    }
+            (Todos, ProjectId, _search),
+            static x => x.Todos.Where(t => t.ProjectId == x.ProjectId && t.Title.Contains(x._search.Value)));
 }
 ```
 
-The query is rebuilt only when `dependencies` changes, and ends with the component. For a query that depends on another
+The first argument is the query's input: everything it uses. The `static` lambda builds the query from it, and can't use
+anything else. The query starts over only when the input changes, and ends with the component; a `ReactiveVar` in the input
+updates the running query instead. For a query that depends on another
 query's rows (the answers of the selected scan), use a child component that takes the value as a parameter: new rows
 render the parent but don't run its `OnParametersSet`.
 
@@ -59,9 +58,10 @@ The same methods can be called in the markup, hook style, where every render's c
 @{
     var search = ReactiveVar(_search);
     var todos = LiveQuery(
-        () => Todos
-            .Where(search, (t, s) => t.Title.Contains(s, StringComparison.OrdinalIgnoreCase))
-            .LeftJoin(Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
+        (Todos, Projects, search),
+        static x => x.Todos
+            .Where(x.search, (t, s) => t.Title.Contains(s, StringComparison.OrdinalIgnoreCase))
+            .LeftJoin(x.Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
         order: LiveOrder.By(((Todo Todo, string? ProjectName) v) => v.Todo.Title));
 }
 @if (todos.Error is { } error) { <p>Couldn't load: @error.Message</p> }
@@ -70,7 +70,7 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
 @code { private string _search = ""; }
 ```
 
-- `LiveQuery(table, order?, limit?)` and `LiveQuery(() => LiveStream, order?, limit?)` discover every table (or
+- `LiveQuery(table, order?, limit?)` and `LiveQuery(input, static x => LiveStream, order?, limit?)` discover every table (or
   per-query subset load on `.OnDemand()` / `.Progressive()` tables) the query touches (`Where`, `Filter`, `Select`,
   `LeftJoin`, `InnerJoin`, `Query()`, `QueryWithMetadata()`) automatically for `IsLoading`, `Error`, and fluent `OrderBy`
   comparers; raw `IObservable<IChangeSet<TView, TKey>>` overloads remain available.
@@ -81,27 +81,14 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
 - **Ignored transactions (`LIVESET002`, a suggestion).** Points out a mutation whose `LiveTransaction` is dropped: if saving
   fails, the change disappears without the user seeing why. Use `TrackMutation(...)`, `await`, or `_ =` if that is intended. In `async` code the
   compiler warns itself (CS4014).
-- **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` bundles a Roslyn analyzer that inspects
-  `LiveQuery` (`query`/`pipeline`, `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue`
-  (`value`, `initial`) and warns
-  when an argument captures an untracked parameter, mutable field/property or local without wrapping it in
-  `ReactiveVar(...)` at the render site or listing it in `dependencies` (with prefix matching such as `Filter` for
-  `Filter.CategoryId`, stopping at stable reactive/table instances so `dependencies: search` does not silence
-  `search.Value`). `[Inject]` services, `readonly`/`const`/`static` members, comparers, callbacks, and reactive streams
-  (`ILiveTable`, `LiveStream`, `LiveIndex`, `LiveIndexMatch`, `ILiveContext`, `ILiveUser`, `ReactiveVar<T>`, `IObservable<T>` including `IsSyncedChanged` /
-  `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`, and `ReactiveVar<T>.Value` inside expression-backed
-  table `Where(...)` predicates) are exempt when subscribed reactively, while synchronous snapshot reads (`Value` in
-  `Filter` or stream delegates, `IsSynced`, `PendingCount`, `Error`) still warn.
-  Scope: the analyzer traces single-assigned locals initialized at declaration, non-overridable computed property
-  getters, private stream fields/auto-properties initialized only once (`OnInitialized`/`OnInitializedAsync`,
-  constructors, field/property initializers), and direct calls or same-instance method groups to non-overridable/static
-  helpers in source; it stays silent on multi-assigned or reassigned streams, virtual/interface calls, and arbitrary
-  delegates to avoid false positives (details in the `ExhaustiveDependenciesAnalyzer` doc comment).
+- **Query inputs are checked by the build.** `LIVESET001` (error): the lambda of `LiveQuery` or `LiveValue` isn't `static`.
+  `LIVESET003` (error): the input holds `this` or another query, which are the same object before and after a change.
+  `LIVESET004` (warning): `order` or `comparer` uses a value that isn't in the input.
 - `TrackMutation(transaction)` waits for `transaction` without `async void` and surfaces rollback errors in
   `MutationError`.
 - `LiveQuery.Items` is an immutable snapshot swapped on the dispatcher; `IsLoading` clears once every table (or
-  on-demand subset) the query reads has loaded, and stays cleared until `dependencies` changes. To show a loading state
-  when switching records on an on-demand table, pass the id as `dependencies`: a `ReactiveVar` keeps the old rows instead; `WaitForLoadAsync()` awaits it (useful while prerendering).
+  on-demand subset) the query reads has loaded, and stays cleared until the input changes. To show a loading state
+  when switching records on an on-demand table, pass the id as a plain value: a `ReactiveVar` keeps the old rows instead; `WaitForLoadAsync()` awaits it (useful while prerendering).
 - Components that can't inherit use `LiveBinder` (`new LiveBinder(InvokeAsync, StateHasChanged)`, disposed with the
   component).
 

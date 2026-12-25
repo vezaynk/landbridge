@@ -25,27 +25,27 @@ public sealed class QueryProbe<TView> : LiveComponentBase
 
     public int LastEnumerated { get; private set; }
 
-#pragma warning disable LIVESET001 // Test probe methods forward caller-supplied arguments + dependencies.
+#pragma warning disable LIVESET001 // The probe forwards a pipeline that the test built with whatever it needs.
     public LiveQuery<TView> Live<TKey>(
         Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
         IReadOnlyList<ILiveStatus>? waitFor = null,
         IComparer<TView>? order = null,
-        object? dependencies = null,
+        object? input = null,
         IEqualityComparer<TView>? comparer = null)
         where TKey : notnull =>
         waitFor is null
-            ? LiveQuery(pipeline, order, dependencies, comparer, key: "probe")
-            : LiveQuery(pipeline, waitFor, order, dependencies, comparer, key: "probe");
+            ? LiveQuery(input, _ => pipeline(), order, comparer, key: "probe")
+            : LiveQuery(input, _ => pipeline(), waitFor, order, comparer, key: "probe");
 
     public LiveQuery<TView> Stream<TKey>(
         Func<LiveStream<TView, TKey>> query,
         IComparer<TView>? order = null,
         int? limit = null)
         where TKey : notnull =>
-        LiveQuery(query, order, limit, key: "probe");
+        LiveQuery(0, _ => query(), order, limit, key: "probe");
 
-    public LiveValue<T> Value<T>(Func<IObservable<T>> value, T initial, object? dependencies = null) =>
-        LiveValue(value, initial, dependencies, key: "value");
+    public LiveValue<T> Value<T>(Func<IObservable<T>> value, T initial) =>
+        LiveValue(0, _ => value(), initial, key: "value");
 #pragma warning restore LIVESET001
 
     public void Status(params ReadOnlySpan<ILiveStatus> tables) => ObserveStatus(tables);
@@ -94,7 +94,7 @@ public sealed class ClickProbe : LiveComponentBase
     protected override void BuildRenderTree(RenderTreeBuilder builder)
     {
         Renders++;
-        var rows = LiveQuery(() => Table.Connect(), SortById.Instance);
+        var rows = LiveQuery(Table, static table => table.Connect(), SortById.Instance);
         builder.OpenElement(0, "button");
         builder.AddAttribute(1, "onclick", EventCallback.Factory.Create<MouseEventArgs>(this, () => Table.Upsert(new Row(1, "clicked"))));
         builder.AddContent(2, string.Join(",", rows.Items.Select(r => r.Title)));
@@ -132,7 +132,7 @@ public sealed class SeededPage : LiveComponentBase
 
     protected override void BuildRenderTree(RenderTreeBuilder builder)
     {
-        var rows = LiveQuery(() => Table.Connect(), [Table], SortById.Instance);
+        var rows = LiveQuery(Table, static table => table.Connect(), [Table], SortById.Instance);
         builder.AddContent(0, $"{(rows.IsLoading ? "loading" : "ready")}:{string.Join(",", rows.Items.Select(r => r.Title))}");
     }
 }
@@ -151,7 +151,7 @@ public sealed class BinderProbe : ComponentBase, IDisposable
 
     protected override void BuildRenderTree(RenderTreeBuilder builder)
     {
-        var count = Live.LiveValue(() => Table.Connect().Count(), 0);
+        var count = Live.LiveValue(Table, static table => table.Connect().Count(), 0);
         builder.AddContent(0, $"count:{count.Value}");
     }
 }

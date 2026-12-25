@@ -9,14 +9,17 @@
     var nullableSessionId = ReactiveVar<Guid?>(Id);
 
     var header = LiveQuery(
-        () => Db.Sessions
-            .Where(DashboardTables.SessionsById.Is(sessionId))
-            .LeftJoin(Db.Runners, static s => s.RunnerId, static (s, r) => new SessionHeaderView(s, r?.Label)));
+        (Db.Sessions, Db.Runners, sessionId),
+        static x => x.Sessions
+            .Where(DashboardTables.SessionsById.Is(x.sessionId))
+            .LeftJoin(x.Runners, static s => s.RunnerId, static (s, r) => new SessionHeaderView(s, r?.Label)));
     var messages = LiveQuery(
-        () => Db.Messages.Where(DashboardTables.MessagesBySession.Is(sessionId)),
+        (Db.Messages, sessionId),
+        static x => x.Messages.Where(DashboardTables.MessagesBySession.Is(x.sessionId)),
         order: LiveOrder.By(static (SessionMessageShapeRow m) => m.Seq));
     var spans = LiveQuery(
-        () => Db.Spans.Where(DashboardTables.SpansBySession.Is(nullableSessionId)),
+        (Db.Spans, nullableSessionId),
+        static x => x.Spans.Where(DashboardTables.SpansBySession.Is(x.nullableSessionId)),
         order: LiveOrder.By(static (TelemetrySpanShapeRow s) => s.StartTime));
 
     var error = header.Error ?? messages.Error ?? spans.Error;

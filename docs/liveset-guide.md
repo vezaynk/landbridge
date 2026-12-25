@@ -739,8 +739,6 @@ Inherit from `LiveComponentBase` (or instantiate `LiveBinder` in components that
 @inherits LiveComponentBase
 @inject ILiveTable<Answer, Guid> Answers
 
-<input @bind="_search.Value" @bind:event="oninput" />
-
 @if (_answers?.Error is { } error) { <p>Couldn't load: @error.Message</p> }
 else if (_answers is null or { IsLoading: true }) { <p>Loading…</p> }
 else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
@@ -748,26 +746,59 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 @code {
     [Parameter] public Guid RunId { get; set; }
 
-    private readonly ReactiveVar<string> _search = new("");
     private LiveQuery<Answer>? _answers;
 
-    protected override void OnParametersSet()
-    {
-        var runId = RunId;
-        _answers = LiveQuery(
-            () => Answers.Where(a => a.RunId == runId && a.Text.Contains(_search.Value)),
-            dependencies: runId);
-    }
+    protected override void OnParametersSet() =>
+        _answers = LiveQuery((Answers, RunId), static x => x.Answers.Where(a => a.RunId == x.RunId));
 }
 ```
 
-- `OnParametersSet` runs often, but the query is only rebuilt when `dependencies` changes. Otherwise the call returns the same query.
-- What the user changes inside the component goes in a `ReactiveVar` field: the rows update without restarting the query.
-- To sort, use `OrderBy` in the query: `LiveQuery(() => Answers.OrderBy(a => a.CreatedAt))`. A join or projection has no `OrderBy`; pass `order: LiveOrder.By((Row r) => r.Title)` there.
+A query has two parts: its **input**, which is everything it uses, and a **`static` lambda** that builds the query from that input. One thing can be passed as it is (`LiveQuery(Answers, static answers => answers.Where(a => a.Done))`); several go in a tuple, whose names carry over.
+
+- `OnParametersSet` runs often, but the query only starts over when the input changes. Otherwise the call returns the same query.
+- `static` is what makes this safe: the lambda can't use a field or parameter that isn't in the input, so none can be forgotten. The build fails if you leave it out (see *What the build checks* below).
+- To sort, use `OrderBy` in the query: `LiveQuery(Answers, static answers => answers.OrderBy(a => a.CreatedAt))`. A join or projection has no `OrderBy`; pass `order: LiveOrder.By((Row r) => r.Title)` there.
 - A query is a list of its rows, so `foreach` and LINQ work on it. Pass `query.Items` to a component that compares parameters by reference: it is a new instance whenever the rows change.
 - Queries re-render the component when their result changes, and end when the component is disposed.
 - Check `Error` before `IsLoading`: a query whose first load fails keeps `IsLoading` set, because it has nothing to show and the source may still recover.
 - The `null` check matters if the component also has an `OnInitializedAsync` that awaits something: Blazor then renders once before `OnParametersSet` runs.
+
+**A search box.** A field that the user edits is an input like any other. Build the query again after each edit:
+
+```razor
+<input @bind="_search" @bind:event="oninput" @bind:after="Load" />
+
+@code {
+    private string _search = "";
+
+    protected override void OnParametersSet() => Load();
+
+    private void Load() => _answers = LiveQuery(
+        (Answers, RunId, _search),
+        static x => x.Answers.Where(a => a.RunId == x.RunId && a.Text.Contains(x._search)));
+}
+```
+
+Each key press starts a new query. If the table is loaded already, nobody sees that. On an `.OnDemand()` table the list goes back to *Loading…* until the new rows arrive. To keep the current rows on screen instead, hold the text in a `ReactiveVar`: the running query then follows it, and there is no `Load` to call.
+
+```razor
+<input @bind="_search.Value" @bind:event="oninput" />
+
+@code {
+    private readonly ReactiveVar<string> _search = new("");
+
+    protected override void OnParametersSet() => _answers = LiveQuery(
+        (Answers, RunId, _search),
+        static x => x.Answers.Where(a => a.RunId == x.RunId && a.Text.Contains(x._search.Value)));
+}
+```
+
+| In the input | When it changes on an `.OnDemand()` table | Use it for |
+|---|---|---|
+| A plain value: `RunId` | A new query: `IsLoading` is `true` at once and the old rows are gone (rows for the new value that are already loaded show immediately) | Switching to another record, where the old rows would be wrong |
+| A `ReactiveVar`: `_search` | The same query: the old rows stay until the new ones arrive, and `IsLoading` stays `false` | Search boxes, sorting, filters: no flicker |
+
+The last example uses both: switching runs shows *Loading…*, and typing keeps the current rows.
 
 **A query that depends on another query's rows** (the answers of the selected scan) goes in a child component that takes the value as a parameter. When a query's rows change, Blazor renders the component but does not run its `OnParametersSet`, so a field query made there would keep following the old row. The child's `OnParametersSet` does run, because the render passes it the new value:
 
@@ -780,7 +811,7 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
     private LiveQuery<Scan>? _scans;
     private Guid? _selectedId;
 
-    protected override void OnInitialized() => _scans = LiveQuery(() => Scans.OrderByDescending(s => s.CreatedAt));
+    protected override void OnInitialized() => _scans = LiveQuery(Scans, static scans => scans.OrderByDescending(s => s.CreatedAt));
 }
 ```
 
@@ -791,20 +822,20 @@ else { @foreach (var answer in _answers) { <AnswerRow Answer="answer" /> } }
 ```razor
 @{
     var search = ReactiveVar(_search);
-    var answers = LiveQuery(() => Answers.Where(a => a.Text.Contains(search.Value)));
+    var answers = LiveQuery((Answers, search), static x => x.Answers.Where(a => a.Text.Contains(x.search.Value)));
 }
 ```
 
-This also works for a query that depends on another query's rows, with the value in `dependencies`. One difference from a child component: a call skipped by an `@if` doesn't end its query. The last one stays subscribed, and an on-demand table keeps its rows synced, until the component is gone or the call runs with new `dependencies`.
+This also works for a query that depends on another query's rows, with the value in the input. One difference from a child component: a call skipped by an `@if` doesn't end its query. The last one stays subscribed, and an on-demand table keeps its rows synced, until the component is gone or the call runs with a different input.
 
 It is shorter, with rules of its own (see *Call-site identity* below). The two styles can be mixed in one component.
 
 | Method | Purpose |
 |---|---|
 | `LiveQuery(table, order?, limit?)` | Subscribes to all effective rows of `table` and exposes `Items`, `IsLoading`, `Error`, and `WaitForLoadAsync()`. |
-| `LiveQuery(() => query, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
+| `LiveQuery(input, static x => query, order?, limit?)` | Subscribes to a `LiveStream` / `LiveTableQuery` (including joins and `Where`), discovering every touched table or active subset automatically. |
 | `LiveRow(table, rowKey)` | Subscribes to a single row by key (`LiveRow<TRow>`: `Value`, `HasValue`, `IsLoading`, `Error`), rebinding cleanly when a later call passes another `rowKey` (so call it in `OnParametersSet` if the key is a parameter). |
-| `LiveValue(() => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`) and exposes `Value`, `IsLoading` and `Error`. |
+| `LiveValue(input, static x => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`) and exposes `Value`, `IsLoading` and `Error`. |
 | `ReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
 | `PacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
 | `TrackMutation(transaction, onError?)` | Waits for `transaction` without `async void`, storing any rollback failure on `MutationError` (`ClearMutationError()` resets it) and triggering `StateHasChanged`. |
@@ -813,36 +844,17 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 
 > **Call-site identity & loops:** Calls are keyed by `[CallerFilePath]` + `[CallerLineNumber]`. The expression you pass counts too, so two different calls may share a line or a `a ? b : c`. Repeats of the *same* call can't be told apart: pass `key: itemId.ToString()` when a call runs inside a `@foreach` loop or in a helper method you call more than once per render. The key adds to the call site, so several calls in one loop body can use the same item key.
 
-### Mastering the `LIVESET001` Exhaustive-Dependencies Analyzer
+### What the build checks
 
-`LiveSet.Blazor` bundles a Roslyn analyzer (`LIVESET001`) modeled on React's `exhaustive-deps`. Because `LiveQuery(() => ...)` builds the reactive pipeline **once** (unless `dependencies:` changes), capturing a plain mutable field or `[Parameter]` directly inside the lambda would freeze its initial value.
+A query is built once and starts over when its input changes, so whatever it uses has to be in the input. `LiveSet.Blazor` comes with a Roslyn analyzer that checks this, in `.razor` files too:
 
-- **Preferred fix (zero pipeline rebuilds):** Wrap the parameter or field in `var filter = ReactiveVar(_filter);` and either reference `filter.Value` inside an expression-backed `table.Where(x => x.Tag == filter.Value)` or pass `filter` as a reactive stream (`stream.Where(filter, (x, f) => ...)`). LiveSet updates the filter dynamically without tearing down joins or subset leases!
-- **Alternative fix (pipeline rebuild on change):** Pass `dependencies: _selectedTab` (or a tuple `dependencies: (_tab, _includeArchived)`), which tears down and recreates the query pipeline whenever the dependency tuple changes.
-
-**Choosing between them on `.OnDemand()` tables.** When the new rows have to be fetched, the two differ in what the user sees meanwhile:
-
-| | While the new rows load | Use it for |
+| Rule | What it finds | Fix |
 |---|---|---|
-| `ReactiveVar(_runId)` | The **old** rows stay, and `IsLoading` stays `false` | Search boxes, sorting, filters: no flicker |
-| `dependencies: _runId` | `IsLoading` is `true` at once, and the old rows are gone (rows for the new value that are already loaded show immediately) | Switching to another record, where the old rows would be wrong |
+| `LIVESET001` (error) | The lambda isn't `static`, so it could use a value LiveSet doesn't watch | Add `static`, and pass the values the message names in the input |
+| `LIVESET003` (error) | `this` or another query is in the input. Both are the same object before and after a change | Pass the values the query needs: `RunId`, or `scan.RunId` from the other query's row |
+| `LIVESET004` (warning) | `order` or `comparer` uses a value that isn't in the input. They are read only when the query is built | Add the value to the input |
 
-```csharp
-var runId = _runId;
-var answers = LiveQuery(() => Answers.Where(a => a.RunId == runId), dependencies: runId);
-if (answers.Error is { } error) { /* message */ }
-else if (answers.IsLoading) { /* spinner */ }
-```
-
-**Using both in one query.** They combine: `dependencies` for the record being viewed, a `ReactiveVar` for what the user adjusts within it. Switching runs shows the spinner; typing in the search box keeps the current rows until the new ones arrive.
-
-```csharp
-var runId = _runId;
-var search = ReactiveVar(_search);
-var answers = LiveQuery(
-    () => Answers.Where(a => a.RunId == runId && a.Text.Contains(search.Value)),
-    dependencies: runId);
-```
+What it can't see is an object that you change in place. Pass the values you need from it (`Filter.CategoryId`) and not the object (`Filter`), unless it is a record you replace. The opposite happens with a list or array created on every render: it never equals the previous one, so the query starts over every time. Keep it in a field, or pass the values themselves.
 
 ### Trim- & AOT-Safe Prerender Seeding
 
@@ -862,7 +874,7 @@ To eliminate loading flashes when transitioning from Blazor Static SSR prerender
     protected override void OnInitialized()
     {
         PrerenderSeed(Todos);
-        _todos = LiveQuery(() => Todos.OrderBy(t => t.CreatedAt));
+        _todos = LiveQuery(Todos, static todos => todos.OrderBy(t => t.CreatedAt));
     }
 
     protected override async Task OnInitializedAsync()

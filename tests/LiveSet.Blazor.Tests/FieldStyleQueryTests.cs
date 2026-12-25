@@ -21,7 +21,7 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
     public ValueTask DisposeAsync() => _ctx.DisposeAsync();
 
     [Fact]
-    public async Task Fields_FollowRowsSearchAndParameters_AndRebuildOnlyWhenDependenciesChange()
+    public async Task Fields_FollowRowsSearchAndParameters_AndRebuildOnlyWhenTheInputChanges()
     {
         var cut = _ctx.Render<AnswersPage>(p => p.Add(x => x.RunId, 1));
         cut.WaitForAssertion(() => Assert.Equal("all=1,2,3 run=1,2", cut.Markup));
@@ -60,12 +60,12 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
         table.Upsert(new Answer(1, 1, "a"), new Answer(2, 1, "b"));
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
 
-        var all = binder.LiveQuery(() => table);
+        var all = binder.LiveQuery(table, static t => t);
         Assert.True(all.IsLoading);
         table.SetSynced();
         Assert.False(all.IsLoading);
         Assert.Equal(["a", "b"], all.Select(a => a.Text));
-        Assert.Equal(["b"], binder.LiveQuery(() => table, Comparer<Answer>.Create((x, y) => y.Id.CompareTo(x.Id)), limit: 1).Select(a => a.Text));
+        Assert.Equal(["b"], binder.LiveQuery(table, static t => t, Comparer<Answer>.Create((x, y) => y.Id.CompareTo(x.Id)), limit: 1).Select(a => a.Text));
     }
 
     [Fact]
@@ -73,12 +73,15 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
     {
         foreach (var type in new[] { typeof(LiveBinder), typeof(LiveComponentBase) })
         {
-            var direct = Assert.Single(
-                type.GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic),
-                m => m.Name == "LiveQuery" && m.GetParameters()[0].ParameterType.Name == "IObservable`1");
-            var attribute = Assert.Single(direct.GetCustomAttributes(typeof(ObsoleteAttribute), false).Cast<ObsoleteAttribute>());
-            Assert.True(attribute.IsError);
-            Assert.Contains("Pass a lambda", attribute.Message, StringComparison.Ordinal);
+            var refused = type
+                .GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                .Select(m => (Name: $"{m.Name}({m.GetParameters().FirstOrDefault()?.ParameterType.Name})", Attribute: m.GetCustomAttributes(typeof(ObsoleteAttribute), false).Cast<ObsoleteAttribute>().SingleOrDefault()))
+                .Where(m => m.Attribute is not null)
+                .OrderBy(m => m.Name, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(["LiveQuery(Func`1)", "LiveQuery(IObservable`1)", "LiveValue(Func`1)"], refused.Select(m => m.Name));
+            Assert.All(refused, m => Assert.True(m.Attribute!.IsError));
+            Assert.All(refused, m => Assert.Contains("then a static lambda", m.Attribute!.Message, StringComparison.Ordinal));
         }
     }
 
@@ -87,13 +90,13 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
     {
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
         var source = new System.Reactive.Subjects.Subject<int>();
-        var value = binder.LiveValue(() => source, 0);
+        var value = binder.LiveValue(source, static s => s, 0);
         Assert.True(value.IsLoading);
         source.OnNext(0);
         Assert.False(value.IsLoading);
 
         var failing = new System.Reactive.Subjects.Subject<int>();
-        var failed = binder.LiveValue(() => failing, 0);
+        var failed = binder.LiveValue(failing, static s => s, 0);
         failing.OnError(new InvalidOperationException("no"));
         Assert.False(failed.IsLoading);
         Assert.NotNull(failed.Error);
@@ -119,17 +122,14 @@ public sealed class FieldStyleQueryTests : IAsyncDisposable
         public LiveQuery<Answer>? Answers { get; private set; }
 
         protected override void OnInitialized() =>
-            _all = LiveQuery(() => Table.Where(r => r.Text.Contains(Search.Value)));
+            _all = LiveQuery((Table, Search), static x => x.Table.Where(r => r.Text.Contains(x.Search.Value)));
 
         protected override Task OnInitializedAsync() => Load;
 
-        protected override void OnParametersSet()
-        {
-            var runId = RunId;
+        protected override void OnParametersSet() =>
             Answers = LiveQuery(
-                () => Table.Where(r => r.RunId == runId && r.Text.Contains(Search.Value)),
-                dependencies: runId);
-        }
+                (Table, RunId, Search),
+                static x => x.Table.Where(r => r.RunId == x.RunId && r.Text.Contains(x.Search.Value)));
 
         protected override void BuildRenderTree(RenderTreeBuilder builder) =>
             builder.AddContent(0, $"all={Ids(_all)} run={(Answers is null or { IsLoading: true } ? "loading" : Ids(Answers))}");

@@ -487,7 +487,7 @@ todos.Where(ByProject.Is(selected));    // follows a ReactiveVar<Guid>
 ### 8.1 Queries and hooks
 
 Queries can be created in lifecycle methods and kept in fields (the style the guide leads with), or called while
-rendering, hook style: a binding lasts until the component is disposed or its `dependencies` change, whether or not later
+rendering, hook style: a binding lasts until the component is disposed or its `input` changes, whether or not later
 renders repeat the call.
 
 `LiveComponentBase : ComponentBase, IDisposable` provides hooks keyed by call site (`[CallerFilePath]` +
@@ -497,38 +497,30 @@ that cannot inherit use `LiveBinder`, a disposable helper constructed with the c
 
 ```csharp
 LiveQuery<TRow> LiveQuery<TRow, TKey>(ILiveTable<TRow, TKey> table,
-                                         IComparer<TRow>? order = null, int? limit = null, object? dependencies = null);
-LiveQuery<TView> LiveQuery<TView, TKey>(Func<LiveStream<TView, TKey>> query,
-                                           IComparer<TView>? order = null, int? limit = null, object? dependencies = null);
-LiveQuery<TView> LiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
-                                           IComparer<TView>? order = null, object? dependencies = null);
-LiveQuery<TView> LiveQuery<TView, TKey>(Func<IObservable<IChangeSet<TView, TKey>>> pipeline,
-                                           IReadOnlyList<ILiveStatus> waitFor,
-                                           IComparer<TView>? order = null, object? dependencies = null);
+                                      IComparer<TRow>? order = null, int? limit = null);
+LiveQuery<TView> LiveQuery<TInput, TView, TKey>(TInput input, Func<TInput, LiveStream<TView, TKey>> query,
+                                                IComparer<TView>? order = null, int? limit = null);
+LiveQuery<TView> LiveQuery<TInput, TView, TKey>(TInput input, Func<TInput, IObservable<IChangeSet<TView, TKey>>> pipeline,
+                                                IComparer<TView>? order = null);
+LiveQuery<TView> LiveQuery<TInput, TView, TKey>(TInput input, Func<TInput, IObservable<IChangeSet<TView, TKey>>> pipeline,
+                                                IReadOnlyList<ILiveStatus> waitFor,
+                                                IComparer<TView>? order = null);
 LiveRow<TRow> LiveRow<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey rowKey);
 ReactiveVar<T> ReactiveVar<T>(T value, IEqualityComparer<T>? comparer = null);
-LiveValue<T> LiveValue<T>(Func<IObservable<T>> value, T initial, object? dependencies = null);
+LiveValue<T> LiveValue<TInput, T>(TInput input, Func<TInput, IObservable<T>> value, T initial);
 void TrackMutation(LiveTransaction transaction, Action<Exception>? onError = null);
 void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 ```
 
-- The query/pipeline factory runs once per call site; it is rebuilt only when `dependencies` (or `limit`, or the
-  watched `table` / `rowKey`) changes. Reactive filter parameters go through `ReactiveVar<T>`, not
-  `dependencies`.
-- **Exhaustive dependencies analyzer (`LIVESET001`).** `LiveSet.Blazor` ships a bundled Roslyn analyzer
-  (`ExhaustiveDependenciesAnalyzer` in `analyzers/dotnet/cs`) that inspects `LiveQuery` (`query`/`pipeline`,
-  `waitFor`, `order`, `comparer`), `LiveRow` (`comparer`) and `LiveValue` (`value`, `initial`) arguments (including `.razor` markup via
-  source-generated `#line` mappings) and warns (`LIVESET001`) when an outer parameter, mutable field/property or local is
-  captured without wrapping it in `ReactiveVar(...)` at the render site or passing it in `dependencies` (single value,
-  tuple or anonymous object; member-access prefixes such as `Filter` cover `Filter.CategoryId`, stopping at stable
-  reactive/table instances so `dependencies: search` does not silence `search.Value`). `[Inject]` services,
-  `readonly`/`static`/`const` members, comparers, delegates, and reactive objects/streams (`ILiveTable`,
-  `LiveStream`, `LiveIndex<TRow, TValue>`, `LiveIndexMatch<TRow, TValue>`, `ReactiveVar<T>`, `IObservable<T>`, DynamicData caches/lists, and observable status
-  members such as `IsSyncedChanged` / `PendingCountChanged` / `ErrorChanged` / `PendingKeys` / `Changes`) are exempt when
-  subscribed directly, whereas synchronous snapshot reads (`Value`, `IsSynced`, `PendingCount`, `Error`) warn unless
-  listed in `dependencies`, and so does any use of a `LiveQuery` that reads its rows (all but a null check or a call to its
-  own methods), reported as its `Items`. On a binder made in a method (`using var binder = new LiveBinder(...)`), locals and
-  parameters whose scope contains the binder and that are never reassigned are exempt too: they outlive its queries.
+- The query/pipeline factory runs once per call site; it is rebuilt only when `input` (or `limit`, or the watched
+  `table` / `rowKey`) is no longer equal (`Equals`) to the previous one. A `ReactiveVar<T>` in the input stays the same
+  object, so the running query follows it instead.
+- **Query input analyzer.** `LiveSet.Blazor` ships a bundled Roslyn analyzer (`QueryInputAnalyzer` in
+  `analyzers/dotnet/cs`), which also covers `.razor` markup. A method can't require a `static` lambda, so
+  `LIVESET001` (error) does: the compiler then proves that everything the factory uses is in `input` (a static method is
+  fine, and a delegate from a variable is left alone). `LIVESET003` (error) refuses an input that is the component
+  itself or another query's result, which stay the same object when they change. `LIVESET004` (warning) reports an
+  `order` or `comparer`, read only when the query is built, that uses a value outside `input`.
 - **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
   statement; a discard (`_ =`) is silent. In `async` code the compiler reports the same (CS4014), so the analyzer doesn't.
 - `LiveQuery<TView>` is an `IReadOnlyList<TView>` of its current rows and exposes the same rows as `Items` (a new instance

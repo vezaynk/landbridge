@@ -291,7 +291,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
-    public void Pipeline_IsBuiltOncePerCallSite_AndRebuiltOnlyWhenDependenciesChange()
+    public void Pipeline_IsBuiltOncePerCallSite_AndRebuiltOnlyWhenTheInputChanges()
     {
         var builds = 0;
         var deps = "a";
@@ -301,7 +301,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
                 builds++;
                 return _table.Connect();
             },
-            dependencies: deps));
+            input: deps));
 
         cut.Render();
         cut.Render();
@@ -315,14 +315,14 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
-    public void DependencyChange_SubscribesTheNewPipelineBeforeReleasingTheOld_WithNoEmptyRender()
+    public void InputChange_SubscribesTheNewPipelineBeforeReleasingTheOld_WithNoEmptyRender()
     {
         _table.Upsert(new Row(1, "a"), new Row(2, "b"));
         var deps = "x";
         var counts = new List<int>();
         var cut = Render<Row>(p =>
         {
-            var q = p.Live(() => _table.Connect(), dependencies: deps);
+            var q = p.Live(() => _table.Connect(), input: deps);
             counts.Add(q.Items.Count);
             return q;
         });
@@ -466,7 +466,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
         var cut = _ctx.Render<QueryProbe<Row>>(p => p.Add(x => x.Query, probe =>
         {
             var value = probe.Value(() => subject, 0);
-            return probe.Live(() => Observable.Return(new ChangeSet<Row, int>([new Change<Row, int>(ChangeReason.Add, value.Value, new Row(value.Value, "v"))])), dependencies: value.Value);
+            return probe.Live(() => Observable.Return(new ChangeSet<Row, int>([new Change<Row, int>(ChangeReason.Add, value.Value, new Row(value.Value, "v"))])), input: value.Value);
         }));
         Assert.Equal(1, cut.Instance.Renders);
 
@@ -496,8 +496,8 @@ public sealed class LiveQueryTests : IAsyncDisposable
     {
         var disposedRenderer = new LiveBinder(_ => throw new ObjectDisposedException("renderer"), () => { });
         var faulting = new LiveBinder(_ => Task.FromException(new InvalidOperationException("dispatch failed")), () => { });
-        var q1 = disposedRenderer.LiveQuery(() => _table.Connect());
-        var q2 = faulting.LiveQuery(() => _table.Connect());
+        var q1 = disposedRenderer.LiveQuery(_table, static t => t.Connect());
+        var q2 = faulting.LiveQuery(_table, static t => t.Connect());
 
         _table.Upsert(new Row(1, "a")); // must not throw
         _table.Upsert(new Row(2, "b"));
@@ -517,18 +517,18 @@ public sealed class LiveQueryTests : IAsyncDisposable
         var two = new ReactiveVar<int>(2);
 
         // Two hooks on one line.
-        var (a, b) = (binder.LiveValue(() => one, 0), binder.LiveValue(() => two, 0));
+        var (a, b) = (binder.LiveValue(one, static v => v, 0), binder.LiveValue(two, static v => v, 0));
         Assert.Equal((1, 2), (a.Value, b.Value));
 
         // A one-line conditional switches with its condition.
-        int Pick(bool first) => (first ? binder.LiveValue(() => one, 0) : binder.LiveValue(() => two, 0)).Value;
+        int Pick(bool first) => (first ? binder.LiveValue(one, static v => v, 0) : binder.LiveValue(two, static v => v, 0)).Value;
         Assert.Equal((1, 2, 1), (Pick(true), Pick(false), Pick(true)));
 
         // Two hooks in a loop body can share the item's key, and each item keeps its own.
         foreach (var item in new[] { "x", "y" })
         {
-            var left = binder.LiveValue(() => one, 0, key: item);
-            var right = binder.LiveValue(() => two, 0, key: item);
+            var left = binder.LiveValue(one, static v => v, 0, key: item);
+            var right = binder.LiveValue(two, static v => v, 0, key: item);
             Assert.Equal((1, 2), (left.Value, right.Value));
         }
 
@@ -540,9 +540,9 @@ public sealed class LiveQueryTests : IAsyncDisposable
         Assert.NotSame(rows.First, rows.Second);
         Assert.Equal(rows, Rows());
 
-        // The same query with different limits or dependencies, on one line: both stay live over several renders.
+        // The same query with different limits or inputs, on one line: both stay live over several renders.
         (LiveQuery<Row> One, LiveQuery<Row> Two) Limits() => (binder.LiveQuery(_table, limit: 1), binder.LiveQuery(_table, limit: 2));
-        (LiveValue<int> X, LiveValue<int> Y) Deps() => (binder.LiveValue(() => one, 0, dependencies: "x"), binder.LiveValue(() => one, 0, dependencies: "y"));
+        (LiveValue<int> X, LiveValue<int> Y) Deps() => (binder.LiveValue((one, "x"), static x => x.one, 0), binder.LiveValue((one, "y"), static x => x.one, 0));
         var limits = Limits();
         var deps = Deps();
         Assert.Equal(limits, Limits());
@@ -554,9 +554,34 @@ public sealed class LiveQueryTests : IAsyncDisposable
 
         // The same call again, as on the next render, is the same binding.
         var before = binder.ActiveBindings;
-        LiveValue<int> Again() => binder.LiveValue(() => one, 0);
+        LiveValue<int> Again() => binder.LiveValue(one, static v => v, 0);
         Assert.Same(Again(), Again());
         Assert.Equal(before + 1, binder.ActiveBindings);
+    }
+
+    [Fact]
+    public void AnInputIsComparedByValue_AndAReactiveVarInItUpdatesTheRunningQuery()
+    {
+        _table.Upsert(new Row(1, "a"), new Row(2, "b"), new Row(3, "ab"));
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        using var search = new ReactiveVar<string>("a");
+        LiveQuery<Row> Query(int minId) => binder.LiveQuery((_table, minId, search), static x => x._table.Query().Filter(r => r.Id >= x.minId).Filter(x.search, static (r, s) => r.Title.Contains(s, StringComparison.Ordinal)));
+        LiveValue<int> Count(int minId) => binder.LiveValue((_table, minId), static x => x._table.Connect().Filter(r => r.Id >= x.minId).QueryWhenChanged(static q => q.Count), 0);
+
+        var (first, count) = (Query(1), Count(1));
+        Assert.Same(first, Query(1));
+        Assert.Same(count, Count(1));
+        Assert.Equal([1, 3], first.Select(r => r.Id).Order());
+
+        search.Value = "b";
+        Assert.Same(first, Query(1));
+        Assert.Equal([2, 3], first.Select(r => r.Id).Order());
+
+        Assert.NotSame(first, Query(3));
+        Assert.NotSame(count, Count(3));
+        Assert.Equal([3], Query(3).Select(r => r.Id));
+        Assert.Equal((3, 1), (count.Value, Count(3).Value));
+        Assert.Equal(2, binder.ActiveBindings);
     }
 
     [Fact]
@@ -571,10 +596,10 @@ public sealed class LiveQueryTests : IAsyncDisposable
         var all = EqualityComparer<Row>.Default;
         var never = new ReactiveVar<int>(0).Skip(1);
 
-        (LiveQuery<Row> A, LiveQuery<Row> B) Waits() => (binder.LiveQuery(() => _table.Connect(), waitFor: [synced]), binder.LiveQuery(() => _table.Connect(), waitFor: [unsynced]));
+        (LiveQuery<Row> A, LiveQuery<Row> B) Waits() => (binder.LiveQuery(_table, static t => t.Connect(), waitFor: [synced]), binder.LiveQuery(_table, static t => t.Connect(), waitFor: [unsynced]));
         (LiveQuery<Row> A, LiveQuery<Row> B) Queries() => (binder.LiveQuery(_table, comparer: byTitle), binder.LiveQuery(_table, comparer: all));
         (LiveRow<Row> A, LiveRow<Row> B) Rows() => (binder.LiveRow(_table, 1, byTitle), binder.LiveRow(_table, 1, all));
-        (LiveValue<int> A, LiveValue<int> B) Values() => (binder.LiveValue(() => never, 1), binder.LiveValue(() => never, 2));
+        (LiveValue<int> A, LiveValue<int> B) Values() => (binder.LiveValue(never, static v => v, 1), binder.LiveValue(never, static v => v, 2));
         (ReactiveVar<Row> A, ReactiveVar<Row> B) Vars(Row row) => (binder.ReactiveVar(row, byTitle), binder.ReactiveVar(row, all));
 
         var (waits, queries, rows, values) = (Waits(), Queries(), Rows(), Values());
@@ -596,20 +621,20 @@ public sealed class LiveQueryTests : IAsyncDisposable
     public void LiveBinder_CallSitesAreIndependent_AndKeysTellRepeatsApart()
     {
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
-        var a = binder.LiveQuery(() => _table.Connect());
-        var b = binder.LiveQuery(() => _table.Connect());
+        var a = binder.LiveQuery(_table, static t => t.Connect());
+        var b = binder.LiveQuery(_table, static t => t.Connect());
         Assert.NotSame(a, b);
         Assert.Equal(2, binder.ActiveBindings);
 
         for (var i = 0; i < 3; i++)
         {
-            binder.LiveQuery(() => _table.Connect(), key: $"k{i % 2}");
+            binder.LiveQuery(_table, static t => t.Connect(), key: $"k{i % 2}");
         }
 
         Assert.Equal(4, binder.ActiveBindings);
         binder.Dispose();
         Assert.Equal(0, _table.SubscriberCount);
-        Assert.Throws<ObjectDisposedException>(() => binder.LiveQuery(() => _table.Connect()));
+        Assert.Throws<ObjectDisposedException>(() => binder.LiveQuery(_table, static t => t.Connect()));
     }
 
     [Fact]
@@ -627,7 +652,7 @@ public sealed class LiveQueryTests : IAsyncDisposable
     {
         var renders = 0;
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => renders++);
-        var query = binder.LiveQuery(() => _table.Connect(), waitFor: [_table]);
+        var query = binder.LiveQuery(_table, static t => t.Connect(), waitFor: [_table]);
         Assert.True(query.IsLoading);
 
         // Latch IsLoading off first so a subsequent SetSynced(false) genuinely emits through IsSyncedChanged

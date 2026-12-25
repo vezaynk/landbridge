@@ -17,7 +17,7 @@ Reactive, query-driven client tables for .NET and Blazor in the spirit of [TanSt
 | Package | Role |
 |---|---|
 | **`LiveSet`** | Core tables, incremental queries & joins, `LiveSubset` AST, `LiveIndex`, `ReactiveVar<T>`, optimistic transactions, paced mutations, and `.Local()` tables. |
-| **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `ReactiveVar` / `PacedMutations` hooks, `LIVESET001` dependency analyzer, auth identity, and AOT prerender seeding. |
+| **`LiveSet.Blazor`** | `LiveComponentBase`, `LiveBinder`, `LiveQuery` / `LiveRow` / `LiveValue` / `ReactiveVar` / `PacedMutations` hooks, an analyzer that checks query inputs, auth identity, and AOT prerender seeding. |
 | **`LiveSet.ElectricSql`** | [ElectricSQL](https://electric-sql.com) shape connector (`.Electric(...)`), Postgres `txid` read-your-writes fence (`ITxFence<ulong>`), SQL subset pushdown, and WASM tab-visibility pausing. |
 | **`LiveSet.Fetch`** | Pull/polling connector (`.Fetch(...)`) with per-user/tenant partition sharing, post-mutation revalidation, and zero-flicker direct writes (`WriteUpsert` / `WriteDelete` / `WriteBatch`). |
 | **`LiveSet.Postgrest`** | [PostgREST](https://postgrest.org) connector (`.Postgrest(...)`): a `.Fetch(...)` table whose filters, order and pages run on the server, and that saves without handlers. |
@@ -144,9 +144,10 @@ else
     {
         var search = ReactiveVar(_search);
         return LiveQuery(
-            () => Todos
-                .Where(t => t.Title.Contains(search.Value, StringComparison.OrdinalIgnoreCase))
-                .LeftJoin(Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
+            (Todos, Projects, search),
+            static x => x.Todos
+                .Where(t => t.Title.Contains(x.search.Value, StringComparison.OrdinalIgnoreCase))
+                .LeftJoin(x.Projects, t => t.ProjectId, (t, p) => (Todo: t, ProjectName: p?.Name)),
             order: LiveOrder.ByDescending(((Todo Todo, string? ProjectName) x) => x.Todo.CreatedAt));
     }
 

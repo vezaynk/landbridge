@@ -263,7 +263,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
 
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
-            Last = LiveQuery(() => Table.Where(r => r.Id > 0), LiveOrder.By((Row r) => r.Id), Limit);
+            Last = LiveQuery(Table, static table => table.Where(r => r.Id > 0), LiveOrder.By((Row r) => r.Id), Limit);
             builder.AddContent(0, string.Join(",", Last.Items.Select(r => r.Title)));
         }
     }
@@ -323,10 +323,11 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         {
             var showDone = ReactiveVar(ShowDone);
             var rows = LiveQuery(
-                () =>
+                (Table, showDone, OnPipelineBuilt),
+                static x =>
                 {
-                    OnPipelineBuilt?.Invoke();
-                    return Table.Where(showDone, (r, done) => r.Done == done);
+                    x.OnPipelineBuilt?.Invoke();
+                    return x.Table.Where(x.showDone, (r, done) => r.Done == done);
                 },
                 order: LiveOrder.By((Row r) => r.Id));
             builder.AddContent(0, string.Join(",", rows.Items.Select(r => r.Title)));

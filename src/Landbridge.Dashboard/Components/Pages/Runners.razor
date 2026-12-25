@@ -6,10 +6,12 @@
 
 @{
     var runners = LiveQuery(
-        () => Db.Runners.Select(RunnerFleetItem.FromRow),
+        Db.Runners,
+        static runners => runners.Select(RunnerFleetItem.FromRow),
         order: RunnerFleetItem.ByLabelOrder);
     var activeSessions = LiveQuery(
-        () => Db.Sessions
+        Db.Sessions,
+        static sessions => sessions
             .Filter(static s => s.DesiredState == "running")
             .Select(static s => new RunningSessionRef(s.Id, s.RunnerId)));
 
