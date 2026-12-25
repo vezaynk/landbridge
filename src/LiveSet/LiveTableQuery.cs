@@ -407,7 +407,8 @@ public sealed class LiveTableQuery<TRow, TKey> : LiveStream<TRow, TKey>
         LiveSortDirection direction,
         IComparer<TProp>? comparer)
     {
-        var compiled = keySelector.Compile();
+        var shared = CompiledExpressions<Func<TRow, object?[], TProp>>.Get(keySelector.Body, [keySelector.Parameters[0]], out var constants);
+        Func<TRow, TProp> compiled = row => shared(row, constants);
         var resolver = _table is ILiveSubsetTable<TRow, TKey> st ? st.ColumnResolver : LiveColumnResolver<TRow>.Default;
         var trustSourceOrdering = _table is ILiveSubsetTable<TRow, TKey> stOpt && stOpt.SubsetOptions.TrustSourceOrdering;
         var hasCustomComparer = comparer is not null
