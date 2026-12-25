@@ -113,6 +113,37 @@ public sealed class ToListAsyncTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => abandoned.WaitAsync(Timeout));
     }
 
+    [Theory]
+    [InlineData(LiveSyncMode.Eager)]
+    [InlineData(LiveSyncMode.OnDemand)]
+    [InlineData(LiveSyncMode.Progressive)]
+    public async Task WhenTheScopeEnds_NoCallWaitsForever(LiveSyncMode mode)
+    {
+        using var host = Host.Create(t => _ = mode switch
+        {
+            LiveSyncMode.OnDemand => t.OnDemand(),
+            LiveSyncMode.Progressive => t.Progressive(),
+            _ => t,
+        });
+        host.Todos.Default.DeferSubsetLoads = true;
+        var scope = host.CreateScope();
+        var byProject = LiveIndex.By((Todo t) => t.ProjectId);
+        Task[] calls =
+        [
+            scope.Todos.ToListAsync(),
+            scope.Todos.Where(t => !t.Done).ToListAsync(),
+            scope.Todos.Where(byProject.Is(1)).ToListAsync(),
+            scope.Todos.QueryWithMetadata().ToListAsync(),
+            scope.Todos.Query().LeftJoin(scope.Projects, t => t.ProjectId, (t, p) => (t.Id, p?.Name)).ToListAsync(),
+            scope.Projects.Query().LeftJoin(scope.Todos, p => p.Id, (p, t) => (p.Id, t?.Title)).ToListAsync(),
+        ];
+        scope.Dispose();
+        foreach (var call in calls)
+        {
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => call.WaitAsync(Timeout));
+        }
+    }
+
     [Fact]
     public async Task ManyAtOnce_WhileRowsArrive_AreNeverIncomplete()
     {
