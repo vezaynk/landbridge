@@ -276,6 +276,34 @@ public sealed class TransactionTests
     }
 
     [Fact]
+    public async Task PendingKeys_AreCurrentForALateSubscriber()
+    {
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpdate(_ => gate.Task));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A"), new Todo(2, "B")]);
+        using var rows = scope.Todos.Connect().Subscribe();
+        var seen = new List<int[]>();
+        var first = scope.Todos.Update(1, t => t);
+        using (scope.Todos.PendingKeys.Subscribe(k => seen.Add([.. k.Order()])))
+        {
+        }
+
+        var second = scope.Todos.Update(2, t => t);
+        using (scope.Todos.PendingKeys.Subscribe(k => seen.Add([.. k.Order()])))
+        {
+        }
+
+        gate.SetResult();
+        await AsyncAssert.Within(Task.WhenAll(first.AsTask(), second.AsTask()));
+        using (scope.Todos.PendingKeys.Subscribe(k => seen.Add([.. k.Order()])))
+        {
+        }
+
+        Assert.Equal([[1], [1, 2], []], seen);
+    }
+
+    [Fact]
     public void UpdateMissingKey_Throws()
     {
         using var host = Host.Create(t => t.OnUpdate(_ => Task.CompletedTask).OnDelete(_ => Task.CompletedTask));

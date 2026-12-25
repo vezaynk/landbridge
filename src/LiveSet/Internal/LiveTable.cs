@@ -236,7 +236,15 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     public IObservable<int> PendingCountChanged => Held(() => _pendingCount.Changes);
 
-    public IObservable<IReadOnlySet<TKey>> PendingKeys => Held(() => _pendingKeys.Changes);
+    public IObservable<IReadOnlySet<TKey>> PendingKeys => Held(() =>
+    {
+        if (_life != TableLife.TornDown)
+        {
+            _pendingKeys.Set(PendingKeySetUnderGate()); // Not kept up to date while nobody listened.
+        }
+
+        return _pendingKeys.Changes;
+    });
 
     /// <summary>The scope's gate (tests &amp; indexes).</summary>
     public LiveScope Scope => _scope;
@@ -2551,6 +2559,16 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         _transactionCount = _byTransaction.Count;
         _pendingCount.Set(_transactionCount);
+
+        // The set has every pending key, so building it for each change would make many changes at once slow.
+        if (_pendingKeys.HasObservers)
+        {
+            _pendingKeys.Set(PendingKeySetUnderGate());
+        }
+    }
+
+    private HashSet<TKey> PendingKeySetUnderGate()
+    {
         var pendingKeySet = new HashSet<TKey>(_keyComparer);
         foreach (var txEntries in _byTransaction.Values)
         {
@@ -2560,7 +2578,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
         }
 
-        _pendingKeys.Set(pendingKeySet);
+        return pendingKeySet;
     }
 
     // ---- overlay ------------------------------------------------------------------------------------------------
