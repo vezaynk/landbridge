@@ -130,7 +130,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
                 CheckLambda(context, created.Target);
                 break;
             case IAnonymousFunctionOperation { Syntax: AnonymousFunctionExpressionSyntax syntax } lambda when !syntax.Modifiers.Any(SyntaxKind.StaticKeyword):
-                var captured = Outside(lambda, static _ => true).Select(static r => r.Name).Distinct().ToArray();
+                var captured = Reads(lambda).Select(static r => IsReactiveVar(r.Root) ? r.Root.Name : r.Needed).Distinct().ToArray();
                 var advice = captured.Length == 0 ? "add 'static'" : $"pass {string.Join(", ", captured.Select(static n => $"'{n}'"))} in the input and use the lambda's parameter";
                 context.ReportDiagnostic(Diagnostic.Create(LambdaNotStatic, syntax.GetLocation(), advice));
                 break;
@@ -178,41 +178,54 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
 
     private static void CheckReadOnce(OperationAnalysisContext context, IArgumentOperation argument, IArgumentOperation? input)
     {
-        var known = input is null
-            ? new HashSet<ISymbol>(SymbolEqualityComparer.Default)
-            : new HashSet<ISymbol>(input.Descendants().Select(Symbol).OfType<ISymbol>(), SymbolEqualityComparer.Default);
-        var missing = Outside(argument.Value, symbol => CanChange(symbol) && !IsLeftAlone(symbol) && !known.Contains(symbol) && !IsFixedLocal(symbol, argument, known)).FirstOrDefault()?.Name;
-        if (missing is null)
-        {
-            var values = input is null ? [] : ReactiveReads(input).ToArray();
-            missing = ReactiveReads(argument.Value).FirstOrDefault(read => !values.Contains(read, SymbolEqualityComparer.Default)) is { } read ? $"{read.Name}.Value" : null;
-        }
-
-        if (missing is not null)
+        var known = input is null ? [] : Reads(input).ToArray();
+        if (Changing(argument.Value, argument, known).FirstOrDefault() is { } missing)
         {
             var advice = input is null
-                ? $"add it to an input: LiveQuery((table, {missing}), static x => x.table, ...)"
+                ? $"add it to an input: LiveQuery((table, {missing.Needed}), static x => x.table, ...)"
                 : "add it to the input";
-            context.ReportDiagnostic(Diagnostic.Create(ArgumentNotInInput, argument.Value.Syntax.GetLocation(), argument.Parameter!.Name, missing, advice));
+            context.ReportDiagnostic(Diagnostic.Create(ArgumentNotInInput, argument.Value.Syntax.GetLocation(), argument.Parameter!.Name, missing.Needed, advice));
         }
     }
 
-    /// <summary>The locals, parameters and members of <c>this</c> that <paramref name="code"/> uses from outside itself.</summary>
-    private static IEnumerable<ISymbol> Outside(IOperation code, Func<ISymbol, bool> include) =>
-        from reference in code.DescendantsAndSelf()
-        let symbol = Symbol(reference)
-        where symbol is not null && !IsDeclaredIn(symbol, code.Syntax) && include(symbol)
-        select symbol;
+    /// <summary>What <paramref name="code"/> reads that may differ on a later call, and that isn't in the input.</summary>
+    private static IEnumerable<Read> Changing(IOperation code, IOperation use, Read[] known) =>
+        from read in Reads(code)
+        where read.CanChange && !known.Any(read.IsCoveredBy)
+        where read.Needed != read.Root.Name || !(IsReactiveVar(read.Root) || IsFixedLocal(read.Root, use, known))
+        select read;
 
-    /// <summary>The variable or member of <c>this</c> an operation reads; null for constants, statics and members of other objects.</summary>
-    private static ISymbol? Symbol(IOperation operation) => operation switch
+    /// <summary>The locals, parameters and members of <c>this</c> that <paramref name="code"/> reads from outside itself.</summary>
+    private static IEnumerable<Read> Reads(IOperation code)
     {
-        ILocalReferenceOperation { Local.IsConst: false } local => local.Local,
-        IParameterReferenceOperation parameter => parameter.Parameter,
-        IMemberReferenceOperation { Instance: IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } member => member.Member,
-        IInvocationOperation { Instance: IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } call => call.TargetMethod,
-        _ => null,
-    };
+        foreach (var operation in code.DescendantsAndSelf())
+        {
+            var root = operation switch
+            {
+                ILocalReferenceOperation { Local.IsConst: false } local => local.Local,
+                IParameterReferenceOperation parameter => parameter.Parameter,
+                IMemberReferenceOperation { Instance: IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } member => member.Member,
+                IInvocationOperation { Instance: IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } call => call.TargetMethod,
+                _ => (ISymbol?)null,
+            };
+            if (root is null || IsDeclaredIn(root, code.Syntax))
+            {
+                continue;
+            }
+
+            var (path, needed, canChange) = (root.Name, root.Name, CanChange(root));
+            for (var current = operation; current.Parent is IMemberReferenceOperation member and not IMethodReferenceOperation && member.Instance == current; current = member)
+            {
+                path += $".{member.Member.Name}";
+                if (CanChange(member.Member))
+                {
+                    (needed, canChange) = (path, true);
+                }
+            }
+
+            yield return new Read(root, path, needed, canChange);
+        }
+    }
 
     private static bool CanChange(ISymbol symbol) => symbol switch
     {
@@ -222,36 +235,18 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         _ => true,
     };
 
-    /// <summary>
-    /// A comparer that a helper method was given, which only its caller can judge, and a <c>ReactiveVar</c> itself, which
-    /// stays the same object (reading its <c>Value</c> is another matter).
-    /// </summary>
-    private static bool IsLeftAlone(ISymbol symbol) => symbol switch
+    private static bool IsReactiveVar(ISymbol symbol) => symbol switch
     {
-        IParameterSymbol parameter => IsReactiveVar(parameter.Type) || IsComparer(parameter.Type) || parameter.Type.AllInterfaces.Any(IsComparer),
-        ILocalSymbol local => IsReactiveVar(local.Type),
-        IFieldSymbol field => IsReactiveVar(field.Type),
-        IPropertySymbol property => IsReactiveVar(property.Type),
-        _ => false,
-    };
-
-    private static bool IsComparer(ITypeSymbol type) => type.MetadataName is "IComparer`1" or "IEqualityComparer`1";
-
-    private static bool IsReactiveVar(ITypeSymbol? type) => type?.MetadataName == "ReactiveVar`1";
-
-    /// <summary>The variables whose <c>ReactiveVar.Value</c> <paramref name="code"/> reads.</summary>
-    private static IEnumerable<ISymbol> ReactiveReads(IOperation code) => code.DescendantsAndSelf()
-        .OfType<IPropertyReferenceOperation>()
-        .Where(static read => read.Property.Name == "Value" && IsReactiveVar(read.Property.ContainingType))
-        .Select(static read => read.Instance is { } instance ? (instance is IMemberReferenceOperation member ? member.Member : Symbol(instance)) : null)
-        .OfType<ISymbol>();
+        ILocalSymbol local => local.Type,
+        IParameterSymbol parameter => parameter.Type,
+        IFieldSymbol field => field.Type,
+        IPropertySymbol property => property.Type,
+        _ => null,
+    } is { MetadataName: "ReactiveVar`1" };
 
     /// <summary>A local set once, from things that can't change or are in the input.</summary>
-    private static bool IsFixedLocal(ISymbol symbol, IOperation use, HashSet<ISymbol> known) =>
-        Initializer(symbol, use) is { } value &&
-        !IsReassigned(symbol, use) &&
-        !ReactiveReads(value).Any() &&
-        !Outside(value, inner => CanChange(inner) && !IsLeftAlone(inner) && !known.Contains(inner) && !IsFixedLocal(inner, use, known)).Any();
+    private static bool IsFixedLocal(ISymbol symbol, IOperation use, Read[] known) =>
+        Initializer(symbol, use) is { } value && !IsReassigned(symbol, use) && !Changing(value, use, known).Any();
 
     private static IOperation? Initializer(ISymbol symbol, IOperation use) =>
         symbol is ILocalSymbol && symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: { } initializer }
@@ -297,5 +292,26 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
                     return operation;
             }
         }
+    }
+
+    /// <summary>
+    /// One value that is read, such as <c>Filter.Text.Length</c>: the variable or member of <c>this</c> it starts from, the
+    /// whole path, and the part that has to be compared to notice a change (<c>Filter.Text</c>, because it can be set).
+    /// </summary>
+    private sealed class Read(ISymbol root, string path, string needed, bool canChange)
+    {
+        public ISymbol Root { get; } = root;
+
+        public string Needed { get; } = needed;
+
+        public bool CanChange { get; } = canChange;
+
+        private string Path { get; } = path;
+
+        /// <summary>Whether <paramref name="input"/> is this value, or lies between the part that can change and the whole path.</summary>
+        public bool IsCoveredBy(Read input) =>
+            SymbolEqualityComparer.Default.Equals(Root, input.Root) && StartsWith(input.Path, Needed) && StartsWith(Path, input.Path);
+
+        private static bool StartsWith(string path, string start) => $"{path}.".StartsWith($"{start}.", StringComparison.Ordinal);
     }
 }

@@ -25,6 +25,8 @@ public sealed class QueryInputAnalyzerTests
     [Theory]
     [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.Id > 0));", "add 'static'")]
     [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.RunId == RunId));", "pass 'RunId' in the input")]
+    [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.Text == Filter.Text));", "pass 'Filter.Text' in the input")]
+    [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.Text.Contains(_search.Value)));", "pass '_search' in the input")]
     [InlineData("var id = RunId; LiveQuery(0, _ => Todos.Where(t => t.RunId == id));", "pass 'Todos', 'id' in the input")]
     [InlineData("LiveQuery(Todos, delegate(ILiveTable<Todo, int> todos) { return todos.Query(); });", "add 'static'")]
     [InlineData("LiveQuery(Todos, RunId == 0 ? (System.Func<ILiveTable<Todo, int>, LiveStream<Todo, int>>)(static todos => todos.Query()) : todos => todos.Query());", "add 'static'")]
@@ -62,6 +64,10 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("var order = Descending ? LiveOrder.ByDescending((Todo t) => t.Id) : LiveOrder.By((Todo t) => t.Id); LiveQuery(Todos, order);", "(table, order)")]
     [InlineData("LiveQuery((Todos, _search), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text.Contains(_search.Value)));", "'_search.Value' does nothing; add it to the input")]
     [InlineData("var search = ReactiveVar(Filter.Text); LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text.Contains(search.Value)));", "(table, search.Value)")]
+    [InlineData("LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text == Filter.Text));", "(table, Filter.Text)")]
+    [InlineData("LiveQuery((Todos, Filter), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Filter.Text));", "'Filter.Text' does nothing; add it to the input")]
+    [InlineData("var filter = Filter; LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text == filter.Text));", "(table, filter.Text)")]
+    [InlineData("LiveQuery<Todo> Sorted(System.Collections.Generic.IComparer<Todo> order) => LiveQuery(Todos, order); Sorted(LiveOrder.By((Todo t) => t.Id));", "(table, order)")]
     [InlineData("var first = 1; if (RunId == 0) { first = 2; } LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == first));", "add it to the input")]
     [InlineData("LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Id == RunId));", "LiveQuery((table, RunId), static x => x.table, ...)")]
     public async Task OrderFromAValueOutsideTheInput_IsAWarning(string statement, string advice)
@@ -79,7 +85,11 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("var order = LiveOrder.By((Todo t) => t.Id); LiveQuery(Todos, static t => t.Query(), order: order);")]
     [InlineData("LiveQuery((Todos, Order), static x => x.Todos.Query(), order: Order);")]
     [InlineData("LiveQuery((Todos, _search.Value), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text.Contains(_search.Value)));")]
-    [InlineData("LiveQuery<Todo> Sorted(System.Collections.Generic.IComparer<Todo> order) => LiveQuery(Todos, order); Sorted(LiveOrder.By((Todo t) => t.Id));")]
+    [InlineData("LiveQuery((Todos, Filter.Text), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Filter.Text));")]
+    [InlineData("LiveQuery((Todos, Filter.Text.Length), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Id == Filter.Text.Length));")]
+    [InlineData("LiveQuery((Todos, Replaced), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Replaced.Text));")]
+    [InlineData("LiveQuery((Todos, Replaced.Text), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Replaced.Text));")]
+    [InlineData("var text = Filter.Text; LiveQuery((Todos, text), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == text));")]
     [InlineData("LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == Fixed));")]
     public async Task OrderFromTheInputOrFixed_IsNotReported(string statement) => Assert.Empty(await AnalyzeAsync(statement));
 
@@ -126,6 +136,7 @@ public sealed class QueryInputAnalyzerTests
                 public bool Descending { get; set; }
                 public System.Collections.Generic.IComparer<Todo>? Order { get; set; }
                 public FilterState Filter { get; } = new();
+                public Todo Replaced { get; set; } = new(0, 0, "");
                 private static LiveStream<Todo, int> StaticQuery(ILiveTable<Todo, int> todos) => todos.Query();
                 private LiveStream<Todo, int> InstanceQuery(ILiveTable<Todo, int> todos) => todos.Query();
                 protected override void OnParametersSet()

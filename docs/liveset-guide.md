@@ -854,7 +854,7 @@ A query is built once and starts over when its input changes, so whatever it use
 | `LIVESET003` (error) | `this` or another query is in the input. Both are the same object before and after a change | Pass the values the query needs: `RunId`, or `scan.RunId` from the other query's row |
 | `LIVESET004` (warning) | `order` or `comparer` uses a value that isn't in the input. They are read only when the query is built, also from a `ReactiveVar` | Add the value to the input: `_descending`, or `_sort.Value` for a `ReactiveVar` |
 
-What it can't see is an object that you change in place. Pass the values you need from it (`Filter.CategoryId`) and not the object (`Filter`), unless it is a record you replace. The opposite happens with a list or array created on every render: it never equals the previous one, so the query starts over every time. Keep it in a field, or pass the values themselves.
+What it can't see is an object that you change in place. Pass the values you need from it (`Filter.CategoryId`) and not the object (`Filter`), unless it is a record you replace. The opposite happens with a list, an array or a `LiveOrder.By(...)` created on every render: it never equals the previous one, so the query starts over every time. Keep it in a field, or pass the values themselves.
 
 ### Trim- & AOT-Safe Prerender Seeding
 
