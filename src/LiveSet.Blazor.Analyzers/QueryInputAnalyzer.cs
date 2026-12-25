@@ -162,6 +162,9 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
             case IInstanceReferenceOperation:
                 context.ReportDiagnostic(Diagnostic.Create(InputHidesChanges, value.Syntax.GetLocation(), "this", "the values the query uses"));
                 break;
+            case ILocalReferenceOperation local when Initializer(local.Local, value) is { } initializer && Unwrap(initializer) is IInstanceReferenceOperation:
+                context.ReportDiagnostic(Diagnostic.Create(InputHidesChanges, value.Syntax.GetLocation(), local.Local.Name, "the values the query uses"));
+                break;
             default:
                 if (Is(value.Type, results))
                 {
@@ -178,13 +181,19 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         var known = input is null
             ? new HashSet<ISymbol>(SymbolEqualityComparer.Default)
             : new HashSet<ISymbol>(input.Descendants().Select(Symbol).OfType<ISymbol>(), SymbolEqualityComparer.Default);
-        var missing = Outside(argument.Value, symbol => CanChange(symbol) && !IsLeftAlone(symbol) && !known.Contains(symbol) && !IsFixedLocal(symbol, argument, known)).FirstOrDefault();
+        var missing = Outside(argument.Value, symbol => CanChange(symbol) && !IsLeftAlone(symbol) && !known.Contains(symbol) && !IsFixedLocal(symbol, argument, known)).FirstOrDefault()?.Name;
+        if (missing is null)
+        {
+            var values = input is null ? [] : ReactiveReads(input).ToArray();
+            missing = ReactiveReads(argument.Value).FirstOrDefault(read => !values.Contains(read, SymbolEqualityComparer.Default)) is { } read ? $"{read.Name}.Value" : null;
+        }
+
         if (missing is not null)
         {
             var advice = input is null
-                ? $"add it to an input: LiveQuery((table, {missing.Name}), static x => x.table, ...)"
+                ? $"add it to an input: LiveQuery((table, {missing}), static x => x.table, ...)"
                 : "add it to the input";
-            context.ReportDiagnostic(Diagnostic.Create(ArgumentNotInInput, argument.Value.Syntax.GetLocation(), argument.Parameter!.Name, missing.Name, advice));
+            context.ReportDiagnostic(Diagnostic.Create(ArgumentNotInInput, argument.Value.Syntax.GetLocation(), argument.Parameter!.Name, missing, advice));
         }
     }
 
@@ -213,36 +222,41 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         _ => true,
     };
 
-    /// <summary>A comparer that is passed on as it is, by a helper for example, and a <c>ReactiveVar</c>, which stays the same object.</summary>
-    private static bool IsLeftAlone(ISymbol symbol)
+    /// <summary>
+    /// A comparer that a helper method was given, which only its caller can judge, and a <c>ReactiveVar</c> itself, which
+    /// stays the same object (reading its <c>Value</c> is another matter).
+    /// </summary>
+    private static bool IsLeftAlone(ISymbol symbol) => symbol switch
     {
-        var type = symbol switch
-        {
-            ILocalSymbol local => local.Type,
-            IParameterSymbol parameter => parameter.Type,
-            IFieldSymbol field => field.Type,
-            IPropertySymbol property => property.Type,
-            _ => null,
-        };
-        return type is not null && (type.MetadataName == "ReactiveVar`1" || IsComparerInterface(type) || type.AllInterfaces.Any(IsComparerInterface));
+        IParameterSymbol parameter => IsReactiveVar(parameter.Type) || IsComparer(parameter.Type) || parameter.Type.AllInterfaces.Any(IsComparer),
+        ILocalSymbol local => IsReactiveVar(local.Type),
+        IFieldSymbol field => IsReactiveVar(field.Type),
+        IPropertySymbol property => IsReactiveVar(property.Type),
+        _ => false,
+    };
 
-        static bool IsComparerInterface(ITypeSymbol type) => type.MetadataName is "IComparer`1" or "IEqualityComparer`1";
-    }
+    private static bool IsComparer(ITypeSymbol type) => type.MetadataName is "IComparer`1" or "IEqualityComparer`1";
+
+    private static bool IsReactiveVar(ITypeSymbol? type) => type?.MetadataName == "ReactiveVar`1";
+
+    /// <summary>The variables whose <c>ReactiveVar.Value</c> <paramref name="code"/> reads.</summary>
+    private static IEnumerable<ISymbol> ReactiveReads(IOperation code) => code.DescendantsAndSelf()
+        .OfType<IPropertyReferenceOperation>()
+        .Where(static read => read.Property.Name == "Value" && IsReactiveVar(read.Property.ContainingType))
+        .Select(static read => read.Instance is { } instance ? (instance is IMemberReferenceOperation member ? member.Member : Symbol(instance)) : null)
+        .OfType<ISymbol>();
 
     /// <summary>A local set once, from things that can't change or are in the input.</summary>
-    private static bool IsFixedLocal(ISymbol symbol, IOperation use, HashSet<ISymbol> known)
-    {
-        if (symbol is not ILocalSymbol ||
-            use.SemanticModel is not { } model ||
-            symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not VariableDeclaratorSyntax { Initializer.Value: { } initializer } ||
-            model.GetOperation(initializer) is not { } value ||
-            IsReassigned(symbol, use))
-        {
-            return false;
-        }
+    private static bool IsFixedLocal(ISymbol symbol, IOperation use, HashSet<ISymbol> known) =>
+        Initializer(symbol, use) is { } value &&
+        !IsReassigned(symbol, use) &&
+        !ReactiveReads(value).Any() &&
+        !Outside(value, inner => CanChange(inner) && !IsLeftAlone(inner) && !known.Contains(inner) && !IsFixedLocal(inner, use, known)).Any();
 
-        return !Outside(value, inner => CanChange(inner) && !known.Contains(inner) && !IsFixedLocal(inner, use, known)).Any();
-    }
+    private static IOperation? Initializer(ISymbol symbol, IOperation use) =>
+        symbol is ILocalSymbol && symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: { } initializer }
+            ? use.SemanticModel?.GetOperation(initializer)
+            : null;
 
     private static bool IsReassigned(ISymbol local, IOperation use)
     {

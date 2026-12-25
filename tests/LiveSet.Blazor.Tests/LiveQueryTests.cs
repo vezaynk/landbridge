@@ -585,6 +585,19 @@ public sealed class LiveQueryTests : IAsyncDisposable
     }
 
     [Fact]
+    public void AnOrderInTheInput_SortsAgainWhenItChanges()
+    {
+        _table.Upsert(new Row(1, "b"), new Row(2, "a"), new Row(3, "c"));
+        using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });
+        var ascending = LiveOrder.By((Row r) => r.Title);
+        var descending = LiveOrder.ByDescending((Row r) => r.Title);
+        LiveQuery<Row> Query(IComparer<Row> order) => binder.LiveQuery((_table, order), static x => x._table.Query(), order);
+
+        Assert.Equal(["a", "b", "c"], Query(ascending).Select(r => r.Title));
+        Assert.Equal(["c", "b", "a"], Query(descending).Select(r => r.Title));
+    }
+
+    [Fact]
     public void SameLineHooks_ThatDifferInOneArgument_AreIndependent()
     {
         using var binder = new LiveBinder(a => { a(); return Task.CompletedTask; }, () => { });

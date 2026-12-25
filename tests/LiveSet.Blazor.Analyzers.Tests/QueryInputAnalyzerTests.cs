@@ -41,6 +41,7 @@ public sealed class QueryInputAnalyzerTests
 
     [Theory]
     [InlineData("LiveQuery(this, static page => page.Todos.Where(t => t.RunId == page.RunId));", "'this'")]
+    [InlineData("var page = this; LiveQuery(page, static p => p.Todos.Where(t => t.RunId == p.RunId));", "'page'")]
     [InlineData("LiveQuery((Todos, this), static x => x.Todos.Query());", "'this'")]
     [InlineData("LiveQuery(new { Todos, Page = this }, static x => x.Todos.Query());", "'this'")]
     [InlineData("LiveQuery((Todos, _others), static x => x.Todos.Query());", "'_others'")]
@@ -56,6 +57,11 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == RunId));", "add it to the input")]
     [InlineData("var id = RunId; LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == id));", "add it to the input")]
     [InlineData("LiveQuery(Todos, static t => t.Query(), order: Descending ? LiveOrder.ByDescending((Todo t) => t.Id) : LiveOrder.By((Todo t) => t.Id));", "add it to the input")]
+    [InlineData("LiveQuery(Todos, static t => t.Query(), order: Order);", "'Order' does nothing; add it to the input")]
+    [InlineData("LiveQuery(Todos, Order);", "LiveQuery((table, Order), static x => x.table, ...)")]
+    [InlineData("var order = Descending ? LiveOrder.ByDescending((Todo t) => t.Id) : LiveOrder.By((Todo t) => t.Id); LiveQuery(Todos, order);", "(table, order)")]
+    [InlineData("LiveQuery((Todos, _search), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text.Contains(_search.Value)));", "'_search.Value' does nothing; add it to the input")]
+    [InlineData("var search = ReactiveVar(Filter.Text); LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text.Contains(search.Value)));", "(table, search.Value)")]
     [InlineData("var first = 1; if (RunId == 0) { first = 2; } LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == first));", "add it to the input")]
     [InlineData("LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Id == RunId));", "LiveQuery((table, RunId), static x => x.table, ...)")]
     public async Task OrderFromAValueOutsideTheInput_IsAWarning(string statement, string advice)
@@ -71,7 +77,9 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("var first = ReactiveVar(RunId); LiveQuery((Todos, first), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Id));")]
     [InlineData("var first = 1; LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == first));")]
     [InlineData("var order = LiveOrder.By((Todo t) => t.Id); LiveQuery(Todos, static t => t.Query(), order: order);")]
-    [InlineData("LiveQuery(Todos, static t => t.Query(), order: Order);")]
+    [InlineData("LiveQuery((Todos, Order), static x => x.Todos.Query(), order: Order);")]
+    [InlineData("LiveQuery((Todos, _search.Value), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text.Contains(_search.Value)));")]
+    [InlineData("LiveQuery<Todo> Sorted(System.Collections.Generic.IComparer<Todo> order) => LiveQuery(Todos, order); Sorted(LiveOrder.By((Todo t) => t.Id));")]
     [InlineData("LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == Fixed));")]
     public async Task OrderFromTheInputOrFixed_IsNotReported(string statement) => Assert.Empty(await AnalyzeAsync(statement));
 

@@ -288,7 +288,7 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         protected override void BuildRenderTree(RenderTreeBuilder builder)
         {
             Renders++;
-            Last = LiveQuery(Table, Order, Limit);
+            Last = LiveQuery((Table, Order), static x => x.Table, Order, Limit);
             builder.AddContent(0, string.Join(",", Last.Items.Select(r => r.Title)));
         }
     }
