@@ -179,7 +179,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
     private static void CheckReadOnce(OperationAnalysisContext context, IArgumentOperation argument, IArgumentOperation? input)
     {
         var known = input is null ? [] : Reads(input).ToArray();
-        if (Changing(argument.Value, argument, known).FirstOrDefault() is { } missing)
+        if (ChangingWithin(argument.Value, argument, known, new HashSet<ISymbol>(SymbolEqualityComparer.Default)).FirstOrDefault() is { } missing)
         {
             var advice = input is null
                 ? $"add it to an input: LiveQuery((table, {missing.Needed}), static x => x.table, ...)"
@@ -194,6 +194,49 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
         where read.CanChange && !known.Any(read.IsCoveredBy)
         where read.Needed != read.Root.Name || !(IsReactiveVar(read.Root) || IsFixedLocal(read.Root, use, known))
         select read;
+
+    /// <summary>
+    /// <see cref="Changing"/>, also inside the computed properties and methods of the component that
+    /// <paramref name="code"/> uses, as far as they are in the same file: <c>Order =&gt; _descending ? A : B</c> is about
+    /// <c>_descending</c>.
+    /// </summary>
+    private static IEnumerable<Read> ChangingWithin(IOperation code, IOperation use, Read[] known, HashSet<ISymbol> visited)
+    {
+        foreach (var read in Changing(code, use, known))
+        {
+            yield return read;
+        }
+
+        foreach (var read in Reads(code))
+        {
+            if (!known.Any(read.IsCoveredBy) && Body(read.Root, use) is { } body && visited.Add(read.Root))
+            {
+                foreach (var inner in ChangingWithin(body, use, known, visited))
+                {
+                    yield return inner;
+                }
+            }
+        }
+    }
+
+    private static IOperation? Body(ISymbol symbol, IOperation use)
+    {
+        if (symbol is not (IPropertySymbol { SetMethod: null } or IMethodSymbol { MethodKind: MethodKind.Ordinary }) ||
+            symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not { } declaration ||
+            declaration.SyntaxTree != use.Syntax.SyntaxTree)
+        {
+            return null;
+        }
+
+        SyntaxNode? body = declaration switch
+        {
+            MethodDeclarationSyntax method => (SyntaxNode?)method.ExpressionBody ?? method.Body,
+            PropertyDeclarationSyntax { ExpressionBody: { } expression } => expression,
+            PropertyDeclarationSyntax { AccessorList: { } accessors } when accessors.Accessors.FirstOrDefault() is { } getter => (SyntaxNode?)getter.ExpressionBody ?? getter.Body,
+            _ => null,
+        };
+        return body is null ? null : use.SemanticModel?.GetOperation(body);
+    }
 
     /// <summary>The locals, parameters and members of <c>this</c> that <paramref name="code"/> reads from outside itself.</summary>
     private static IEnumerable<Read> Reads(IOperation code)
@@ -214,7 +257,7 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
             }
 
             var (path, needed, canChange) = (root.Name, root.Name, CanChange(root));
-            for (var current = operation; current.Parent is IMemberReferenceOperation member and not IMethodReferenceOperation && member.Instance == current; current = member)
+            for (var member = MemberOf(operation); member is not null; member = MemberOf(member))
             {
                 path += $".{member.Member.Name}";
                 if (CanChange(member.Member))
@@ -226,6 +269,17 @@ public sealed class QueryInputAnalyzer : DiagnosticAnalyzer
             yield return new Read(root, path, needed, canChange);
         }
     }
+
+    /// <summary>The property or field read from <paramref name="value"/>: <c>.Text</c> or <c>?.Text</c>.</summary>
+    private static IMemberReferenceOperation? MemberOf(IOperation value) => value.Parent switch
+    {
+        IMethodReferenceOperation => null,
+        IMemberReferenceOperation member when member.Instance == value => member,
+        IConditionalAccessOperation access when access.Operation == value => access.WhenNotNull.DescendantsAndSelf()
+            .OfType<IMemberReferenceOperation>()
+            .FirstOrDefault(static member => member.Instance is IConditionalAccessInstanceOperation),
+        _ => null,
+    };
 
     private static bool CanChange(ISymbol symbol) => symbol switch
     {

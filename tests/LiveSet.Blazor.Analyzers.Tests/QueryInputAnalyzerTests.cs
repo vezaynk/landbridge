@@ -26,6 +26,7 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.Id > 0));", "add 'static'")]
     [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.RunId == RunId));", "pass 'RunId' in the input")]
     [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.Text == Filter.Text));", "pass 'Filter.Text' in the input")]
+    [InlineData("LiveQuery(Todos, todos => todos.Filter(t => t.Text == Maybe?.Text));", "pass 'Maybe.Text' in the input")]
     [InlineData("LiveQuery(Todos, todos => todos.Where(t => t.Text.Contains(_search.Value)));", "pass '_search' in the input")]
     [InlineData("var id = RunId; LiveQuery(0, _ => Todos.Where(t => t.RunId == id));", "pass 'Todos', 'id' in the input")]
     [InlineData("LiveQuery(Todos, delegate(ILiveTable<Todo, int> todos) { return todos.Query(); });", "add 'static'")]
@@ -66,6 +67,11 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("var search = ReactiveVar(Filter.Text); LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text.Contains(search.Value)));", "(table, search.Value)")]
     [InlineData("LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text == Filter.Text));", "(table, Filter.Text)")]
     [InlineData("LiveQuery((Todos, Filter), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Filter.Text));", "'Filter.Text' does nothing; add it to the input")]
+    [InlineData("LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text == (Maybe?.Text ?? \"\")));", "(table, Maybe.Text)")]
+    [InlineData("LiveQuery((Todos, Maybe), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Id == Maybe?.Text.Length));", "'Maybe.Text' does nothing; add it to the input")]
+    [InlineData("LiveQuery(Todos, order: CurrentOrder);", "(table, Descending)")]
+    [InlineData("LiveQuery(Todos, order: MakeOrder());", "(table, Descending)")]
+    [InlineData("LiveQuery(Todos, order: ThroughBoth());", "(table, Descending)")]
     [InlineData("var filter = Filter; LiveQuery(Todos, order: LiveOrder.By((Todo t) => t.Text == filter.Text));", "(table, filter.Text)")]
     [InlineData("LiveQuery<Todo> Sorted(System.Collections.Generic.IComparer<Todo> order) => LiveQuery(Todos, order); Sorted(LiveOrder.By((Todo t) => t.Id));", "(table, order)")]
     [InlineData("var first = 1; if (RunId == 0) { first = 2; } LiveQuery(Todos, static t => t.Query(), order: LiveOrder.By((Todo t) => t.Id == first));", "add it to the input")]
@@ -87,6 +93,10 @@ public sealed class QueryInputAnalyzerTests
     [InlineData("LiveQuery((Todos, _search.Value), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text.Contains(_search.Value)));")]
     [InlineData("LiveQuery((Todos, Filter.Text), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Filter.Text));")]
     [InlineData("LiveQuery((Todos, Filter.Text.Length), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Id == Filter.Text.Length));")]
+    [InlineData("LiveQuery((Todos, Descending), static x => x.Todos.Query(), order: CurrentOrder);")]
+    [InlineData("LiveQuery((Todos, Descending), static x => x.Todos.Query(), order: MakeOrder());")]
+    [InlineData("LiveQuery((Todos, CurrentOrder), static x => x.Todos.Query(), order: CurrentOrder);")]
+    [InlineData("LiveQuery(Todos, order: FixedOrder());")]
     [InlineData("LiveQuery((Todos, Replaced), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Replaced.Text));")]
     [InlineData("LiveQuery((Todos, Replaced.Text), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == Replaced.Text));")]
     [InlineData("var text = Filter.Text; LiveQuery((Todos, text), static x => x.Todos.Query(), order: LiveOrder.By((Todo t) => t.Text == text));")]
@@ -136,6 +146,11 @@ public sealed class QueryInputAnalyzerTests
                 public bool Descending { get; set; }
                 public System.Collections.Generic.IComparer<Todo>? Order { get; set; }
                 public FilterState Filter { get; } = new();
+                public FilterState? Maybe { get; }
+                private LiveOrder<Todo> CurrentOrder => Descending ? LiveOrder.ByDescending((Todo t) => t.Id) : LiveOrder.By((Todo t) => t.Id);
+                private LiveOrder<Todo> MakeOrder() { if (Descending) { return LiveOrder.ByDescending((Todo t) => t.Id); } return LiveOrder.By((Todo t) => t.Id); }
+                private LiveOrder<Todo> ThroughBoth() => Descending ? ThroughBoth() : CurrentOrder;
+                private LiveOrder<Todo> FixedOrder() => LiveOrder.By((Todo t) => t.Id == Fixed);
                 public Todo Replaced { get; set; } = new(0, 0, "");
                 private static LiveStream<Todo, int> StaticQuery(ILiveTable<Todo, int> todos) => todos.Query();
                 private LiveStream<Todo, int> InstanceQuery(ILiveTable<Todo, int> todos) => todos.Query();
