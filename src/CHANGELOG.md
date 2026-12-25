@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.8](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.7...nuget-v0.1.8) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **liveset:** queries take their inputs explicitly ([#487](https://github.com/vezaynk/landbridge/issues/487))
+
+### Features
+
+* **liveset:** local tables that everyone shares ([#488](https://github.com/vezaynk/landbridge/issues/488)) ([acbccbe](https://github.com/vezaynk/landbridge/commit/acbccbebdce772b04f869d20c94b3ea75981d617))
+* **liveset:** queries take their inputs explicitly ([#487](https://github.com/vezaynk/landbridge/issues/487)) ([7018e36](https://github.com/vezaynk/landbridge/commit/7018e36b6fb92510f6f529f1010a16185718230d))
+
+
+### Performance Improvements
+
+* **liveset:** compile a filter once for all users ([#489](https://github.com/vezaynk/landbridge/issues/489)) ([228288d](https://github.com/vezaynk/landbridge/commit/228288d9d122b158a2491ce5c25870ab97c2b6e6))
+
 ## [0.1.7](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.6...nuget-v0.1.7) (2026-12-24)
 
 
