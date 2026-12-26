@@ -4,7 +4,7 @@ using System.Security.Claims;
 namespace LiveSet.Sample.Client;
 
 /// <summary>
-/// Persists mutation intents and returns the Postgres txid of each write, for <c>ctx.WaitForTxAsync(txid)</c>.
+/// Persists mutation intents and returns the Postgres txid of each write, for the table's handlers to return.
 /// Blazor Server implements it by calling the database directly (it is the server); WebAssembly calls the minimal API.
 /// </summary>
 public interface ITodoApi

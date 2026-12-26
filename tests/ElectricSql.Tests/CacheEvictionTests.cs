@@ -155,6 +155,22 @@ public sealed class CacheEvictionTests
     }
 
     [Fact]
+    public async Task RetryFromTheErrorCallback_GetsANewStream()
+    {
+        await using var server = await FakeElectric.StartAsync((ctx, _) =>
+        {
+            ctx.Response.StatusCode = 400;
+            return Task.CompletedTask;
+        });
+        await using var client = server.CreateElectricClient();
+        var stream = client.GetShapeStream(Runners);
+        var retried = new TaskCompletionSource<ShapeStream>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = stream.Subscribe((_, _) => ValueTask.CompletedTask, onError: _ => retried.SetResult(client.GetShapeStream(Runners)));
+
+        Assert.NotSame(stream, await retried.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
     public async Task NullCache_KeepsStreamsForever()
     {
         await using var server = await FakeElectric.StartAsync(LiveServer);

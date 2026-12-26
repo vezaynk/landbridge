@@ -1,4 +1,5 @@
 using DynamicData.Kernel;
+using System.Runtime.CompilerServices;
 using System.Security.Claims;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -1333,6 +1334,10 @@ public interface ILiveTransactions
     /// or the single table's <c>OnBatch</c> / item handlers when only one table is mutated). Multi-table transactions
     /// over custom non-local handlers require a <paramref name="persist"/> callback.
     /// </summary>
+    /// <remarks>
+    /// A transaction id that <paramref name="persist"/> returns is ignored, since it doesn't say which table to wait on.
+    /// Use <see cref="LiveTransactionContext.WaitForTxAsync{TRow, TKey, TTxToken}"/>.
+    /// </remarks>
     LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null);
 
     /// <summary>
@@ -1446,6 +1451,43 @@ public static class LiveBatchExtensions
         }
 
         return target.ExecuteBatch(collector.Operations, persist);
+    }
+
+    /// <summary>
+    /// <inheritdoc cref="Batch{TRow, TKey}(ILiveTable{TRow, TKey}, Action{ILiveTableBatch{TRow, TKey}}, Func{BatchMutationContext{TRow, TKey}, Task})" path="/summary"/>
+    /// The transaction id <paramref name="persist"/> returns is waited for, as with
+    /// <see cref="BatchMutationContext{TRow, TKey}.WaitForTxAsync{TTxToken}"/>; <see langword="null"/> means there is nothing to wait for.
+    /// </summary>
+    [OverloadResolutionPriority(1)] // A callback that only throws fits both overloads that return an id.
+    public static LiveTransaction Batch<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        Action<ILiveTableBatch<TRow, TKey>> mutate,
+        Func<BatchMutationContext<TRow, TKey>, Task<ulong?>>? persist)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        Func<BatchMutationContext<TRow, TKey>, Task>? wait = persist is null ? null : async Task (ctx) =>
+        {
+            if (await persist(ctx).ConfigureAwait(false) is { } txid)
+            {
+                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
+            }
+        };
+        return table.Batch(mutate, wait);
+    }
+
+    /// <inheritdoc cref="Batch{TRow, TKey}(ILiveTable{TRow, TKey}, Action{ILiveTableBatch{TRow, TKey}}, Func{BatchMutationContext{TRow, TKey}, Task{ulong?}})"/>
+    public static LiveTransaction Batch<TRow, TKey>(
+        this ILiveTable<TRow, TKey> table,
+        Action<ILiveTableBatch<TRow, TKey>> mutate,
+        Func<BatchMutationContext<TRow, TKey>, Task<ulong>>? persist)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        Func<BatchMutationContext<TRow, TKey>, Task>? wait = persist is null
+            ? null
+            : async Task (ctx) => await ctx.WaitForTxAsync(await persist(ctx).ConfigureAwait(false)).ConfigureAwait(false);
+        return table.Batch(mutate, wait);
     }
 
     /// <summary>

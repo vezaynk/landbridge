@@ -240,7 +240,10 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
 - **Persistence handlers** are configured on the table (`OnInsert`, `OnUpdate`, `OnDelete`, `OnUpsert`), as in TanStack, which has no upsert. A handler
   receives a `MutationContext<TRow, TKey>` with the key, `Original` (the effective row the mutation was made against),
   `Modified` (the result at that moment) and the table's fence, performs the write and, when the source supports it,
-  awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. Returning without awaiting drops the optimistic row
+  awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. A handler, or the `persist` of `Batch`, that returns the id
+  as a `ulong` or `ulong?` gets the same wait (`null`: nothing to wait for; not in callbacks that can span tables, where an id
+  doesn't say which table to wait on); any other result is ignored, since it may be a
+  row count. Returning without either drops the optimistic row
   as soon as the handler completes (documented, same as TanStack).
 - **Missing handlers throw.** As in TanStack DB (`MissingInsertHandlerError` / `MissingUpdateHandlerError` /
   `MissingDeleteHandlerError`), a direct `Insert`, `Update`, `Delete` or `Upsert` on a table without the matching handler throws
@@ -706,7 +709,7 @@ Each table is registered with one of two `.Electric(...)` overloads; the same re
 ```csharp
 builder.Services.AddLiveSet()
     .AddTable<Project, Guid>(project => project.Id, t => t
-        .Electric(new ShapeDefinition<Project>("projects", AppJson.Default.Project)))                // fixed shape
+        .Electric("projects"))                // fixed shape
     .AddTable<Todo, Guid>(todo => todo.Id, t => t
         .Electric(context => ShapeDefinition.ForTable(
             "todos", where: "owner_id = $1", whereParams: [context.User.GetUserId().ToString()], AppJson.Default.Todo))

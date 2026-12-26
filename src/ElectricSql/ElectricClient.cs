@@ -339,8 +339,7 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
                 }
 
                 var idleFor = now - (entry.IdleSince ??= now);
-                var stoppedWithError = entry.Stream.Completion.IsCompleted && entry.Stream.Error is not null;
-                if (stoppedWithError || (_cache.EvictAfter is { } evictAfter && idleFor >= evictAfter))
+                if (entry.Stream.IsFaulted || (_cache.EvictAfter is { } evictAfter && idleFor >= evictAfter))
                 {
                     // Errored streams go at once, so the next use retries instead of getting a dead stream.
                     evicted.Add(entry);
@@ -391,7 +390,7 @@ public sealed class ElectricClient : IElectricClient, IAsyncDisposable, IDisposa
         {
             var stream = existing.Stream;
             var disposedOutside = stream.IsDisposed;
-            var deadAndIdle = stream.Completion.IsCompleted && stream.Error is not null && !IsInUse(existing);
+            var deadAndIdle = stream.IsFaulted && !IsInUse(existing);
             if (!disposedOutside && !deadAndIdle)
             {
                 Touch(existing, now);

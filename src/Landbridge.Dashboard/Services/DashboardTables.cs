@@ -240,33 +240,6 @@ public static class DashboardTables
 {
     public const string ClassifierWebhookSettingKey = "classifier_webhook_url";
 
-    public static ShapeDefinition<RunnerShapeRow> RunnersShape { get; } =
-        ShapeDefinition.ForTable("runners", typeInfo: LandbridgeJsonContext.Default.RunnerShapeRow);
-
-    public static ShapeDefinition<ScopeShapeRow> ScopesShape { get; } =
-        ShapeDefinition.ForTable("scopes", typeInfo: LandbridgeJsonContext.Default.ScopeShapeRow);
-
-    public static ShapeDefinition<SessionShapeRow> SessionsShape { get; } =
-        ShapeDefinition.ForTable("sessions", typeInfo: LandbridgeJsonContext.Default.SessionShapeRow);
-
-    public static ShapeDefinition<SessionMessageShapeRow> SessionMessagesShape { get; } =
-        ShapeDefinition.ForTable("session_messages", typeInfo: LandbridgeJsonContext.Default.SessionMessageShapeRow);
-
-    public static ShapeDefinition<AttentionItemShapeRow> OpenAttentionShape { get; } =
-        ShapeDefinition.ForTable("attention_items", where: "status = 'open'", typeInfo: LandbridgeJsonContext.Default.AttentionItemShapeRow);
-
-    public static ShapeDefinition<PreviewShapeRow> OpenPreviewsShape { get; } =
-        ShapeDefinition.ForTable("previews", where: "status = 'open'", typeInfo: LandbridgeJsonContext.Default.PreviewShapeRow);
-
-    public static ShapeDefinition<TunnelShapeRow> OpenTunnelsShape { get; } =
-        ShapeDefinition.ForTable("tunnels", where: "status = 'open'", typeInfo: LandbridgeJsonContext.Default.TunnelShapeRow);
-
-    public static ShapeDefinition<TelemetrySpanShapeRow> TelemetrySpansShape { get; } =
-        ShapeDefinition.ForTable("telemetry_spans", typeInfo: LandbridgeJsonContext.Default.TelemetrySpanShapeRow);
-
-    public static ShapeDefinition<SystemSettingShapeRow> SystemSettingsShape { get; } =
-        ShapeDefinition.ForTable("system_settings", typeInfo: LandbridgeJsonContext.Default.SystemSettingShapeRow);
-
     public static readonly LiveIndex<SessionShapeRow, Guid> SessionsById = new(static s => s.Id);
     public static readonly LiveIndex<SessionMessageShapeRow, Guid> MessagesBySession = new(static m => m.SessionId);
     public static readonly LiveIndex<TelemetrySpanShapeRow, Guid?> SpansBySession = new(static s => s.SessionId);
@@ -279,78 +252,61 @@ public static class DashboardTables
         return services.AddLiveSet()
             .AddBlazor()
             .AddTable<RunnerShapeRow, Guid>(static r => r.Id, static t => t
-                .Electric(RunnersShape)
+                .Electric("runners")
                 .OnUpdate(PersistRunnerUpdateAsync))
             .AddTable<ScopeShapeRow, Guid>(static s => s.Id, static t => t
-                .Electric(ScopesShape)
+                .Electric("scopes")
                 .OnUpdate(PersistScopeUpdateAsync))
             .AddTable<SessionShapeRow, Guid>(static s => s.Id, static t => t
-                .Electric(SessionsShape)
+                .Electric("sessions")
                 .OnUpdate(PersistSessionUpdateAsync))
             .AddTable<SessionMessageShapeRow, Guid>(static m => m.Id, static t => t
-                .Electric(SessionMessagesShape))
+                .Electric("session_messages"))
             .AddTable<AttentionItemShapeRow, Guid>(static a => a.Id, static t => t
-                .Electric(OpenAttentionShape))
+                .Electric("attention_items", where: "status = 'open'"))
             .AddTable<PreviewShapeRow, Guid>(static p => p.Id, static t => t
-                .Electric(OpenPreviewsShape))
+                .Electric("previews", where: "status = 'open'"))
             .AddTable<TunnelShapeRow, Guid>(static t => t.Id, static t => t
-                .Electric(OpenTunnelsShape))
+                .Electric("tunnels", where: "status = 'open'"))
             .AddTable<TelemetrySpanShapeRow, string>(static s => s.SpanId, static t => t
-                .Electric(TelemetrySpansShape))
+                .Electric("telemetry_spans"))
             .AddTable<SystemSettingShapeRow, string>(static s => s.Key, static t => t
-                .Electric(SystemSettingsShape)
+                .Electric("system_settings")
                 .OnInsert(PersistSettingAsync)
                 .OnUpdate(PersistSettingAsync));
     }
 
-    private static async Task PersistRunnerUpdateAsync(MutationContext<RunnerShapeRow, Guid> ctx)
+    private static async Task<ulong?> PersistRunnerUpdateAsync(MutationContext<RunnerShapeRow, Guid> ctx)
     {
         var api = ctx.Services.GetRequiredService<ServerApiClient>();
         var original = ctx.Original;
         var modified = ctx.Modified;
-        ulong? fenceTxId = null;
+        ulong? txid = null;
 
         if (original is not null && modified is not null && !string.Equals(original.Label, modified.Label, StringComparison.Ordinal))
         {
-            fenceTxId = await api.UpdateRunnerLabelAsync(ctx.Key, modified.Label, ctx.CancellationToken);
+            txid = await api.UpdateRunnerLabelAsync(ctx.Key, modified.Label, ctx.CancellationToken);
         }
 
         if (original is { Connected: true } && modified is { Connected: false })
         {
-            fenceTxId = await api.RevokeRunnerAsync(ctx.Key, ctx.CancellationToken) ?? fenceTxId;
+            txid = await api.RevokeRunnerAsync(ctx.Key, ctx.CancellationToken) ?? txid;
         }
 
-        if (fenceTxId is { } txid)
-        {
-            await ctx.WaitForTxAsync(txid);
-        }
+        return txid;
     }
 
-    private static async Task PersistScopeUpdateAsync(MutationContext<ScopeShapeRow, Guid> ctx)
-    {
-        if (ctx.Modified is { ArchivedAt: not null })
-        {
-            var api = ctx.Services.GetRequiredService<ServerApiClient>();
-            if (await api.RevokeScopeAsync(ctx.Key, ctx.CancellationToken) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid);
-            }
-        }
-    }
+    private static async Task<ulong?> PersistScopeUpdateAsync(MutationContext<ScopeShapeRow, Guid> ctx) =>
+        ctx.Modified is { ArchivedAt: not null }
+            ? await ctx.Services.GetRequiredService<ServerApiClient>().RevokeScopeAsync(ctx.Key, ctx.CancellationToken)
+            : null;
 
-    private static async Task PersistSessionUpdateAsync(MutationContext<SessionShapeRow, Guid> ctx)
-    {
-        if (ctx.Modified is { DesiredState: "stopped" })
-        {
-            var api = ctx.Services.GetRequiredService<ServerApiClient>();
-            if (await api.StopSessionAsync(ctx.Key, ctx.CancellationToken) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid);
-            }
-        }
-    }
+    private static async Task<ulong?> PersistSessionUpdateAsync(MutationContext<SessionShapeRow, Guid> ctx) =>
+        ctx.Modified is { DesiredState: "stopped" }
+            ? await ctx.Services.GetRequiredService<ServerApiClient>().StopSessionAsync(ctx.Key, ctx.CancellationToken)
+            : null;
 
-    private static async Task PersistSettingAsync(MutationContext<SystemSettingShapeRow, string> ctx)
+    private static async Task<ulong?> PersistSettingAsync(MutationContext<SystemSettingShapeRow, string> ctx)
     {
         if (!string.Equals(ctx.Key, ClassifierWebhookSettingKey, StringComparison.Ordinal))
         {
@@ -358,9 +314,6 @@ public static class DashboardTables
         }
 
         var api = ctx.Services.GetRequiredService<ServerApiClient>();
-        if (await api.UpdateClassifierWebhookAsync(ctx.Modified?.Value, ct: ctx.CancellationToken) is { } txid)
-        {
-            await ctx.WaitForTxAsync(txid);
-        }
+        return await api.UpdateClassifierWebhookAsync(ctx.Modified?.Value, ct: ctx.CancellationToken);
     }
 }

@@ -170,6 +170,18 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
         }
     }
 
+    /// <summary>Whether an error stopped the stream. True before its subscribers hear of it, unlike <see cref="Completion"/>.</summary>
+    internal bool IsFaulted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _lifecycle == StreamLifecycle.Faulted;
+            }
+        }
+    }
+
     internal bool IsDisposed
     {
         get

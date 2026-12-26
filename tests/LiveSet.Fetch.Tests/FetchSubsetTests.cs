@@ -193,8 +193,8 @@ public sealed class FetchSubsetTests
         var q1Status = Assert.Single(q1Stream.Sources);
         using var q1 = q1Stream.AsObservableCache();
 
-        // Fast subset finishes immediately while full pull is still blocked on fullPullGate!
-        await WaitUntil(() => q1Status.IsSynced && q1.Count == 1);
+        // Fast subset finishes immediately while full pull is still blocked on fullPullGate! The two start in parallel.
+        await WaitUntil(() => q1Status.IsSynced && q1.Count == 1 && Volatile.Read(ref fullCalls) > 0);
         Assert.False(table.IsSynced);
         Assert.Equal("fast-subset", q1.Lookup(1).Value.Title);
         Assert.Equal(1, Volatile.Read(ref subsetCalls));
