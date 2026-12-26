@@ -489,6 +489,7 @@ as one of those, call `WaitForTxAsync`. On a table that has no transaction ids, 
 
 Transactions, drafts, actions and paced changes can touch several tables, so an id alone doesn't say where to wait and is
 ignored there. Say which table: `await ctx.WaitForTxAsync(issues, txid)`. The analyzer in `LiveSet.Blazor` warns if you don't (`LIVESET005`).
+It also warns when a table's handler or `Batch` drops an id instead of returning it, as `async ctx => { await SaveAsync(ctx.Row); }` does.
 
 ### Upserts
 
