@@ -610,7 +610,7 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
     /// <summary>
     /// Waits until Postgres transaction <paramref name="txid"/> (for example from <c>pg_current_xact_id()</c>) is known
     /// to be committed in what has been delivered to subscribers. Evidence is either a delivered
-    /// <see cref="ChangeMessage"/> carrying the txid (up to the 256 most recent are remembered) or a full snapshot whose
+    /// <see cref="ChangeMessage"/> carrying the txid (up to the 4,096 most recent are remembered) or a full snapshot whose
     /// visibility (<c>xmin</c>/<c>xmax</c>/<c>xip_list</c>) shows the transaction had committed when it was taken. The
     /// second resolves even for a transaction that changed no row of this shape. A transaction committed after the
     /// snapshot resolves only through a change message, so its row must belong to the shape.
