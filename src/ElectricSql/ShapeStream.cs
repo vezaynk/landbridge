@@ -1027,14 +1027,14 @@ public sealed class ShapeStream : IObservable<IReadOnlyList<ShapeMessage>>, IAsy
 
     private async Task RequestLongPollAsync(Uri url, BuiltRequest request, bool live, CancellationToken requestToken, CancellationToken ct)
     {
-        var prefetched = live ? null : _prefetcher.TryTake(url);
+        var prefetched = live ? null : _prefetcher.TryTake(url, requestToken);
         if (live)
         {
             _prefetcher.Abort();
         }
 
         using var response = prefetched is not null
-            ? await prefetched.WaitAsync(requestToken).ConfigureAwait(false)
+            ? await prefetched.ConfigureAwait(false)
             : await SendAsync(url, request.Headers, HttpCompletionOption.ResponseHeadersRead, requestToken).ConfigureAwait(false);
 
         if (response.StatusCode == HttpStatusCode.Conflict)

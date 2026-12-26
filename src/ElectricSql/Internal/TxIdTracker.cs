@@ -12,7 +12,14 @@ namespace ElectricSql.Internal;
 /// </summary>
 internal sealed class TxIdTracker
 {
-    private const int MaxRememberedTxIds = 256;
+    /// <summary>
+    /// Enough for the transactions that commit between a write and the response that names it. If its id were forgotten by
+    /// then, the wait would time out and a saved change would be rolled back.
+    /// </summary>
+    internal const int MaxRememberedTxIds = 4096;
+
+    /// <summary>A seed is part of the page, so it carries only the latest.</summary>
+    private const int MaxExportedTxIds = 256;
     private const int MaxRememberedSnapshots = 8;
 
     private readonly List<SnapshotMetadata> _pendingSnapshots = [];
@@ -21,7 +28,7 @@ internal sealed class TxIdTracker
     private readonly Queue<SnapshotMetadata> _snapshots = new(MaxRememberedSnapshots);
 
     private readonly Lock _gate = new();
-    private readonly Queue<ulong> _ring = new(MaxRememberedTxIds);
+    private readonly Queue<ulong> _ring = new();
     private readonly HashSet<ulong> _seen = [];
     private readonly HashSet<ulong> _pending = [];
     private readonly List<Waiter> _waiters = [];
@@ -93,7 +100,7 @@ internal sealed class TxIdTracker
     }
 
     /// <summary>
-    /// The evidence of every published batch (remembered txids, oldest first, and snapshots), for a seed. A batch still
+    /// The evidence of the latest published batches (txids, oldest first, and snapshots), for a seed. A batch still
     /// being applied is not included.
     /// </summary>
     public (IReadOnlyList<SnapshotMetadata> Snapshots, IReadOnlyList<ulong> TxIds) Export()
@@ -101,7 +108,7 @@ internal sealed class TxIdTracker
         lock (_gate)
         {
             var snapshots = _snapshots.Concat(_stagedSnapshots).TakeLast(MaxRememberedSnapshots).ToList();
-            var txIds = _ring.Concat(_staged.Where(t => !_seen.Contains(t))).TakeLast(MaxRememberedTxIds).ToList();
+            var txIds = _ring.Concat(_staged.Where(t => !_seen.Contains(t))).TakeLast(MaxExportedTxIds).ToList();
             return (snapshots, txIds);
         }
     }

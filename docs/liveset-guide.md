@@ -909,7 +909,7 @@ It is shorter, with rules of its own (see *Call-site identity* below). The two s
 | `LiveValue(input, static x => observable, initial)` | Subscribes to any `IObservable<T>` scalar stream (counts, aggregations, `PendingCountChanged`, `ILiveContext.Context`) and exposes `Value`, `IsLoading` and `Error`. |
 | `ReactiveVar(value)` | Bridges a Blazor `[Parameter]` or component field into a stable `ReactiveVar<T>` updated automatically on each render. |
 | `PacedMutations(transactions, onMutate, persist, strategy)` | Creates a component-lifetime `LivePacedMutations<TInput>` that keeps the latest render callbacks and flushes pending edits on unmount. |
-| `TrackMutation(transaction, onError?)` | Waits for `transaction` without `async void`, storing any rollback failure on `MutationError` (`ClearMutationError()` resets it) and triggering `StateHasChanged`. |
+| `TrackMutation(transaction, onError?)` | Waits for `transaction` without `async void`, storing any rollback failure on `MutationError` (until the next `TrackMutation` or `ClearMutationError()`; another change that saves doesn't hide it) and triggering `StateHasChanged`. |
 | `ObserveStatus(table1, table2)` | Re-renders the component when `IsSynced`, `Error`, or `PendingCount` changes on tables not already observed via `LiveQuery`. |
 | `PrerenderSeed(table)` | Persists/restores synced rows across SSR prerendering and interactive startup (`OnInitialized`). |
 

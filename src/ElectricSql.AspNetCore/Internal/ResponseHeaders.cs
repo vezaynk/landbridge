@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
@@ -48,6 +49,12 @@ internal static class ResponseHeaders
             }
 
             response.Headers[name] = new StringValues([.. values]);
+        }
+
+        // Without it a shared cache may store the response anyway. A 304 updates what the browser has stored, so there it stays absent.
+        if (response.Headers.CacheControl.Count == 0 && upstream.StatusCode != HttpStatusCode.NotModified)
+        {
+            response.Headers.CacheControl = "private, no-cache";
         }
 
         response.Headers.Vary = MergeVary(upstream.Headers.Vary, vary);

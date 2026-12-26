@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using DynamicData;
 using LiveSet.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace LiveSet.Tests;
 
@@ -56,6 +57,16 @@ public sealed class ScopeGateTests
         }
 
         Assert.Equal(["next table's create"], log);
+    }
+
+    [Fact]
+    public async Task AThrowingItem_IsLogged()
+    {
+        using var log = new LogCapture();
+        var scope = new LiveScope { Log = log };
+        scope.Post(() => throw new InvalidOperationException("a bug"));
+        var (level, _, error) = await log.NextAsync();
+        Assert.Equal((LogLevel.Error, "a bug"), (level, error!.Message));
     }
 
     [Fact]

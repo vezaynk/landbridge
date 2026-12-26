@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reactive.Disposables;
 using System.Runtime.CompilerServices;
@@ -7,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using ElectricSql;
+using ElectricSql.Internal;
 
 namespace LiveSet.ElectricSql;
 
@@ -21,7 +21,11 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
-    private static readonly ConditionalWeakTable<IElectricClient, ConcurrentDictionary<(ShapeStreamOptions Options, object TypeInfo), object>> Coordinators = new();
+    /// <summary>
+    /// Weak, because a shape that depends on the user has a coordinator for each: the scopes that use one and its open stream
+    /// keep it, and after that it can go.
+    /// </summary>
+    private static readonly ConditionalWeakTable<IElectricClient, Dictionary<(ShapeStreamOptions Options, object TypeInfo), WeakReference<ElectricSubsetCoordinator<TRow, TKey>>>> Coordinators = new();
     private static readonly SyncBatch<TRow, TKey> ReadyEmptyBatch = new([], [], IsReset: true, IsSynced: true);
 
     private readonly IElectricClient _client;
@@ -112,10 +116,36 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
         // Rows come from subset snapshots taken after the stream is live, so the log's history would only be downloaded and
         // thrown away. Start at its end.
         var changesOnly = baseOptions with { Log = LogMode.ChangesOnly, Offset = Offset.Now, Handle = null };
-        var map = Coordinators.GetValue(client, static _ => new ConcurrentDictionary<(ShapeStreamOptions, object), object>());
-        return (ElectricSubsetCoordinator<TRow, TKey>)map.GetOrAdd(
-            (changesOnly, typeInfo),
-            _ => new ElectricSubsetCoordinator<TRow, TKey>(client, changesOnly, typeInfo, keySelector, timeProvider ?? TimeProvider.System));
+        var map = Coordinators.GetValue(client, static _ => []);
+        lock (map)
+        {
+            if (map.TryGetValue((changesOnly, typeInfo), out var known) && known.TryGetTarget(out var coordinator))
+            {
+                return coordinator;
+            }
+
+            foreach (var (key, reference) in map)
+            {
+                if (!reference.TryGetTarget(out _))
+                {
+                    map.Remove(key);
+                }
+            }
+
+            coordinator = new ElectricSubsetCoordinator<TRow, TKey>(client, changesOnly, typeInfo, keySelector, timeProvider ?? TimeProvider.System);
+            map[(changesOnly, typeInfo)] = new(coordinator);
+            return coordinator;
+        }
+    }
+
+    /// <summary>How many coordinators are remembered for <paramref name="client"/>. For tests.</summary>
+    internal static int CountFor(IElectricClient client)
+    {
+        var map = Coordinators.GetValue(client, static _ => []);
+        lock (map)
+        {
+            return map.Count;
+        }
     }
 
     public bool IsDeliveringOrSeen(ulong txid) => _txIds.IsStagedOrCommitted(txid);
@@ -1714,10 +1744,8 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     private sealed class CoordinatorTxIdTracker
     {
-        private const int MaxRememberedTxIds = 256;
-
         private readonly Lock _gate = new();
-        private readonly Queue<ulong> _ring = new(MaxRememberedTxIds);
+        private readonly Queue<ulong> _ring = new();
         private readonly HashSet<ulong> _seen = [];
         private readonly HashSet<ulong> _pending = [];
         private readonly List<ulong> _staged = [];
@@ -1931,7 +1959,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                 return;
             }
 
-            if (_ring.Count >= MaxRememberedTxIds)
+            if (_ring.Count >= TxIdTracker.MaxRememberedTxIds)
             {
                 var oldest = _ring.Dequeue();
                 _seen.Remove(oldest);

@@ -32,7 +32,7 @@ namespace LiveSet;
 /// disposal) also runs on a thread-pool turn after <see cref="Post"/> has returned to the source.
 /// </para>
 /// <para>
-/// Work items must not throw. If one does, the scope contains it: the item is dropped, the rest of the queue still runs,
+/// Work items must not throw. If one does, the scope contains it: the item is logged and dropped, the rest of the queue still runs,
 /// and nothing reaches the thread that posted it (a source delivering to other scopes).
 /// </para>
 /// </remarks>
@@ -202,7 +202,7 @@ internal sealed class LiveScope
         return work;
     }
 
-    private static void RunAfterExit(List<Action>? work)
+    private void RunAfterExit(List<Action>? work)
     {
         if (work is null)
         {
@@ -268,23 +268,24 @@ internal sealed class LiveScope
                     Volatile.Write(ref scope._turnScheduled, 0);
                 }
 
-                RunAfterExit(afterExit);
+                scope.RunAfterExit(afterExit);
                 scope.DrainIfFree();
             },
             (this, afterExit),
             preferLocal: false);
     }
 
-    // A work item must not throw. If one does, drop it: never strand the rest of the queue or the after-exit list, and
+    // A work item must not throw. If one does, log and drop it: never strand the rest of the queue or the after-exit list, and
     // never let it reach a source that is delivering to other scopes.
-    private static void RunContained(Action work)
+    private void RunContained(Action work)
     {
         try
         {
             work();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            LiveSetLog.WorkFailed(Log, ex);
         }
     }
 

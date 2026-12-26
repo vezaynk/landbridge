@@ -192,35 +192,37 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         var renders = 0;
         using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => renders++);
 
-        // 1. Slow failure followed by synchronous/immediate success -> older failure must NOT resurrect MutationError.
+        async Task Shows(string message)
+        {
+            for (var i = 0; i < 100 && binder.MutationError?.Message != message; i++)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal(message, binder.MutationError?.Message);
+        }
+
+        // 1. A slow failure shows although a newer change was saved first: its row has just disappeared.
         gates[1] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         binder.TrackMutation(table.Insert(new Row(1, "fail:first")));
         binder.TrackMutation(table.Insert(new Row(2, "ok-immediate")));
         gates[1].SetResult();
-        await Task.Delay(30);
-        Assert.Null(binder.MutationError);
+        await Shows("fail:first");
 
-        // 2. Earlier failure settles while newer success is still in flight -> newer success clears the error on completion.
+        // 2. A newer change that saves afterwards doesn't hide the error. The next tracked change does.
         gates[3] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         gates[4] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         binder.TrackMutation(table.Insert(new Row(3, "fail:transient")));
-        binder.TrackMutation(table.Insert(new Row(4, "ok-slow")));
+        var slow = table.Insert(new Row(4, "ok-slow"));
+        binder.TrackMutation(slow);
+        Assert.Null(binder.MutationError);
 
         gates[3].SetResult();
-        for (var i = 0; i < 100 && binder.MutationError is null; i++)
-        {
-            await Task.Delay(10);
-        }
-
-        Assert.Equal("fail:transient", binder.MutationError?.Message);
-
+        await Shows("fail:transient");
         gates[4].SetResult();
-        for (var i = 0; i < 100 && binder.MutationError is not null; i++)
-        {
-            await Task.Delay(10);
-        }
-
-        Assert.Null(binder.MutationError);
+        await slow;
+        await Task.Delay(30);
+        Assert.Equal("fail:transient", binder.MutationError?.Message);
 
         // 3. Two failures finishing out of order -> newer fault is preserved, and throwing onError still triggers render.
         gates[5] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -241,6 +243,14 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
         gates[5].SetResult();
         await Task.Delay(30);
         Assert.Equal("fail:newer", binder.MutationError?.Message);
+
+        // An error from before the clear stays away.
+        gates[8] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        binder.TrackMutation(table.Insert(new Row(8, "fail:cleared")));
+        binder.ClearMutationError();
+        gates[8].SetResult();
+        await Task.Delay(30);
+        Assert.Null(binder.MutationError);
 
         // 4. OperationCanceledException (e.g. table disposal canceling in-flight save) does not become MutationError.
         binder.ClearMutationError();

@@ -653,6 +653,11 @@ public sealed class ShapeProxyTests
 
         Assert.Equal(HttpStatusCode.NotModified, response.StatusCode);
         Assert.Equal("\"e1\"", response.Headers.ETag?.Tag);
+
+        // It would replace that of the stored response.
+        Assert.Null(response.Headers.CacheControl);
+        var full = await browser.GetAsync(ProxyFixture.Query(Sessions.Options));
+        Assert.Equal("no-cache, private", full.Headers.CacheControl!.ToString());
     }
 
     [Theory]

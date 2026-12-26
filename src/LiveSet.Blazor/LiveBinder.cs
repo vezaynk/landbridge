@@ -38,7 +38,8 @@ public sealed partial class LiveBinder : IDisposable
     private readonly Dictionary<HookSlot, IDisposable> _vars = [];
     private readonly Dictionary<ILiveStatus, StatusBinding> _statuses = new(ReferenceEqualityComparer.Instance);
     private long _mutationSeq;
-    private long _settledMutationSeq;
+    private long _clearedMutationSeq;
+    private long _mutationErrorSeq;
     private bool _disposed;
 
     /// <summary>Creates a binder for one component.</summary>
@@ -61,13 +62,17 @@ public sealed partial class LiveBinder : IDisposable
     internal const string ValueNeedsInput =
         "Pass what the value uses, then a static lambda that builds it: LiveValue(Todos, static todos => todos.Connect().Count(), 0). The value is rebuilt when an input changes.";
 
-    /// <summary>The error from the most recent faulted mutation passed to <see cref="TrackMutation"/>, or <see langword="null"/>.</summary>
+    /// <summary>
+    /// The error of the newest mutation passed to <see cref="TrackMutation"/> that failed, or <see langword="null"/>. It stays
+    /// until the next <see cref="TrackMutation"/> or <see cref="ClearMutationError"/>: another mutation that saves doesn't
+    /// hide it, since it may be about something else.
+    /// </summary>
     public Exception? MutationError { get; private set; }
 
     /// <summary>Clears <see cref="MutationError"/> and ignores completions from earlier in-flight mutations.</summary>
     public void ClearMutationError()
     {
-        _settledMutationSeq = ++_mutationSeq;
+        _clearedMutationSeq = _mutationSeq;
         MutationError = null;
     }
 
@@ -441,7 +446,6 @@ public sealed partial class LiveBinder : IDisposable
         MutationError = null;
         if (transaction.State == LiveTransactionState.Completed)
         {
-            _settledMutationSeq = seq;
             return;
         }
 
@@ -510,31 +514,6 @@ public sealed partial class LiveBinder : IDisposable
         try
         {
             await persisted.ConfigureAwait(false);
-            if (_disposed)
-            {
-                return;
-            }
-
-            try
-            {
-                await _invokeAsync(() =>
-                {
-                    if (_disposed || seq <= _settledMutationSeq)
-                    {
-                        return;
-                    }
-
-                    _settledMutationSeq = seq;
-                    if (MutationError is not null)
-                    {
-                        MutationError = null;
-                        RenderSafe();
-                    }
-                }).ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException)
-            {
-            }
         }
 #pragma warning disable CA1031 // Surfaced through MutationError and optional callback on the component's dispatcher.
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -554,9 +533,9 @@ public sealed partial class LiveBinder : IDisposable
                         return;
                     }
 
-                    if (seq > _settledMutationSeq)
+                    if (seq > _clearedMutationSeq && (MutationError is null || seq > _mutationErrorSeq))
                     {
-                        _settledMutationSeq = seq;
+                        _mutationErrorSeq = seq;
                         MutationError = ex;
                         RenderSafe();
                     }
