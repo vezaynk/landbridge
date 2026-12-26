@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace ElectricSql.Internal;
 
 /// <summary>
@@ -190,21 +192,29 @@ internal static class QueryString
     public static SortedDictionary<string, string> Parse(string query)
     {
         var result = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var (name, value) in Pairs(query))
         {
-            var eq = part.IndexOf('=', StringComparison.Ordinal);
-            var key = Uri.UnescapeDataString(eq < 0 ? part : part[..eq]);
-            result[key] = eq < 0 ? "" : Uri.UnescapeDataString(part[(eq + 1)..].Replace('+', ' '));
+            result[name] = value;
         }
 
         return result;
     }
 
-    /// <summary>Query parameters whose values are credentials. Matches what Electric itself redacts in its logs.</summary>
-    private static readonly HashSet<string> SensitiveParameters = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>Every name and value in order, repeated names included. A <c>+</c> is a space in both.</summary>
+    public static IEnumerable<(string Name, string Value)> Pairs(string query)
     {
-        "secret", "api_secret", "token", "access_token", "api_key", "password",
-    };
+        foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = part.IndexOf('=', StringComparison.Ordinal);
+            yield return (Unescape(eq < 0 ? part : part[..eq]), eq < 0 ? "" : Unescape(part[(eq + 1)..]));
+        }
+
+        static string Unescape(string text) => Uri.UnescapeDataString(text.Replace('+', ' '));
+    }
+
+    /// <summary>Query parameters whose values are credentials. Matches what Electric itself redacts in its logs.</summary>
+    public static readonly FrozenSet<string> SensitiveParameters =
+        new[] { "secret", "api_secret", "token", "access_token", "api_key", "password" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The URL with credential values replaced, for exception messages and logs.</summary>
     public static Uri Redact(Uri url)

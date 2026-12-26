@@ -44,7 +44,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     private readonly HashSet<string> _deletedDuringLoads = new(StringComparer.Ordinal);
     private readonly HashSet<SubsetSlot> _dirtySlots = new(ReferenceEqualityComparer.Instance);
     private readonly List<(string Key, ChangeOperation Op, bool HasRow, TRow? Row, bool HasPrevious, TRow? Previous)> _pendingChanges = [];
-    private readonly CoordinatorTxIdTracker _txIds = new();
+    private readonly TxIdTracker _txIds = new();
 
     private abstract record StreamAttachmentState
     {
@@ -295,7 +295,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
                                 continue;
                             }
 
-                            CoordinatorTxIdTracker.ReadTxIds(change, txIds);
+                            TxIdTracker.ReadTxIds(change, txIds);
                         }
                         else if (message is ControlMessage { Control: ControlMessage.UpToDate })
                         {
@@ -584,7 +584,7 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
     {
         lock (_gate)
         {
-            CoordinatorTxIdTracker.ReadTxIds(change, _coveredTxIds);
+            TxIdTracker.ReadTxIds(change, _coveredTxIds);
         }
     }
 
@@ -1523,25 +1523,19 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
     private bool TryMerge(TRow existing, JsonObject delta, out TRow mergedRow)
     {
+        JsonObject merged;
         try
         {
-            if (JsonSerializer.SerializeToNode(existing, _typeInfo) is JsonObject node)
-            {
-                foreach (var (column, val) in delta)
-                {
-                    node[column] = val?.DeepClone();
-                }
-
-                return TryDeserialize(node, out mergedRow);
-            }
+            merged = RowJson.Merge(existing, delta, _typeInfo);
         }
 #pragma warning disable CA1031
         catch (Exception)
 #pragma warning restore CA1031
         {
+            merged = delta;
         }
 
-        return TryDeserialize(delta, out mergedRow);
+        return TryDeserialize(merged, out mergedRow);
     }
 
     private void OnStreamError(Exception error)
@@ -1739,258 +1733,6 @@ internal sealed class ElectricSubsetCoordinator<TRow, TKey>
 
         public void OnCompleted()
         {
-        }
-    }
-
-    private sealed class CoordinatorTxIdTracker
-    {
-        private readonly Lock _gate = new();
-        private readonly Queue<ulong> _ring = new();
-        private readonly HashSet<ulong> _seen = [];
-        private readonly HashSet<ulong> _pending = [];
-        private readonly List<ulong> _staged = [];
-        private readonly List<(ulong TxId, TaskCompletionSource Tcs)> _waiters = [];
-        private Exception? _error;
-
-        public void ResetError()
-        {
-            lock (_gate)
-            {
-                _error = null;
-            }
-        }
-
-        public void ResetAll()
-        {
-            lock (_gate)
-            {
-                _pending.Clear();
-                _staged.Clear();
-                _seen.Clear();
-                _ring.Clear();
-            }
-        }
-
-        public static void ReadTxIds(ChangeMessage change, HashSet<ulong> into)
-        {
-            if (change.Headers["txids"] is not JsonArray array)
-            {
-                return;
-            }
-
-            foreach (var item in array)
-            {
-                if (TryReadU64(item, out var txid))
-                {
-                    into.Add(txid);
-                }
-            }
-        }
-
-        public void RecordPending(ChangeMessage change)
-        {
-            lock (_gate)
-            {
-                ReadTxIds(change, _pending);
-            }
-        }
-
-        /// <summary>Marks <paramref name="txids"/> as synced now, leaving a batch in progress alone.</summary>
-        public void Commit(ulong[] txids)
-        {
-            List<TaskCompletionSource>? ready;
-            lock (_gate)
-            {
-                foreach (var txid in txids)
-                {
-                    RememberLocked(txid);
-                }
-
-                ready = TakeReadyLocked();
-            }
-
-            foreach (var tcs in ready ?? [])
-            {
-                tcs.TrySetResult();
-            }
-        }
-
-        private List<TaskCompletionSource>? TakeReadyLocked()
-        {
-            List<TaskCompletionSource>? ready = null;
-            for (var i = _waiters.Count - 1; i >= 0; i--)
-            {
-                if (_seen.Contains(_waiters[i].TxId))
-                {
-                    (ready ??= []).Add(_waiters[i].Tcs);
-                    _waiters.RemoveAt(i);
-                }
-            }
-
-            return ready;
-        }
-
-        public void Stage()
-        {
-            lock (_gate)
-            {
-                _staged.AddRange(_pending);
-                _pending.Clear();
-            }
-        }
-
-        public bool IsStagedOrCommitted(ulong txid)
-        {
-            lock (_gate)
-            {
-                return _seen.Contains(txid) || _staged.Contains(txid);
-            }
-        }
-
-        public void CommitBatch()
-        {
-            List<TaskCompletionSource>? ready = null;
-            lock (_gate)
-            {
-                foreach (var txid in _staged)
-                {
-                    RememberLocked(txid);
-                }
-
-                foreach (var txid in _pending)
-                {
-                    RememberLocked(txid);
-                }
-
-                _staged.Clear();
-                _pending.Clear();
-
-                ready = TakeReadyLocked();
-            }
-
-            if (ready is not null)
-            {
-                foreach (var tcs in ready)
-                {
-                    tcs.TrySetResult();
-                }
-            }
-        }
-
-        public void Fail(Exception error)
-        {
-            TaskCompletionSource[] waiters;
-            lock (_gate)
-            {
-                _error = error;
-                waiters = [.. _waiters.Select(static w => w.Tcs)];
-                _waiters.Clear();
-            }
-
-            foreach (var tcs in waiters)
-            {
-                tcs.TrySetException(error);
-            }
-        }
-
-        public void Complete() =>
-            Fail(new InvalidOperationException("The shape stream stopped before the awaited transaction id arrived."));
-
-        public async Task WaitAsync(ulong txid, Func<IDisposable> retain, CancellationToken ct)
-        {
-            ct.ThrowIfCancellationRequested();
-            TaskCompletionSource tcs;
-            (ulong TxId, TaskCompletionSource Tcs) entry;
-
-            lock (_gate)
-            {
-                if (_error is not null)
-                {
-                    ExceptionDispatchInfo.Capture(_error).Throw();
-                }
-
-                if (_seen.Contains(txid))
-                {
-                    return;
-                }
-
-                tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                entry = (txid, tcs);
-                _waiters.Add(entry);
-            }
-
-            using var hold = retain();
-            lock (_gate)
-            {
-                if (_error is not null)
-                {
-                    _waiters.Remove(entry);
-                    ExceptionDispatchInfo.Capture(_error).Throw();
-                }
-
-                if (_seen.Contains(txid))
-                {
-                    _waiters.Remove(entry);
-                    return;
-                }
-            }
-
-            using var reg = ct.Register(() =>
-            {
-                bool removed;
-                lock (_gate)
-                {
-                    removed = _waiters.Remove(entry);
-                }
-
-                if (removed)
-                {
-                    tcs.TrySetCanceled(ct);
-                }
-            });
-
-            await tcs.Task.ConfigureAwait(false);
-        }
-
-        private void RememberLocked(ulong txid)
-        {
-            if (!_seen.Add(txid))
-            {
-                return;
-            }
-
-            if (_ring.Count >= TxIdTracker.MaxRememberedTxIds)
-            {
-                var oldest = _ring.Dequeue();
-                _seen.Remove(oldest);
-            }
-
-            _ring.Enqueue(txid);
-        }
-
-        private static bool TryReadU64(JsonNode? node, out ulong value)
-        {
-            if (node is JsonValue v)
-            {
-                if (v.TryGetValue<ulong>(out value))
-                {
-                    return true;
-                }
-
-                if (v.TryGetValue<long>(out var signed) && signed >= 0)
-                {
-                    value = (ulong)signed;
-                    return true;
-                }
-
-                if (v.TryGetValue<string>(out var text) && ulong.TryParse(text, CultureInfo.InvariantCulture, out value))
-                {
-                    return true;
-                }
-            }
-
-            value = 0;
-            return false;
         }
     }
 }

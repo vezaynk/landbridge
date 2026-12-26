@@ -238,7 +238,7 @@ internal static class ElectricSubsetTranslator
 
         // Non-ASCII case folding and ICU culture-sensitive comparisons (soft hyphens, ligatures) can differ from Postgres
         // C/ICU collations. Broaden conservatively whenever non-printable-ASCII characters appear in those modes.
-        if ((ignoreCase || cultureSensitive) && !IsPrintableAscii(str.Value))
+        if ((ignoreCase || cultureSensitive) && !RemoteFilterValues.IsPrintableAscii(str.Value))
         {
             return (null, false);
         }
@@ -281,20 +281,6 @@ internal static class ElectricSubsetTranslator
     {
         parameters.Add(value);
         return SubsetExpression.Param(parameters.Count);
-    }
-
-    private static bool IsPrintableAscii(string value)
-    {
-        for (var i = 0; i < value.Length; i++)
-        {
-            var c = value[i];
-            if (c is < ' ' or > '~')
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private static string EscapeLike(string value)

@@ -477,7 +477,7 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
                         return false;
                     }
 
-                    var row = existed ? Merge(previous!, change.Value) : Deserialize(change.Value);
+                    var row = Deserialize(existed ? RowJson.Merge(previous!, change.Value, _typeInfo) : change.Value);
                     _rows[key] = row;
                     _pendingChanges.Add(new(ChangeOperation.Update, key, row, previous));
                     return true;
@@ -512,21 +512,6 @@ public sealed class Shape<TRow> : IObservable<ShapeState<TRow>>, IDisposable
 
     private TRow Deserialize(JsonObject value) =>
         value.Deserialize(_typeInfo) ?? throw new JsonException($"Row deserialized to null.");
-
-    private TRow Merge(TRow existing, JsonObject delta)
-    {
-        if (JsonSerializer.SerializeToNode(existing, _typeInfo) is not JsonObject merged)
-        {
-            return Deserialize(delta);
-        }
-
-        foreach (var (column, value) in delta)
-        {
-            merged[column] = value?.DeepClone();
-        }
-
-        return Deserialize(merged);
-    }
 
     /// <summary>Builds and stores the next state from pending changes. Call under <c>_gate</c>.</summary>
     private ShapeState<TRow> CommitState()

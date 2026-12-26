@@ -130,7 +130,9 @@ public sealed record ShapeStreamOptions
     /// How long a live request (or an SSE connection with no data, including keep-alives) may hang before it is
     /// aborted and reconnected. Default 45 seconds. <see cref="Timeout.InfiniteTimeSpan"/> disables the watchdog.
     /// </summary>
-    public TimeSpan LiveRequestTimeout { get; init; } = TimeSpan.FromSeconds(45);
+    public TimeSpan LiveRequestTimeout { get; init; } = DefaultLiveRequestTimeout;
+
+    internal static readonly TimeSpan DefaultLiveRequestTimeout = TimeSpan.FromSeconds(45);
 
     /// <summary>Retry timing for transient failures (network errors, 5xx, 429). <see langword="null"/> uses the client default.</summary>
     public BackoffOptions? Backoff { get; init; }

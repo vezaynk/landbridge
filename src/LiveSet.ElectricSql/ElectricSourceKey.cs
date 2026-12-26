@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using ElectricSql;
+using ElectricSql.Internal;
 
 namespace LiveSet.ElectricSql;
 
@@ -107,7 +108,7 @@ internal static class ElectricSourceKey
             Add("url", Escape(path));
             if (rawQuery.Length > 0)
             {
-                Add("urlQuery", List(ParseQuery(rawQuery)
+                Add("urlQuery", List(QueryString.Pairs(rawQuery)
                     .OrderBy(p => p.Name, StringComparer.Ordinal)
                     .ThenBy(p => p.Value, StringComparer.Ordinal)
                     .Select(p => ReducedEntry(p.Name, p.Value))
@@ -184,7 +185,7 @@ internal static class ElectricSourceKey
             Add("sse", "true");
         }
 
-        if (options.LiveRequestTimeout != TimeSpan.FromSeconds(45))
+        if (options.LiveRequestTimeout != ShapeStreamOptions.DefaultLiveRequestTimeout)
         {
             Add("liveTimeout", options.LiveRequestTimeout.Ticks.ToString(CultureInfo.InvariantCulture));
         }
@@ -257,13 +258,9 @@ internal static class ElectricSourceKey
         }
     }
 
-    /// <summary>Query parameter names whose values are credentials (the list ElectricSql redacts in its logs).</summary>
-    private static readonly FrozenSet<string> SecretParameters =
-        new[] { "secret", "api_secret", "token", "access_token", "api_key", "password" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-
     /// <summary><c>name:!</c> for a credential name (value omitted), otherwise <c>name:#</c> plus a truncated SHA-256 of the value.</summary>
     private static string ReducedEntry(string name, string value) =>
-        Escape(name) + (SecretParameters.Contains(name) ? ":!" : ":#" + Hash(value));
+        Escape(name) + (QueryString.SensitiveParameters.Contains(name) ? ":!" : ":#" + Hash(value));
 
     private static string Hash(string value)
     {
@@ -287,27 +284,6 @@ internal static class ElectricSourceKey
                 ArrayPool<byte>.Shared.Return(rented, clearArray: true);
             }
         }
-    }
-
-    private static List<(string Name, string Value)> ParseQuery(string query)
-    {
-        var results = new List<(string Name, string Value)>();
-        var raw = query.AsSpan();
-        foreach (var range in raw.Split('&'))
-        {
-            var part = raw[range];
-            if (part.IsEmpty)
-            {
-                continue;
-            }
-
-            var eq = part.IndexOf('=');
-            var name = Uri.UnescapeDataString((eq < 0 ? part : part[..eq]).ToString().Replace('+', ' '));
-            var value = eq < 0 ? string.Empty : Uri.UnescapeDataString(part[(eq + 1)..].ToString().Replace('+', ' '));
-            results.Add((name, value));
-        }
-
-        return results;
     }
 
     // EscapeDataString escapes every reserved character, including '&', '=', ',', '[', ']', ':' and '*'.

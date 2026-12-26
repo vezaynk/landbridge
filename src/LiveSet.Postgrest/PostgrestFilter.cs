@@ -312,7 +312,7 @@ internal static class PostgrestFilter
         var ordinal = node.Comparison is StringComparison.Ordinal or StringComparison.OrdinalIgnoreCase;
 
         // Outside ASCII, case folding and culture rules differ between .NET and the database's collation.
-        if (((ignoreCase || !ordinal) && !IsPrintableAscii(node.Value)) || !IsSendable(node.Value))
+        if (((ignoreCase || !ordinal) && !RemoteFilterValues.IsPrintableAscii(node.Value)) || !IsSendable(node.Value))
         {
             return Rendered.Everything;
         }
@@ -392,7 +392,7 @@ internal static class PostgrestFilter
                 text = time.ToString("HH:mm:ss.ffffff", CultureInfo.InvariantCulture);
                 return true;
             case Enum e:
-                return TryFormatEnum(column, e, contract, out text, out isEnumName);
+                return contract is not null && RemoteFilterValues.TryFormatEnum(contract, column, e, out text, out isEnumName);
             case float or double or Half:
                 var number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
                 text = ((IFormattable)value).ToString("R", CultureInfo.InvariantCulture);
@@ -412,40 +412,6 @@ internal static class PostgrestFilter
         return value.AddTicks(-rest);
     }
 
-    /// <summary>The column holds what the row's JSON contract reads, so an enum is sent as that contract writes it.</summary>
-    private static bool TryFormatEnum(string column, Enum value, JsonTypeInfo? contract, out string text, out bool isName)
-    {
-        text = string.Empty;
-        isName = false;
-        if (contract is null)
-        {
-            return false;
-        }
-
-        try
-        {
-            var options = contract.Options;
-            foreach (var property in contract.Properties)
-            {
-                if (property.CustomConverter is { } converter && string.Equals(property.Name, column, StringComparison.Ordinal))
-                {
-                    options = new JsonSerializerOptions(options);
-                    options.Converters.Insert(0, converter);
-                    break;
-                }
-            }
-
-            var json = JsonSerializer.SerializeToElement(value, options.GetTypeInfo(value.GetType()));
-            isName = json.ValueKind == JsonValueKind.String;
-            text = isName ? json.GetString()! : json.GetRawText();
-            return isName || json.ValueKind == JsonValueKind.Number;
-        }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException or JsonException)
-        {
-            return false;
-        }
-    }
-
     /// <summary>Postgres text has no NUL (PostgREST drops it), and half a surrogate pair can't be encoded.</summary>
     private static bool IsSendable(string value)
     {
@@ -457,19 +423,6 @@ internal static class PostgrestFilter
             }
 
             if (char.IsSurrogate(value[i]) && (!char.IsHighSurrogate(value[i]) || i + 1 >= value.Length || !char.IsLowSurrogate(value[++i])))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool IsPrintableAscii(string value)
-    {
-        foreach (var c in value)
-        {
-            if (c is < ' ' or > '~')
             {
                 return false;
             }

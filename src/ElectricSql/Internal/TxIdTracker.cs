@@ -36,19 +36,25 @@ internal sealed class TxIdTracker
 
     public void RecordPending(ChangeMessage change)
     {
-        if (change.Headers["txids"] is not JsonArray array || array.Count == 0)
+        lock (_gate)
+        {
+            ReadTxIds(change, _pending);
+        }
+    }
+
+    /// <summary>Adds the transaction ids <paramref name="change"/> names to <paramref name="into"/>.</summary>
+    public static void ReadTxIds(ChangeMessage change, HashSet<ulong> into)
+    {
+        if (change.Headers["txids"] is not JsonArray array)
         {
             return;
         }
 
-        lock (_gate)
+        foreach (var item in array)
         {
-            foreach (var item in array)
+            if (TryReadU64(item, out var txid))
             {
-                if (TryReadU64(item, out var txid))
-                {
-                    _pending.Add(txid);
-                }
+                into.Add(txid);
             }
         }
     }
@@ -135,6 +141,15 @@ internal sealed class TxIdTracker
         }
     }
 
+    /// <summary>Lets waits start again after <see cref="Fail"/> or <see cref="Complete"/>, for an owner that reconnects.</summary>
+    public void ResetError()
+    {
+        lock (_gate)
+        {
+            _error = null;
+        }
+    }
+
     public void ResetAll()
     {
         lock (_gate)
@@ -149,9 +164,26 @@ internal sealed class TxIdTracker
         }
     }
 
+    /// <summary>Marks <paramref name="txIds"/> as synced now, leaving a batch in progress alone.</summary>
+    public void Commit(ReadOnlySpan<ulong> txIds)
+    {
+        List<TaskCompletionSource>? resolved;
+        lock (_gate)
+        {
+            foreach (var txid in txIds)
+            {
+                Remember(txid);
+            }
+
+            resolved = TakeResolved();
+        }
+
+        Resolve(resolved);
+    }
+
     public void CommitBatch()
     {
-        List<TaskCompletionSource>? resolved = null;
+        List<TaskCompletionSource>? resolved;
         lock (_gate)
         {
             foreach (var txid in _staged.Concat(_pending))
@@ -173,28 +205,34 @@ internal sealed class TxIdTracker
 
             _stagedSnapshots.Clear();
             _pendingSnapshots.Clear();
-            if (_waiters.Count == 0)
-            {
-                return;
-            }
+            resolved = TakeResolved();
+        }
 
-            for (var i = _waiters.Count - 1; i >= 0; i--)
+        Resolve(resolved);
+    }
+
+    /// <summary>Removes the waiters whose transaction is committed. Call under <c>_gate</c>.</summary>
+    private List<TaskCompletionSource>? TakeResolved()
+    {
+        List<TaskCompletionSource>? resolved = null;
+        for (var i = _waiters.Count - 1; i >= 0; i--)
+        {
+            var waiter = _waiters[i];
+            if (IsCommitted(waiter.TxId))
             {
-                var waiter = _waiters[i];
-                if (IsCommitted(waiter.TxId))
-                {
-                    _waiters.RemoveAt(i);
-                    (resolved ??= []).Add(waiter.Tcs);
-                }
+                _waiters.RemoveAt(i);
+                (resolved ??= []).Add(waiter.Tcs);
             }
         }
 
-        if (resolved is not null)
+        return resolved;
+    }
+
+    private static void Resolve(List<TaskCompletionSource>? resolved)
+    {
+        foreach (var tcs in resolved ?? [])
         {
-            foreach (var tcs in resolved)
-            {
-                tcs.TrySetResult();
-            }
+            tcs.TrySetResult();
         }
     }
 
