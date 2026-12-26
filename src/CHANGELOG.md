@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.12](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.11...nuget-v0.1.12) (2026-12-26)
+
+
+### Bug Fixes
+
+* **liveset:** hold server copies once, keep Min and Max on a real value, warn about ignored txids ([#502](https://github.com/vezaynk/landbridge/issues/502)) ([47c3dc7](https://github.com/vezaynk/landbridge/commit/47c3dc7dbf917871f15924d6e6ddb69092d7cd72))
+
 ## [0.1.11](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.10...nuget-v0.1.11) (2026-12-26)
 
 
