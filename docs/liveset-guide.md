@@ -318,7 +318,9 @@ var projects = LiveQuery(
 - Unsaved changes count, and stop counting if they are rolled back.
 - The result is a query like any other: `Where` keeps some groups, and joins work (`.LeftJoin(projects, p => p.ProjectId, ...)`). Make the item a record, so that a group whose totals stay the same doesn't render again.
 - On an `.OnDemand()` table it loads every row that the query before it asks for, since a total of the loaded rows only would be wrong: `issues.Where(i => i.ProjectId == id).GroupBy(...)` loads that project's issues. For totals over a very large table, let the server count.
-- `Min` and `Max` leave out nulls. They take a comparer; if it treats different values as equal, such as "a" and "A", the total can be any of them. `Sum` and `Average` take whole numbers and `decimal`; convert a `double`, whose rounding errors would add up as rows come and go.
+- Totals leave out nulls. If a group has nothing else, `Sum` is 0 and the others are null.
+- `Min` and `Max` take a comparer. If it treats different values as equal, such as "a" and "A", the total is one that a row has.
+- `Sum` and `Average` take whole numbers and `decimal`; convert a `double`, whose rounding errors would add up as rows come and go.
 
 For anything else, DynamicData's operators work too (see the end of this section).
 
@@ -486,7 +488,7 @@ Any other result is ignored, because an `int` or `long` may be a row count (`Sav
 as one of those, call `WaitForTxAsync`. On a table that has no transaction ids, such as `Fetch`, returning one fails the change.
 
 Transactions, drafts, actions and paced changes can touch several tables, so an id alone doesn't say where to wait and is
-ignored there. Say which table: `await ctx.WaitForTxAsync(issues, txid)`.
+ignored there. Say which table: `await ctx.WaitForTxAsync(issues, txid)`. The analyzer in `LiveSet.Blazor` warns if you don't (`LIVESET005`).
 
 ### Upserts
 

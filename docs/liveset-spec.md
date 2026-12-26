@@ -537,6 +537,9 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   `order` or `comparer`, read only when the query is built, that uses a value outside `input`.
 - **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
   statement; a discard (`_ =`) is silent. In `async` code the compiler reports the same (CS4014), so the analyzer doesn't.
+- **Ignored transaction ids analyzer (`LIVESET005`, warning).** Reports a `persist` that returns a `Task<ulong>` or
+  `Task<ulong?>` to a method whose callback can span tables (`Execute`, `BeginDraft`, `Commit`, `AddAction`, paced
+  mutations). An overload per method would also catch `persist: null` and callbacks that only throw.
 - `LiveQuery<TView>` is an `IReadOnlyList<TView>` of its current rows and exposes the same rows as `Items` (a new instance
   whenever they change), `int Count`, `bool IsLoading` and `Exception? Error`. When
   `limit` is set, `Items` slices the top `limit` ordered items and suppresses renders for edits outside that window.

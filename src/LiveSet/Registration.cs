@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -803,6 +804,51 @@ public sealed class LiveTableOptions<TRow, TKey>
     internal PropertyInfo[] ReadableProperties { get; set; } = [];
 
     internal PropertyInfo[] QueryProperties { get; set; } = [];
+
+    /// <summary>
+    /// Whether two rows are the same in every property. The comparer alone doesn't tell: it may leave out a version, and
+    /// the next save needs the server's.
+    /// </summary>
+    internal bool IsCopy(TRow a, TRow b)
+    {
+        try
+        {
+            return QueryProperties.Length > 0
+                && a.GetType() == b.GetType()
+                && Comparer.Equals(a, b)
+                && Array.TrueForAll(QueryProperties, p => HasSameContent(p.GetValue(a), p.GetValue(b)));
+        }
+        catch (Exception)
+        {
+            // A getter or comparer that throws.
+            return false;
+        }
+    }
+
+    // Two lists with the same values don't equal each other.
+    private static bool HasSameContent(object? a, object? b)
+    {
+        if (Equals(a, b))
+        {
+            return true;
+        }
+
+        if (a is not ICollection x || b is not ICollection y || x.Count != y.Count || x.GetType() != y.GetType())
+        {
+            return false;
+        }
+
+        var other = y.GetEnumerator();
+        foreach (var item in x)
+        {
+            if (!other.MoveNext() || !HasSameContent(item, other.Current))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     internal PropertyInfo? DiscoveredKeyProperty { get; set; }
 

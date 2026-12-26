@@ -4029,7 +4029,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public Dictionary<LiveSubset, ActiveSubsetEntry> ActiveSubsets { get; } = [];
 
         /// <summary>The source's rows (guarded by the scope's gate).</summary>
-        public SyncedRows<TRow, TKey> Rows { get; } = new(table._rows, table._keyComparer, seed is not null
+        public SyncedRows<TRow, TKey> Rows { get; } = new(table._rows, table._keyComparer, table._options.IsCopy, seed is not null
             ? seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer)
             : carried);
 

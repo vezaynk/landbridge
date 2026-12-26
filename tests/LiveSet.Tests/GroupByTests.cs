@@ -136,6 +136,67 @@ public sealed class GroupByTests
     }
 
     [Fact]
+    public void Totals_LeaveOutNulls()
+    {
+        using var rows = new SourceCache<(int Id, int? Whole, decimal? Score), int>(static r => r.Id);
+        using var groups = new LiveStream<(int Id, int? Whole, decimal? Score), int>(rows.Connect(), [])
+            .GroupBy(static _ => 0, static g => g.Select(
+                g.Sum(static r => r.Whole), g.Sum(static r => r.Score), g.Average(static r => r.Whole), g.Average(static r => r.Score),
+                static (_, whole, score, wholeAverage, scoreAverage) => (whole, score, wholeAverage, scoreAverage)))
+            .AsObservableCache();
+        (long, decimal, decimal?, decimal?) Shown() => groups.Lookup(0).Value;
+
+        rows.AddOrUpdate([(1, 10, 10.5m), (2, null, null)]);
+        Assert.Equal((10L, 10.5m, 10m, 10.5m), Shown());
+        rows.AddOrUpdate((2, 20, null));
+        Assert.Equal((30L, 10.5m, 15m, 10.5m), Shown());
+        rows.AddOrUpdate((1, null, null));
+        Assert.Equal((20L, 0m, 20m, null), Shown());
+        rows.Remove(2);
+        Assert.Equal((0L, 0m, null, null), Shown());
+    }
+
+    /// <summary>Values that a comparer treats as equal are still different values, and the total has to be one that is there.</summary>
+    [Fact]
+    public void MinAndMax_ShowAValueThatExists()
+    {
+        for (var seed = 0; seed < 100; seed++)
+        {
+            var random = new Random(seed);
+            using var rows = new SourceCache<Todo, int>(static t => t.Id);
+            using var groups = new LiveStream<Todo, int>(rows.Connect(), [])
+                .GroupBy(static t => t.ProjectId, static g => g.Select(
+                    g.Min(static t => t.Title, StringComparer.OrdinalIgnoreCase),
+                    g.Max(static t => t.Title, StringComparer.OrdinalIgnoreCase),
+                    static (_, min, max) => (min, max)))
+                .AsObservableCache();
+            for (var step = 0; step < 60; step++)
+            {
+                var id = random.Next(6);
+                if (random.Next(3) == 0)
+                {
+                    rows.Remove(id);
+                }
+                else
+                {
+                    rows.AddOrUpdate(new Todo(id, new[] { "a", "A", "b", "B", "bB", "Bb", "BB" }[random.Next(7)]));
+                }
+
+                var titles = rows.Items.Select(t => t.Title).ToList();
+                Assert.Equal(titles.Count > 0, groups.Lookup(0).HasValue);
+                if (titles.Count > 0)
+                {
+                    var (min, max) = groups.Lookup(0).Value;
+                    Assert.Contains(min, titles);
+                    Assert.Contains(max, titles);
+                    Assert.Equal(titles.Min(StringComparer.OrdinalIgnoreCase), min, ignoreCase: true);
+                    Assert.Equal(titles.Max(StringComparer.OrdinalIgnoreCase), max, ignoreCase: true);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task EmptyTable_HasNoGroups_AndAnErrorInALambdaIsTheQuerysError()
     {
         using var host = Host.Create();
