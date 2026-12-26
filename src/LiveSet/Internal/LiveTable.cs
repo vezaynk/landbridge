@@ -868,9 +868,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         return (fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
     }
 
-    public Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken) =>
-        WaitForTokenAsync([transaction], token, cancellationToken);
-
     public Task WaitForFenceAsync<TTxToken>(IReadOnlyList<LiveTransaction> transactions, TTxToken token, CancellationToken cancellationToken) =>
         WaitForTokenAsync(transactions, token, cancellationToken);
 

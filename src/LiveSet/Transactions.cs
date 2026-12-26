@@ -181,8 +181,7 @@ public sealed class MutationContext<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly object? _fence;
-    private readonly TimeSpan _fenceTimeout;
+    private readonly HandlerWrites<TRow, TKey> _writes;
 
     internal MutationContext(
         LiveTransaction transaction, TKey key, TRow? original, TRow? modified, IServiceProvider services,
@@ -194,8 +193,7 @@ public sealed class MutationContext<TRow, TKey>
         Modified = modified;
         Services = services;
         User = user;
-        _fence = fence;
-        _fenceTimeout = fenceTimeout;
+        _writes = new(fence, fenceTimeout, cancellationToken);
         CancellationToken = cancellationToken;
     }
 
@@ -229,50 +227,35 @@ public sealed class MutationContext<TRow, TKey>
 
     internal Action? BeforeLocalPublish { get; init; }
 
-    internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
-
-    internal object? Fence => _fence;
-
-    internal bool HasDirectSourceWrite { get; set; }
-
-    /// <summary>What the source said when the handler started (<see cref="ILiveWriteTarget{TRow, TKey}.BeginHandler"/>).</summary>
-    internal object? WriteOrigin { get; private set; }
-
-    /// <summary>Called right before the handler, so the source can tell how old the rows it writes may be.</summary>
-    internal void BeginHandler() => WriteOrigin = (_fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
-
-    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
-
-    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
+    internal Action<Func<bool>>? RegisterFenceProbe
     {
-        if (PendingDirectWriteRefresh is not { } existing)
-        {
-            PendingDirectWriteRefresh = refresh;
-            return;
-        }
-
-        PendingDirectWriteRefresh = async (timeout, ct) =>
-        {
-            await existing(timeout, ct).ConfigureAwait(false);
-            await refresh(timeout, ct).ConfigureAwait(false);
-        };
+        get => _writes.RegisterFenceProbe;
+        init => _writes.RegisterFenceProbe = value;
     }
 
-    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
-    {
-        var refresh = PendingDirectWriteRefresh;
-        PendingDirectWriteRefresh = null;
-        if (refresh is null)
-        {
-            return Task.CompletedTask;
-        }
+    internal object? Fence => _writes.Fence;
 
-        var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
-        return refresh(_fenceTimeout, effectiveToken);
+    internal bool HasDirectSourceWrite
+    {
+        get => _writes.HasDirectSourceWrite;
+        set => _writes.HasDirectSourceWrite = value;
     }
 
-    /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
-    internal ILiveTransactionParticipant? Participant { get; init; }
+    internal object? WriteOrigin => _writes.Origin;
+
+    internal void BeginHandler() => _writes.BeginHandler();
+
+    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh => _writes.PendingRefresh;
+
+    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh) => _writes.AddRefresh(refresh);
+
+    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default) => _writes.ConsumeRefreshAsync(cancellationToken);
+
+    internal ILiveTransactionParticipant? Participant
+    {
+        get => _writes.Participant;
+        init => _writes.Participant = value;
+    }
 
     /// <summary>The scope's services, for resolving API clients.</summary>
     public IServiceProvider Services { get; }
@@ -292,22 +275,8 @@ public sealed class MutationContext<TRow, TKey>
     /// <see cref="ulong"/>, whichever the source uses. Throws <see cref="InvalidOperationException"/> if the source has no
     /// fence for <typeparamref name="TTxToken"/>.
     /// </summary>
-    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
-    {
-        var effectiveToken = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
-        if (Participant is { } participant)
-        {
-            return participant.WaitForFenceAsync(Transaction, token, effectiveToken);
-        }
-
-        var fence = TxFence.Resolve(_fence, token, $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>");
-        if (fence.IsDeliveringOrSeen is { } probe)
-        {
-            RegisterFenceProbe?.Invoke(probe);
-        }
-
-        return fence.WaitAsync(_fenceTimeout, effectiveToken);
-    }
+    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
+        _writes.WaitForTxAsync([Transaction], token, cancellationToken);
 
     /// <summary>
     /// Reads the table from its source again and completes when those rows have been applied, so the optimistic rows stay
@@ -340,18 +309,8 @@ public sealed class MutationContext<TRow, TKey>
     /// <summary>Shows several rows the server returned or deleted, together and without reading the table again.</summary>
     /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
     /// <param name="write">Names the rows. It runs at once and must not wait for anything.</param>
-    public void WriteBatch(Action<ILiveWriteBatch<TRow, TKey>> write)
-    {
-        ArgumentNullException.ThrowIfNull(write);
-        var refresh = Participant is LiveTable<TRow, TKey> table
-            ? LiveDirectWrites.OnTable(table, [Transaction], Context, Optional.Some(Key), WriteOrigin, write)
-            : LiveDirectWrites.OnFence(_fence, RegisterFenceProbe, WriteOrigin, write);
-        HasDirectSourceWrite = true;
-        if (refresh is not null)
-        {
-            AddDirectWriteRefresh(refresh);
-        }
-    }
+    public void WriteBatch(Action<ILiveWriteBatch<TRow, TKey>> write) =>
+        _writes.Write([Transaction], Context, Optional.Some(Key), write);
 }
 
 /// <summary>

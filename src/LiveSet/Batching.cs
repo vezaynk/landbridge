@@ -67,8 +67,7 @@ public sealed class BatchMutationContext<TRow, TKey>
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly object? _fence;
-    private readonly TimeSpan _fenceTimeout;
+    private readonly HandlerWrites<TRow, TKey> _writes;
 
     internal BatchMutationContext(
         LiveTransaction transaction,
@@ -83,8 +82,7 @@ public sealed class BatchMutationContext<TRow, TKey>
         Mutations = mutations;
         Services = services;
         User = user;
-        _fence = fence;
-        _fenceTimeout = fenceTimeout;
+        _writes = new(fence, fenceTimeout, cancellationToken);
         CancellationToken = cancellationToken;
         AllTransactions = [transaction];
     }
@@ -111,68 +109,39 @@ public sealed class BatchMutationContext<TRow, TKey>
 
     internal Action? BeforeLocalPublish { get; init; }
 
-    internal Action<Func<bool>>? RegisterFenceProbe { get; init; }
-
-    internal object? Fence => _fence;
-
-    internal bool HasDirectSourceWrite { get; set; }
-
-    /// <summary>What the source said when the handler started (<see cref="ILiveWriteTarget{TRow, TKey}.BeginHandler"/>).</summary>
-    internal object? WriteOrigin { get; private set; }
-
-    /// <summary>Called right before the handler, so the source can tell how old the rows it writes may be.</summary>
-    internal void BeginHandler() => WriteOrigin = (_fence as ILiveWriteTarget<TRow, TKey>)?.BeginHandler();
-
-    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh { get; private set; }
-
-    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh)
+    internal Action<Func<bool>>? RegisterFenceProbe
     {
-        if (PendingDirectWriteRefresh is not { } existing)
-        {
-            PendingDirectWriteRefresh = refresh;
-            return;
-        }
-
-        PendingDirectWriteRefresh = async (timeout, ct) =>
-        {
-            await existing(timeout, ct).ConfigureAwait(false);
-            await refresh(timeout, ct).ConfigureAwait(false);
-        };
+        get => _writes.RegisterFenceProbe;
+        init => _writes.RegisterFenceProbe = value;
     }
 
-    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default)
-    {
-        var refresh = PendingDirectWriteRefresh;
-        PendingDirectWriteRefresh = null;
-        if (refresh is null)
-        {
-            return Task.CompletedTask;
-        }
+    internal object? Fence => _writes.Fence;
 
-        var effective = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
-        return refresh(_fenceTimeout, effective);
+    internal bool HasDirectSourceWrite
+    {
+        get => _writes.HasDirectSourceWrite;
+        set => _writes.HasDirectSourceWrite = value;
     }
 
-    /// <summary>The table, so a fence wait can reconnect a terminated source (spec §5).</summary>
-    internal ILiveTransactionParticipant? Participant { get; init; }
+    internal object? WriteOrigin => _writes.Origin;
+
+    internal void BeginHandler() => _writes.BeginHandler();
+
+    internal Func<TimeSpan, CancellationToken, Task>? PendingDirectWriteRefresh => _writes.PendingRefresh;
+
+    internal void AddDirectWriteRefresh(Func<TimeSpan, CancellationToken, Task> refresh) => _writes.AddRefresh(refresh);
+
+    internal Task ConsumeDirectWriteRefreshAsync(CancellationToken cancellationToken = default) => _writes.ConsumeRefreshAsync(cancellationToken);
+
+    internal ILiveTransactionParticipant? Participant
+    {
+        get => _writes.Participant;
+        init => _writes.Participant = value;
+    }
 
     /// <summary>Waits until <paramref name="token"/> has synced into this table's collection.</summary>
-    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default)
-    {
-        var effective = cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken;
-        if (Participant is { } participant)
-        {
-            return participant.WaitForFenceAsync(AllTransactions, token, effective);
-        }
-
-        var fence = TxFence.Resolve(_fence, token, $"ILiveTable<{typeof(TRow).Name}, {typeof(TKey).Name}>");
-        if (fence.IsDeliveringOrSeen is { } probe)
-        {
-            RegisterFenceProbe?.Invoke(probe);
-        }
-
-        return fence.WaitAsync(_fenceTimeout, effective);
-    }
+    public Task WaitForTxAsync<TTxToken>(TTxToken token, CancellationToken cancellationToken = default) =>
+        _writes.WaitForTxAsync(AllTransactions, token, cancellationToken);
 
     /// <summary>
     /// Reads the table from its source again and completes when those rows have been applied, so the optimistic rows stay
@@ -205,18 +174,8 @@ public sealed class BatchMutationContext<TRow, TKey>
     /// <summary>Shows several rows the server returned or deleted, together and without reading the table again.</summary>
     /// <remarks><inheritdoc cref="WriteUpsert" path="/remarks"/></remarks>
     /// <param name="write">Names the rows. It runs at once and must not wait for anything.</param>
-    public void WriteBatch(Action<ILiveWriteBatch<TRow, TKey>> write)
-    {
-        ArgumentNullException.ThrowIfNull(write);
-        var refresh = Participant is LiveTable<TRow, TKey> table
-            ? LiveDirectWrites.OnTable(table, AllTransactions, Context, Optional<TKey>.None, WriteOrigin, write)
-            : LiveDirectWrites.OnFence(_fence, RegisterFenceProbe, WriteOrigin, write);
-        HasDirectSourceWrite = true;
-        if (refresh is not null)
-        {
-            AddDirectWriteRefresh(refresh);
-        }
-    }
+    public void WriteBatch(Action<ILiveWriteBatch<TRow, TKey>> write) =>
+        _writes.Write(AllTransactions, Context, Optional<TKey>.None, write);
 }
 
 /// <summary>Collects optimistic mutations for one <see cref="ILiveTable{TRow, TKey}"/> batch.</summary>
@@ -1466,14 +1425,7 @@ public static class LiveBatchExtensions
         where TRow : notnull
         where TKey : notnull
     {
-        Func<BatchMutationContext<TRow, TKey>, Task>? wait = persist is null ? null : async Task (ctx) =>
-        {
-            if (await persist(ctx).ConfigureAwait(false) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
-            }
-        };
-        return table.Batch(mutate, wait);
+        return table.Batch(mutate, persist?.ThenWait());
     }
 
     /// <inheritdoc cref="Batch{TRow, TKey}(ILiveTable{TRow, TKey}, Action{ILiveTableBatch{TRow, TKey}}, Func{BatchMutationContext{TRow, TKey}, Task{ulong?}})"/>
@@ -1484,10 +1436,7 @@ public static class LiveBatchExtensions
         where TRow : notnull
         where TKey : notnull
     {
-        Func<BatchMutationContext<TRow, TKey>, Task>? wait = persist is null
-            ? null
-            : async Task (ctx) => await ctx.WaitForTxAsync(await persist(ctx).ConfigureAwait(false)).ConfigureAwait(false);
-        return table.Batch(mutate, wait);
+        return table.Batch(mutate, persist?.ThenWait());
     }
 
     /// <summary>
@@ -1587,8 +1536,6 @@ internal interface ILiveTransactionParticipant
     Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction transaction, CancellationToken cancellationToken);
 
     Task<ILocalPreparedBatch?> PrepareLocalParticipantAsync(LiveTransaction umbrellaTransaction, IReadOnlyList<LiveTransaction> transactions, CancellationToken cancellationToken);
-
-    Task WaitForFenceAsync<TTxToken>(LiveTransaction transaction, TTxToken token, CancellationToken cancellationToken);
 
     Task WaitForFenceAsync<TTxToken>(IReadOnlyList<LiveTransaction> transactions, TTxToken token, CancellationToken cancellationToken);
 }

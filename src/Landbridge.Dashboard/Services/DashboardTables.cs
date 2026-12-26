@@ -240,10 +240,6 @@ public static class DashboardTables
 {
     public const string ClassifierWebhookSettingKey = "classifier_webhook_url";
 
-    public static readonly LiveIndex<SessionShapeRow, Guid> SessionsById = new(static s => s.Id);
-    public static readonly LiveIndex<SessionMessageShapeRow, Guid> MessagesBySession = new(static m => m.SessionId);
-    public static readonly LiveIndex<TelemetrySpanShapeRow, Guid?> SpansBySession = new(static s => s.SessionId);
-
     public static LiveSetBuilder AddDashboardLiveSet(this IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -261,7 +257,8 @@ public static class DashboardTables
                 .Electric("sessions")
                 .OnUpdate(PersistSessionUpdateAsync))
             .AddTable<SessionMessageShapeRow, Guid>(static m => m.Id, static t => t
-                .Electric("session_messages"))
+                .Electric("session_messages")
+                .AddIndex(m => m.SessionId))
             .AddTable<AttentionItemShapeRow, Guid>(static a => a.Id, static t => t
                 .Electric("attention_items", where: "status = 'open'"))
             .AddTable<PreviewShapeRow, Guid>(static p => p.Id, static t => t
@@ -269,7 +266,8 @@ public static class DashboardTables
             .AddTable<TunnelShapeRow, Guid>(static t => t.Id, static t => t
                 .Electric("tunnels", where: "status = 'open'"))
             .AddTable<TelemetrySpanShapeRow, string>(static s => s.SpanId, static t => t
-                .Electric("telemetry_spans"))
+                .Electric("telemetry_spans")
+                .AddIndex(s => s.SessionId))
             .AddTable<SystemSettingShapeRow, string>(static s => s.Key, static t => t
                 .Electric("system_settings")
                 .OnInsert(PersistSettingAsync)
