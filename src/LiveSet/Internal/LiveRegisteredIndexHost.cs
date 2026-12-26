@@ -263,6 +263,24 @@ internal sealed class LiveIndexDeliveryQueue<TRow, TKey>(
     }
 }
 
+/// <summary>One lookup on a built index: what it asks for, and where the changes to its rows go.</summary>
+internal abstract class LiveIndexWatcher<TSelf, TToken, TUpdate>(long attachedAtVersion, TToken token, Action<TSelf, long, TUpdate> callback)
+    where TSelf : LiveIndexWatcher<TSelf, TToken, TUpdate>
+{
+    private bool _active = true;
+
+    public bool IsActive => Volatile.Read(ref _active);
+
+    /// <summary>The index's version when the lookup read its first rows: older batches are already in them.</summary>
+    public long AttachedAtVersion { get; } = attachedAtVersion;
+
+    public TToken Token { get; } = token;
+
+    public Action<TSelf, long, TUpdate> Callback { get; } = callback;
+
+    public void Deactivate() => Volatile.Write(ref _active, false);
+}
+
 /// <summary>
 /// Shared reactive host framework for capability-typed registered client indexes (<see cref="ILiveEqualityIndexer{TValue}"/>,
 /// <see cref="ILiveRangeIndexer{TValue}"/>, <see cref="ILiveMultiValueIndexer{TCollection, TElement}"/>, and
@@ -469,6 +487,95 @@ internal abstract class LiveCapabilityIndexHostBase<TRow, TKey, TBuilt>(
             });
         });
 
+    /// <summary>
+    /// Replaces <paramref name="previous"/> with a watcher for <paramref name="token"/> and returns what changes in
+    /// <paramref name="current"/>, which it updates.
+    /// </summary>
+    protected delegate ChangeSet<TRow, TKey>? SwitchWatcher<TToken, TWatcher, TUpdate>(
+        TBuilt built,
+        TWatcher? previous,
+        TToken? previousToken,
+        TToken token,
+        Dictionary<TKey, TRow> current,
+        Action<TWatcher, long, TUpdate> callback,
+        out TWatcher? next);
+
+    /// <summary>The rows for the latest of <paramref name="tokens"/>, kept up to date.</summary>
+    protected IObservable<IChangeSet<TRow, TKey>> Watch<TToken, TWatcher, TUpdate>(
+        IObservable<TToken> tokens,
+        Func<TToken, TToken, bool> areEquivalent,
+        SwitchWatcher<TToken, TWatcher, TUpdate> switchWatcher,
+        Action<TBuilt, TWatcher?> detach,
+        Func<Dictionary<TKey, TRow>, TUpdate, ChangeSet<TRow, TKey>?> apply)
+        where TWatcher : LiveIndexWatcher<TWatcher, TToken, TUpdate> =>
+        RunQueryStream((built, onNext, onError, onCompleted) =>
+        {
+            var queryGate = new Lock();
+            var current = new Dictionary<TKey, TRow>();
+            var subscriptions = new CompositeDisposable();
+            var hasToken = false;
+            TToken? activeToken = default;
+            TWatcher? activeWatcher = null;
+
+            var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
+                queryGate,
+                () =>
+                {
+                    detach(built, activeWatcher);
+                    activeWatcher = null;
+                    hasToken = false;
+                    activeToken = default;
+                    current.Clear();
+                },
+                subscriptions,
+                onNext,
+                onError,
+                onCompleted);
+
+            void OnUpdate(TWatcher watcher, long batchVersion, TUpdate update)
+            {
+                lock (queryGate)
+                {
+                    if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
+                    {
+                        return;
+                    }
+
+                    delivery.EnqueueChangesUnderGate(apply(current, update));
+                }
+
+                delivery.Drain();
+            }
+
+            void OnToken(TToken nextToken)
+            {
+                lock (queryGate)
+                {
+                    if (delivery.IsDisposed || (hasToken && areEquivalent(activeToken!, nextToken)))
+                    {
+                        return;
+                    }
+
+                    var output = switchWatcher(built, activeWatcher, activeToken, nextToken, current, OnUpdate, out var nextWatcher);
+                    hasToken = true;
+                    activeToken = nextToken;
+                    activeWatcher = nextWatcher;
+                    delivery.EnqueueChangesUnderGate(output);
+                }
+
+                delivery.Drain();
+            }
+
+            subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
+            bool skip;
+            lock (queryGate) skip = delivery.IsDisposed;
+            if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
+            lock (queryGate) skip = delivery.IsDisposed;
+            if (!skip) subscriptions.Add(tokens.Subscribe(OnToken, delivery.EnqueueError));
+
+            return Disposable.Create(delivery.DisposeQueue);
+        });
+
     internal abstract class BuiltBase : IDisposable
     {
         protected readonly Lock DataGate = new();
@@ -499,6 +606,17 @@ internal abstract class LiveCapabilityIndexHostBase<TRow, TKey, TBuilt>(
         }
 
         public abstract void ApplyBatch(IChangeSet<TRow, TKey> changes);
+
+        /// <summary>Call under <see cref="DataGate"/>.</summary>
+        protected static void DetachCore<TWatcher, TToken, TUpdate>(List<TWatcher> watchers, LiveIndexWatcher<TWatcher, TToken, TUpdate>? watcher)
+            where TWatcher : LiveIndexWatcher<TWatcher, TToken, TUpdate>
+        {
+            if (watcher is not null)
+            {
+                watcher.Deactivate();
+                watchers.Remove((TWatcher)watcher);
+            }
+        }
 
         protected abstract void ClearUnderDataGate();
 
@@ -694,104 +812,21 @@ internal sealed class EqualityIndexerHost<TRow, TKey, TValue>(
     where TKey : notnull
 {
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<EqualityLookupToken<TValue>> tokens) =>
-        RunQueryStream((built, onNext, onError, onCompleted) => Follow(built, tokens, onNext, onError, onCompleted));
+        Watch<EqualityLookupToken<TValue>, Watcher, List<LiveIndexRowDelta<TRow, TKey>>>(
+            tokens,
+            (a, b) => a.EquivalentTo(b, indexer),
+            static (built, previous, _, token, current, callback, out next) =>
+            {
+                ReconcileDictionaryToTarget(current, built.SwitchWatcherAndSnapshot(previous, token, callback, out next), out var output);
+                return output;
+            },
+            static (built, watcher) => built.DetachWatcher(watcher),
+            LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas);
 
     protected override Built CreateBuilt() => new(selector, indexer);
 
-    private IDisposable Follow(
-        Built built,
-        IObservable<EqualityLookupToken<TValue>> tokens,
-        Action<IChangeSet<TRow, TKey>> onNext,
-        Action<Exception> onError,
-        Action onCompleted)
-    {
-        var queryGate = new Lock();
-        var current = new Dictionary<TKey, TRow>();
-        var subscriptions = new CompositeDisposable();
-        EqualityLookupToken<TValue>? activeToken = null;
-        Watcher? activeWatcher = null;
-
-        var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
-            queryGate,
-            () =>
-            {
-                built.DetachWatcher(activeWatcher);
-                activeWatcher = null;
-                activeToken = null;
-                current.Clear();
-            },
-            subscriptions,
-            onNext,
-            onError,
-            onCompleted);
-
-        void OnDelta(Watcher watcher, long batchVersion, List<LiveIndexRowDelta<TRow, TKey>> deltas)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
-                {
-                    return;
-                }
-
-                var output = LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas(current, deltas);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        void OnToken(EqualityLookupToken<TValue> nextToken)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed)
-                {
-                    return;
-                }
-
-                if (activeToken is not null && activeToken.EquivalentTo(nextToken, indexer))
-                {
-                    return;
-                }
-
-                var snapshot = built.SwitchWatcherAndSnapshot(activeWatcher, nextToken, OnDelta, out var nextWatcher);
-                activeToken = nextToken;
-                activeWatcher = nextWatcher;
-                ReconcileDictionaryToTarget(current, snapshot, out var output);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
-        bool skip;
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(tokens.Subscribe(OnToken, delivery.EnqueueError));
-
-        return Disposable.Create(delivery.DisposeQueue);
-    }
-
-    internal sealed class Watcher(
-        long attachedAtVersion,
-        EqualityLookupToken<TValue> token,
-        Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
-    {
-        private bool _active = true;
-
-        public bool IsActive => Volatile.Read(ref _active);
-
-        public long AttachedAtVersion { get; } = attachedAtVersion;
-
-        public EqualityLookupToken<TValue> Token { get; } = token;
-
-        public Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> Callback { get; } = callback;
-
-        public void Deactivate() => Volatile.Write(ref _active, false);
-    }
+    internal sealed class Watcher(long attachedAtVersion, EqualityLookupToken<TValue> token, Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
+        : LiveIndexWatcher<Watcher, EqualityLookupToken<TValue>, List<LiveIndexRowDelta<TRow, TKey>>>(attachedAtVersion, token, callback);
 
     internal sealed class Built(Func<TRow, TValue> selector, ILiveEqualityIndexer<TValue> indexer) : BuiltBase
     {
@@ -810,7 +845,7 @@ internal sealed class EqualityIndexerHost<TRow, TKey, TValue>(
         {
             lock (DataGate)
             {
-                DetachWatcherCore(previous);
+                DetachCore(_watchers, previous);
                 if (IsTerminated || token.Kind == EqualityLookupKind.Empty)
                 {
                     nextWatcher = null;
@@ -864,26 +899,10 @@ internal sealed class EqualityIndexerHost<TRow, TKey, TValue>(
 
         public void DetachWatcher(Watcher? watcher)
         {
-            if (watcher is null)
-            {
-                return;
-            }
-
             lock (DataGate)
             {
-                DetachWatcherCore(watcher);
+                DetachCore(_watchers, watcher);
             }
-        }
-
-        private void DetachWatcherCore(Watcher? watcher)
-        {
-            if (watcher is null)
-            {
-                return;
-            }
-
-            watcher.Deactivate();
-            _watchers.Remove(watcher);
         }
 
         public override void ApplyBatch(IChangeSet<TRow, TKey> changes)
@@ -1309,216 +1328,50 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
     where TKey : notnull
 {
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<RangeLookupToken<TValue>> tokens) =>
-        RunQueryStream((built, onNext, onError, onCompleted) => FollowRange(built, tokens, onNext, onError, onCompleted));
+        Watch<RangeLookupToken<TValue>, RangeWatcher, List<LiveIndexRowDelta<TRow, TKey>>>(
+            tokens,
+            (a, b) => a.EquivalentTo(b, indexer),
+            static (built, previous, previousToken, token, current, callback, out next) =>
+                built.SwitchRangeWatcherAndDiff(previous, previousToken, token, current, callback, out next),
+            static (built, watcher) => built.DetachRangeWatcher(watcher),
+            LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas);
 
     public IObservable<IChangeSet<TRow, TKey>> WatchOrderedWindow(IObservable<OrderedWindowRequest<TRow>> requests) =>
-        RunQueryStream((built, onNext, onError, onCompleted) => FollowWindow(built, requests, onNext, onError, onCompleted));
-
-    protected override Built CreateBuilt() => new(selector, indexer);
-
-    private IDisposable FollowRange(
-        Built built,
-        IObservable<RangeLookupToken<TValue>> tokens,
-        Action<IChangeSet<TRow, TKey>> onNext,
-        Action<Exception> onError,
-        Action onCompleted)
-    {
-        var queryGate = new Lock();
-        var current = new Dictionary<TKey, TRow>();
-        var subscriptions = new CompositeDisposable();
-        RangeLookupToken<TValue>? activeToken = null;
-        RangeWatcher? activeWatcher = null;
-
-        var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
-            queryGate,
-            () =>
+        Watch<OrderedWindowRequest<TRow>, WindowWatcher, (Dictionary<TKey, TRow> Target, HashSet<TKey>? Refreshed)>(
+            requests,
+            static (_, _) => false,
+            static (built, previous, _, token, current, callback, out next) =>
             {
-                built.DetachRangeWatcher(activeWatcher);
-                activeWatcher = null;
-                activeToken = null;
-                current.Clear();
+                ReconcileDictionaryToTarget(current, built.SwitchWindowWatcherAndSnapshot(previous, token, callback, out next), out var output);
+                return output;
             },
-            subscriptions,
-            onNext,
-            onError,
-            onCompleted);
-
-        void OnDelta(RangeWatcher watcher, long batchVersion, List<LiveIndexRowDelta<TRow, TKey>> deltas)
-        {
-            lock (queryGate)
+            static (built, watcher) => built.DetachWindowWatcher(watcher),
+            static (current, update) =>
             {
-                if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
+                ReconcileDictionaryToTarget(current, update.Target, out var output);
+                foreach (var key in update.Refreshed ?? [])
                 {
-                    return;
-                }
-
-                var output = LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas(current, deltas);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        void OnToken(RangeLookupToken<TValue> nextToken)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed)
-                {
-                    return;
-                }
-
-                if (activeToken is not null && activeToken.EquivalentTo(nextToken, indexer))
-                {
-                    return;
-                }
-
-                var output = built.SwitchRangeWatcherAndDiff(
-                    activeWatcher,
-                    activeToken,
-                    nextToken,
-                    current,
-                    OnDelta,
-                    out var nextWatcher);
-                activeToken = nextToken;
-                activeWatcher = nextWatcher;
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
-        bool skip;
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(tokens.Subscribe(OnToken, delivery.EnqueueError));
-
-        return Disposable.Create(delivery.DisposeQueue);
-    }
-
-    private IDisposable FollowWindow(
-        Built built,
-        IObservable<OrderedWindowRequest<TRow>> requests,
-        Action<IChangeSet<TRow, TKey>> onNext,
-        Action<Exception> onError,
-        Action onCompleted)
-    {
-        var queryGate = new Lock();
-        var current = new Dictionary<TKey, TRow>();
-        var subscriptions = new CompositeDisposable();
-        WindowWatcher? activeWatcher = null;
-
-        var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
-            queryGate,
-            () =>
-            {
-                built.DetachWindowWatcher(activeWatcher);
-                activeWatcher = null;
-                current.Clear();
-            },
-            subscriptions,
-            onNext,
-            onError,
-            onCompleted);
-
-        void OnWindowSnapshot(WindowWatcher watcher, long batchVersion, Dictionary<TKey, TRow> target, HashSet<TKey>? refreshed)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
-                {
-                    return;
-                }
-
-                ReconcileDictionaryToTarget(current, target, out var output);
-                if (refreshed is { Count: > 0 })
-                {
-                    foreach (var rk in refreshed)
+                    if (current.TryGetValue(key, out var row))
                     {
-                        if (current.TryGetValue(rk, out var row))
-                        {
-                            (output ??= new ChangeSet<TRow, TKey>()).Add(new Change<TRow, TKey>(ChangeReason.Refresh, rk, row));
-                        }
+                        (output ??= new ChangeSet<TRow, TKey>()).Add(new Change<TRow, TKey>(ChangeReason.Refresh, key, row));
                     }
                 }
 
-                delivery.EnqueueChangesUnderGate(output);
-            }
+                return output;
+            });
 
-            delivery.Drain();
-        }
+    protected override Built CreateBuilt() => new(selector, indexer);
 
-        void OnRequest(OrderedWindowRequest<TRow> req)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed)
-                {
-                    return;
-                }
-
-                var snapshot = built.SwitchWindowWatcherAndSnapshot(activeWatcher, req, OnWindowSnapshot, out var nextWatcher);
-                activeWatcher = nextWatcher;
-                ReconcileDictionaryToTarget(current, snapshot, out var output);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
-        bool skip;
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(requests.Subscribe(OnRequest, delivery.EnqueueError));
-
-        return Disposable.Create(delivery.DisposeQueue);
-    }
-
-    internal sealed class RangeWatcher(
-        long attachedAtVersion,
-        RangeLookupToken<TValue> token,
-        Action<RangeWatcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
-    {
-        private bool _active = true;
-
-        public bool IsActive => Volatile.Read(ref _active);
-
-        public long AttachedAtVersion { get; } = attachedAtVersion;
-
-        public RangeLookupToken<TValue> Token { get; } = token;
-
-        public Action<RangeWatcher, long, List<LiveIndexRowDelta<TRow, TKey>>> Callback { get; } = callback;
-
-        public void Deactivate() => Volatile.Write(ref _active, false);
-    }
+    internal sealed class RangeWatcher(long attachedAtVersion, RangeLookupToken<TValue> token, Action<RangeWatcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
+        : LiveIndexWatcher<RangeWatcher, RangeLookupToken<TValue>, List<LiveIndexRowDelta<TRow, TKey>>>(attachedAtVersion, token, callback);
 
     internal sealed class WindowWatcher(
         long attachedAtVersion,
-        RangeOrderedWindowPlan<TValue> plan,
-        int offset,
-        int limit,
-        Func<TRow, bool>? predicate,
-        Action<WindowWatcher, long, Dictionary<TKey, TRow>, HashSet<TKey>?> callback)
+        OrderedWindowRequest<TRow> request,
+        Action<WindowWatcher, long, (Dictionary<TKey, TRow> Target, HashSet<TKey>? Refreshed)> callback)
+        : LiveIndexWatcher<WindowWatcher, OrderedWindowRequest<TRow>, (Dictionary<TKey, TRow> Target, HashSet<TKey>? Refreshed)>(attachedAtVersion, request, callback)
     {
-        private bool _active = true;
-
-        public bool IsActive => Volatile.Read(ref _active);
-
-        public long AttachedAtVersion { get; } = attachedAtVersion;
-
-        public RangeOrderedWindowPlan<TValue> Plan { get; } = plan;
-
-        public int Offset { get; } = offset;
-
-        public int Limit { get; } = limit;
-
-        public Func<TRow, bool>? Predicate { get; } = predicate;
-
-        public Action<WindowWatcher, long, Dictionary<TKey, TRow>, HashSet<TKey>?> Callback { get; } = callback;
+        public RangeOrderedWindowPlan<TValue> Plan { get; } = (RangeOrderedWindowPlan<TValue>)request.WindowPlan;
 
         // Watermark state updated under Built.DataGate:
         public HashSet<TKey> PrefixKeys { get; } = [];
@@ -1527,8 +1380,6 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
         public RangeValueKind WatermarkKind { get; set; }
         public TValue? WatermarkValue { get; set; }
         public TKey? WatermarkKey { get; set; }
-
-        public void Deactivate() => Volatile.Write(ref _active, false);
     }
 
     internal sealed class Built(Func<TRow, TValue> selector, ILiveRangeIndexer<TValue> indexer) : BuiltBase
@@ -1559,7 +1410,7 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
         {
             lock (DataGate)
             {
-                DetachRangeWatcherCore(previous);
+                DetachCore(_rangeWatchers, previous);
                 if (IsTerminated || nextToken.Mode == RangeLookupMode.Empty)
                 {
                     nextWatcher = null;
@@ -1588,12 +1439,12 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
         public Dictionary<TKey, TRow>? SwitchWindowWatcherAndSnapshot(
             WindowWatcher? previous,
             OrderedWindowRequest<TRow> request,
-            Action<WindowWatcher, long, Dictionary<TKey, TRow>, HashSet<TKey>?> callback,
+            Action<WindowWatcher, long, (Dictionary<TKey, TRow> Target, HashSet<TKey>? Refreshed)> callback,
             out WindowWatcher? nextWatcher)
         {
             lock (DataGate)
             {
-                DetachWindowWatcherCore(previous);
+                DetachCore(_windowWatchers, previous);
                 var plan = (RangeOrderedWindowPlan<TValue>)request.WindowPlan;
                 if (IsTerminated || request.Limit <= 0 || plan.Range.Mode == RangeLookupMode.Empty)
                 {
@@ -1601,7 +1452,7 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
                     return null;
                 }
 
-                var watcher = new WindowWatcher(_version, plan, request.Offset, request.Limit, request.ResidualPredicate, callback);
+                var watcher = new WindowWatcher(_version, request, callback);
                 _windowWatchers.Add(watcher);
                 nextWatcher = watcher;
                 return ComputeWindowUnderDataGate(watcher);
@@ -1610,50 +1461,18 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
 
         public void DetachRangeWatcher(RangeWatcher? watcher)
         {
-            if (watcher is null)
-            {
-                return;
-            }
-
             lock (DataGate)
             {
-                DetachRangeWatcherCore(watcher);
+                DetachCore(_rangeWatchers, watcher);
             }
         }
 
         public void DetachWindowWatcher(WindowWatcher? watcher)
         {
-            if (watcher is null)
-            {
-                return;
-            }
-
             lock (DataGate)
             {
-                DetachWindowWatcherCore(watcher);
+                DetachCore(_windowWatchers, watcher);
             }
-        }
-
-        private void DetachRangeWatcherCore(RangeWatcher? watcher)
-        {
-            if (watcher is null)
-            {
-                return;
-            }
-
-            watcher.Deactivate();
-            _rangeWatchers.Remove(watcher);
-        }
-
-        private void DetachWindowWatcherCore(WindowWatcher? watcher)
-        {
-            if (watcher is null)
-            {
-                return;
-            }
-
-            watcher.Deactivate();
-            _windowWatchers.Remove(watcher);
         }
 
         private bool IntervalsOverlap(RangeLookupToken<TValue> a, RangeLookupToken<TValue> b)
@@ -1898,10 +1717,10 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
             watcher.Exhausted = true;
             watcher.HasWatermark = false;
 
-            var result = new Dictionary<TKey, TRow>(watcher.Limit);
+            var result = new Dictionary<TKey, TRow>(watcher.Token.Limit);
             var range = watcher.Plan.Range;
             var descending = watcher.Plan.Descending;
-            var pred = watcher.Predicate;
+            var pred = watcher.Token.ResidualPredicate;
             var skipped = 0;
             var taken = 0;
 
@@ -1923,7 +1742,7 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
                 watcher.WatermarkValue = val;
                 watcher.WatermarkKey = key;
 
-                if (skipped < watcher.Offset)
+                if (skipped < watcher.Token.Offset)
                 {
                     skipped++;
                     return false;
@@ -1931,7 +1750,7 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
 
                 result[key] = entry.Row;
                 taken++;
-                if (taken >= watcher.Limit)
+                if (taken >= watcher.Token.Limit)
                 {
                     watcher.Exhausted = false;
                     return true;
@@ -2142,7 +1961,7 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
                         if (hasNext
                             && w.Plan.Range.Matches(nextKind, nextVal, indexer)
                             && IsAtOrAheadOfWatermark(w, nextKind, nextVal, key)
-                            && (w.Predicate is null || w.Predicate(nextRow!)))
+                            && (w.Token.ResidualPredicate is null || w.Token.ResidualPredicate(nextRow!)))
                         {
                             (dirtyWindows ??= new(ReferenceEqualityComparer.Instance)).Add(w);
                         }
@@ -2342,7 +2161,7 @@ internal sealed class RangeIndexerHost<TRow, TKey, TValue>(
                 {
                     if (IsTerminated) return;
                     var (w, target, rSet) = windowDeliveries[i];
-                    if (w.IsActive) w.Callback(w, batchVersion, target, rSet);
+                    if (w.IsActive) w.Callback(w, batchVersion, (target, rSet));
                 }
             }
         }
@@ -2389,104 +2208,21 @@ internal sealed class MultiValueIndexerHost<TRow, TKey, TCollection, TElement>(
     where TKey : notnull
 {
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<MultiValueLookupToken<TElement>> tokens) =>
-        RunQueryStream((built, onNext, onError, onCompleted) => Follow(built, tokens, onNext, onError, onCompleted));
+        Watch<MultiValueLookupToken<TElement>, Watcher, List<LiveIndexRowDelta<TRow, TKey>>>(
+            tokens,
+            (a, b) => a.EquivalentTo(b, areEqual: indexer.AreElementsEqual),
+            static (built, previous, _, token, current, callback, out next) =>
+            {
+                ReconcileDictionaryToTarget(current, built.SwitchWatcherAndSnapshot(previous, token, callback, out next), out var output);
+                return output;
+            },
+            static (built, watcher) => built.DetachWatcher(watcher),
+            LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas);
 
     protected override Built CreateBuilt() => new(selector, indexer);
 
-    private IDisposable Follow(
-        Built built,
-        IObservable<MultiValueLookupToken<TElement>> tokens,
-        Action<IChangeSet<TRow, TKey>> onNext,
-        Action<Exception> onError,
-        Action onCompleted)
-    {
-        var queryGate = new Lock();
-        var current = new Dictionary<TKey, TRow>();
-        var subscriptions = new CompositeDisposable();
-        MultiValueLookupToken<TElement>? activeToken = null;
-        Watcher? activeWatcher = null;
-
-        var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
-            queryGate,
-            () =>
-            {
-                built.DetachWatcher(activeWatcher);
-                activeWatcher = null;
-                activeToken = null;
-                current.Clear();
-            },
-            subscriptions,
-            onNext,
-            onError,
-            onCompleted);
-
-        void OnDelta(Watcher watcher, long batchVersion, List<LiveIndexRowDelta<TRow, TKey>> deltas)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
-                {
-                    return;
-                }
-
-                var output = LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas(current, deltas);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        void OnToken(MultiValueLookupToken<TElement> nextToken)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed)
-                {
-                    return;
-                }
-
-                if (activeToken is not null && activeToken.EquivalentTo(nextToken, areEqual: indexer.AreElementsEqual))
-                {
-                    return;
-                }
-
-                var snapshot = built.SwitchWatcherAndSnapshot(activeWatcher, nextToken, OnDelta, out var nextWatcher);
-                activeToken = nextToken;
-                activeWatcher = nextWatcher;
-                ReconcileDictionaryToTarget(current, snapshot, out var output);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
-        bool skip;
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(tokens.Subscribe(OnToken, delivery.EnqueueError));
-
-        return Disposable.Create(delivery.DisposeQueue);
-    }
-
-    internal sealed class Watcher(
-        long attachedAtVersion,
-        MultiValueLookupToken<TElement> token,
-        Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
-    {
-        private bool _active = true;
-
-        public bool IsActive => Volatile.Read(ref _active);
-
-        public long AttachedAtVersion { get; } = attachedAtVersion;
-
-        public MultiValueLookupToken<TElement> Token { get; } = token;
-
-        public Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> Callback { get; } = callback;
-
-        public void Deactivate() => Volatile.Write(ref _active, false);
-    }
+    internal sealed class Watcher(long attachedAtVersion, MultiValueLookupToken<TElement> token, Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
+        : LiveIndexWatcher<Watcher, MultiValueLookupToken<TElement>, List<LiveIndexRowDelta<TRow, TKey>>>(attachedAtVersion, token, callback);
 
     internal sealed class Built(Func<TRow, TCollection> selector, ILiveMultiValueIndexer<TCollection, TElement> indexer) : BuiltBase
     {
@@ -2505,7 +2241,7 @@ internal sealed class MultiValueIndexerHost<TRow, TKey, TCollection, TElement>(
         {
             lock (DataGate)
             {
-                DetachWatcherCore(previous);
+                DetachCore(_watchers, previous);
                 if (IsTerminated)
                 {
                     nextWatcher = null;
@@ -2544,15 +2280,10 @@ internal sealed class MultiValueIndexerHost<TRow, TKey, TCollection, TElement>(
 
         public void DetachWatcher(Watcher? watcher)
         {
-            if (watcher is null) return;
-            lock (DataGate) DetachWatcherCore(watcher);
-        }
-
-        private void DetachWatcherCore(Watcher? watcher)
-        {
-            if (watcher is null) return;
-            watcher.Deactivate();
-            _watchers.Remove(watcher);
+            lock (DataGate)
+            {
+                DetachCore(_watchers, watcher);
+            }
         }
 
         private bool RowContainsToken((TElement[] Elements, bool HasNullElement, TRow Row) row, MultiValueLookupToken<TElement> token)
@@ -2805,106 +2536,21 @@ internal sealed class TextIndexerHost<TRow, TKey>(
     where TKey : notnull
 {
     public IObservable<IChangeSet<TRow, TKey>> Lookup(IObservable<LiveTextQuery> queries) =>
-        RunQueryStream((built, onNext, onError, onCompleted) => Follow(built, queries, onNext, onError, onCompleted));
+        Watch<LiveTextQuery, Watcher, List<LiveIndexRowDelta<TRow, TKey>>>(
+            queries,
+            static (a, b) => a.Equals(b),
+            static (built, previous, _, token, current, callback, out next) =>
+            {
+                ReconcileDictionaryToTarget(current, built.SwitchWatcherAndSnapshot(previous, token, callback, out next), out var output);
+                return output;
+            },
+            static (built, watcher) => built.DetachWatcher(watcher),
+            LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas);
 
     protected override Built CreateBuilt() => new(selector, indexer);
 
-    private IDisposable Follow(
-        Built built,
-        IObservable<LiveTextQuery> queries,
-        Action<IChangeSet<TRow, TKey>> onNext,
-        Action<Exception> onError,
-        Action onCompleted)
-    {
-        var queryGate = new Lock();
-        var current = new Dictionary<TKey, TRow>();
-        var subscriptions = new CompositeDisposable();
-        var hasQuery = false;
-        LiveTextQuery activeQuery = default;
-        Watcher? activeWatcher = null;
-
-        var delivery = new LiveIndexDeliveryQueue<TRow, TKey>(
-            queryGate,
-            () =>
-            {
-                built.DetachWatcher(activeWatcher);
-                activeWatcher = null;
-                hasQuery = false;
-                current.Clear();
-            },
-            subscriptions,
-            onNext,
-            onError,
-            onCompleted);
-
-        void OnDelta(Watcher watcher, long batchVersion, List<LiveIndexRowDelta<TRow, TKey>> deltas)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed || !ReferenceEquals(watcher, activeWatcher) || batchVersion <= watcher.AttachedAtVersion)
-                {
-                    return;
-                }
-
-                var output = LiveIndexDeliveryQueue<TRow, TKey>.ApplyRowDeltas(current, deltas);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        void OnQuery(LiveTextQuery nextQuery)
-        {
-            lock (queryGate)
-            {
-                if (delivery.IsDisposed)
-                {
-                    return;
-                }
-
-                if (hasQuery && activeQuery.Equals(nextQuery))
-                {
-                    return;
-                }
-
-                var snapshot = built.SwitchWatcherAndSnapshot(activeWatcher, nextQuery, OnDelta, out var nextWatcher);
-                hasQuery = true;
-                activeQuery = nextQuery;
-                activeWatcher = nextWatcher;
-                ReconcileDictionaryToTarget(current, snapshot, out var output);
-                delivery.EnqueueChangesUnderGate(output);
-            }
-
-            delivery.Drain();
-        }
-
-        subscriptions.Add(built.Failure.Subscribe(err => { if (err is not null) delivery.EnqueueError(err); }, delivery.EnqueueError));
-        bool skip;
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(built.Completed.Subscribe(_ => delivery.EnqueueCompleted(), delivery.EnqueueError, delivery.EnqueueCompleted));
-        lock (queryGate) skip = delivery.IsDisposed;
-        if (!skip) subscriptions.Add(queries.Subscribe(OnQuery, delivery.EnqueueError));
-
-        return Disposable.Create(delivery.DisposeQueue);
-    }
-
-    internal sealed class Watcher(
-        long attachedAtVersion,
-        LiveTextQuery query,
-        Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
-    {
-        private bool _active = true;
-
-        public bool IsActive => Volatile.Read(ref _active);
-
-        public long AttachedAtVersion { get; } = attachedAtVersion;
-
-        public LiveTextQuery Query { get; } = query;
-
-        public Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> Callback { get; } = callback;
-
-        public void Deactivate() => Volatile.Write(ref _active, false);
-    }
+    internal sealed class Watcher(long attachedAtVersion, LiveTextQuery token, Action<Watcher, long, List<LiveIndexRowDelta<TRow, TKey>>> callback)
+        : LiveIndexWatcher<Watcher, LiveTextQuery, List<LiveIndexRowDelta<TRow, TKey>>>(attachedAtVersion, token, callback);
 
     internal sealed class Built(Func<TRow, string?> selector, ILiveTextIndexer indexer) : BuiltBase
     {
@@ -2922,7 +2568,7 @@ internal sealed class TextIndexerHost<TRow, TKey>(
         {
             lock (DataGate)
             {
-                DetachWatcherCore(previous);
+                DetachCore(_watchers, previous);
                 if (IsTerminated)
                 {
                     nextWatcher = null;
@@ -2948,15 +2594,10 @@ internal sealed class TextIndexerHost<TRow, TKey>(
 
         public void DetachWatcher(Watcher? watcher)
         {
-            if (watcher is null) return;
-            lock (DataGate) DetachWatcherCore(watcher);
-        }
-
-        private void DetachWatcherCore(Watcher? watcher)
-        {
-            if (watcher is null) return;
-            watcher.Deactivate();
-            _watchers.Remove(watcher);
+            lock (DataGate)
+            {
+                DetachCore(_watchers, watcher);
+            }
         }
 
         public override void ApplyBatch(IChangeSet<TRow, TKey> changes)
@@ -2977,8 +2618,8 @@ internal sealed class TextIndexerHost<TRow, TKey>(
                     for (var i = 0; i < _watchers.Count; i++)
                     {
                         var w = _watchers[i];
-                        var wasIn = hadPrev && indexer.Matches(prevVal, w.Query);
-                        var isIn = hasNext && indexer.Matches(nextVal, w.Query);
+                        var wasIn = hadPrev && indexer.Matches(prevVal, w.Token);
+                        var isIn = hasNext && indexer.Matches(nextVal, w.Token);
                         if (!wasIn && !isIn) continue;
 
                         perWatcher ??= new(ReferenceEqualityComparer.Instance);
@@ -3083,6 +2724,19 @@ internal sealed class TextIndexerHost<TRow, TKey>(
 // 5. Registered Table Index Adapters & Cost-Based In-Memory Query Planner
 // =====================================================================================================================
 
+/// <summary>A registered index's host for each table instance: every user scope has its own rows.</summary>
+internal sealed class LiveIndexHosts<TRow, TKey, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] THost>(
+    Func<LiveScope, Func<IObservable<IChangeSet<TRow, TKey>>>, THost> create)
+    where TRow : notnull
+    where TKey : notnull
+    where THost : class
+{
+    private readonly ConditionalWeakTable<ILiveTable<TRow, TKey>, THost> _hosts = new();
+
+    public THost For(ILiveTable<TRow, TKey> table) =>
+        _hosts.GetValue(table, t => create(t is ILiveScopedTable s ? s.Scope : new LiveScope(), t.Connect));
+}
+
 internal static class RegisteredIndexScalarBinder
 {
     public static bool TryBindNonNullScalar<TValue>(object? rawValue, Type underlyingType, [MaybeNullWhen(false)] out TValue typed)
@@ -3146,7 +2800,7 @@ internal sealed class RegisteredEqualityTableIndex<TRow, TKey, TValue>(
 {
     private readonly Type _underlyingType = Nullable.GetUnderlyingType(typeof(TValue)) ?? typeof(TValue);
     private readonly bool _canHoldNull = default(TValue) is null;
-    private readonly ConditionalWeakTable<ILiveTable<TRow, TKey>, EqualityIndexerHost<TRow, TKey, TValue>> _hosts = new();
+    private readonly LiveIndexHosts<TRow, TKey, EqualityIndexerHost<TRow, TKey, TValue>> _hosts = new((scope, connect) => new(scope, selector, indexer, connect));
 
     public PropertyInfo Property { get; } = property;
 
@@ -3157,12 +2811,7 @@ internal sealed class RegisteredEqualityTableIndex<TRow, TKey, TValue>(
 
     public bool IsBuiltOn(ILiveTable<TRow, TKey> table) => GetHost(table).IsBuilt;
 
-    private EqualityIndexerHost<TRow, TKey, TValue> GetHost(ILiveTable<TRow, TKey> table) =>
-        _hosts.GetValue(table, t =>
-        {
-            var scope = t is ILiveScopedTable s ? s.Scope : new LiveScope();
-            return new EqualityIndexerHost<TRow, TKey, TValue>(scope, selector, indexer, t.Connect);
-        });
+    private EqualityIndexerHost<TRow, TKey, TValue> GetHost(ILiveTable<TRow, TKey> table) => _hosts.For(table);
 
     public bool TryPlanWhere(ColumnClauseGroup group, out RegisteredIndexWherePlan plan)
     {
@@ -3361,7 +3010,7 @@ internal sealed class RegisteredRangeTableIndex<TRow, TKey, TValue>(
 {
     private readonly Type _underlyingType = Nullable.GetUnderlyingType(typeof(TValue)) ?? typeof(TValue);
     private readonly bool _canHoldNull = default(TValue) is null;
-    private readonly ConditionalWeakTable<ILiveTable<TRow, TKey>, RangeIndexerHost<TRow, TKey, TValue>> _hosts = new();
+    private readonly LiveIndexHosts<TRow, TKey, RangeIndexerHost<TRow, TKey, TValue>> _hosts = new((scope, connect) => new(scope, selector, indexer, connect));
 
     public PropertyInfo Property { get; } = property;
 
@@ -3371,12 +3020,7 @@ internal sealed class RegisteredRangeTableIndex<TRow, TKey, TValue>(
 
     public bool IsBuiltOn(ILiveTable<TRow, TKey> table) => GetHost(table).IsBuilt;
 
-    private RangeIndexerHost<TRow, TKey, TValue> GetHost(ILiveTable<TRow, TKey> table) =>
-        _hosts.GetValue(table, t =>
-        {
-            var scope = t is ILiveScopedTable s ? s.Scope : new LiveScope();
-            return new RangeIndexerHost<TRow, TKey, TValue>(scope, selector, indexer, t.Connect);
-        });
+    private RangeIndexerHost<TRow, TKey, TValue> GetHost(ILiveTable<TRow, TKey> table) => _hosts.For(table);
 
     public bool TryPlanWhere(ColumnClauseGroup group, out RegisteredIndexWherePlan plan)
     {
@@ -3771,7 +3415,7 @@ internal sealed class RegisteredMultiValueTableIndex<TRow, TKey, TCollection, TE
 {
     private readonly Type _underlyingElementType = Nullable.GetUnderlyingType(typeof(TElement)) ?? typeof(TElement);
     private readonly bool _elementCanHoldNull = default(TElement) is null;
-    private readonly ConditionalWeakTable<ILiveTable<TRow, TKey>, MultiValueIndexerHost<TRow, TKey, TCollection, TElement>> _hosts = new();
+    private readonly LiveIndexHosts<TRow, TKey, MultiValueIndexerHost<TRow, TKey, TCollection, TElement>> _hosts = new((scope, connect) => new(scope, selector, indexer, connect));
 
     public PropertyInfo Property { get; } = property;
 
@@ -3782,12 +3426,7 @@ internal sealed class RegisteredMultiValueTableIndex<TRow, TKey, TCollection, TE
 
     public bool IsBuiltOn(ILiveTable<TRow, TKey> table) => GetHost(table).IsBuilt;
 
-    private MultiValueIndexerHost<TRow, TKey, TCollection, TElement> GetHost(ILiveTable<TRow, TKey> table) =>
-        _hosts.GetValue(table, t =>
-        {
-            var scope = t is ILiveScopedTable s ? s.Scope : new LiveScope();
-            return new MultiValueIndexerHost<TRow, TKey, TCollection, TElement>(scope, selector, indexer, t.Connect);
-        });
+    private MultiValueIndexerHost<TRow, TKey, TCollection, TElement> GetHost(ILiveTable<TRow, TKey> table) => _hosts.For(table);
 
     public bool TryPlanWhere(ColumnClauseGroup group, out RegisteredIndexWherePlan plan)
     {
@@ -3909,7 +3548,7 @@ internal sealed class RegisteredTextTableIndex<TRow, TKey>(
     where TRow : notnull
     where TKey : notnull
 {
-    private readonly ConditionalWeakTable<ILiveTable<TRow, TKey>, TextIndexerHost<TRow, TKey>> _hosts = new();
+    private readonly LiveIndexHosts<TRow, TKey, TextIndexerHost<TRow, TKey>> _hosts = new((scope, connect) => new(scope, selector, indexer, connect));
 
     public PropertyInfo Property { get; } = property;
 
@@ -3919,12 +3558,7 @@ internal sealed class RegisteredTextTableIndex<TRow, TKey>(
 
     public bool IsBuiltOn(ILiveTable<TRow, TKey> table) => GetHost(table).IsBuilt;
 
-    private TextIndexerHost<TRow, TKey> GetHost(ILiveTable<TRow, TKey> table) =>
-        _hosts.GetValue(table, t =>
-        {
-            var scope = t is ILiveScopedTable s ? s.Scope : new LiveScope();
-            return new TextIndexerHost<TRow, TKey>(scope, selector, indexer, t.Connect);
-        });
+    private TextIndexerHost<TRow, TKey> GetHost(ILiveTable<TRow, TKey> table) => _hosts.For(table);
 
     public bool TryPlanWhere(ColumnClauseGroup group, out RegisteredIndexWherePlan plan)
     {

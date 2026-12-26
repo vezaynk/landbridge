@@ -229,20 +229,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableBuilder<TRow, TKey> OnInsert(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnInsert(async Task (ctx) =>
-        {
-            if (await handler(ctx).ConfigureAwait(false) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
-            }
-        });
+        return OnInsert(handler.ThenWait());
     }
 
     /// <inheritdoc cref="OnInsert(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
     public LiveTableBuilder<TRow, TKey> OnInsert(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnInsert(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+        return OnInsert(handler.ThenWait());
     }
 
     /// <summary>
@@ -265,20 +259,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableBuilder<TRow, TKey> OnUpsert(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnUpsert(async Task (ctx) =>
-        {
-            if (await handler(ctx).ConfigureAwait(false) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
-            }
-        });
+        return OnUpsert(handler.ThenWait());
     }
 
     /// <inheritdoc cref="OnUpsert(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
     public LiveTableBuilder<TRow, TKey> OnUpsert(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnUpsert(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+        return OnUpsert(handler.ThenWait());
     }
 
     /// <summary>Persists updates. Write only the fields this mutation changes.</summary>
@@ -298,20 +286,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableBuilder<TRow, TKey> OnUpdate(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnUpdate(async Task (ctx) =>
-        {
-            if (await handler(ctx).ConfigureAwait(false) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
-            }
-        });
+        return OnUpdate(handler.ThenWait());
     }
 
     /// <inheritdoc cref="OnUpdate(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
     public LiveTableBuilder<TRow, TKey> OnUpdate(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnUpdate(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+        return OnUpdate(handler.ThenWait());
     }
 
     /// <summary>Persists deletes.</summary>
@@ -331,20 +313,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableBuilder<TRow, TKey> OnDelete(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnDelete(async Task (ctx) =>
-        {
-            if (await handler(ctx).ConfigureAwait(false) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
-            }
-        });
+        return OnDelete(handler.ThenWait());
     }
 
     /// <inheritdoc cref="OnDelete(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
     public LiveTableBuilder<TRow, TKey> OnDelete(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnDelete(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+        return OnDelete(handler.ThenWait());
     }
 
     /// <summary>
@@ -368,20 +344,14 @@ public sealed class LiveTableBuilder<TRow, TKey>
     public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task<ulong?>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnBatch(async Task (ctx) =>
-        {
-            if (await handler(ctx).ConfigureAwait(false) is { } txid)
-            {
-                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
-            }
-        });
+        return OnBatch(handler.ThenWait());
     }
 
     /// <inheritdoc cref="OnBatch(Func{BatchMutationContext{TRow, TKey}, Task{ulong?}})"/>
     public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task<ulong>> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        return OnBatch(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+        return OnBatch(handler.ThenWait());
     }
 
     /// <summary>Row equality for resets, the handoff and <c>DistinctRecords</c> (spec §7.1). Default: <see cref="EqualityComparer{T}.Default"/>.</summary>
