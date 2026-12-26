@@ -103,7 +103,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     private readonly TimeProvider _time;
     private readonly EqualityComparer<TKey> _keyComparer = EqualityComparer<TKey>.Default;
     private readonly SourceCache<TRow, TKey> _rows;
-    private readonly SourceCache<LiveItem<TRow>, TKey> _items;
+
+    // The keys of _rows whose row has a change that isn't saved yet.
+    private readonly HashSet<TKey> _optimistic = [];
+
+    // _rows with that flag, once someone asked for it (ConnectWithMetadata): most tables' rows are never read this way.
+    private SourceCache<LiveItem<TRow>, TKey>? _items;
     private readonly StatusValue<bool> _isSynced = new(false);
     private readonly StatusValue<Exception?> _error = new(null, ReferenceEqualityComparer.Instance);
     private readonly StatusValue<int> _pendingCount = new(0);
@@ -201,7 +206,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         _time = time;
         var keySelector = _options.KeySelector;
         _rows = new SourceCache<TRow, TKey>(keySelector);
-        _items = new SourceCache<LiveItem<TRow>, TKey>(item => keySelector(item.Value));
     }
 
     private enum MutationKind
@@ -451,7 +455,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     public IObservable<IChangeSet<TRow, TKey>> Connect() => Held(() => _rows.Connect().DistinctRecords(_options.Comparer));
 
-    public IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata() => Held(() => _items.Connect());
+    public IObservable<IChangeSet<LiveItem<TRow>, TKey>> ConnectWithMetadata() => Held(() => ItemsUnderGate().Connect());
+
+    private SourceCache<LiveItem<TRow>, TKey> ItemsUnderGate()
+    {
+        if (_items is null)
+        {
+            var keySelector = _options.KeySelector;
+            _items = new SourceCache<LiveItem<TRow>, TKey>(item => keySelector(item.Value));
+            _items.Edit(updater => updater.AddOrUpdate(_rows.KeyValues.Select(r => new LiveItem<TRow>(r.Value, _optimistic.Contains(r.Key)))));
+        }
+
+        return _items;
+    }
 
     public bool TryGet(TKey key, [MaybeNullWhen(false)] out TRow row)
     {
@@ -1686,7 +1702,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     : new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{key}'.");
             }
 
-            var original = _items.Lookup(key);
+            var original = _rows.Lookup(key);
             RowPatch<TRow>? patch = null;
             switch (kind)
             {
@@ -1704,13 +1720,13 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     }
 
                     // Validate the lambda once up front; it must keep the key.
-                    var probe = change!(original.Value.Value);
+                    var probe = change!(original.Value);
                     if (!_keyComparer.Equals(_options.KeySelector(probe), key))
                     {
                         throw new ArgumentException("An update must not change the row's key.", nameof(change));
                     }
 
-                    patch = RowPatch.TryCapture(_options, original.Value.Value, probe);
+                    patch = RowPatch.TryCapture(_options, original.Value, probe);
                     break;
                 default:
                     if (!original.HasValue)
@@ -1727,7 +1743,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             entry = new TxEntry(transaction, key, kind, row, change)
             {
                 Patch = patch,
-                IsRepeatable = kind == MutationKind.Update && patch is null && IsRepeatable(change!, original.Value.Value),
+                IsRepeatable = kind == MutationKind.Update && patch is null && IsRepeatable(change!, original.Value),
                 MadeOn = kind == MutationKind.Update ? CaptureStackUnderGate(key) : null,
                 SupersedesPendingInsert = supersedesInsert,
             };
@@ -1774,7 +1790,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             context = new MutationContext<TRow, TKey>(
                 transaction, key,
-                original.HasValue ? original.Value.Value : default,
+                original.HasValue ? original.Value : default,
                 modified.HasValue ? modified.Value : default,
                 _services, mutationContext?.User ?? Anonymous, attachment.Created.Fence, _options.FenceTimeout, _cts.Token)
             {
@@ -2839,6 +2855,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Dictionary<TKey, TRow>? rowUpserts = null;
         Dictionary<TKey, LiveItem<TRow>>? itemUpserts = null;
         HashSet<TKey>? removes = null;
+        var recomputed = new List<TKey>();
         var queue = new Queue<TKey>();
         var queued = new HashSet<TKey>(_keyComparer);
         foreach (var key in keys)
@@ -2854,6 +2871,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         {
             var key = queue.Dequeue();
             queued.Remove(key);
+            recomputed.Add(key);
             try
             {
                 poisoned.Clear();
@@ -2869,7 +2887,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     }
                 }
 
-                var current = _items.Lookup(key);
+                var current = _rows.Lookup(key);
                 if (!row.HasValue || !IsVisible(row.Value))
                 {
                     rowUpserts?.Remove(key);
@@ -2879,17 +2897,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         (removes ??= new HashSet<TKey>(_keyComparer)).Add(key);
                     }
                 }
-                else if (!current.HasValue || !_options.Comparer.Equals(current.Value.Value, row.Value))
+                else if (!current.HasValue || !_options.Comparer.Equals(current.Value, row.Value))
                 {
                     removes?.Remove(key);
                     (rowUpserts ??= new Dictionary<TKey, TRow>(_keyComparer))[key] = row.Value;
                     (itemUpserts ??= new Dictionary<TKey, LiveItem<TRow>>(_keyComparer))[key] = new LiveItem<TRow>(row.Value, optimistic);
                 }
-                else if (current.Value.IsOptimistic != optimistic)
+                else if (_optimistic.Contains(key) != optimistic)
                 {
                     removes?.Remove(key);
                     rowUpserts?.Remove(key);
-                    (itemUpserts ??= new Dictionary<TKey, LiveItem<TRow>>(_keyComparer))[key] = current.Value with { IsOptimistic = optimistic };
+                    (itemUpserts ??= new Dictionary<TKey, LiveItem<TRow>>(_keyComparer))[key] = new LiveItem<TRow>(current.Value, optimistic);
                 }
                 else
                 {
@@ -2904,6 +2922,26 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 SetLocalError(ex);
             }
         }
+
+        foreach (var (key, item) in itemUpserts ?? [])
+        {
+            if (item.IsOptimistic)
+            {
+                _optimistic.Add(key);
+            }
+            else
+            {
+                _optimistic.Remove(key);
+            }
+        }
+
+        _optimistic.ExceptWith(removes ?? []);
+
+        // Created by a subscriber of the edit below, it has that edit already.
+        var items = _items;
+        var synced = _attachment?.Rows;
+        synced?.KeepBeforeShowing(rowUpserts?.Keys);
+        synced?.KeepBeforeShowing(removes);
 
         // Each cache is edited separately so a failure downstream of one (e.g. a throwing comparer in an operator) can
         // neither skip the other nor escape into the source's delivery.
@@ -2930,11 +2968,17 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             }
         }
 
-        if (itemUpserts is { Count: > 0 } || removes is { Count: > 0 })
+        if (synced is not null && ReferenceEquals(synced, _attachment?.Rows))
+        {
+            synced.ShareWithShown();
+            synced.DropShown(recomputed);
+        }
+
+        if (items is not null && (itemUpserts is { Count: > 0 } || removes is { Count: > 0 }))
         {
             try
             {
-                _items.Edit(updater =>
+                items.Edit(updater =>
                 {
                     if (itemUpserts is { Count: > 0 })
                     {
@@ -2958,10 +3002,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     private HashSet<TKey> SnapshotKeys()
     {
-        var keys = new HashSet<TKey>(_items.Keys, _keyComparer);
+        var keys = new HashSet<TKey>(_rows.Keys, _keyComparer);
         if (_attachment is { } attachment)
         {
-            keys.UnionWith(attachment.Rows.Keys);
+            keys.UnionWith(attachment.Rows.KeysAndShownKeys);
         }
 
         keys.UnionWith(_transactions.Keys);
@@ -3160,7 +3204,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     SignalEndedWaitsUnderGate(detached, detached.Error);
                 }
 
-                if (_items.Count > 0 || _rows.Count > 0)
+                if (_rows.Count > 0)
                 {
                     RecomputeAll();
                 }
@@ -3272,7 +3316,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                         SignalEndedWaitsUnderGate(detached, detached.Error);
                     }
 
-                    if (_items.Count > 0 || _rows.Count > 0)
+                    if (_rows.Count > 0)
                     {
                         RecomputeAll();
                     }
@@ -3439,7 +3483,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     }
 
                     Dictionary<TKey, TRow>? carried = reconnect
-                        ? new Dictionary<TKey, TRow>(current!.Rows, _keyComparer)
+                        ? current!.Rows.ToDictionary()
                         : null;
 
                     Attachment? next = null;
@@ -3908,7 +3952,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             _life = TableLife.TornDown;
             _rows.Dispose();
-            _items.Dispose();
+            _items?.Dispose();
             _isSynced.Dispose();
             _error.Dispose();
             _pendingCount.Dispose();
@@ -3985,9 +4029,9 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         public Dictionary<LiveSubset, ActiveSubsetEntry> ActiveSubsets { get; } = [];
 
         /// <summary>The source's rows (guarded by the scope's gate).</summary>
-        public Dictionary<TKey, TRow> Rows { get; } = seed is not null
+        public SyncedRows<TRow, TKey> Rows { get; } = new(table._rows, table._keyComparer, seed is not null
             ? seed.Rows.Select(r => r.Row).DistinctBy(table._options.KeySelector, table._keyComparer).ToDictionary(table._options.KeySelector, table._keyComparer)
-            : carried ?? new(table._keyComparer);
+            : carried);
 
         public bool IsSynced
         {
@@ -4284,44 +4328,33 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     next.Remove(key);
                 }
 
-                List<KeyValuePair<TKey, TRow>>? kept = null;
+                // Unchanged rows keep the instance subscribers already have, as in an incremental batch.
                 foreach (var (key, row) in next)
                 {
-                    if (!Rows.TryGetValue(key, out var current))
+                    if (!Rows.TryGetValue(key, out var current) || !comparer.Equals(current, row))
                     {
                         changed.Add(key);
                     }
-                    else if (comparer.Equals(current, row))
+                }
+
+                foreach (var key in Rows.KeysAndShownKeys)
+                {
+                    if (!next.ContainsKey(key) && Rows.ContainsKey(key))
                     {
-                        // Unchanged: keep the instance subscribers already have, as an incremental batch does.
-                        (kept ??= []).Add(new(key, current));
+                        changed.Add(key);
+                    }
+                }
+
+                foreach (var key in changed)
+                {
+                    if (next.TryGetValue(key, out var row))
+                    {
+                        Rows[key] = row;
                     }
                     else
                     {
-                        changed.Add(key);
+                        Rows.Remove(key);
                     }
-                }
-
-                foreach (var key in Rows.Keys)
-                {
-                    if (!next.ContainsKey(key))
-                    {
-                        changed.Add(key);
-                    }
-                }
-
-                if (kept is not null)
-                {
-                    foreach (var (key, current) in kept)
-                    {
-                        next[key] = current;
-                    }
-                }
-
-                Rows.Clear();
-                foreach (var (key, row) in next)
-                {
-                    Rows[key] = row;
                 }
             }
             else

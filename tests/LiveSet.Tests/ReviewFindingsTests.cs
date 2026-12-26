@@ -564,7 +564,7 @@ public sealed class ReviewFindingsTests
         var attachment = typeof(LiveTable<Todo, int>)
             .GetField("_attachment", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
             .GetValue(table)!;
-        return (IReadOnlyDictionary<int, Todo>)attachment.GetType().GetProperty("Rows")!.GetValue(attachment)!;
+        return ((SyncedRows<Todo, int>)attachment.GetType().GetProperty("Rows")!.GetValue(attachment)!).ToDictionary();
     }
 
     // Cursor (PR #392, LiveTable.cs:358): a handler finishing while the new identity's collection was being created
