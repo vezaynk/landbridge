@@ -3,6 +3,7 @@ using System.Reactive.Subjects;
 using System.Security.Claims;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using DynamicData;
 using LiveSet.Fetch;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,6 +27,14 @@ internal sealed record RenameArguments(int Id, string Title);
 [JsonSerializable(typeof(RenameArguments))]
 [JsonSerializable(typeof(Todo[]))]
 internal sealed partial class TestJson : JsonSerializerContext;
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(Todo))]
+internal sealed partial class IgnoringJson : JsonSerializerContext;
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault)]
+[JsonSerializable(typeof(Todo))]
+internal sealed partial class IgnoringDefaultsJson : JsonSerializerContext;
 
 /// <summary>Tables that read, poll and save through a PostgREST API.</summary>
 public sealed class PostgrestTests
@@ -280,6 +289,121 @@ public sealed class PostgrestTests
     }
 
     [Fact]
+    public async Task AnUpsertAddsOrReplaces_WithoutARead()
+    {
+        await using var app = new App();
+        Fill(app, 1);
+        app.Server.KeyColumns["todo_tags"] = ["todo_id", "tag_id"];
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 1);
+
+        // Added by someone else since.
+        Fill(app, 2);
+        app.Server.Requests.Clear();
+        await Saved(app.Todos.Upsert(new Todo(1, "one")));
+        await Saved(app.Todos.Upsert(new Todo(2, "two")));
+        await Saved(app.Todos.Upsert(new Todo(3, "three")));
+        Assert.Equal([new Todo(1, "one", Version: 2), new Todo(2, "two", Version: 2), new Todo(3, "three")], rows.Items.OrderBy(t => t.Id));
+        Assert.All(app.Server.Requests, r => Assert.Equal(("POST", "\"id\"", "return=representation,resolution=merge-duplicates"), (r.Method, r.Query["on_conflict"], r.Prefer)));
+
+        using var tags = app.Tags.Connect().AsObservableCache();
+        await app.Tags.RefreshAsync();
+        await Saved(app.Tags.Upsert(new TodoTag(1, Guid.Empty)));
+        await Saved(app.Tags.Upsert(new TodoTag(1, Guid.Empty, "again")));
+        Assert.Equal(new TodoTag(1, Guid.Empty, "again", 2), Assert.Single(tags.Items));
+    }
+
+    [Fact]
+    public async Task ABatchOfUpsertsIsOneRequest_WhateverElseItDoesToTheirRows()
+    {
+        await using var app = new App();
+        Fill(app, 3);
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 3);
+        app.Server.Requests.Clear();
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Upsert(new Todo(1, "one"));
+            b.Update(1, t => t with { Done = true });
+            b.Update(2, t => t with { Done = true });
+            b.Upsert(new Todo(2, "two"));
+            b.Delete(3);
+            b.Upsert(new Todo(3, "three"));
+            b.Upsert(new Todo(4, "four"));
+        }));
+        Assert.Equal(
+            [new Todo(1, "one", Done: true, Version: 2), new Todo(2, "two", Version: 2), new Todo(3, "three", Version: 2), new Todo(4, "four")],
+            rows.Items.OrderBy(t => t.Id));
+        Assert.Single(app.Server.Requests);
+        await Assert.ThrowsAsync<NotSupportedException>(() => Saved(app.Todos.Batch(b =>
+        {
+            b.Upsert(new Todo(1, "x"));
+            b.Insert(new Todo(9, "x"));
+        })));
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Upsert(new Todo(1, "x"));
+            b.Delete(1);
+        }));
+        Assert.Equal(["POST", "DELETE"], app.Server.Requests.Select(r => r.Method));
+    }
+
+    /// <summary>A column that isn't sent keeps its value, so one the contract leaves out has to be sent anyway.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnUpsertClearsWhatTheRowHad_ThoughTheContractIgnoresNulls(bool isLoaded)
+    {
+        await using var app = new App(json: IgnoringJson.Default.Todo);
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await app.Todos.RefreshAsync();
+        Fill(app, 2);
+        app.Server.Update("todos", _ => true, r => r["note"] = "x");
+        if (isLoaded)
+        {
+            await app.Todos.RefreshAsync();
+        }
+
+        Assert.Equal(isLoaded, rows.Lookup(1).HasValue);
+        await Saved(app.Todos.Upsert(new Todo(1, "one")));
+        Assert.Equal(new Todo(1, "one", Version: 2), rows.Lookup(1).Value);
+
+        // One request writes the same columns of every row.
+        await Saved(app.Todos.Batch(b =>
+        {
+            b.Upsert(new Todo(1, "one", Note: "n"));
+            b.Upsert(new Todo(2, "two"));
+        }));
+        Assert.Equal([new Todo(1, "one", Note: "n", Version: 3), new Todo(2, "two", Version: 2)], rows.Items.OrderBy(t => t.Id));
+    }
+
+    [Fact]
+    public async Task ADefaultValueIsSavedAsItself_ThoughTheContractIgnoresIt()
+    {
+        await using var app = new App(json: IgnoringDefaultsJson.Default.Todo);
+        app.Server.Set("todos", Row(1, "one", 1));
+        app.Server.Update("todos", 1, r => r["done"] = true);
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await Eventually(() => rows.Count == 1);
+        await Saved(app.Todos.Update(1, t => t with { Done = false }));
+        Assert.Equal("""{"done":false}""", app.Server.Requests.Single(r => r.Method == "PATCH").Body!.ToJsonString());
+        await Saved(app.Todos.Upsert(new Todo(1, "one")));
+        Assert.Equal(0, rows.Lookup(1).Value.ProjectId);
+    }
+
+    [Fact]
+    public async Task AKeyTheDatabaseMakesUpCantBeUpserted()
+    {
+        await using var app = new App(options: o => o.ReadOnlyColumns(t => t.Id));
+        using var rows = app.Todos.Connect().AsObservableCache();
+        await app.Todos.RefreshAsync();
+        Assert.Throws<LiveMissingHandlerException>(() => app.Todos.Upsert(new Todo(1, "one")));
+        var error = await Assert.ThrowsAsync<NotSupportedException>(() => Saved(app.Todos.Batch(b => b.Upsert(new Todo(1, "one")))));
+        Assert.Contains("key is read-only", error.Message);
+        Assert.Empty(rows.Items);
+    }
+
+    [Fact]
     public async Task ReadsAndWritesAreMadeAsTheUser()
     {
         await using var app = new App();
@@ -448,7 +572,7 @@ public sealed class PostgrestTests
 
         public App(
             Action<LiveTableBuilder<Todo, int>>? todos = null, Action<PostgrestTableOptions<Todo>>? options = null, Action<LiveTableBuilder<Document, int>>? documents = null,
-            Action<LiveTableBuilder<TodoTag, (int TodoId, Guid TagId)>>? tags = null)
+            Action<LiveTableBuilder<TodoTag, (int TodoId, Guid TagId)>>? tags = null, JsonTypeInfo<Todo>? json = null)
         {
             var services = new ServiceCollection();
             services.AddLogging();
@@ -464,7 +588,7 @@ public sealed class PostgrestTests
                 })
                 .AddTable<Todo, int>(t => t.Id, t =>
                 {
-                    t.Postgrest("todos", TestJson.Default.Todo, o =>
+                    t.Postgrest("todos", json ?? TestJson.Default.Todo, o =>
                     {
                         o.ReadOnlyColumns(x => x.Version);
                         options?.Invoke(o);

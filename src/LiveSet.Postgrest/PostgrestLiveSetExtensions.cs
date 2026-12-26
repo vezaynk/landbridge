@@ -75,7 +75,7 @@ public static class PostgrestLiveSetExtensions
         {
             settings = PostgrestTable<TRow, TKey>.Create(
                 configured, table, rowInfo, createKey, options.Schema, options.PageSize, options.ReadOnlyProperties);
-            SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, configured.Options.IsPublic));
+            SetHandlers(configured, new PostgrestHandlers<TRow, TKey>(settings, configured.Options.IsPublic), settings.Contract.WritesKey);
         });
 
         // A policy can read any claim of the token, so nobody else's rows are safe to show, not even the same user's.
@@ -100,18 +100,23 @@ public static class PostgrestLiveSetExtensions
             isPerScope: true);
     }
 
-    private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder, PostgrestHandlers<TRow, TKey> handlers)
+    private static void SetHandlers<TRow, TKey>(LiveTableBuilder<TRow, TKey> builder, PostgrestHandlers<TRow, TKey> handlers, bool writesKey)
         where TRow : notnull
         where TKey : notnull
     {
         var options = builder.Options;
-        if (options is { OnInsert: null, OnUpdate: null, OnDelete: null, OnBatch: null })
+        if (options is { OnInsert: null, OnUpsert: null, OnUpdate: null, OnDelete: null, OnBatch: null })
         {
             // An app that saves single rows its own way has to say how it saves many.
             builder.OnBatch(handlers.BatchAsync);
         }
 
         builder.OnInsert(options.OnInsert ?? handlers.InsertAsync);
+        if (options.OnUpsert is null && writesKey)
+        {
+            builder.OnUpsert(handlers.UpsertAsync);
+        }
+
         builder.OnUpdate(options.OnUpdate ?? handlers.UpdateAsync);
         builder.OnDelete(options.OnDelete ?? handlers.DeleteAsync);
     }

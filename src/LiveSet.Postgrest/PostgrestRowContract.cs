@@ -12,7 +12,7 @@ internal sealed class PostgrestRowContract<TRow, TKey>
 {
     private readonly JsonTypeInfo[] _keyInfos;
     private readonly Func<object[], TKey>? _createKey;
-    private readonly HashSet<string> _writable = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (JsonPropertyInfo Property, Lazy<JsonTypeInfo> Info)> _writable = new(StringComparer.Ordinal);
     private readonly List<string> _required = [];
 
     public PostgrestRowContract(
@@ -38,7 +38,7 @@ internal sealed class PostgrestRowContract<TRow, TKey>
             _required.Add(property.Name);
             if (property.Get is not null && !readOnlyColumns.Contains(property.Name))
             {
-                _writable.Add(property.Name);
+                _writable.Add(property.Name, (property, new(() => InfoFor(property, property.PropertyType))));
             }
         }
 
@@ -47,16 +47,9 @@ internal sealed class PostgrestRowContract<TRow, TKey>
             var property = rowInfo.Properties.FirstOrDefault(p => string.Equals(p.Name, keyColumns[i], StringComparison.Ordinal));
             var type = keyColumns.Count == 1 ? typeof(TKey) : property?.PropertyType
                 ?? throw new InvalidOperationException($"The JSON contract of {typeof(TRow).Name} has no '{keyColumns[i]}', which is part of its key.");
-            var options = rowInfo.Options;
-            if (property?.CustomConverter is { } converter)
-            {
-                options = new JsonSerializerOptions(options);
-                options.Converters.Insert(0, converter);
-            }
-
             try
             {
-                _keyInfos[i] = options.GetTypeInfo(type);
+                _keyInfos[i] = InfoFor(property, type);
             }
             catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException)
             {
@@ -67,6 +60,18 @@ internal sealed class PostgrestRowContract<TRow, TKey>
     }
 
     public JsonTypeInfo<TRow> RowInfo { get; }
+
+    private JsonTypeInfo InfoFor(JsonPropertyInfo? property, Type type)
+    {
+        var options = RowInfo.Options;
+        if (property?.CustomConverter is { } converter)
+        {
+            options = new JsonSerializerOptions(options);
+            options.Converters.Insert(0, converter);
+        }
+
+        return options.GetTypeInfo(type);
+    }
 
     /// <summary>The columns of the key, in its order.</summary>
     public IReadOnlyList<string> KeyColumns { get; }
@@ -149,7 +154,7 @@ internal sealed class PostgrestRowContract<TRow, TKey>
         var columns = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var property in JsonSerializer.SerializeToElement(row, RowInfo).EnumerateObject())
         {
-            if (_writable.Contains(property.Name))
+            if (_writable.ContainsKey(property.Name))
             {
                 columns[property.Name] = property.Value;
             }
@@ -158,29 +163,32 @@ internal sealed class PostgrestRowContract<TRow, TKey>
         return columns;
     }
 
-    /// <summary>The columns an update changed. A value the contract no longer writes (an ignored null) was set to null.</summary>
+    /// <summary>Whether a new row is sent with its key. Not when the database makes the key up.</summary>
+    public bool WritesKey => KeyColumns.All(_writable.ContainsKey);
+
+    /// <summary>
+    /// Every column of a row, with the values the contract leaves out of an insert (an ignored null or default). An existing
+    /// row keeps its old value in a column that isn't sent.
+    /// </summary>
+    public Dictionary<string, JsonElement> AllColumns(TRow row)
+    {
+        var columns = InsertColumns(row);
+        foreach (var (name, (property, info)) in _writable)
+        {
+            if (!columns.ContainsKey(name))
+            {
+                columns[name] = property.Get!(row) is { } value ? JsonSerializer.SerializeToElement(value, info.Value) : JsonElement.Parse("null");
+            }
+        }
+
+        return columns;
+    }
+
+    /// <summary>The columns an update changed.</summary>
     public Dictionary<string, JsonElement> ChangedColumns(TRow original, TRow modified)
     {
-        var before = InsertColumns(original);
-        var after = InsertColumns(modified);
-        var changed = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var (name, value) in after)
-        {
-            if (!before.TryGetValue(name, out var old) || !JsonElement.DeepEquals(old, value))
-            {
-                changed[name] = value;
-            }
-        }
-
-        foreach (var name in before.Keys)
-        {
-            if (!after.ContainsKey(name))
-            {
-                changed[name] = JsonElement.Parse("null");
-            }
-        }
-
-        return changed;
+        var before = AllColumns(original);
+        return AllColumns(modified).Where(c => !JsonElement.DeepEquals(before[c.Key], c.Value)).ToDictionary(StringComparer.Ordinal);
     }
 
     public static byte[] Write(IReadOnlyDictionary<string, JsonElement> columns)

@@ -21,6 +21,16 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
         }
     }
 
+    public async Task UpsertAsync(MutationContext<TRow, TKey> context)
+    {
+        var write = PostgrestWrites.Upsert(table, [context.Row]);
+        var rows = await SendAsync(context.Services, context.RefreshAsync, write, context.CancellationToken).ConfigureAwait(false);
+        if (rows.Count > 0 && !isPublic)
+        {
+            context.WriteBatch(b => b.UpsertRange(rows));
+        }
+    }
+
     public async Task UpdateAsync(MutationContext<TRow, TKey> context)
     {
         var changes = table.Contract.ChangedColumns(context.Original!, context.Modified!);
@@ -68,6 +78,14 @@ internal sealed class PostgrestHandlers<TRow, TKey>(PostgrestTable<TRow, TKey> t
         {
             rows = await InsertAsync(context.Services, context.RefreshAsync, batch.Inserts, ct).ConfigureAwait(false);
             if (rows.Count < batch.Inserts.Count)
+            {
+                return;
+            }
+        }
+        else if (batch.Upserts.Count > 0)
+        {
+            rows = await SendAsync(context.Services, context.RefreshAsync, PostgrestWrites.Upsert(table, batch.Upserts), ct).ConfigureAwait(false);
+            if (rows.Count < batch.Upserts.Count)
             {
                 return;
             }

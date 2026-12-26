@@ -26,6 +26,15 @@ internal static class SupabaseWrites
         await HandOverAsync(context, target, sent).ConfigureAwait(false);
     }
 
+    public static async Task UpsertAsync<TRow, TKey>(MutationContext<TRow, TKey> context)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        var target = Target<TRow, TKey>(context.Fence);
+        var sent = await SendUpsertAsync(target, context.Services, [context.Row], context.CancellationToken).ConfigureAwait(false);
+        await HandOverAsync(context, target, sent).ConfigureAwait(false);
+    }
+
     public static async Task UpdateAsync<TRow, TKey>(MutationContext<TRow, TKey> context)
         where TRow : notnull
         where TKey : notnull
@@ -68,6 +77,7 @@ internal static class SupabaseWrites
 
         var ct = context.CancellationToken;
         var sent = batch.Inserts.Count > 0 ? await SendInsertAsync(target, context.Services, batch.Inserts, ct).ConfigureAwait(false)
+            : batch.Upserts.Count > 0 ? await SendUpsertAsync(target, context.Services, batch.Upserts, ct).ConfigureAwait(false)
             : batch.Deletes.Length > 0 ? await SendDeleteAsync(target, context.Services, batch.Deletes, ct).ConfigureAwait(false)
             : await SendUpdateAsync(target, context.Services, batch.Updates, batch.Changes, ct).ConfigureAwait(false);
         await HandOverAsync(context, target, sent).ConfigureAwait(false);
@@ -135,6 +145,16 @@ internal static class SupabaseWrites
             target, services, PostgrestWrites.Insert(target.Table, rows),
             static returned => returned.Count > 0 ? returned : null,
             () => [.. rows.Select(row => new LiveWrite<TRow, TKey>(target.KeySelector(row), true, row))],
+            cancellationToken);
+
+    private static Task<Sent<TRow, TKey>> SendUpsertAsync<TRow, TKey>(
+        SupabaseLiveSync<TRow, TKey> target, IServiceProvider services, IReadOnlyList<TRow> rows, CancellationToken cancellationToken)
+        where TRow : notnull
+        where TKey : notnull =>
+        SendAsync(
+            target, services, PostgrestWrites.Upsert(target.Table, rows),
+            returned => returned.Count == rows.Count ? returned : null,
+            () => [.. rows.Select(r => new LiveWrite<TRow, TKey>(target.KeySelector(r), true, r))],
             cancellationToken);
 
     private static async Task<Sent<TRow, TKey>> SendUpdateAsync<TRow, TKey>(

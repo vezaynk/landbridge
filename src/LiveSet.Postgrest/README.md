@@ -34,7 +34,9 @@ primary key. For several columns, write the key as a tuple: `t => (t.TodoId, t.T
   [LiveSet.ElectricSql](https://www.nuget.org/packages/LiveSet.ElectricSql).
 - It is a `LiveSet.Fetch` table: `.Public()`, `RefreshAsync()` and direct writes work on it. Unlike other Fetch tables,
   every scope reads its own rows with its own token, because a policy can read any claim. `.Public()` shares one read.
-- A batch must be all inserts, all deletes, or the same change to every row. For anything else, call a Postgres function
+- `Upsert(row)` saves the whole row whether or not one with its key exists. Row level security has to allow both the
+  insert and the update.
+- A batch must be all inserts, all upserts, all deletes, or the same change to every row. For anything else, call a Postgres function
   from `OnBatch` with `PostgrestRpc`.
 
 The [LiveSet guide](https://github.com/vezaynk/landbridge/blob/master/docs/liveset-guide.md#postgrest-livesetpostgrest) has the details. The

@@ -15,6 +15,9 @@ public enum LiveMutationKind
 
     /// <summary>Deletes an existing row.</summary>
     Delete,
+
+    /// <summary>Puts a row in place of the one with its key, or adds it if there is none.</summary>
+    Upsert,
 }
 
 /// <summary>One staged row mutation inside a <see cref="BatchMutationContext{TRow, TKey}"/> or <see cref="LiveTransactionContext"/>.</summary>
@@ -33,20 +36,20 @@ public sealed class TableMutation<TRow, TKey>
         Change = change;
     }
 
-    /// <summary>The mutation kind (<see cref="LiveMutationKind.Insert"/>, <see cref="LiveMutationKind.Update"/>, <see cref="LiveMutationKind.Delete"/>).</summary>
+    /// <summary>The mutation kind (<see cref="LiveMutationKind.Insert"/>, <see cref="LiveMutationKind.Update"/>, <see cref="LiveMutationKind.Delete"/>, <see cref="LiveMutationKind.Upsert"/>).</summary>
     public LiveMutationKind Kind { get; }
 
     /// <summary>The row key.</summary>
     public TKey Key { get; }
 
-    /// <summary>The effective row immediately before this mutation (<see langword="default"/> for an insert of a new key).</summary>
+    /// <summary>The effective row immediately before this mutation (<see langword="default"/> for an insert or upsert of a key the table doesn't show).</summary>
     public TRow? Original { get; }
 
     /// <summary>The effective row immediately after this mutation (<see langword="default"/> for a delete).</summary>
     public TRow? Modified { get; }
 
     /// <summary>
-    /// The row this mutation is about, never <see langword="null"/>: <see cref="Modified"/> for an insert or update, and
+    /// The row this mutation is about, never <see langword="null"/>: <see cref="Modified"/> for an insert, update or upsert, and
     /// <see cref="Original"/>, the deleted row, for a delete.
     /// </summary>
     public TRow Row => (Kind == LiveMutationKind.Delete ? Original : Modified)
@@ -225,6 +228,9 @@ public interface ILiveTableBatch<TRow, in TKey>
     /// <summary>Stages an optimistic insert.</summary>
     void Insert(TRow row);
 
+    /// <summary>Stages an optimistic upsert: the row replaces the one with its key, or is added.</summary>
+    void Upsert(TRow row);
+
     /// <summary>
     /// Stages an optimistic update. <paramref name="change"/> must be pure and keep the row's key: LiveSet runs it again if
     /// an earlier change it was made on fails to save.
@@ -248,6 +254,11 @@ public interface ILiveTransactionBuilder
 
     /// <summary>Stages an optimistic insert on <paramref name="table"/>.</summary>
     void Insert<TRow, TKey>(ILiveTable<TRow, TKey> table, TRow row)
+        where TRow : notnull
+        where TKey : notnull;
+
+    /// <summary>Stages an optimistic upsert on <paramref name="table"/>: the row replaces the one with its key, or is added.</summary>
+    void Upsert<TRow, TKey>(ILiveTable<TRow, TKey> table, TRow row)
         where TRow : notnull
         where TKey : notnull;
 
@@ -1409,7 +1420,7 @@ public static class LiveBatchExtensions
     /// <summary>
     /// Applies multiple optimistic mutations to <paramref name="table"/> in one atomic diff and persists them in a
     /// single call (using <paramref name="persist"/>, or the table's <c>OnBatch</c> handler when <paramref name="persist"/>
-    /// is <see langword="null"/>; single-mutation batches may also use <c>OnInsert</c> / <c>OnUpdate</c> / <c>OnDelete</c>).
+    /// is <see langword="null"/>; single-mutation batches may also use <c>OnInsert</c> / <c>OnUpdate</c> / <c>OnDelete</c> / <c>OnUpsert</c>).
     /// Rolls the entire batch back if validation or persistence fails.
     /// </summary>
     public static LiveTransaction Batch<TRow, TKey>(
@@ -1462,6 +1473,12 @@ public static class LiveBatchExtensions
         {
             ArgumentNullException.ThrowIfNull(row);
             Operations.Add(new StagedOp<TRow, TKey>(LiveMutationKind.Insert, keySelector(row), row, null));
+        }
+
+        public void Upsert(TRow row)
+        {
+            ArgumentNullException.ThrowIfNull(row);
+            Operations.Add(new StagedOp<TRow, TKey>(LiveMutationKind.Upsert, keySelector(row), row, null));
         }
 
         public void Update(TKey key, Func<TRow, TRow> change)
@@ -2147,6 +2164,15 @@ internal sealed class LiveTransactionRunner(IServiceProvider services, LiveScope
             ArgumentNullException.ThrowIfNull(row);
             var plan = GetOrCreatePlan(table);
             plan.Operations.Add(new StagedOp<TRow, TKey>(LiveMutationKind.Insert, targetKey(table, row), row, null));
+        }
+
+        public void Upsert<TRow, TKey>(ILiveTable<TRow, TKey> table, TRow row)
+            where TRow : notnull
+            where TKey : notnull
+        {
+            ArgumentNullException.ThrowIfNull(table);
+            ArgumentNullException.ThrowIfNull(row);
+            GetOrCreatePlan(table).Operations.Add(new StagedOp<TRow, TKey>(LiveMutationKind.Upsert, targetKey(table, row), row, null));
         }
 
         public void Update<TRow, TKey>(ILiveTable<TRow, TKey> table, TKey key, Func<TRow, TRow> change)

@@ -31,6 +31,15 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     LiveTransaction Insert(TRow row);
 
     /// <summary>
+    /// Optimistically puts <paramref name="row"/> in place of the row with its key, or adds it if there is none, and starts
+    /// persisting it with the table's <c>OnUpsert</c> handler. Use it when the app can't tell whether the row exists. To
+    /// change a row that is there, use <see cref="Update"/>, which saves only what changed. Throws
+    /// <see cref="LiveMissingHandlerException"/>, with nothing applied, if the table has no upsert handler: LiveSet never
+    /// falls back to an insert or update.
+    /// </summary>
+    LiveTransaction Upsert(TRow row);
+
+    /// <summary>
     /// Optimistically applies <paramref name="change"/> and starts persisting it. Until the save finishes, the properties it
     /// changed keep the values it gave them, over whatever row the server sends; the others show the server's. It must be
     /// pure: LiveSet runs it again if an earlier change it was made on fails to save (spec §6.3). Throws

@@ -48,6 +48,7 @@ public sealed class AcceptedWriteTests
                     }
                 }, o => o.OnPollError = error => PullError = error)
                 .OnInsert(ctx => Saved(ctx.RefreshAsync, () => Server[ctx.Key] = ctx.Modified!))
+                .OnUpsert(ctx => Saved(ctx.RefreshAsync, () => Server[ctx.Key] = ctx.Row))
                 .OnUpdate(ctx => Saved(ctx.RefreshAsync, () => Server[ctx.Key] = ctx.Modified!))
                 .OnDelete(ctx => Saved(ctx.RefreshAsync, () => Server.Remove(ctx.Key)))
                 .OnBatch(ctx => Saved(ctx.RefreshAsync, () =>
@@ -81,6 +82,7 @@ public sealed class AcceptedWriteTests
 
     [Theory]
     [InlineData("insert")]
+    [InlineData("upsert")]
     [InlineData("update")]
     [InlineData("delete")]
     [InlineData("batch")]
@@ -92,6 +94,7 @@ public sealed class AcceptedWriteTests
         var tx = kind switch
         {
             "insert" => rig.Table.Insert(new Todo(3, "three")),
+            "upsert" => rig.Table.Upsert(new Todo(1, "ONE")),
             "update" => rig.Table.Update(1, t => t with { Title = "ONE" }),
             "delete" => rig.Table.Delete(2),
             _ => rig.Table.Batch(b =>

@@ -186,6 +186,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         (Error is { } error ? $", {error.GetType().Name}: {error.Message}" : "");
 
     private static readonly string InsertOperation = Label + ".Insert(...)";
+    private static readonly string UpsertOperation = Label + ".Upsert(...)";
     private static readonly string UpdateOperation = Label + ".Update(...)";
     private static readonly string DeleteOperation = Label + ".Delete(...)";
     private static readonly string BatchOperation = Label + ".Batch(...)";
@@ -205,6 +206,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     private enum MutationKind
     {
+        /// <summary>Replaces the whole row: an insert or an upsert. They differ only in how they are saved.</summary>
         Insert,
         Update,
         Delete,
@@ -485,16 +487,22 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     public LiveTransaction Insert(TRow row)
     {
         ArgumentNullException.ThrowIfNull(row);
-        return Mutate(MutationKind.Insert, _options.KeySelector(row), row, null);
+        return Mutate(LiveMutationKind.Insert, _options.KeySelector(row), row, null);
+    }
+
+    public LiveTransaction Upsert(TRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        return Mutate(LiveMutationKind.Upsert, _options.KeySelector(row), row, null);
     }
 
     public LiveTransaction Update(TKey key, Func<TRow, TRow> change)
     {
         ArgumentNullException.ThrowIfNull(change);
-        return Mutate(MutationKind.Update, key, default, change);
+        return Mutate(LiveMutationKind.Update, key, default, change);
     }
 
-    public LiveTransaction Delete(TKey key) => Mutate(MutationKind.Delete, key, default, null);
+    public LiveTransaction Delete(TKey key) => Mutate(LiveMutationKind.Delete, key, default, null);
 
     Func<TRow, TKey> ILiveTableBatchTarget<TRow, TKey>.KeySelector => _options.KeySelector;
 
@@ -551,10 +559,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         if (persist is null
             && operations.Count > 1
             && _options.OnBatch is null
-            && (_options.OnInsert is not null || _options.OnUpdate is not null || _options.OnDelete is not null))
+            && (_options.OnInsert is not null || _options.OnUpdate is not null || _options.OnDelete is not null || _options.OnUpsert is not null))
         {
             throw new InvalidOperationException(
-                $"Batching multiple mutations on {typeof(TRow).Name} requires an OnBatch handler on the table or a persist callback on Batch(...), because individual OnInsert/OnUpdate/OnDelete handlers cannot roll back earlier writes.");
+                $"Batching multiple mutations on {typeof(TRow).Name} requires an OnBatch handler on the table or a persist callback on Batch(...), because individual OnInsert/OnUpdate/OnDelete/OnUpsert handlers cannot roll back earlier writes.");
         }
 
         transaction.SetState(LiveTransactionState.Persisting);
@@ -1234,7 +1242,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         if (attachment is null)
         {
-            if (operations.Count > 0 && operations[0].Kind != LiveMutationKind.Insert)
+            if (operations.Count > 0 && operations[0].Kind is LiveMutationKind.Update or LiveMutationKind.Delete)
             {
                 throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{operations[0].Key}'.");
             }
@@ -1268,7 +1276,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 var supersedesInsert = false;
                 switch (op.Kind)
                 {
-                    case LiveMutationKind.Insert:
+                    case LiveMutationKind.Insert or LiveMutationKind.Upsert:
                         if (!IsVisible(op.Row!))
                         {
                             throw new KeyNotFoundException($"The {typeof(TRow).Name} with key '{op.Key}' would not be visible to the current context.");
@@ -1321,7 +1329,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     break;
                 }
 
-                var modified = op.Kind == LiveMutationKind.Insert
+                var modified = internalKind == MutationKind.Insert
                     ? op.Row
                     : (rawAfter.HasValue && IsVisible(rawAfter.Value) ? rawAfter.Value : default);
                 mutations.Add(new TableMutation<TRow, TKey>(
@@ -1478,12 +1486,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         var hasAnyItemHandler = false;
         foreach (var m in context.Mutations)
         {
-            var handler = m.Kind switch
-            {
-                LiveMutationKind.Insert => _options.OnInsert,
-                LiveMutationKind.Update => _options.OnUpdate,
-                _ => _options.OnDelete,
-            };
+            var handler = HandlerFor(m.Kind);
             if (handler is not null)
             {
                 hasAnyItemHandler = true;
@@ -1522,12 +1525,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
         foreach (var mutation in batch.Mutations)
         {
-            var handler = mutation.Kind switch
-            {
-                LiveMutationKind.Insert => _options.OnInsert,
-                LiveMutationKind.Update => _options.OnUpdate,
-                _ => _options.OnDelete,
-            };
+            var handler = HandlerFor(mutation.Kind);
             if (handler is null)
             {
                 continue;
@@ -1569,8 +1567,14 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     /// The first staged mutation kind nothing would persist without a <c>persist</c> callback: no <c>OnBatch</c>, not a
     /// built-in local table, and no item handler for that kind. <see langword="null"/> when every mutation is covered.
     /// </summary>
+    /// <exception cref="LiveMissingHandlerException">An upsert on a built-in local table, which can't save one.</exception>
     public LiveMutationKind? FindUnpersistable(IReadOnlyList<StagedOp<TRow, TKey>> operations)
     {
+        if (_options.IsBuiltInLocalPersistence && operations.Any(static op => op.Kind == LiveMutationKind.Upsert))
+        {
+            throw LocalUpsert();
+        }
+
         if (_options.OnBatch is not null || _options.IsBuiltInLocalPersistence)
         {
             return null;
@@ -1591,6 +1595,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     {
         LiveMutationKind.Insert => _options.OnInsert,
         LiveMutationKind.Update => _options.OnUpdate,
+        LiveMutationKind.Upsert => _options.OnUpsert,
         _ => _options.OnDelete,
     };
 
@@ -1600,6 +1605,10 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Operation = operation,
     };
 
+    private static LiveMissingHandlerException LocalUpsert() => new(
+        LiveMutationKind.Upsert,
+        $"{Label} is a local table, and those don't save upserts. All its rows are here, so call Update if TryGet finds the key and Insert if not.");
+
     private static LiveMissingHandlerException MissingHandler(LiveMutationKind kind, bool viaBatch)
     {
         var table = Label;
@@ -1607,31 +1616,27 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
             ? $"A batched {kind.ToString().ToLowerInvariant()} on {table} has nothing to persist it: the table has no OnBatch or On{kind} handler and no " +
               "persist callback was passed. Pass persist to Batch(...) / Execute(...), or configure the table's handlers."
             : $"{table}.{kind} was called directly but the table has no On{kind} handler, so the change can't be persisted. " +
-              $"Configure On{kind} (or a source that provides it, such as .Local(...)), or use Batch(...) / " +
+              $"Configure On{kind} (or a source that provides it), or use Batch(...) / " +
               "ILiveTransactions.Execute(...) with a persist callback.");
     }
 
-    /// <summary>"An insert", "An update" or "A delete", for messages.</summary>
+    /// <summary>"An insert", "An update", "A delete" or "An upsert", for messages.</summary>
     internal static string Describe(LiveMutationKind kind) => kind switch
     {
         LiveMutationKind.Insert => "An insert",
         LiveMutationKind.Update => "An update",
+        LiveMutationKind.Upsert => "An upsert",
         _ => "A delete",
     };
 
-    private LiveTransaction Mutate(MutationKind kind, TKey key, TRow? row, Func<TRow, TRow>? change)
+    private LiveTransaction Mutate(LiveMutationKind publicKind, TKey key, TRow? row, Func<TRow, TRow>? change)
     {
-        var publicKind = kind switch
+        var (kind, operation) = publicKind switch
         {
-            MutationKind.Insert => LiveMutationKind.Insert,
-            MutationKind.Update => LiveMutationKind.Update,
-            _ => LiveMutationKind.Delete,
-        };
-        var operation = kind switch
-        {
-            MutationKind.Insert => InsertOperation,
-            MutationKind.Update => UpdateOperation,
-            _ => DeleteOperation,
+            LiveMutationKind.Insert => (MutationKind.Insert, InsertOperation),
+            LiveMutationKind.Upsert => (MutationKind.Insert, UpsertOperation),
+            LiveMutationKind.Update => (MutationKind.Update, UpdateOperation),
+            _ => (MutationKind.Delete, DeleteOperation),
         };
         _scope.ThrowIfCollecting(operation);
         if (HandlerFor(publicKind) is null)
@@ -1642,7 +1647,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             }
 
-            throw MissingHandler(publicKind, viaBatch: false);
+            throw _options.IsBuiltInLocalPersistence ? LocalUpsert() : MissingHandler(publicKind, viaBatch: false);
         }
 
         using var hold = Hold();
@@ -1783,12 +1788,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         }
 
         DrainMultiTableAborts();
-        var handler = kind switch
-        {
-            MutationKind.Insert => _options.OnInsert,
-            MutationKind.Update => _options.OnUpdate,
-            _ => _options.OnDelete,
-        };
+        var handler = HandlerFor(publicKind);
         if (entry.Transaction.State != LiveTransactionState.Persisting)
         {
             return entry.Transaction;

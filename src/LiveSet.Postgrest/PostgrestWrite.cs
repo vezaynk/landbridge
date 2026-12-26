@@ -5,10 +5,11 @@ namespace LiveSet.Postgrest;
 /// <summary>One request that changes rows and asks for them back.</summary>
 internal sealed record PostgrestWrite<TKey>(HttpMethod Method, string Query, string Prefer, byte[]? Body, TKey[] Keys);
 
-/// <summary>What a batch comes down to: at most one of the three is set, because one request can't mix them.</summary>
-internal sealed record PostgrestBatch<TRow, TKey>(IReadOnlyList<TRow> Inserts, TKey[] Deletes, TKey[] Updates, Dictionary<string, JsonElement> Changes)
+/// <summary>What a batch comes down to: at most one of the four is set, because one request can't mix them.</summary>
+internal sealed record PostgrestBatch<TRow, TKey>(
+    IReadOnlyList<TRow> Inserts, IReadOnlyList<TRow> Upserts, TKey[] Deletes, TKey[] Updates, Dictionary<string, JsonElement> Changes)
 {
-    public bool IsEmpty => Inserts.Count + Deletes.Length + Updates.Length == 0;
+    public bool IsEmpty => Inserts.Count + Upserts.Count + Deletes.Length + Updates.Length == 0;
 }
 
 /// <summary>Writes changes as PostgREST requests.</summary>
@@ -40,6 +41,26 @@ internal static class PostgrestWrites
             keys);
     }
 
+    /// <exception cref="NotSupportedException">The database makes the rows' key up.</exception>
+    public static PostgrestWrite<TKey> Upsert<TRow, TKey>(PostgrestTable<TRow, TKey> table, IReadOnlyList<TRow> rows)
+        where TRow : notnull
+        where TKey : notnull
+    {
+        if (!table.Contract.WritesKey)
+        {
+            throw new NotSupportedException(
+                $"{typeof(TRow).Name} can't be upserted: its key is read-only, so the database would add a new row each time.");
+        }
+
+        var bodies = rows.Select(table.Contract.AllColumns).ToList();
+        return new(
+            HttpMethod.Post,
+            "select=*&on_conflict=" + Uri.EscapeDataString(string.Join(',', table.Contract.KeyColumns.Select(PostgrestFilter.Quote))),
+            ReturnRows + ",resolution=merge-duplicates",
+            bodies.Count == 1 ? PostgrestRowContract<TRow, TKey>.Write(bodies[0]) : PostgrestRowContract<TRow, TKey>.Write(bodies),
+            [.. rows.Select(table.KeySelector)]);
+    }
+
     public static PostgrestWrite<TKey> Update<TRow, TKey>(PostgrestTable<TRow, TKey> table, TKey[] keys, Dictionary<string, JsonElement> changes)
         where TRow : notnull
         where TKey : notnull =>
@@ -62,6 +83,7 @@ internal static class PostgrestWrites
         where TKey : notnull
     {
         var inserts = new List<TRow>();
+        var upserts = new List<TRow>();
         var deletes = new List<TKey>();
         var updates = new List<(TKey Key, Dictionary<string, JsonElement> Changes)>();
         foreach (var steps in mutations.GroupBy(static m => m.Key))
@@ -78,6 +100,9 @@ internal static class PostgrestWrites
                 case (_, LiveMutationKind.Delete):
                     deletes.Add(first.Key);
                     break;
+                case var _ when steps.Any(static m => m.Kind == LiveMutationKind.Upsert):
+                    upserts.Add(last.Row);
+                    break;
                 default:
                     var changes = table.Contract.ChangedColumns(first.Original!, last.Row);
                     if (changes.Count > 0)
@@ -89,15 +114,15 @@ internal static class PostgrestWrites
             }
         }
 
-        var kinds = (inserts.Count > 0 ? 1 : 0) + (deletes.Count > 0 ? 1 : 0) + (updates.Count > 0 ? 1 : 0);
+        var kinds = (inserts.Count > 0 ? 1 : 0) + (upserts.Count > 0 ? 1 : 0) + (deletes.Count > 0 ? 1 : 0) + (updates.Count > 0 ? 1 : 0);
         if (kinds > 1 || updates.Exists(u => !AreEqual(u.Changes, updates[0].Changes)))
         {
             throw new NotSupportedException(
-                $"This batch on {typeof(TRow).Name} can't be saved as one transaction: PostgREST can insert many rows, delete many rows, or make " +
+                $"This batch on {typeof(TRow).Name} can't be saved as one transaction: PostgREST can insert many rows, upsert many rows, delete many rows, or make " +
                 $"the same change to many rows, but not mix them in one request. Write a Postgres function and call it from OnBatch with {rpc}, or save the changes one by one.");
         }
 
-        return new(inserts, [.. deletes], [.. updates.Select(static u => u.Key)], updates.Count > 0 ? updates[0].Changes : []);
+        return new(inserts, upserts, [.. deletes], [.. updates.Select(static u => u.Key)], updates.Count > 0 ? updates[0].Changes : []);
     }
 
     /// <summary>Sends a write and returns the rows the server answered with.</summary>

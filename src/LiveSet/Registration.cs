@@ -218,6 +218,17 @@ public sealed class LiveTableBuilder<TRow, TKey>
         return this;
     }
 
+    /// <summary>
+    /// Persists upserts: saves the row whether or not one with its key exists, in one statement such as
+    /// <c>INSERT ... ON CONFLICT ... DO UPDATE</c>.
+    /// </summary>
+    public LiveTableBuilder<TRow, TKey> OnUpsert(Func<MutationContext<TRow, TKey>, Task> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        Options.OnUpsert = handler;
+        return this;
+    }
+
     /// <summary>Persists updates. Write only the fields this mutation changes.</summary>
     public LiveTableBuilder<TRow, TKey> OnUpdate(Func<MutationContext<TRow, TKey>, Task> handler)
     {
@@ -646,6 +657,9 @@ public sealed class LiveTableOptions<TRow, TKey>
     /// and <c>ILiveTransactions.Execute(..., persist: null)</c>, or pass an explicit <c>persist</c> callback.
     /// </summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnInsert { get; internal set; }
+
+    /// <summary>Upsert handler, or <see langword="null"/> (a direct <c>Upsert</c> then throws <see cref="LiveMissingHandlerException"/>).</summary>
+    public Func<MutationContext<TRow, TKey>, Task>? OnUpsert { get; internal set; }
 
     /// <summary>Update handler, or <see langword="null"/> (a direct <c>Update</c> then throws <see cref="LiveMissingHandlerException"/>).</summary>
     public Func<MutationContext<TRow, TKey>, Task>? OnUpdate { get; internal set; }

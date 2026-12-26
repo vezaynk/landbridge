@@ -161,6 +161,7 @@ public sealed class TransactionTests
         Assert.Equal(LiveMutationKind.Update, update.Kind);
         Assert.Equal(LiveMutationKind.Insert, Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Insert(new Todo(2, "B"))).Kind);
         Assert.Equal(LiveMutationKind.Delete, Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Delete(1)).Kind);
+        Assert.Equal(LiveMutationKind.Upsert, Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Upsert(new Todo(1, "B"))).Kind);
 
         // Checked before the key, like TanStack DB: a missing key still reports the missing handler.
         Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Update(42, t => t));
@@ -180,6 +181,99 @@ public sealed class TransactionTests
         await scope.Todos.Update(1, t => t with { Done = true });
         Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Insert(new Todo(2, "B")));
         Assert.Throws<LiveMissingHandlerException>(() => scope.Todos.Delete(1));
+    }
+
+    [Fact]
+    public void Upsert_WithoutItsHandler_NeverFallsBackToInsertOrUpdate()
+    {
+        using var host = Host.Create(t => t.OnInsert(_ => throw new InvalidOperationException()).OnUpdate(_ => throw new InvalidOperationException()));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var runner = scope.Services.GetRequiredService<ILiveTransactions>();
+
+        foreach (var upsert in (Func<LiveTransaction>[])
+        [
+            () => scope.Todos.Upsert(new Todo(1, "B")),
+            () => scope.Todos.Batch(b => b.Upsert(new Todo(1, "B"))),
+            () => runner.Execute(b => b.Upsert(scope.Todos, new Todo(1, "B"))),
+        ])
+        {
+            var error = Assert.Throws<LiveMissingHandlerException>(upsert);
+            Assert.Equal(LiveMutationKind.Upsert, error.Kind);
+            Assert.Contains("OnUpsert", error.Message);
+        }
+
+        Assert.Equal(0, scope.Todos.PendingCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Upsert_ShowsTheWholeRowAtOnce_AndRollsBack(bool viaBatch)
+    {
+        var seen = new List<(LiveMutationKind Kind, Todo? Original, Todo Row)>();
+        var gate = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpsert(ctx =>
+        {
+            seen.Add((ctx.Kind, ctx.Original, ctx.Row));
+            return gate.Task;
+        }));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A", Done: true)]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        LiveTransaction Upsert(Todo row) => viaBatch ? scope.Todos.Batch(b => b.Upsert(row)) : scope.Todos.Upsert(row);
+
+        var replaced = Upsert(new Todo(1, "B"));
+        var added = Upsert(new Todo(2, "New"));
+        Assert.Equal([new Todo(1, "B"), new Todo(2, "New")], rows.Items.Values.OrderBy(t => t.Id));
+        Assert.Equal(
+            [(LiveMutationKind.Upsert, new Todo(1, "A", Done: true), new Todo(1, "B")), (LiveMutationKind.Upsert, null, new Todo(2, "New"))],
+            seen);
+
+        // It is the whole row, so a change by someone else doesn't show through.
+        host.Todos.Default.Upsert(new Todo(1, "Theirs", Done: true));
+        Assert.Equal(new Todo(1, "B"), rows.Items[1]);
+
+        gate.SetException(new InvalidOperationException("nope"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => replaced.AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => added.AsTask());
+        Assert.Equal([new Todo(1, "Theirs", Done: true)], rows.Items.Values);
+    }
+
+    [Fact]
+    public async Task Upsert_WaitsForItsTransaction_AndHandsOverWithoutAGap()
+    {
+        using var host = Host.Create(t => t.OnUpsert(ctx => ctx.WaitForTxAsync(7L)));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var tx = scope.Todos.Upsert(new Todo(1, "B"));
+        rows.Clear();
+        host.Todos.Default.Upsert([new Todo(1, "B")], 7L);
+        await AsyncAssert.Within(tx.AsTask());
+        Assert.Equal(0, rows.Changes);
+        Assert.Equal(new Todo(1, "B"), rows.Items[1]);
+    }
+
+    /// <summary>The upsert may still add the row, as an insert would.</summary>
+    [Fact]
+    public async Task DeleteWhileAnUpsertIsPending_KeepsTheRowHidden()
+    {
+        var save = new TaskCompletionSource();
+        using var host = Host.Create(t => t.OnUpsert(_ => save.Task).OnDelete(_ => Task.CompletedTask));
+        using var scope = host.CreateScope();
+        host.Todos.Default.SetSynced();
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        var upsert = scope.Todos.Upsert(new Todo(1, "A"));
+        await AsyncAssert.Within(scope.Todos.Delete(1).AsTask());
+        Assert.Empty(rows.Items);
+        host.Todos.Default.Upsert(new Todo(1, "A"));
+        save.SetResult();
+        await AsyncAssert.Within(upsert.AsTask());
+        Assert.Empty(rows.Items);
+        host.Todos.Default.Delete(1);
+        host.Todos.Default.Upsert(new Todo(1, "Again"));
+        Assert.Equal(new Todo(1, "Again"), rows.Items[1]);
     }
 
     [Fact]

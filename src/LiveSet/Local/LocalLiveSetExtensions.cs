@@ -70,10 +70,10 @@ public static class LocalLiveSetExtensions
         builder.Source(create);
         builder.AfterConfigure(configured =>
         {
-            if (configured.Options is not { OnInsert: null, OnUpdate: null, OnDelete: null, OnBatch: null })
+            if (configured.Options is not { OnInsert: null, OnUpsert: null, OnUpdate: null, OnDelete: null, OnBatch: null })
             {
                 throw new InvalidOperationException(
-                    $"The LiveSet table for {typeof(TRow).Name} is local and saves its own rows, so it can't have OnInsert, OnUpdate, OnDelete or OnBatch: " +
+                    $"The LiveSet table for {typeof(TRow).Name} is local and saves its own rows, so it can't have OnInsert, OnUpsert, OnUpdate, OnDelete or OnBatch: " +
                     "they would replace that, and saved rows would be lost. To save somewhere else, pass an ILocalStore to Local(...) or use another connector.");
             }
 
