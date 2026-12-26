@@ -1334,6 +1334,10 @@ public interface ILiveTransactions
     /// or the single table's <c>OnBatch</c> / item handlers when only one table is mutated). Multi-table transactions
     /// over custom non-local handlers require a <paramref name="persist"/> callback.
     /// </summary>
+    /// <remarks>
+    /// A transaction id that <paramref name="persist"/> returns is ignored, since it doesn't say which table to wait on.
+    /// Use <see cref="LiveTransactionContext.WaitForTxAsync{TRow, TKey, TTxToken}"/>.
+    /// </remarks>
     LiveTransaction Execute(Action<ILiveTransactionBuilder> mutate, Func<LiveTransactionContext, Task>? persist = null);
 
     /// <summary>
