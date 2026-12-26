@@ -539,7 +539,8 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   statement; a discard (`_ =`) is silent. In `async` code the compiler reports the same (CS4014), so the analyzer doesn't.
 - **Ignored transaction ids analyzer (`LIVESET005`, warning).** Reports a `persist` that returns or awaits a
   transaction id (a `ulong`, or a result with a `ulong` `TxId` or `TransactionId`) without waiting for it, in a method whose
-  callback can span tables (`Execute`, `BeginDraft`, `Commit`, `AddAction`, paced mutations). A callback that calls
+  callback can span tables (`Execute`, `BeginDraft`, `Commit`, `AddAction`, paced mutations). `Batch` and the `On...` handlers
+  wait for an id they return, so there it reports one that is dropped, as in `async _ => { await SaveAsync(); }`. A callback that calls
   `WaitForTxAsync`, or passes its context to another method, counts as waiting unless it drops an id outright. An overload per method would also catch `persist: null` and callbacks that only throw.
 - `LiveQuery<TView>` is an `IReadOnlyList<TView>` of its current rows and exposes the same rows as `Items` (a new instance
   whenever they change), `int Count`, `bool IsLoading` and `Exception? Error`. When

@@ -1,8 +1,11 @@
 using System.Collections;
+using System.Collections.Frozen;
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Runtime.CompilerServices;
 using System.Reactive.Linq;
 using System.Text.Json.Serialization.Metadata;
@@ -785,7 +788,8 @@ public sealed class LiveTableOptions<TRow, TKey>
         try
         {
             return QueryProperties.Length > 0
-                && a.GetType() == b.GetType()
+                && a.GetType() == typeof(TRow) // The properties of a derived row aren't among these.
+                && b.GetType() == typeof(TRow)
                 && Comparer.Equals(a, b)
                 && Array.TrueForAll(QueryProperties, p => HasSameContent(p.GetValue(a), p.GetValue(b)));
         }
@@ -810,6 +814,16 @@ public sealed class LiveTableOptions<TRow, TKey>
         if (a is null || b is null || a.GetType() != b.GetType() || depth == MaxCollectionDepth)
         {
             return false;
+        }
+
+        if (a is JsonElement element)
+        {
+            return JsonElement.DeepEquals(element, (JsonElement)b);
+        }
+
+        if (a is JsonNode node)
+        {
+            return JsonNode.DeepEquals(node, (JsonNode)b);
         }
 
         // Equal sets and dictionaries can list what they hold in different orders.
@@ -838,6 +852,7 @@ public sealed class LiveTableOptions<TRow, TKey>
         }
 
         var other = y.GetEnumerator();
+        using var _ = other as IDisposable;
         foreach (var item in x)
         {
             if (!other.MoveNext() || !HasSameContent(item, other.Current, depth + 1))
@@ -897,9 +912,20 @@ public sealed class LiveTableOptions<TRow, TKey>
         }
     }
 
-    private static bool IsHashSet(Type type) =>
-        type.IsGenericType && type.GetGenericTypeDefinition() is var definition
-        && (definition == typeof(HashSet<>) || definition == typeof(ImmutableHashSet<>));
+    private static bool IsHashSet(Type? type)
+    {
+        // A frozen set is one of several internal classes derived from FrozenSet.
+        for (; type is not null; type = type.BaseType)
+        {
+            if (type.IsGenericType && type.GetGenericTypeDefinition() is var definition
+                && (definition == typeof(HashSet<>) || definition == typeof(ImmutableHashSet<>) || definition == typeof(FrozenSet<>)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal PropertyInfo? DiscoveredKeyProperty { get; set; }
 

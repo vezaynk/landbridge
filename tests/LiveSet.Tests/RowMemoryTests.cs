@@ -1,3 +1,6 @@
+using System.Collections.Frozen;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using DynamicData;
 using LiveSet.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -205,6 +208,39 @@ public sealed class RowMemoryTests
         Assert.False(Same(
             new Dictionary<Todo, int>(ReferenceEqualityComparer.Instance) { [a] = 1, [new Todo(1, "A")] = 1 },
             new Dictionary<Todo, int> { [a] = 1, [new Todo(2, "B")] = 1 }));
+    }
+
+    [Fact]
+    public void JsonAndFrozenSets_AreCopiesWhenTheirContentIs()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        bool Same(object a, object b) => options.IsCopy(new Holder(1, a), new Holder(1, b));
+        static JsonElement Json(string text) => JsonDocument.Parse(text).RootElement;
+
+        Assert.True(Same(Json("{\"a\":[1,2]}"), Json("{\"a\":[1,2]}")));
+        Assert.False(Same(Json("{\"a\":[1,2]}"), Json("{\"a\":[1,3]}")));
+        Assert.True(Same(JsonNode.Parse("[{\"a\":1}]")!, JsonNode.Parse("[{\"a\":1}]")!));
+        Assert.False(Same(JsonNode.Parse("[{\"a\":1}]")!, JsonNode.Parse("[{\"a\":2}]")!));
+
+        var numbers = Enumerable.Range(0, 200).Select(i => i * 7919L).ToArray();
+        Assert.True(Same(numbers.ToFrozenSet(), numbers.Reverse().ToFrozenSet()));
+        Assert.False(Same(numbers.ToFrozenSet(), numbers.Skip(1).Append(5).ToFrozenSet()));
+    }
+
+    private abstract record Item(int Id);
+
+    private sealed record Versioned(int Id, string Title, int Version) : Item(Id);
+
+    [Fact]
+    public void ADerivedRow_IsNotACopy_AsItsOwnPropertiesArentCompared()
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Item, int>(r => r.Id, t => t
+            .InMemory(new InMemoryLiveSource<Item, int>(r => r.Id))
+            .Comparer(EqualityComparer<Item>.Create((a, b) => ((Versioned)a!).Title == ((Versioned)b!).Title, r => r.Id)));
+        using var provider = services.BuildServiceProvider();
+        var options = provider.GetRequiredService<LiveTableOptions<Item, int>>();
+        Assert.False(options.IsCopy(new Versioned(1, "A", 1), new Versioned(1, "A", 2)));
     }
 
     [Fact]
