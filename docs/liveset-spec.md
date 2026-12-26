@@ -658,9 +658,10 @@ should not await the fence.
 
 ### 9.3 Shapes and visibility
 
-Each table is registered with one of two `.Electric(...)` overloads; the same registration runs on both hosts.
+Each table is registered with one of the `.Electric(...)` overloads; the same registration runs on both hosts.
 
 ```csharp
+.Electric("projects", where: "archived = false")                           // short for a ShapeDefinition used once
 .Electric(ShapeDefinition<Project> shape)                                  // fixed: same shape in every scope
 .Electric(Func<LiveContext, ShapeDefinition<Todo>> shapeFactory)            // request-dependent
 ```
@@ -725,7 +726,7 @@ builder.Services.AddLiveSet()
         }));
 ```
 
-`.VisibleWhen((context, row) => …)` adds the defence-in-depth filter (§4.3) to either overload.
+`.VisibleWhen((context, row) => …)` adds the defence-in-depth filter (§4.3) to any of them.
 
 Each registration adds a scoped `ILiveTable<TRow, TKey>` (§4.2). Background code reads `IElectricClient` or opens a
 scope. An app can group tables in a

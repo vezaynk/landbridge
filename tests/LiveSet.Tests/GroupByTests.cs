@@ -1,5 +1,6 @@
 using DynamicData;
 using DynamicData.Kernel;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Tests;
 
@@ -22,21 +23,30 @@ public sealed class GroupByTests
                 return new Summary(project, count, done, sum, average, min, max);
             }));
 
-    /// <summary>Random changes from the source and the user, checked after each against LINQ over the rows.</summary>
+    /// <summary>Random changes from the source and the user, checked against LINQ over the rows after each, and while it is unsaved.</summary>
     [Fact]
     public async Task MatchesLinq_WhateverChanges()
     {
         for (var seed = 0; seed < 100; seed++)
         {
             var random = new Random(seed);
-            var fail = false;
-            using var host = Host.Create(t => t.OnUpdate(_ => fail ? throw new InvalidOperationException("refused") : Task.CompletedTask));
+            var save = new TaskCompletionSource();
+            using var host = Host.Create(t => t.OnInsert(Save).OnUpdate(Save).OnDelete(Save));
+            Task Save(MutationContext<Todo, int> _) => save.Task;
             using var scope = host.CreateScope();
             var source = host.Todos.Default;
             Todo Row(int id) => new(id, $"t{random.Next(5)}", random.Next(2) == 0, random.Next(3), random.Next(3) == 0, random.Next(-3, 4));
             source.Reset(Enumerable.Range(0, random.Next(8)).Select(Row).ToList());
             using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
             using var groups = Summaries(scope.Todos.Query()).AsObservableCache();
+            void Check()
+            {
+                var expected = rows.Items.Values.GroupBy(t => t.ProjectId).Select(g => new Summary(
+                    g.Key, g.Count(), g.Count(t => t.Done), g.Sum(t => t.Value), g.Average(t => (decimal)t.Value), g.Min(t => t.Value),
+                    g.Select(t => t.Secret ? null : t.Title).Max(StringComparer.Ordinal)));
+                Assert.Equal(expected.OrderBy(s => s.Project), groups.Items.OrderBy(s => s.Project));
+            }
+
             for (var step = 0; step < 60; step++)
             {
                 switch (random.Next(5))
@@ -51,22 +61,52 @@ public sealed class GroupByTests
                         source.Reset(Enumerable.Range(0, random.Next(8)).Select(Row).ToList());
                         break;
                     default:
-                        if (rows.Items.Count > 0)
+                        save = new TaskCompletionSource();
+                        var row = Row(random.Next(10));
+                        var change = !rows.Items.ContainsKey(row.Id) ? scope.Todos.Insert(row)
+                            : random.Next(3) == 0 ? scope.Todos.Delete(row.Id)
+                            : scope.Todos.Update(row.Id, _ => row);
+                        Check();
+                        if (random.Next(2) == 0)
                         {
-                            fail = random.Next(2) == 0;
-                            var changed = Row(rows.Items.Keys.ElementAt(random.Next(rows.Items.Count)));
-                            _ = await Record.ExceptionAsync(() => scope.Todos.Update(changed.Id, _ => changed).AsTask());
+                            save.SetException(new InvalidOperationException("refused"));
+                        }
+                        else
+                        {
+                            save.SetResult();
                         }
 
+                        _ = await Record.ExceptionAsync(change.AsTask);
                         break;
                 }
 
-                var expected = rows.Items.Values.GroupBy(t => t.ProjectId).Select(g => new Summary(
-                    g.Key, g.Count(), g.Count(t => t.Done), g.Sum(t => t.Value), g.Average(t => (decimal)t.Value), g.Min(t => t.Value),
-                    g.Select(t => t.Secret ? null : t.Title).Max(StringComparer.Ordinal)));
-                Assert.Equal(expected.OrderBy(s => s.Project), groups.Items.OrderBy(s => s.Project));
+                Check();
             }
         }
+    }
+
+    [Fact]
+    public void Draft_CountsUntilItIsRolledBack()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A", ProjectId: 1, Value: 1), new Todo(2, "B", ProjectId: 1, Value: 2), new Todo(3, "C", ProjectId: 2, Value: 3)]);
+        using var groups = scope.Todos
+            .GroupBy(static t => t.ProjectId, static g => g.Select(g.Count(), g.Sum(static t => t.Value), static (project, count, sum) => (project, count, sum)))
+            .AsObservableCache();
+        Assert.Equal([(1, 2, 3L), (2, 1, 3L)], groups.Items.Order());
+
+        using var draft = scope.Services.GetRequiredService<ILiveTransactions>().BeginDraft();
+        draft.Mutate(tx =>
+        {
+            tx.Insert(scope.Todos, new Todo(4, "D", ProjectId: 3, Value: 4));
+            tx.Update(scope.Todos, 1, t => t with { Value = 10 });
+            tx.Delete(scope.Todos, 3);
+        });
+        Assert.Equal([(1, 2, 12L), (3, 1, 4L)], groups.Items.Order());
+
+        draft.Rollback();
+        Assert.Equal([(1, 2, 3L), (2, 1, 3L)], groups.Items.Order());
     }
 
     [Fact]
