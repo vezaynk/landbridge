@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -825,23 +826,50 @@ public sealed class LiveTableOptions<TRow, TKey>
         }
     }
 
+    /// <summary>Deeper than any row's collections. One that contains itself would never end.</summary>
+    private const int MaxCollectionDepth = 16;
+
     // Two lists with the same values don't equal each other.
-    private static bool HasSameContent(object? a, object? b)
+    private static bool HasSameContent(object? a, object? b, int depth = 0)
     {
         if (Equals(a, b))
         {
             return true;
         }
 
-        if (a is not ICollection x || b is not ICollection y || x.Count != y.Count || x.GetType() != y.GetType())
+        if (a is null || b is null || a.GetType() != b.GetType() || depth == MaxCollectionDepth)
         {
             return false;
+        }
+
+        // Equal sets and dictionaries can list what they hold in different orders.
+        if (IsHashSet(a.GetType()))
+        {
+            return new HashSet<object?>(((IEnumerable)a).Cast<object?>()).SetEquals(((IEnumerable)b).Cast<object?>());
+        }
+
+        if (a is not ICollection x || b is not ICollection y || x.Count != y.Count)
+        {
+            return false;
+        }
+
+        if (a is IDictionary left && b is IDictionary right)
+        {
+            foreach (DictionaryEntry entry in left)
+            {
+                if (!right.Contains(entry.Key) || !HasSameContent(entry.Value, right[entry.Key], depth + 1))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         var other = y.GetEnumerator();
         foreach (var item in x)
         {
-            if (!other.MoveNext() || !HasSameContent(item, other.Current))
+            if (!other.MoveNext() || !HasSameContent(item, other.Current, depth + 1))
             {
                 return false;
             }
@@ -849,6 +877,10 @@ public sealed class LiveTableOptions<TRow, TKey>
 
         return true;
     }
+
+    private static bool IsHashSet(Type type) =>
+        type.IsGenericType && type.GetGenericTypeDefinition() is var definition
+        && (definition == typeof(HashSet<>) || definition == typeof(ImmutableHashSet<>));
 
     internal PropertyInfo? DiscoveredKeyProperty { get; set; }
 

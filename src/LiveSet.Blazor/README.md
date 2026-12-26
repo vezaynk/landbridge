@@ -85,8 +85,8 @@ else { @foreach (var row in todos) { <TodoRow Todo="row.Todo" ProjectName="row.P
 - **Ignored transactions (`LIVESET002`, a suggestion).** Points out a mutation whose `LiveTransaction` is dropped: if saving
   fails, the change disappears without the user seeing why. Use `TrackMutation(...)`, `await`, or `_ =` if that is intended. In `async` code the
   compiler warns itself (CS4014).
-- **Ignored transaction ids (`LIVESET005`, a warning).** Points out a `persist` that returns a transaction id where it can't be waited
-  for, because the callback can span tables. Use `await ctx.WaitForTxAsync(table, txid)`.
+- **Ignored transaction ids (`LIVESET005`, a warning).** Points out a `persist` that gets a transaction id and doesn't wait for it,
+  where LiveSet can't either because the callback can span tables. Use `await ctx.WaitForTxAsync(table, txid)`.
 - **Query inputs are checked by the build.** `LIVESET001` (error): the lambda of `LiveQuery` or `LiveValue` isn't `static`.
   `LIVESET003` (error): the input holds `this` or another query, which are the same object before and after a change.
   `LIVESET004` (warning): `order` or `comparer` uses a value that isn't in the input.

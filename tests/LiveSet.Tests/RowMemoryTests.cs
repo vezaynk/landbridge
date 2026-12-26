@@ -171,6 +171,47 @@ public sealed class RowMemoryTests
         Assert.Equal(0, HeldCount(table));
     }
 
+    [Fact]
+    public void RowsWithEqualCollections_AreCopies()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        Assert.True(options.IsCopy(
+            new Holder(1, new HashSet<string> { "a", "b" }), new Holder(1, new HashSet<string> { "b", "a" })));
+        Assert.False(options.IsCopy(
+            new Holder(1, new HashSet<string> { "a", "b" }), new Holder(1, new HashSet<string> { "a", "c" })));
+        Assert.True(options.IsCopy(
+            new Holder(1, new Dictionary<string, int[]> { ["a"] = [1], ["b"] = [2] }),
+            new Holder(1, new Dictionary<string, int[]> { ["b"] = [2], ["a"] = [1] })));
+        Assert.False(options.IsCopy(
+            new Holder(1, new Dictionary<string, int[]> { ["a"] = [1] }), new Holder(1, new Dictionary<string, int[]> { ["a"] = [2] })));
+    }
+
+    [Fact]
+    public void ACollectionThatContainsItself_IsNotACopy()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        Assert.False(options.IsCopy(new Holder(1, Cyclic()), new Holder(1, Cyclic())));
+
+        static List<object> Cyclic()
+        {
+            var list = new List<object>();
+            list.Add(list);
+            list.Add(list);
+            return list;
+        }
+    }
+
+    private sealed record Holder(int Id, object Value);
+
+    private static LiveTableOptions<Holder, int> Options(Func<Holder, Holder, bool> equals)
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Holder, int>(r => r.Id, t => t
+            .InMemory(new InMemoryLiveSource<Holder, int>(r => r.Id))
+            .Comparer(EqualityComparer<Holder>.Create((a, b) => equals(a!, b!), r => r.Id)));
+        return services.BuildServiceProvider().GetRequiredService<LiveTableOptions<Holder, int>>();
+    }
+
     private static int HeldCount<TRow>(ILiveTable<TRow, int> table)
         where TRow : notnull
     {
