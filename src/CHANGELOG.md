@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.11](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.10...nuget-v0.1.11) (2026-12-26)
+
+
+### Features
+
+* **liveset:** GroupBy with totals that follow the rows ([#499](https://github.com/vezaynk/landbridge/issues/499)) ([d1e6d7a](https://github.com/vezaynk/landbridge/commit/d1e6d7a962e97dbdc41aa839dc01034ada9f9677))
+* **liveset:** handlers can return the transaction id to wait for ([#497](https://github.com/vezaynk/landbridge/issues/497)) ([8125100](https://github.com/vezaynk/landbridge/commit/8125100e1fd2cb116cef5676da4eb7a8a717321b))
+
+
+### Bug Fixes
+
+* **liveset:** show late save errors, log dropped exceptions, free per-user shapes ([#496](https://github.com/vezaynk/landbridge/issues/496)) ([a6dfb84](https://github.com/vezaynk/landbridge/commit/a6dfb84ba17a98a03507583e24c9f54ecb6b8666))
+
+
+### Performance Improvements
+
+* **liveset:** a table keeps each user's rows once instead of three times ([#498](https://github.com/vezaynk/landbridge/issues/498)) ([0824f8b](https://github.com/vezaynk/landbridge/commit/0824f8bd14c496b8db51edcaa4ce21d85b7c0637))
+
 ## [0.1.10](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.9...nuget-v0.1.10) (2026-12-26)
 
 
