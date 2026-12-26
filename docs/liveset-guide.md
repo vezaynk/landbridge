@@ -296,6 +296,32 @@ LiveStream<IssueCardView, Guid> cards = issues
 - **Automatic batched `IN (...)` foreign-key pushdown:** When joining against an `.OnDemand()` or Phase-1 `.Progressive()` `ILiveTable<TRight, TRightKey>`, LiveSet collects the distinct non-null foreign keys currently present in the left stream, sorts them deterministically so identical sets across components collapse onto a single shared subset request, and leases `LiveWhereNode.In(pkColumn, keys)` on the parent table — retaining overlapping parent keys via stale-while-revalidate when the left stream paginates or changes filters, and evicting unused parent rows when released.
 - `cards.Sources` automatically tracks `[issues, projects, users]` (waiting for both child and parent FK subset loads before clearing `IsLoading`).
 
+### Totals per Group (`GroupBy`)
+
+`GroupBy` shows one item per group, made from totals that follow the rows:
+
+```csharp
+var projects = LiveQuery(
+    Issues,
+    static issues => issues.GroupBy(
+        static i => i.ProjectId,
+        static g => g.Select(
+            g.Count(),
+            g.Count(static i => i.Status == "open"),
+            g.Max(static i => i.UpdatedAt),
+            static (projectId, total, open, lastChange) => new ProjectSummary(projectId, total, open, lastChange))),
+    order: LiveOrder.ByDescending((ProjectSummary p) => p.Open));
+```
+
+- The totals are `Count`, `Sum`, `Average`, `Min` and `Max`, up to six per item. `Select` gives them to your lambda in the order you list them, after the group's key.
+- A change costs work for the rows and groups it touches. Changing one of 40,000 issues doesn't count the others again.
+- Unsaved changes count, and stop counting if they are rolled back.
+- The result is a query like any other: `Where` keeps some groups, and joins work (`.LeftJoin(projects, p => p.ProjectId, ...)`). Make the item a record, so that a group whose totals stay the same doesn't render again.
+- On an `.OnDemand()` table it loads every row that the query before it asks for, since a total of the loaded rows only would be wrong: `issues.Where(i => i.ProjectId == id).GroupBy(...)` loads that project's issues. For totals over a very large table, let the server count.
+- `Min` and `Max` leave out nulls. `Sum` and `Average` take whole numbers and `decimal`; convert a `double`, whose rounding errors would add up as rows come and go.
+
+For anything else, DynamicData's operators work too (see the end of this section).
+
 ### Client Indexes (`.AddIndex(...)`, `LiveIndexer` & `LiveIndex<TRow, TValue>`)
 
 Register client-side secondary indexes directly on `LiveTableBuilder<TRow, TKey>` with `.AddIndex(...)`. Indexes are **lazy and reference-counted** (built on the first matching subscription and freed when the last subscriber disposes) and accelerate queries automatically on `Eager` and synced `.Progressive()` tables without changing query call sites:

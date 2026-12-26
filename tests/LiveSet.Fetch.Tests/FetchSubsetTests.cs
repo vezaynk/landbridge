@@ -215,6 +215,26 @@ public sealed class FetchSubsetTests
         Assert.Equal(1, Volatile.Read(ref subsetCalls));
     }
 
+    [Fact]
+    public async Task OnDemand_GroupBy_LoadsAllRows_SoTheTotalsAreComplete()
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Todo, int>(t => t.Id, t => t
+            .OnDemand()
+            .Fetch((request, _) => Task.FromResult<IEnumerable<Todo>>(request.Subset?.Where is null
+                ? [new Todo(1, "a", ProjectId: 1), new Todo(2, "b", ProjectId: 1), new Todo(3, "c", ProjectId: 2)]
+                : [new Todo(1, "a", ProjectId: 1)]))
+            .Public());
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var some = table.Where(r => r.Id == 1).AsObservableCache();
+        await WaitUntil(() => some.Count == 1);
+
+        var counts = await table.GroupBy(static t => t.ProjectId, static g => g.Select(g.Count(), static (project, count) => (project, count))).ToListAsync();
+        Assert.Equal([(1, 2), (2, 1)], counts.Order());
+    }
+
     private sealed record WorkerRow(int Id, string Label, string Status, int ActiveCount);
 
     [Fact]
