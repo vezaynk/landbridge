@@ -447,6 +447,11 @@ skipped test; unskip it when upgrading DynamicData).
 
 Joins between tables are unaffected by the one-shape-per-table invariant (§4.1): each side is its own table.
 
+**`GroupBy`** (on tables and `LiveStream`) keeps a running value per total and group, and a multiset for `Min`/`Max`, so a change
+costs the groups it touches. It remembers the version of each row it counted, because an equality check upstream may hold
+versions back. A batch emits at most one change per group: none if the item is equal, a remove once the group is empty.
+It reads the table through `Query()`, which leases all rows of an on-demand table.
+
 ### 7.4 Client indexes (`LiveIndex` & `ILiveIndexer`)
 
 `LiveIndex<TRow, TValue>` declares an equality index on one value of a row, like TanStack DB's `createIndex`. Declare

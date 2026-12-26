@@ -1,0 +1,140 @@
+using DynamicData;
+using DynamicData.Kernel;
+
+namespace LiveSet.Tests;
+
+public sealed class GroupByTests
+{
+    private sealed record Summary(int Project, int Count, int Done, long Sum, decimal Average, int Min, string? Max);
+
+    private static LiveStream<Summary, int> Summaries(LiveStream<Todo, int> todos, Action? made = null) => todos.GroupBy(
+        static t => t.ProjectId,
+        g => g.Select(
+            g.Count(),
+            g.Count(static t => t.Done),
+            g.Sum(static t => t.Value),
+            g.Average(static t => t.Value),
+            g.Min(static t => t.Value),
+            g.Max(static t => t.Secret ? null : t.Title, StringComparer.Ordinal),
+            (project, count, done, sum, average, min, max) =>
+            {
+                made?.Invoke();
+                return new Summary(project, count, done, sum, average, min, max);
+            }));
+
+    /// <summary>Random changes from the source and the user, checked after each against LINQ over the rows.</summary>
+    [Fact]
+    public async Task MatchesLinq_WhateverChanges()
+    {
+        for (var seed = 0; seed < 100; seed++)
+        {
+            var random = new Random(seed);
+            var fail = false;
+            using var host = Host.Create(t => t.OnUpdate(_ => fail ? throw new InvalidOperationException("refused") : Task.CompletedTask));
+            using var scope = host.CreateScope();
+            var source = host.Todos.Default;
+            Todo Row(int id) => new(id, $"t{random.Next(5)}", random.Next(2) == 0, random.Next(3), random.Next(3) == 0, random.Next(-3, 4));
+            source.Reset(Enumerable.Range(0, random.Next(8)).Select(Row).ToList());
+            using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+            using var groups = Summaries(scope.Todos.Query()).AsObservableCache();
+            for (var step = 0; step < 60; step++)
+            {
+                switch (random.Next(5))
+                {
+                    case 0:
+                        source.Upsert(Enumerable.Range(0, random.Next(1, 4)).Select(_ => Row(random.Next(10))).DistinctBy(r => r.Id).ToArray());
+                        break;
+                    case 1:
+                        source.Delete(random.Next(10));
+                        break;
+                    case 2 when random.Next(5) == 0:
+                        source.Reset(Enumerable.Range(0, random.Next(8)).Select(Row).ToList());
+                        break;
+                    default:
+                        if (rows.Items.Count > 0)
+                        {
+                            fail = random.Next(2) == 0;
+                            var changed = Row(rows.Items.Keys.ElementAt(random.Next(rows.Items.Count)));
+                            _ = await Record.ExceptionAsync(() => scope.Todos.Update(changed.Id, _ => changed).AsTask());
+                        }
+
+                        break;
+                }
+
+                var expected = rows.Items.Values.GroupBy(t => t.ProjectId).Select(g => new Summary(
+                    g.Key, g.Count(), g.Count(t => t.Done), g.Sum(t => t.Value), g.Average(t => (decimal)t.Value), g.Min(t => t.Value),
+                    g.Select(t => t.Secret ? null : t.Title).Max(StringComparer.Ordinal)));
+                Assert.Equal(expected.OrderBy(s => s.Project), groups.Items.OrderBy(s => s.Project));
+            }
+        }
+    }
+
+    [Fact]
+    public void AChange_TouchesOnlyItsGroups()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        var source = host.Todos.Default;
+        source.Reset(Enumerable.Range(0, 1000).Select(id => new Todo(id, "t", ProjectId: id % 10, Value: id)).ToList());
+        var made = 0;
+        using var groups = new Recorder<Summary, int>(Summaries(scope.Todos.Query(), () => made++).Changes);
+        Assert.Equal(10, made);
+        groups.Clear();
+
+        made = 0;
+        source.Upsert(new Todo(0, "t", ProjectId: 0, Value: 5000)); // was the smallest
+        Assert.Equal((1, 10), (made, groups.Items[0].Min));
+
+        made = 0;
+        source.Upsert(new Todo(0, "t", ProjectId: 1, Value: 5000)); // moves
+        Assert.Equal((2, 99, 101), (made, groups.Items[0].Count, groups.Items[1].Count));
+
+        groups.Clear();
+        source.Upsert(new Todo(0, "t", ProjectId: 1, Value: 5000, Secret: false)); // the same
+        source.Upsert(new Todo(1, "s", ProjectId: 1, Value: 1)); // another title, but not the last one
+        Assert.Equal(0, groups.Changes);
+    }
+
+    [Fact]
+    public async Task EmptyTable_HasNoGroups_AndAnErrorInALambdaIsTheQuerysError()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([]);
+        Assert.Empty(await Summaries(scope.Todos.Query()).ToListAsync());
+
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        var broken = scope.Todos.GroupBy(static t => t.ProjectId, g => g.Select(g.Sum(static t => (long)(1 / t.Value)), static (_, sum) => sum));
+        await Assert.ThrowsAsync<DivideByZeroException>(() => broken.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ComposesWithFiltersAndJoins()
+    {
+        using var host = Host.Create();
+        using var scope = host.CreateScope();
+        host.Projects.Default.Reset([new Project(1, "one"), new Project(2, "two")]);
+        host.Todos.Default.Reset([new Todo(1, "A", ProjectId: 1), new Todo(2, "B", ProjectId: 1), new Todo(3, "C", ProjectId: 2), new Todo(4, "D", Done: true, ProjectId: 2)]);
+
+        var busy = scope.Todos
+            .Where(t => !t.Done)
+            .GroupBy(static t => t.ProjectId, static g => g.Select(g.Count(), static (project, open) => (Project: project, Open: open)))
+            .Where(static p => p.Open > 1)
+            .LeftJoin(scope.Projects, static p => p.Project, static (p, project) => $"{project?.Name}: {p.Open}");
+        Assert.Equal(["one: 2"], await busy.ToListAsync());
+    }
+
+    /// <summary>An equality check can hold back a new version of a row. The totals must take out the one they counted.</summary>
+    [Fact]
+    public void RowVersionsHeldBack_DoNotSkewTotals()
+    {
+        using var rows = new SourceCache<Todo, int>(static t => t.Id);
+        using var groups = new LiveStream<Todo, int>(rows.Connect().IgnoreUpdateWhen(static (a, b) => a.Title == b.Title), [])
+            .GroupBy(static t => t.ProjectId, static g => g.Select(g.Sum(static t => t.Value), static (_, sum) => sum))
+            .AsObservableCache();
+        rows.AddOrUpdate(new Todo(1, "A", Value: 1));
+        rows.AddOrUpdate(new Todo(1, "A", Value: 10));
+        rows.AddOrUpdate(new Todo(1, "B", Value: 3));
+        Assert.Equal(3, groups.Lookup(0).ValueOrDefault());
+    }
+}

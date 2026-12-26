@@ -281,6 +281,14 @@ using (var aotJoinCache = aotJoined.AsObservableCache())
     }
 }
 
+var aotGroups = await todos
+    .GroupBy(static r => r.ProjectId, static g => g.Select(g.Count(), g.Max(static r => r.Id), static (project, count, last) => (project, count, last)))
+    .ToListAsync();
+if (aotGroups.Count < 2 || aotGroups.Sum(static g => g.count) != (await todos.ToListAsync()).Count)
+{
+    throw new InvalidOperationException("GroupBy failed under Native AOT.");
+}
+
 var aotTxRunner = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
 using (var manualDraft = aotTxRunner.BeginDraft())
 {

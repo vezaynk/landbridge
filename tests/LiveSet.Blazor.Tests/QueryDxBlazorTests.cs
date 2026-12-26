@@ -159,6 +159,31 @@ public sealed class QueryDxBlazorTests : IAsyncDisposable
     }
 
     [Fact]
+    public void LiveQuery_ShowsGroupsInOrder_AndRendersOnlyWhenAGroupChanges()
+    {
+        var source = new InMemoryLiveSource<Row, int>(r => r.Id);
+        source.Default.Reset([new Row(1, "a"), new Row(2, "b"), new Row(3, "b")]);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddBlazor().AddTable<Row, int>(r => r.Id, t => t.InMemory(source));
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var renders = 0;
+        using var binder = new LiveBinder(action => { action(); return Task.CompletedTask; }, () => renders++);
+
+        var groups = binder.LiveQuery(
+            scope.ServiceProvider.GetRequiredService<ILiveTable<Row, int>>(),
+            static rows => rows.GroupBy(static r => r.Title, static g => g.Select(g.Count(), static (title, count) => (Title: title, Count: count))),
+            order: LiveOrder.ByDescending(((string Title, int Count) g) => g.Count));
+        Assert.False(groups.IsLoading);
+        Assert.Equal([("b", 2), ("a", 1)], groups.Items);
+
+        renders = 0;
+        source.Default.Upsert([new Row(4, "a"), new Row(5, "a")]);
+        Assert.Equal([("a", 3), ("b", 2)], groups.Items);
+        Assert.Equal(1, renders);
+    }
+
+    [Fact]
     public async Task TrackMutation_OrdersOutOfOrderCompletions_AndGuardsThrowingOnError()
     {
         var gates = new Dictionary<int, TaskCompletionSource>(capacity: 6);
