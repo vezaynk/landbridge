@@ -845,7 +845,7 @@ public sealed class LiveTableOptions<TRow, TKey>
         // Equal sets and dictionaries can list what they hold in different orders.
         if (IsHashSet(a.GetType()))
         {
-            return new HashSet<object?>(((IEnumerable)a).Cast<object?>()).SetEquals(((IEnumerable)b).Cast<object?>());
+            return HoldSameItems(((IEnumerable)a).Cast<object?>(), ((IEnumerable)b).Cast<object?>(), depth + 1);
         }
 
         if (a is not ICollection x || b is not ICollection y || x.Count != y.Count)
@@ -863,7 +863,8 @@ public sealed class LiveTableOptions<TRow, TKey>
                 }
             }
 
-            return true;
+            // The two may compare keys differently.
+            return right.Keys.Cast<object>().All(left.Contains);
         }
 
         var other = y.GetEnumerator();
@@ -876,6 +877,54 @@ public sealed class LiveTableOptions<TRow, TKey>
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Whether each item of one set has its own match in the other. A set's comparer may tell equal items apart, so they are
+    /// counted, and lists in a set are equal by their values.
+    /// </summary>
+    private static bool HoldSameItems(IEnumerable<object?> a, IEnumerable<object?> b, int depth)
+    {
+        List<object?> left = [.. a], right = [.. b];
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        var counts = new Dictionary<ValueTuple<object?>, int>();
+        foreach (var item in right)
+        {
+            counts[new(item)] = counts.GetValueOrDefault(new(item)) + 1;
+        }
+
+        var unmatched = left.Where(item => !TryTake(item)).ToList();
+        if (unmatched.Count == 0)
+        {
+            return true;
+        }
+
+        var rest = right.Where(TryTake).ToList();
+        return unmatched.TrueForAll(item =>
+        {
+            var match = rest.FindIndex(other => HasSameContent(item, other, depth));
+            if (match >= 0)
+            {
+                rest.RemoveAt(match);
+            }
+
+            return match >= 0;
+        });
+
+        bool TryTake(object? item)
+        {
+            if (counts.GetValueOrDefault(new(item)) is not (> 0 and var count))
+            {
+                return false;
+            }
+
+            counts[new(item)] = count - 1;
+            return true;
+        }
     }
 
     private static bool IsHashSet(Type type) =>

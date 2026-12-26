@@ -46,6 +46,7 @@ public sealed class IgnoredTxIdAnalyzerTests
     [InlineData("_ = Transactions.Execute(Change, async ctx => { Func<Task<ulong>> save = () => Save(); await ctx.WaitForTxAsync(Todos, await save()); });")]
     [InlineData("_ = Transactions.Execute(Change, async ctx => { var result = await Close(default); await ctx.WaitForTxAsync(Todos, result.TxId); });")]
     [InlineData("_ = Transactions.Execute(Change, async ctx => { var id = await Save(); await Wait(ctx, id); });")] // may wait
+    [InlineData("_ = Transactions.CreatePacedMutations<int>((_, tx) => Change(tx), async ctx => { var id = await Save(); await Wait(ctx, id); }, LivePacingStrategy.Debounce(TimeSpan.FromSeconds(1)));")]
     [InlineData("Func<LiveTransactionContext, Task> save = _ => Save(); save = _ => Task.CompletedTask; _ = Transactions.Execute(Change, save);")]
     [InlineData("_ = Transactions.Execute(Change, async _ => { await SaveChangesAsync(); });")]
     [InlineData("_ = Todos.Batch(b => b.Delete(1), persist: async _ => { await Save(); });")]
@@ -83,6 +84,7 @@ public sealed class IgnoredTxIdAnalyzerTests
                 private static Task<ulong?> SaveOrNull() => Task.FromResult<ulong?>(null);
                 private static Task<Closed> Close(System.Threading.CancellationToken ct) => Task.FromResult(new Closed(7));
                 private static Task Wait(LiveTransactionContext context, ulong id) => Task.CompletedTask;
+                private static Task Wait(LivePacedContext context, ulong id) => Task.CompletedTask;
                 private static Task<int> SaveChangesAsync() => Task.FromResult(1);
                 private static void Other(Func<int, Task> persist) { }
                 public void Run()

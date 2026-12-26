@@ -123,7 +123,7 @@ public sealed class IgnoredTxIdAnalyzer : DiagnosticAnalyzer
                 || (operation is IArgumentOperation argument
                     && Unwrap(argument.Value) is IParameterReferenceOperation reference
                     && lambda.Symbol.Parameters.Contains(reference.Parameter, SymbolEqualityComparer.Default)
-                    && reference.Parameter.Type.Name == "LiveTransactionContext"))
+                    && reference.Parameter.Type.Name is "LiveTransactionContext" or "LivePacedContext"))
             {
                 return true;
             }

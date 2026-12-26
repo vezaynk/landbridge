@@ -1,3 +1,5 @@
+using System.Reactive.Linq;
+using System.Reactive.Threading.Tasks;
 using DynamicData;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -100,6 +102,9 @@ public sealed class PublicLocalTableTests
         other.PublishAndRelease();
         await Assert.ThrowsAnyAsync<Exception>(() => delete.AsTask().WaitAsync(Timeout));
         await Todos(a).Insert(new Todo(2, "after")).AsTask().WaitAsync(Timeout);
+
+        // This abort fails the task at once, unlike a rollback, so the row can come back a moment later.
+        await rows.CountChanged.FirstAsync(count => count == 2).ToTask().WaitAsync(Timeout);
         Assert.Equal([1, 2], rows.Keys.Order());
     }
 

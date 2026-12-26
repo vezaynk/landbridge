@@ -187,6 +187,27 @@ public sealed class RowMemoryTests
     }
 
     [Fact]
+    public void Sets_AreComparedItemByItem()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        bool Same(object a, object b) => options.IsCopy(new Holder(1, a), new Holder(1, b));
+
+        // By reference, a set can hold two equal records.
+        HashSet<Todo> ByReference(params Todo[] items) => new(items, ReferenceEqualityComparer.Instance);
+        Assert.False(Same(ByReference(new Todo(1, "A"), new Todo(1, "A")), ByReference(new Todo(1, "A"))));
+        Assert.False(Same(ByReference(new Todo(1, "A"), new Todo(1, "A")), ByReference(new Todo(1, "A"), new Todo(2, "B"))));
+        Assert.True(Same(ByReference(new Todo(1, "A"), new Todo(1, "A")), ByReference(new Todo(1, "A"), new Todo(1, "A"))));
+
+        Assert.True(Same(new HashSet<int[]> { new[] { 1 }, new[] { 2 } }, new HashSet<int[]> { new[] { 2 }, new[] { 1 } }));
+        Assert.False(Same(new HashSet<int[]> { new[] { 1 }, new[] { 2 } }, new HashSet<int[]> { new[] { 1 }, new[] { 1 } }));
+
+        var a = new Todo(1, "A");
+        Assert.False(Same(
+            new Dictionary<Todo, int>(ReferenceEqualityComparer.Instance) { [a] = 1, [new Todo(1, "A")] = 1 },
+            new Dictionary<Todo, int> { [a] = 1, [new Todo(2, "B")] = 1 }));
+    }
+
+    [Fact]
     public void ACollectionThatContainsItself_IsNotACopy()
     {
         var options = Options((a, b) => a.Id == b.Id);
