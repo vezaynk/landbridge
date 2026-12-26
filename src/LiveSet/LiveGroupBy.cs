@@ -106,6 +106,7 @@ public sealed class LiveGroup<TRow, TGroupKey>
     }
 
     /// <summary>The smallest <paramref name="value"/>, leaving out nulls (null if there is nothing else).</summary>
+    /// <remarks>If <paramref name="comparer"/> treats different values as equal, such as "a" and "A", it can be any of them.</remarks>
     public LiveTotal<TRow, TValue> Min<TValue>(Func<TRow, TValue> value, IComparer<TValue>? comparer = null)
     {
         ArgumentNullException.ThrowIfNull(value);
@@ -114,6 +115,7 @@ public sealed class LiveGroup<TRow, TGroupKey>
     }
 
     /// <summary>The largest <paramref name="value"/>, leaving out nulls (null if there is nothing else).</summary>
+    /// <remarks>If <paramref name="comparer"/> treats different values as equal, such as "a" and "A", it can be any of them.</remarks>
     public LiveTotal<TRow, TValue> Max<TValue>(Func<TRow, TValue> value, IComparer<TValue>? comparer = null)
     {
         ArgumentNullException.ThrowIfNull(value);
