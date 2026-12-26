@@ -36,20 +36,17 @@ public static class AppTables
                 {
                     var todo = ctx.Row;
                     var api = ctx.Services.GetRequiredService<ITodoApi>();
-                    var txid = await api.AddAsync(ctx.User, new AddTodoRequest(todo.Id, todo.Title, todo.ProjectId), ctx.CancellationToken);
-                    await ctx.WaitForTxAsync(txid);
+                    return await api.AddAsync(ctx.User, new AddTodoRequest(todo.Id, todo.Title, todo.ProjectId), ctx.CancellationToken);
                 })
                 .OnUpdate(async ctx =>
                 {
                     // Persist the intent (the done flag), not the whole row.
                     var api = ctx.Services.GetRequiredService<ITodoApi>();
-                    var txid = await api.SetDoneAsync(ctx.User, ctx.Key, ctx.Row.Done, ctx.CancellationToken);
-                    await ctx.WaitForTxAsync(txid);
+                    return await api.SetDoneAsync(ctx.User, ctx.Key, ctx.Row.Done, ctx.CancellationToken);
                 })
                 .OnDelete(async ctx =>
                 {
                     var api = ctx.Services.GetRequiredService<ITodoApi>();
-                    var txid = await api.DeleteAsync(ctx.User, ctx.Key, ctx.CancellationToken);
-                    await ctx.WaitForTxAsync(txid);
+                    return await api.DeleteAsync(ctx.User, ctx.Key, ctx.CancellationToken);
                 }));
 }

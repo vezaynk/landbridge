@@ -9,7 +9,7 @@ A Blazor Web App (interactive Server and WebAssembly) on LiveSet, LiveSet.Blazor
   the many-to-one join todo → project name (`RightJoinMany` + `TransformMany`, spec §7.3), `ConnectWithMetadata()` for
   pending styling, sorted by done, then creation time.
 - Mutations are optimistic and txid-fenced: the table's handlers persist the intent (`SetDone(id, done)`, add, delete)
-  through `ITodoApi`, which returns `pg_current_xact_id()`, then `await ctx.WaitForTxAsync(txid)`. WebAssembly calls the
+  through `ITodoApi`, and return its `pg_current_xact_id()`, which LiveSet waits for. WebAssembly calls the
   minimal API (`/api/todos`); Blazor Server calls the same store directly.
 - Identity: a fake cookie sign-in (`/account/signin/alice`, `/account/signin/bob`); WebAssembly gets the principal
   through `AddAuthenticationStateSerialization` / `AddAuthenticationStateDeserialization`.

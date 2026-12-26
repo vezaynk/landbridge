@@ -7,7 +7,7 @@ builder.Services.AddElectricSql(/* ... */);
 builder.Services.AddElectricBrowserVisibility(); // pauses streams in hidden WebAssembly tabs (no-op on Server)
 builder.Services.AddLiveSet()
     .AddTable<Project, Guid>(p => p.Id, t => t
-        .Electric(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project)))           // fixed, shared
+        .Electric("projects"))                                                                // fixed, shared
     .AddTable<Todo, Guid>(t => t.Id, t => t
         .Electric(context => ShapeDefinition.ForTable(
             "todos", "owner_id = $1", [context.User.FindFirstValue("sub")!], AppJson.Default.Todo)) // per context
@@ -18,6 +18,10 @@ builder.Services.AddLiveSet()
         }));
 ```
 
+- A handler can also return the txid, as a `ulong` or `ulong?`, and LiveSet waits for it:
+  `.OnUpdate(ctx => api.SetDoneAsync(ctx.Key, ctx.Row.Done))`. Any other result is ignored (an `int` or `long` may be a row
+  count), so call `WaitForTxAsync` if your API returns the txid as one.
+- The row's JSON contract comes from the client's `TypeInfoResolver` unless the shape has its own.
 - Each distinct shape is one cached stream on the singleton `IElectricClient`. Source keys contain
   the shape's table, `where`, parameters, columns and other options, never header values. Put the user's identity in
   `where`/params. Each scope's table holds its own rows and subscribes to that stream.

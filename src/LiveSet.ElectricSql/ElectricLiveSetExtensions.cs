@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization.Metadata;
 using ElectricSql;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -13,7 +14,7 @@ public static class ElectricLiveSetExtensions
     /// one stream and one materialized shape between every scope that reads it. Resolves <see cref="IElectricClient"/>
     /// (and <see cref="TimeProvider"/>, if registered) from the scope.
     /// </summary>
-    /// <example><code>t.Electric(ShapeDefinition.ForTable("projects", typeInfo: AppJson.Default.Project))</code></example>
+    /// <example><code>t.Electric(AppShapes.Projects)</code></example>
     public static LiveTableBuilder<TRow, TKey> Electric<TRow, TKey>(this LiveTableBuilder<TRow, TKey> builder, ShapeDefinition<TRow> shape)
         where TRow : notnull
         where TKey : notnull
@@ -37,6 +38,26 @@ public static class ElectricLiveSetExtensions
             sp.GetService<TimeProvider>(),
             builder.Options.SyncMode));
     }
+
+    /// <summary>
+    /// Syncs the table from the Postgres table <paramref name="table"/>, or the part of it that <paramref name="where"/>
+    /// keeps. Short for a <see cref="ShapeDefinition.ForTable{TRow}"/>, which is for a shape that is used elsewhere too.
+    /// </summary>
+    /// <param name="builder">The table being configured.</param>
+    /// <param name="table">The Postgres table.</param>
+    /// <param name="where">A SQL condition, with <c>$1</c>, <c>$2</c>, ... for <paramref name="whereParams"/>.</param>
+    /// <param name="whereParams">The values of the condition's parameters.</param>
+    /// <param name="typeInfo">The row's JSON contract. Default: the one in <see cref="ElectricClientOptions.TypeInfoResolver"/>.</param>
+    /// <example><code>t.Electric("previews", where: "status = 'open'")</code></example>
+    public static LiveTableBuilder<TRow, TKey> Electric<TRow, TKey>(
+        this LiveTableBuilder<TRow, TKey> builder,
+        string table,
+        string? where = null,
+        IReadOnlyList<string>? whereParams = null,
+        JsonTypeInfo<TRow>? typeInfo = null)
+        where TRow : notnull
+        where TKey : notnull =>
+        builder.Electric(ShapeDefinition.ForTable(table, where, whereParams, typeInfo));
 
     private static LiveTableBuilder<TRow, TKey> Configure<TRow, TKey>(
         LiveTableBuilder<TRow, TKey> builder, Func<IServiceProvider, ILiveSourceFactory<TRow, TKey>> factory)

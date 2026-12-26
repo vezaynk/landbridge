@@ -17,6 +17,10 @@ builder.Services.AddLiveSet()
 `IObservable<ClaimsPrincipal> User` from `AuthenticationStateProvider` and never blocks DI resolution. It is not
 `ILiveContext`; the core composes that user with any `WithContext` values.
 
+If restoring fails with `NU1605` (package downgrade), your app pins `Microsoft.Extensions.*` or
+`Microsoft.AspNetCore.*` below 10.0.16. Update them: LiveSet needs
+10.0.16 because older ASP.NET Core packages have a [known vulnerability](https://github.com/advisories/GHSA-rqwp-67g9-2w53).
+
 ## Queries in components
 
 Keep each query in a field and create it in `OnInitialized`, or in `OnParametersSet` if it depends on a parameter:

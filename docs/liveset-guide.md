@@ -65,7 +65,7 @@ LiveSet separates **how rows arrive** from **how your application queries and mu
 
 | Connector | Package | Best For | Read-Your-Writes Mechanism |
 |---|---|---|---|
-| **`.Electric(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | `await ctx.WaitForTxAsync(txid)` (`pg_current_xact_id()`, as `long` or `ulong`). |
+| **`.Electric(...)`** | `LiveSet.ElectricSql` | Real-time Postgres logical-replication shapes via [ElectricSQL](https://electric-sql.com) (pair with `ElectricSql.AspNetCore` for browser auth). | Return the write's `pg_current_xact_id()` from the handler as a `ulong`, or call `await ctx.WaitForTxAsync(txid)`. |
 | **`.Fetch(...)`** | `LiveSet.Fetch` | Existing REST, RPC, or GraphQL endpoints with optional polling or SignalR/SSE invalidation. | Direct `ctx.WriteUpsert(row)` / `ctx.WriteDelete(key)` / `ctx.WriteBatch(...)`, or automatic post-mutation `RefreshAsync()`. |
 | **`.Postgrest(...)`** | `LiveSet.Postgrest` | A [PostgREST](https://postgrest.org) API, with optional polling. | Built in: the row PostgREST returns replaces the optimistic one. |
 | **`.Supabase(...)`** | `LiveSet.Supabase` | A [Supabase](https://supabase.com) project, used directly from Blazor WebAssembly or Server with row level security. | Built in: the row PostgREST returns replaces the optimistic one. |
@@ -129,7 +129,7 @@ builder.Services.AddElectricSql(o => o.BaseUri = new Uri("https://app.example.co
 builder.Services.AddLiveSet()
     .AddBlazor()
     .AddTable<Issue, Guid>(i => i.Id, table => table
-        .Electric(ShapeDefinition.ForTable("issues", typeInfo: AppJson.Default.Issue))
+        .Electric("issues", typeInfo: AppJson.Default.Issue)
         .PrerenderSeed()                           // enables prerender seeding
         .FenceTimeout(TimeSpan.FromSeconds(15))    // default 15s for WaitForTxAsync
         .Progressive(o =>
@@ -449,6 +449,15 @@ issues.Batch(
         await ctx.WaitForTxAsync(res.TxId);
     });
 ```
+
+A handler on an Electric table can also return the transaction id (`ulong` or `ulong?`), and LiveSet waits for it:
+
+```csharp
+.OnDelete(ctx => api.DeleteIssueAsync(ctx.Key, ctx.CancellationToken)) // Task<ulong>
+```
+
+Any other result is ignored, because an `int` or `long` may be a row count (`SaveChangesAsync`). If your API returns the id
+as one of those, call `WaitForTxAsync`. On a table that has no transaction ids, such as `Fetch`, returning one fails the change.
 
 ### Upserts
 

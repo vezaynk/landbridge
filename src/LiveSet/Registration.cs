@@ -219,6 +219,31 @@ public sealed class LiveTableBuilder<TRow, TKey>
     }
 
     /// <summary>
+    /// <inheritdoc cref="OnInsert(Func{MutationContext{TRow, TKey}, Task})" path="/summary"/> The transaction id the handler returns is
+    /// waited for, as with <see cref="MutationContext{TRow, TKey}.WaitForTxAsync{TTxToken}"/>; <see langword="null"/> means there is
+    /// nothing to wait for.
+    /// </summary>
+    [OverloadResolutionPriority(1)] // A handler that only throws fits both overloads that return an id.
+    public LiveTableBuilder<TRow, TKey> OnInsert(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnInsert(async Task (ctx) =>
+        {
+            if (await handler(ctx).ConfigureAwait(false) is { } txid)
+            {
+                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
+            }
+        });
+    }
+
+    /// <inheritdoc cref="OnInsert(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
+    public LiveTableBuilder<TRow, TKey> OnInsert(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnInsert(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+    }
+
+    /// <summary>
     /// Persists upserts: saves the row whether or not one with its key exists, in one statement such as
     /// <c>INSERT ... ON CONFLICT ... DO UPDATE</c>.
     /// </summary>
@@ -229,6 +254,31 @@ public sealed class LiveTableBuilder<TRow, TKey>
         return this;
     }
 
+    /// <summary>
+    /// <inheritdoc cref="OnUpsert(Func{MutationContext{TRow, TKey}, Task})" path="/summary"/> The transaction id the handler returns is
+    /// waited for, as with <see cref="MutationContext{TRow, TKey}.WaitForTxAsync{TTxToken}"/>; <see langword="null"/> means there is
+    /// nothing to wait for.
+    /// </summary>
+    [OverloadResolutionPriority(1)] // A handler that only throws fits both overloads that return an id.
+    public LiveTableBuilder<TRow, TKey> OnUpsert(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnUpsert(async Task (ctx) =>
+        {
+            if (await handler(ctx).ConfigureAwait(false) is { } txid)
+            {
+                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
+            }
+        });
+    }
+
+    /// <inheritdoc cref="OnUpsert(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
+    public LiveTableBuilder<TRow, TKey> OnUpsert(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnUpsert(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+    }
+
     /// <summary>Persists updates. Write only the fields this mutation changes.</summary>
     public LiveTableBuilder<TRow, TKey> OnUpdate(Func<MutationContext<TRow, TKey>, Task> handler)
     {
@@ -237,12 +287,62 @@ public sealed class LiveTableBuilder<TRow, TKey>
         return this;
     }
 
+    /// <summary>
+    /// <inheritdoc cref="OnUpdate(Func{MutationContext{TRow, TKey}, Task})" path="/summary"/> The transaction id the handler returns is
+    /// waited for, as with <see cref="MutationContext{TRow, TKey}.WaitForTxAsync{TTxToken}"/>; <see langword="null"/> means there is
+    /// nothing to wait for.
+    /// </summary>
+    [OverloadResolutionPriority(1)] // A handler that only throws fits both overloads that return an id.
+    public LiveTableBuilder<TRow, TKey> OnUpdate(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnUpdate(async Task (ctx) =>
+        {
+            if (await handler(ctx).ConfigureAwait(false) is { } txid)
+            {
+                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
+            }
+        });
+    }
+
+    /// <inheritdoc cref="OnUpdate(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
+    public LiveTableBuilder<TRow, TKey> OnUpdate(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnUpdate(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
+    }
+
     /// <summary>Persists deletes.</summary>
     public LiveTableBuilder<TRow, TKey> OnDelete(Func<MutationContext<TRow, TKey>, Task> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnDelete = handler;
         return this;
+    }
+
+    /// <summary>
+    /// <inheritdoc cref="OnDelete(Func{MutationContext{TRow, TKey}, Task})" path="/summary"/> The transaction id the handler returns is
+    /// waited for, as with <see cref="MutationContext{TRow, TKey}.WaitForTxAsync{TTxToken}"/>; <see langword="null"/> means there is
+    /// nothing to wait for.
+    /// </summary>
+    [OverloadResolutionPriority(1)] // A handler that only throws fits both overloads that return an id.
+    public LiveTableBuilder<TRow, TKey> OnDelete(Func<MutationContext<TRow, TKey>, Task<ulong?>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnDelete(async Task (ctx) =>
+        {
+            if (await handler(ctx).ConfigureAwait(false) is { } txid)
+            {
+                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
+            }
+        });
+    }
+
+    /// <inheritdoc cref="OnDelete(Func{MutationContext{TRow, TKey}, Task{ulong?}})"/>
+    public LiveTableBuilder<TRow, TKey> OnDelete(Func<MutationContext<TRow, TKey>, Task<ulong>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnDelete(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
     }
 
     /// <summary>
@@ -255,6 +355,31 @@ public sealed class LiveTableBuilder<TRow, TKey>
         ArgumentNullException.ThrowIfNull(handler);
         Options.OnBatch = handler;
         return this;
+    }
+
+    /// <summary>
+    /// <inheritdoc cref="OnBatch(Func{BatchMutationContext{TRow, TKey}, Task})" path="/summary"/> The transaction id the handler returns is
+    /// waited for, as with <see cref="BatchMutationContext{TRow, TKey}.WaitForTxAsync{TTxToken}"/>; <see langword="null"/> means there is
+    /// nothing to wait for.
+    /// </summary>
+    [OverloadResolutionPriority(1)] // A handler that only throws fits both overloads that return an id.
+    public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task<ulong?>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnBatch(async Task (ctx) =>
+        {
+            if (await handler(ctx).ConfigureAwait(false) is { } txid)
+            {
+                await ctx.WaitForTxAsync(txid).ConfigureAwait(false);
+            }
+        });
+    }
+
+    /// <inheritdoc cref="OnBatch(Func{BatchMutationContext{TRow, TKey}, Task{ulong?}})"/>
+    public LiveTableBuilder<TRow, TKey> OnBatch(Func<BatchMutationContext<TRow, TKey>, Task<ulong>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return OnBatch(async Task (ctx) => await ctx.WaitForTxAsync(await handler(ctx).ConfigureAwait(false)).ConfigureAwait(false));
     }
 
     /// <summary>Row equality for resets, the handoff and <c>DistinctRecords</c> (spec §7.1). Default: <see cref="EqualityComparer{T}.Default"/>.</summary>
