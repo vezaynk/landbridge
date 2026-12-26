@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.10](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.9...nuget-v0.1.10) (2026-12-26)
+
+
+### Features
+
+* **liveset:** add Upsert, saved by PostgREST and Supabase tables or by OnUpsert ([#494](https://github.com/vezaynk/landbridge/issues/494)) ([33328bf](https://github.com/vezaynk/landbridge/commit/33328bf840ca540b0615eed79c574dcdee5bf19c))
+
 ## [0.1.9](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.8...nuget-v0.1.9) (2026-12-25)
 
 
