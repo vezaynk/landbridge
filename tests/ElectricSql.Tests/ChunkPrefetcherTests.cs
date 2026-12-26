@@ -68,4 +68,41 @@ public sealed class ChunkPrefetcherTests
         // A seed is part of the page.
         Assert.Equal(256, tracker.Export().TxIds.Count);
     }
+
+    [Fact]
+    public async Task CommittingIds_LeavesABatchInProgressAlone()
+    {
+        var tracker = new TxIdTracker();
+        tracker.RecordPending(new ChangeMessage("k", ChangeOperation.Update, [], null, new JsonObject { ["txids"] = new JsonArray(1UL) }));
+        var ofTheBatch = tracker.WaitAsync(1, () => System.Reactive.Disposables.Disposable.Empty, CancellationToken.None);
+        var other = tracker.WaitAsync(2, () => System.Reactive.Disposables.Disposable.Empty, CancellationToken.None);
+
+        tracker.Commit([2]);
+        await other;
+        Assert.False(ofTheBatch.IsCompleted);
+
+        tracker.CommitBatch();
+        await ofTheBatch;
+    }
+
+    [Fact]
+    public async Task ResettingTheError_LetsWaitsStartAgain()
+    {
+        var tracker = new TxIdTracker();
+        tracker.Fail(new InvalidOperationException("The stream ended."));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tracker.WaitAsync(1, () => throw new NotSupportedException(), CancellationToken.None));
+
+        tracker.ResetError();
+        tracker.Commit([1]);
+        await tracker.WaitAsync(1, () => throw new NotSupportedException(), CancellationToken.None);
+    }
+
+    [Fact]
+    public void QueryStrings_ReadAPlusAsASpaceInNamesToo()
+    {
+        Assert.Equal(
+            [("a b", "c d"), ("a b", ""), ("x+y", "1+1")],
+            QueryString.Pairs("?a+b=c+d&&a+b&x%2By=1%2B1"));
+        Assert.Equal("c d", QueryString.Parse("a+b=c+d")["a b"]);
+    }
 }
