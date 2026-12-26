@@ -545,10 +545,11 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
 - `LiveRow` binds a single key via `Watch(key)` and exposes `Value`, `HasValue`, `IsLoading` and `Error`.
 - **Failures are logged** under the category `LiveSet`, from the thread pool and never under the scope's gate: a rolled
   back transaction, a table or on-demand query that can't load, the first failed refresh of an outage, a filter fragment
-  the source can't run (once per fragment), and a signed-in user ignored because `AddBlazor()` is missing. Deliberate
+  the source can't run (once per fragment), a signed-in user ignored because `AddBlazor()` is missing, and an
+  unexpected exception that interrupts a change (an error). Deliberate
   rollbacks (a discarded draft, a context switch, a requested cancellation) are `Debug`.
 - `TrackMutation` waits for a `LiveTransaction` without `async void`, surfacing the latest fault in
-  `MutationError` (cleared by newer settled mutations or `ClearMutationError()`).
+  `MutationError` (cleared by the next `TrackMutation` or `ClearMutationError()`, not by another change that saves).
 - `LiveValue` gates with `EqualityComparer<T>.Default`; it binds DynamicData aggregates (`Count()`, `TrueForAll`)
   and status streams.
 - `ObserveStatus` re-renders on `IsSynced`, `Error` and `PendingCount` changes of the given tables, including an empty

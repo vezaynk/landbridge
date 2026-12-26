@@ -11,9 +11,13 @@ internal sealed class ChunkPrefetcher(Func<Uri, Dictionary<string, string>, Canc
     private readonly Queue<Entry> _queue = new();
     private int _generation;
 
-    /// <summary>Returns the prefetched response for <paramref name="url"/> if it is next in line; otherwise drops the queue.</summary>
-    public Task<HttpResponseMessage>? TryTake(Uri url)
+    /// <summary>
+    /// Returns the prefetched response for <paramref name="url"/> if it is next in line; otherwise drops the queue. Cancelling
+    /// <paramref name="cancellationToken"/> also ends the download.
+    /// </summary>
+    public Task<HttpResponseMessage>? TryTake(Uri url, CancellationToken cancellationToken)
     {
+        Entry entry;
         lock (_gate)
         {
             if (_queue.Count == 0)
@@ -27,10 +31,25 @@ internal sealed class ChunkPrefetcher(Func<Uri, Dictionary<string, string>, Canc
                 return null;
             }
 
-            var entry = _queue.Dequeue();
-            entry.Cts.Dispose();
+            entry = _queue.Dequeue();
             TopUpLocked(entry.Headers);
-            return entry.Response;
+        }
+
+        return TakeAsync(entry, cancellationToken);
+    }
+
+    private static async Task<HttpResponseMessage> TakeAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var response = await entry.Response.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entry.Cts.Dispose();
+            return response;
+        }
+        catch
+        {
+            Abandon(entry);
+            throw;
         }
     }
 
@@ -134,21 +153,27 @@ internal sealed class ChunkPrefetcher(Func<Uri, Dictionary<string, string>, Canc
         _generation++;
         while (_queue.TryDequeue(out var entry))
         {
-            entry.Cts.Cancel();
-            _ = entry.Response.ContinueWith(
-                t =>
-                {
-                    if (t.IsCompletedSuccessfully)
-                    {
-                        t.Result.Dispose();
-                    }
-
-                    entry.Cts.Dispose();
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
+            Abandon(entry);
         }
+    }
+
+    /// <summary>Stops the request, and disposes its response if it still arrives.</summary>
+    private static void Abandon(Entry entry)
+    {
+        entry.Cts.Cancel();
+        _ = entry.Response.ContinueWith(
+            t =>
+            {
+                if (t.IsCompletedSuccessfully)
+                {
+                    t.Result.Dispose();
+                }
+
+                entry.Cts.Dispose();
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static bool SameUrl(Uri a, Uri b) => string.Equals(a.AbsoluteUri, b.AbsoluteUri, StringComparison.Ordinal);

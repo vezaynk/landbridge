@@ -45,6 +45,14 @@ internal static partial class LiveSetLog
         }
     }
 
+    public static void WorkFailed(ILogger logger, Exception error)
+    {
+        if (logger.IsEnabled(LogLevel.Error) && !IsDeliberate(error) && Logged.TryAdd(error, Logged))
+        {
+            Queue(() => WorkDropped(logger, error));
+        }
+    }
+
     public static void FilterNotPushedDown(ILogger logger, string table, string fragment, string reason) =>
         Queue(() => Untranslated(logger, table, fragment, reason));
 
@@ -90,4 +98,7 @@ internal static partial class LiveSetLog
 
     [LoggerMessage(EventId = 6, Level = LogLevel.Warning, Message = "The user is signed in, but LiveSet treats everyone as anonymous because AddBlazor() was not called. Add it: services.AddLiveSet().AddBlazor().")]
     public static partial void SignedInUserIgnored(ILogger logger);
+
+    [LoggerMessage(EventId = 7, Level = LogLevel.Error, Message = "An unexpected exception interrupted a change LiveSet was applying. The rest of that change was dropped, so what is on screen may be out of date.")]
+    private static partial void WorkDropped(ILogger logger, Exception error);
 }

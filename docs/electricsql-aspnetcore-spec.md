@@ -415,7 +415,8 @@ Electric marks responses `public` with long `max-age`/`s-maxage` for its CDN mod
 depends on the caller's identity (per-user shapes) or at least on their authorization (fixed shapes), so:
 
 - `Cache-Control`: `public` → `private`; `s-maxage` and `stale-while-revalidate`/`stale-if-error` for shared caches
-  are removed; `max-age` is kept so the browser's own cache still serves repeated initial chunks. Absent stays absent.
+  are removed; `max-age` is kept so the browser's own cache still serves repeated initial chunks. If absent, `private, no-cache`
+  is added, except to a 304.
 - `Vary`: upstream's value plus `ElectricShapeProxyOptions.Vary` (default `Cookie, Authorization`), as the Electric auth guide
   recommends, so a browser cache never serves one user's response after a sign-out or user switch.
 - `If-None-Match` is forwarded and a 304 passes through with rewritten headers. Electric's ETag is derived from the

@@ -575,6 +575,35 @@ public sealed class ElectricSubsetTests
         Assert.Equal(1, coordinator.MaterializedRowCount);
     }
 
+    /// <summary>A shape that depends on the user has a coordinator for each user, on a client that lives as long as the server.</summary>
+    [Fact]
+    public async Task OnDemand_ACoordinatorNobodyUsesIsForgotten()
+    {
+        await using var server = await FakeElectric.StartAsync((ctx, _) => FakeElectric.WriteJsonAsync(ctx, $"[{FakeElectric.UpToDate}]"));
+        await using var client = server.CreateElectricClient(o => o.TypeInfoResolver = TestElectricJsonContext.Default);
+        ElectricSubsetCoordinator<FakeRunnerRow, Guid> For(string user) => ElectricSubsetCoordinator<FakeRunnerRow, Guid>.GetOrCreate(
+            client, new ShapeStreamOptions { Table = "runners", Where = "owner = $1", Params = new Dictionary<string, RequestValue> { ["1"] = user } },
+            TestElectricJsonContext.Default.FakeRunnerRow, static r => r.Id, TimeProvider.System);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        void Visit()
+        {
+            for (var i = 0; i < 100; i++)
+            {
+                For("visitor " + i);
+            }
+        }
+
+        var kept = For("me");
+        Visit();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        For("next");
+        Assert.InRange(ElectricSubsetCoordinator<FakeRunnerRow, Guid>.CountFor(client), 2, 5);
+        Assert.Same(kept, For("me"));
+    }
+
     [Fact]
     public async Task OnDemand_WindowedTieBreakAndPendingOptimisticDelete_BackfillImmediatelyViaWidenedSnapshot()
     {
