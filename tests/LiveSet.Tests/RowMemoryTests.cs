@@ -1,4 +1,6 @@
 using DynamicData;
+using LiveSet.Testing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LiveSet.Tests;
 
@@ -17,7 +19,7 @@ public sealed class RowMemoryTests
             using var shown = new SourceCache<Row, int>(r => r.Id);
             shown.AddOrUpdate(Enumerable.Range(0, random.Next(6)).Select(id => new Row(id, -1))); // of the source before
             var expected = Enumerable.Range(0, random.Next(8)).ToDictionary(id => id, id => new Row(id, 0));
-            var rows = new SyncedRows<Row, int>(shown, EqualityComparer<int>.Default, new(expected));
+            var rows = new SyncedRows<Row, int>(shown, EqualityComparer<int>.Default, static (_, _) => false, new(expected));
             for (var step = 0; step < 60; step++)
             {
                 var key = random.Next(8);
@@ -83,12 +85,161 @@ public sealed class RowMemoryTests
         Assert.Equal(0, HeldCount(scope.Todos));
     }
 
-    private static int HeldCount(ILiveTable<Todo, int> table)
+    /// <summary>A server sends what was saved as a new object, equal to the one the table shows already.</summary>
+    [Fact]
+    public async Task RowsTheServerSendsBack_AreNotHeldTwice()
     {
-        var attachment = typeof(LiveTable<Todo, int>)
+        using var host = Host.Create(t => t.OnInsert(_ => Task.FromResult<ulong?>(7)).OnUpdate(_ => Task.FromResult<ulong?>(7)));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset(Enumerable.Range(1, 50).Select(id => new Todo(id, "A")).ToList());
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        List<LiveTransaction> saves =
+        [
+            .. Enumerable.Range(1, 50).Select(id => scope.Todos.Update(id, t => t with { Title = "typed" })),
+            .. Enumerable.Range(51, 20).Select(id => scope.Todos.Insert(new Todo(id, "typed"))),
+        ];
+
+        host.Todos.Default.Upsert(Enumerable.Range(1, 70).Select(id => new Todo(id, "typed")).ToArray(), 7L);
+        await AsyncAssert.Within(Task.WhenAll(saves.Select(s => s.AsTask())));
+        Assert.Equal(0, HeldCount(scope.Todos));
+    }
+
+    [Fact]
+    public void AnotherUsersEqualRows_AreNotHeldTwice()
+    {
+        using var host = Host.Create(userDependent: true, manualIdentity: true);
+        using var scope = host.CreateScope();
+        foreach (var user in new[] { "alice", "bob" })
+        {
+            host.Todos[user].Reset(Enumerable.Range(1, 500).Select(id => new Todo(id, $"row-{id}")).ToList());
+        }
+
+        scope.Identity.Set(TestIdentity.Principal("alice"));
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+        Assert.Equal(500, rows.Items.Count);
+        scope.Identity.Set(TestIdentity.Principal("bob"));
+        Assert.Equal(500, rows.Items.Count);
+        Assert.Equal(0, HeldCount(scope.Todos));
+    }
+
+    /// <summary>The comparer calls these rows equal, but the next save has to go out with the version the server has.</summary>
+    [Fact]
+    public async Task WhatAComparerIgnores_IsStillTheServers()
+    {
+        var saved = new List<int>();
+        using var host = Host.Create(t => t
+            .Comparer(EqualityComparer<Todo>.Create((a, b) => a!.Id == b!.Id && a.Title == b.Title, t => t.Id))
+            .OnUpdate(ctx =>
+            {
+                saved.Add(ctx.Modified!.Value);
+                return Task.FromResult<ulong?>((ulong)saved.Count);
+            }));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A", Value: 1)]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        for (var version = 1; version <= 2; version++)
+        {
+            var save = scope.Todos.Update(1, t => t with { Title = $"typed {version}" });
+            host.Todos.Default.Upsert([new Todo(1, $"typed {version}", Value: version + 1)], (long)version);
+            await AsyncAssert.Within(save.AsTask());
+        }
+
+        Assert.Equal([1, 2], saved);
+    }
+
+    private sealed record Tagged(int Id, string[] Tags);
+
+    [Fact]
+    public async Task EqualLists_AreNotHeldTwice()
+    {
+        var source = new InMemoryLiveSource<Tagged, int>(r => r.Id);
+        source.Default.Reset([new Tagged(1, ["a"]), new Tagged(2, ["a", "b"])]);
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Tagged, int>(r => r.Id, t => t
+            .InMemory(source)
+            .Comparer(EqualityComparer<Tagged>.Create((a, b) => a!.Id == b!.Id && a.Tags.SequenceEqual(b!.Tags), r => r.Id))
+            .OnUpdate(_ => Task.FromResult<ulong?>(1)));
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Tagged, int>>();
+        using var rows = new Recorder<Tagged, int>(table.Connect());
+
+        var save = table.Update(1, r => r with { Tags = ["x", "y"] });
+        source.Default.Upsert([new Tagged(1, ["x", "y"])], 1L);
+        await AsyncAssert.Within(save.AsTask());
+        Assert.Equal(0, HeldCount(table));
+    }
+
+    [Fact]
+    public void RowsWithEqualCollections_AreCopies()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        Assert.True(options.IsCopy(
+            new Holder(1, new HashSet<string> { "a", "b" }), new Holder(1, new HashSet<string> { "b", "a" })));
+        Assert.False(options.IsCopy(
+            new Holder(1, new HashSet<string> { "a", "b" }), new Holder(1, new HashSet<string> { "a", "c" })));
+        Assert.True(options.IsCopy(
+            new Holder(1, new Dictionary<string, int[]> { ["a"] = [1], ["b"] = [2] }),
+            new Holder(1, new Dictionary<string, int[]> { ["b"] = [2], ["a"] = [1] })));
+        Assert.False(options.IsCopy(
+            new Holder(1, new Dictionary<string, int[]> { ["a"] = [1] }), new Holder(1, new Dictionary<string, int[]> { ["a"] = [2] })));
+    }
+
+    [Fact]
+    public void Sets_AreComparedItemByItem()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        bool Same(object a, object b) => options.IsCopy(new Holder(1, a), new Holder(1, b));
+
+        // By reference, a set can hold two equal records.
+        HashSet<Todo> ByReference(params Todo[] items) => new(items, ReferenceEqualityComparer.Instance);
+        Assert.False(Same(ByReference(new Todo(1, "A"), new Todo(1, "A")), ByReference(new Todo(1, "A"))));
+        Assert.False(Same(ByReference(new Todo(1, "A"), new Todo(1, "A")), ByReference(new Todo(1, "A"), new Todo(2, "B"))));
+        Assert.True(Same(ByReference(new Todo(1, "A"), new Todo(1, "A")), ByReference(new Todo(1, "A"), new Todo(1, "A"))));
+
+        Assert.True(Same(new HashSet<int[]> { new[] { 1 }, new[] { 2 } }, new HashSet<int[]> { new[] { 2 }, new[] { 1 } }));
+        Assert.False(Same(new HashSet<int[]> { new[] { 1 }, new[] { 2 } }, new HashSet<int[]> { new[] { 1 }, new[] { 1 } }));
+
+        var a = new Todo(1, "A");
+        Assert.False(Same(
+            new Dictionary<Todo, int>(ReferenceEqualityComparer.Instance) { [a] = 1, [new Todo(1, "A")] = 1 },
+            new Dictionary<Todo, int> { [a] = 1, [new Todo(2, "B")] = 1 }));
+    }
+
+    [Fact]
+    public void ACollectionThatContainsItself_IsNotACopy()
+    {
+        var options = Options((a, b) => a.Id == b.Id);
+        Assert.False(options.IsCopy(new Holder(1, Cyclic()), new Holder(1, Cyclic())));
+
+        static List<object> Cyclic()
+        {
+            var list = new List<object>();
+            list.Add(list);
+            list.Add(list);
+            return list;
+        }
+    }
+
+    private sealed record Holder(int Id, object Value);
+
+    private static LiveTableOptions<Holder, int> Options(Func<Holder, Holder, bool> equals)
+    {
+        var services = new ServiceCollection();
+        services.AddLiveSet().AddTable<Holder, int>(r => r.Id, t => t
+            .InMemory(new InMemoryLiveSource<Holder, int>(r => r.Id))
+            .Comparer(EqualityComparer<Holder>.Create((a, b) => equals(a!, b!), r => r.Id)));
+        return services.BuildServiceProvider().GetRequiredService<LiveTableOptions<Holder, int>>();
+    }
+
+    private static int HeldCount<TRow>(ILiveTable<TRow, int> table)
+        where TRow : notnull
+    {
+        var attachment = typeof(LiveTable<TRow, int>)
             .GetField("_attachment", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
             .GetValue(table)!;
-        return ((SyncedRows<Todo, int>)attachment.GetType().GetProperty("Rows")!.GetValue(attachment)!).HeldCount;
+        return ((SyncedRows<TRow, int>)attachment.GetType().GetProperty("Rows")!.GetValue(attachment)!).HeldCount;
     }
 
     [Fact]

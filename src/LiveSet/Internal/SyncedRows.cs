@@ -17,7 +17,12 @@ namespace LiveSet;
 /// </para>
 /// <para>Guarded by the scope's gate, like the table.</para>
 /// </remarks>
-internal sealed class SyncedRows<TRow, TKey>(SourceCache<TRow, TKey> shown, IEqualityComparer<TKey> keyComparer, Dictionary<TKey, TRow>? own = null)
+/// <param name="shown">The rows the table shows.</param>
+/// <param name="keyComparer">Compares keys.</param>
+/// <param name="isCopy">Whether a row is a copy of another, so that either will do.</param>
+/// <param name="own">The rows to start with.</param>
+internal sealed class SyncedRows<TRow, TKey>(
+    SourceCache<TRow, TKey> shown, IEqualityComparer<TKey> keyComparer, Func<TRow, TRow, bool> isCopy, Dictionary<TKey, TRow>? own = null)
     where TRow : notnull
     where TKey : notnull
 {
@@ -177,6 +182,6 @@ internal sealed class SyncedRows<TRow, TKey>(SourceCache<TRow, TKey> shown, IEqu
         _own = null;
     }
 
-    private static bool IsSame(Optional<TRow> synced, Optional<TRow> shown) =>
-        synced.HasValue == shown.HasValue && (!synced.HasValue || ReferenceEquals(synced.Value, shown.Value));
+    private bool IsSame(Optional<TRow> synced, Optional<TRow> shown) =>
+        synced.HasValue == shown.HasValue && (!synced.HasValue || ReferenceEquals(synced.Value, shown.Value) || isCopy(synced.Value, shown.Value));
 }

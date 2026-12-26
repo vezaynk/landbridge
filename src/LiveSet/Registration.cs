@@ -1,3 +1,5 @@
+using System.Collections;
+using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -803,6 +805,131 @@ public sealed class LiveTableOptions<TRow, TKey>
     internal PropertyInfo[] ReadableProperties { get; set; } = [];
 
     internal PropertyInfo[] QueryProperties { get; set; } = [];
+
+    /// <summary>
+    /// Whether two rows are the same in every property. The comparer alone doesn't tell: it may leave out a version, and
+    /// the next save needs the server's.
+    /// </summary>
+    internal bool IsCopy(TRow a, TRow b)
+    {
+        try
+        {
+            return QueryProperties.Length > 0
+                && a.GetType() == b.GetType()
+                && Comparer.Equals(a, b)
+                && Array.TrueForAll(QueryProperties, p => HasSameContent(p.GetValue(a), p.GetValue(b)));
+        }
+        catch (Exception)
+        {
+            // A getter or comparer that throws.
+            return false;
+        }
+    }
+
+    /// <summary>Deeper than any row's collections. One that contains itself would never end.</summary>
+    private const int MaxCollectionDepth = 16;
+
+    // Two lists with the same values don't equal each other.
+    private static bool HasSameContent(object? a, object? b, int depth = 0)
+    {
+        if (Equals(a, b))
+        {
+            return true;
+        }
+
+        if (a is null || b is null || a.GetType() != b.GetType() || depth == MaxCollectionDepth)
+        {
+            return false;
+        }
+
+        // Equal sets and dictionaries can list what they hold in different orders.
+        if (IsHashSet(a.GetType()))
+        {
+            return HoldSameItems(((IEnumerable)a).Cast<object?>(), ((IEnumerable)b).Cast<object?>(), depth + 1);
+        }
+
+        if (a is not ICollection x || b is not ICollection y || x.Count != y.Count)
+        {
+            return false;
+        }
+
+        if (a is IDictionary left && b is IDictionary right)
+        {
+            foreach (DictionaryEntry entry in left)
+            {
+                if (!right.Contains(entry.Key) || !HasSameContent(entry.Value, right[entry.Key], depth + 1))
+                {
+                    return false;
+                }
+            }
+
+            // The two may compare keys differently.
+            return right.Keys.Cast<object>().All(left.Contains);
+        }
+
+        var other = y.GetEnumerator();
+        foreach (var item in x)
+        {
+            if (!other.MoveNext() || !HasSameContent(item, other.Current, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether each item of one set has its own match in the other. A set's comparer may tell equal items apart, so they are
+    /// counted, and lists in a set are equal by their values.
+    /// </summary>
+    private static bool HoldSameItems(IEnumerable<object?> a, IEnumerable<object?> b, int depth)
+    {
+        List<object?> left = [.. a], right = [.. b];
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        var counts = new Dictionary<ValueTuple<object?>, int>();
+        foreach (var item in right)
+        {
+            counts[new(item)] = counts.GetValueOrDefault(new(item)) + 1;
+        }
+
+        var unmatched = left.Where(item => !TryTake(item)).ToList();
+        if (unmatched.Count == 0)
+        {
+            return true;
+        }
+
+        var rest = right.Where(TryTake).ToList();
+        return unmatched.TrueForAll(item =>
+        {
+            var match = rest.FindIndex(other => HasSameContent(item, other, depth));
+            if (match >= 0)
+            {
+                rest.RemoveAt(match);
+            }
+
+            return match >= 0;
+        });
+
+        bool TryTake(object? item)
+        {
+            if (counts.GetValueOrDefault(new(item)) is not (> 0 and var count))
+            {
+                return false;
+            }
+
+            counts[new(item)] = count - 1;
+            return true;
+        }
+    }
+
+    private static bool IsHashSet(Type type) =>
+        type.IsGenericType && type.GetGenericTypeDefinition() is var definition
+        && (definition == typeof(HashSet<>) || definition == typeof(ImmutableHashSet<>));
 
     internal PropertyInfo? DiscoveredKeyProperty { get; set; }
 

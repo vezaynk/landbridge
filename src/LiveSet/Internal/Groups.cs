@@ -139,39 +139,61 @@ internal sealed class CountTotal<TRow>(Func<TRow, bool>? predicate) : RunningTot
     public override void Remove(TRow row) => _count -= predicate is null || predicate(row) ? 1 : 0;
 }
 
-internal sealed class LongSumTotal<TRow>(Func<TRow, long> value) : RunningTotal<TRow, long>
+internal sealed class LongSumTotal<TRow>(Func<TRow, long?> value) : RunningTotal<TRow, long>
 {
     // Wider than the result, so that the order in which rows come and go can't overflow it.
     private Int128 _sum;
 
     public override long Value => checked((long)_sum);
 
-    public override void Add(TRow row) => _sum += value(row);
+    public override void Add(TRow row) => _sum += value(row) ?? 0;
 
-    public override void Remove(TRow row) => _sum -= value(row);
+    public override void Remove(TRow row) => _sum -= value(row) ?? 0;
 }
 
-internal sealed class DecimalSumTotal<TRow>(Func<TRow, decimal> value, bool average) : RunningTotal<TRow, decimal>
+internal sealed class DecimalSumTotal<TRow>(Func<TRow, decimal?> value) : RunningTotal<TRow, decimal>
 {
     private decimal _sum;
-    private int _count;
 
-    public override decimal Value => average ? _sum / _count : _sum;
+    /// <summary>How many rows have a value.</summary>
+    public int Count { get; private set; }
+
+    public override decimal Value => _sum;
 
     public override void Add(TRow row)
     {
-        _sum += value(row);
-        _count++;
+        if (value(row) is { } added)
+        {
+            _sum += added;
+            Count++;
+        }
     }
 
     public override void Remove(TRow row)
     {
-        _sum -= value(row);
-        _count--;
+        if (value(row) is { } removed)
+        {
+            _sum -= removed;
+            Count--;
+        }
     }
 }
 
-/// <summary>The first value in an order. Keeps every distinct value, so the next one is known when the first goes.</summary>
+internal sealed class AverageTotal<TRow, TValue>(Func<TRow, decimal?> value, Func<decimal?, TValue> result) : RunningTotal<TRow, TValue>
+{
+    private readonly DecimalSumTotal<TRow> _sum = new(value);
+
+    public override TValue Value => result(_sum.Count == 0 ? null : _sum.Value / _sum.Count);
+
+    public override void Add(TRow row) => _sum.Add(row);
+
+    public override void Remove(TRow row) => _sum.Remove(row);
+}
+
+/// <summary>
+/// The first value in an order. Keeps every distinct value, so the next one is known when the first goes. That includes
+/// values the order treats as equal ("a" and "A"), so that the one shown is always a row's.
+/// </summary>
 internal sealed class FirstTotal<TRow, TValue>(Func<TRow, TValue> value, IComparer<TValue> order) : RunningTotal<TRow, TValue>
 {
     private readonly SortedSet<Entry> _values = new(Comparer<Entry>.Create((a, b) => order.Compare(a.Value, b.Value)));
@@ -185,7 +207,7 @@ internal sealed class FirstTotal<TRow, TValue>(Func<TRow, TValue> value, ICompar
             var entry = new Entry(added);
             if (_values.TryGetValue(entry, out var known))
             {
-                known.Count++;
+                known.Add(added);
             }
             else
             {
@@ -196,16 +218,67 @@ internal sealed class FirstTotal<TRow, TValue>(Func<TRow, TValue> value, ICompar
 
     public override void Remove(TRow row)
     {
-        if (value(row) is { } removed && _values.TryGetValue(new Entry(removed), out var known) && --known.Count == 0)
+        if (value(row) is { } removed && _values.TryGetValue(new Entry(removed), out var known) && !known.Remove(removed))
         {
             _values.Remove(known);
         }
     }
 
+    /// <summary>The values that are in the same place in the order: nearly always one, with how many rows have it.</summary>
     private sealed class Entry(TValue value)
     {
-        public TValue Value { get; } = value;
+        private int _count = 1;
 
-        public int Count { get; set; } = 1;
+        // The other ones. In a tuple, since a dictionary's key can't be null as far as the compiler knows.
+        private Dictionary<ValueTuple<TValue>, int>? _others;
+
+        public TValue Value { get; private set; } = value;
+
+        public void Add(TValue added)
+        {
+            if (EqualityComparer<TValue>.Default.Equals(added, Value))
+            {
+                _count++;
+                return;
+            }
+
+            CollectionsMarshal.GetValueRefOrAddDefault(_others ??= [], new(added), out _)++;
+        }
+
+        /// <summary>Takes out a value that was added. False if none is left.</summary>
+        public bool Remove(TValue removed)
+        {
+            if (!EqualityComparer<TValue>.Default.Equals(removed, Value))
+            {
+                if (_others is not null && _others.TryGetValue(new(removed), out var count))
+                {
+                    if (count > 1)
+                    {
+                        _others[new(removed)] = count - 1;
+                    }
+                    else
+                    {
+                        _others.Remove(new(removed));
+                    }
+                }
+
+                return true;
+            }
+
+            if (--_count > 0)
+            {
+                return true;
+            }
+
+            if (_others is not { Count: > 0 })
+            {
+                return false;
+            }
+
+            var (next, rows) = _others.First();
+            _others.Remove(next);
+            (Value, _count) = (next.Item1, rows);
+            return true;
+        }
     }
 }

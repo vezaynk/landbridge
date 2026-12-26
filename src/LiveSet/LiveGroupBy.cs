@@ -88,6 +88,13 @@ public sealed class LiveGroup<TRow, TGroupKey>
     public LiveTotal<TRow, long> Sum(Func<TRow, long> value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        return new(() => new LongSumTotal<TRow>(row => value(row)));
+    }
+
+    /// <summary>The sum of <paramref name="value"/>, leaving out nulls (0 if there is nothing else).</summary>
+    public LiveTotal<TRow, long> Sum(Func<TRow, long?> value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
         return new(() => new LongSumTotal<TRow>(value));
     }
 
@@ -95,18 +102,32 @@ public sealed class LiveGroup<TRow, TGroupKey>
     public LiveTotal<TRow, decimal> Sum(Func<TRow, decimal> value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        return new(() => new DecimalSumTotal<TRow>(value, average: false));
+        return new(() => new DecimalSumTotal<TRow>(row => value(row)));
+    }
+
+    /// <inheritdoc cref="Sum(Func{TRow, long?})"/>
+    public LiveTotal<TRow, decimal> Sum(Func<TRow, decimal?> value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new(() => new DecimalSumTotal<TRow>(value));
     }
 
     /// <summary>The average of <paramref name="value"/>.</summary>
     public LiveTotal<TRow, decimal> Average(Func<TRow, decimal> value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        return new(() => new DecimalSumTotal<TRow>(value, average: true));
+        return new(() => new AverageTotal<TRow, decimal>(row => value(row), static average => average!.Value));
+    }
+
+    /// <summary>The average of <paramref name="value"/>, leaving out nulls (null if there is nothing else).</summary>
+    public LiveTotal<TRow, decimal?> Average(Func<TRow, decimal?> value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new(() => new AverageTotal<TRow, decimal?>(value, static average => average));
     }
 
     /// <summary>The smallest <paramref name="value"/>, leaving out nulls (null if there is nothing else).</summary>
-    /// <remarks>If <paramref name="comparer"/> treats different values as equal, such as "a" and "A", it can be any of them.</remarks>
+    /// <remarks>If <paramref name="comparer"/> treats different values as equal, such as "a" and "A", it is one that a row has.</remarks>
     public LiveTotal<TRow, TValue> Min<TValue>(Func<TRow, TValue> value, IComparer<TValue>? comparer = null)
     {
         ArgumentNullException.ThrowIfNull(value);
@@ -115,7 +136,7 @@ public sealed class LiveGroup<TRow, TGroupKey>
     }
 
     /// <summary>The largest <paramref name="value"/>, leaving out nulls (null if there is nothing else).</summary>
-    /// <remarks>If <paramref name="comparer"/> treats different values as equal, such as "a" and "A", it can be any of them.</remarks>
+    /// <remarks>If <paramref name="comparer"/> treats different values as equal, such as "a" and "A", it is one that a row has.</remarks>
     public LiveTotal<TRow, TValue> Max<TValue>(Func<TRow, TValue> value, IComparer<TValue>? comparer = null)
     {
         ArgumentNullException.ThrowIfNull(value);
