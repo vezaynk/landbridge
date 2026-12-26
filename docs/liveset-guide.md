@@ -318,6 +318,7 @@ var projects = LiveQuery(
 - Unsaved changes count, and stop counting if they are rolled back.
 - The result is a query like any other: `Where` keeps some groups, and joins work (`.LeftJoin(projects, p => p.ProjectId, ...)`). Make the item a record, so that a group whose totals stay the same doesn't render again.
 - On an `.OnDemand()` table it loads every row that the query before it asks for, since a total of the loaded rows only would be wrong: `issues.Where(i => i.ProjectId == id).GroupBy(...)` loads that project's issues. For totals over a very large table, let the server count.
+- For one number over all rows, no group is needed. A query's `Count` follows its rows and is 0 when nothing matches: `var open = LiveQuery(Issues, static issues => issues.Where(i => i.Status == "open"));`, then `@open.Count` in the markup. The query holds its rows, so `@open.Items.Sum(i => i.Points)` works too.
 - Totals leave out nulls. If a group has nothing else, `Sum` is 0 and the others are null.
 - `Min` and `Max` take a comparer. If it treats different values as equal, such as "a" and "A", the total is one that a row has.
 - `Sum` and `Average` take whole numbers and `decimal`; convert a `double`, whose rounding errors would add up as rows come and go.
@@ -499,7 +500,7 @@ an import. The row shows at once, in place of the one with its key if there is o
 |---|---|
 | `.Postgrest(...)`, `.Supabase(...)` | Built in, matched on the table's key. |
 | `.Electric(...)`, `.Fetch(...)`, custom sources | Your `OnUpsert` handler. |
-| `.Local(...)`, browser storage | Not supported: all the rows are there, so `TryGet` tells which of `Insert` and `Update` to call. |
+| `.Local(...)`, browser storage | Built in. On a `.Public()` table it needs no lock, unlike `TryGet` followed by `Insert` or `Update`. |
 
 A table without an implementation throws `LiveMissingHandlerException` from the call, with nothing applied. It never tries an
 insert or an update instead. That goes for `b.Upsert(...)` in a batch, `Execute` or draft too, unless you pass `persist` or the table has your own `OnBatch`.

@@ -251,7 +251,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   change would show and then silently revert. The check is per operation (a table with only `OnUpdate` accepts updates).
   `Batch` and `ILiveTransactions.Execute` without a `persist` callback (TanStack's transactions require a `mutationFn`)
   throw the same way when a staged mutation's table has no `OnBatch`, isn't a local table, and has no handler for that
-  mutation's kind. Local tables (§9.6) always provide their handlers, except for upserts, which throw on every path.
+  mutation's kind. Local tables (§9.6) always provide their handlers, for upserts too.
   An upsert never falls back to `OnInsert` or `OnUpdate`. Its overlay is an insert's: the whole row.
 - **Persist the intent, not the row.** Because updates stack (§6.3), `Modified` can include another pending
   transaction's change that later fails. Handlers write only the fields their own mutation changes (for example

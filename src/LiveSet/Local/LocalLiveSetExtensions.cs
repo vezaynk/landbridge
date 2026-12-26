@@ -88,6 +88,7 @@ public static class LocalLiveSetExtensions
     {
         builder
             .OnInsert(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).InsertAsync(ctx.Row, ctx.CancellationToken, ctx.BeforeLocalPublish, ctx.Transaction))
+            .OnUpsert(ctx => SourceOf<TRow, TKey>(ctx.Services, tableName).UpsertAsync(ctx.Row, ctx.CancellationToken, ctx.BeforeLocalPublish, ctx.Transaction))
             .OnUpdate(ctx =>
             {
                 var modified = ctx.Row;

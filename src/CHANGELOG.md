@@ -13,7 +13,18 @@
 ### Features
 
 * **liveset:** GroupBy with totals that follow the rows ([#499](https://github.com/vezaynk/landbridge/issues/499)) ([d1e6d7a](https://github.com/vezaynk/landbridge/commit/d1e6d7a962e97dbdc41aa839dc01034ada9f9677))
+
+  ```csharp
+  issues.GroupBy(i => i.ProjectId, g => g.Select(
+      g.Count(), g.Max(i => i.UpdatedAt),
+      (projectId, count, lastChange) => new ProjectSummary(projectId, count, lastChange)))
+  ```
+
 * **liveset:** handlers can return the transaction id to wait for ([#497](https://github.com/vezaynk/landbridge/issues/497)) ([8125100](https://github.com/vezaynk/landbridge/commit/8125100e1fd2cb116cef5676da4eb7a8a717321b))
+
+  ```csharp
+  .OnUpdate(async ctx => (await api.SaveIssueAsync(ctx.Row)).TxId) // was: await ctx.WaitForTxAsync(result.TxId)
+  ```
 
 
 ### Bug Fixes
@@ -32,12 +43,20 @@
 
 * **liveset:** add Upsert, saved by PostgREST and Supabase tables or by OnUpsert ([#494](https://github.com/vezaynk/landbridge/issues/494)) ([33328bf](https://github.com/vezaynk/landbridge/commit/33328bf840ca540b0615eed79c574dcdee5bf19c))
 
+  ```csharp
+  await settings.Upsert(new Setting("theme", "dark")); // adds the row, or replaces the one with its key
+  ```
+
 ## [0.1.9](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.8...nuget-v0.1.9) (2026-12-25)
 
 
 ### Features
 
 * **liveset:** load rows once with ToListAsync ([#492](https://github.com/vezaynk/landbridge/issues/492)) ([9e8b6a8](https://github.com/vezaynk/landbridge/commit/9e8b6a8ac5bbeddec50318b481c43114f1cca9c8))
+
+  ```csharp
+  var open = await issues.Where(i => i.Status == "open").ToListAsync(cancellationToken);
+  ```
 
 
 ### Performance Improvements

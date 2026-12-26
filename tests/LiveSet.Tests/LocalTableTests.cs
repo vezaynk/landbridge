@@ -49,9 +49,8 @@ public sealed class LocalTableTests
         Assert.Equal("seed", Assert.Single(cache.Items).Title);
     }
 
-    /// <summary>Its batch handler would skip one it doesn't know, so every way to stage one has to throw.</summary>
     [Fact]
-    public void Local_Upsert_ThrowsWithNothingApplied()
+    public async Task Local_Upsert_ReplacesOrAdds_OnEveryPath()
     {
         using var root = Build(t => t.Local([new Todo(1, "seed")]));
         using var scope = root.CreateScope();
@@ -59,30 +58,56 @@ public sealed class LocalTableTests
         var transactions = scope.ServiceProvider.GetRequiredService<ILiveTransactions>();
         using var cache = Watch(scope.ServiceProvider);
         using var draft = transactions.BeginDraft();
-        foreach (var upsert in (Action[])
-        [
-            () => table.Upsert(new Todo(1, "x")),
-            () => table.Batch(b => b.Upsert(new Todo(1, "x"))),
-            () => transactions.Execute(b => b.Upsert(table, new Todo(1, "x"))),
-            () =>
-            {
-                draft.Mutate(b => b.Upsert(table, new Todo(1, "x")));
-                try
-                {
-                    draft.Commit();
-                }
-                finally
-                {
-                    draft.Rollback();
-                }
-            },
-        ])
+        var paths = new Func<string, LiveTransaction>[]
         {
-            var error = Assert.Throws<LiveMissingHandlerException>(upsert);
-            Assert.Equal(LiveMutationKind.Upsert, error.Kind);
-            Assert.Contains("local table", error.Message);
-            Assert.Equal("seed", Assert.Single(cache.Items).Title);
+            title => table.Upsert(new Todo(1, title)),
+            title => table.Batch(b => b.Upsert(new Todo(1, title))),
+            title => transactions.Execute(b => b.Upsert(table, new Todo(1, title))),
+            title =>
+            {
+                draft.Mutate(b => b.Upsert(table, new Todo(1, title)));
+                return draft.Commit();
+            },
+        };
+        for (var i = 0; i < paths.Length; i++)
+        {
+            await AsyncAssert.Within(paths[i]($"replaced {i}").AsTask());
+            Assert.Equal($"replaced {i}", Assert.Single(cache.Items).Title);
+
+            // Saved, not only shown: an update changes the stored row.
+            await AsyncAssert.Within(table.Update(1, t => t with { Title = t.Title + "!" }).AsTask());
+            Assert.Equal($"replaced {i}!", Assert.Single(cache.Items).Title);
         }
+
+        await AsyncAssert.Within(table.Upsert(new Todo(2, "added")).AsTask());
+        await AsyncAssert.Within(table.Batch(b =>
+        {
+            b.Upsert(new Todo(3, "added"));
+            b.Upsert(new Todo(2, "replaced"));
+        }).AsTask());
+        Assert.Equal(["replaced 3!", "replaced", "added"], cache.Items.OrderBy(t => t.Id).Select(t => t.Title));
+    }
+
+    [Fact]
+    public async Task PublicLocal_UpsertsOfOneNewKeyAtOnce_AllSave()
+    {
+        using var root = Build(t => t.Local().Public());
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        using var cache = Watch(a.ServiceProvider);
+        var tables = new[] { a, b }.Select(s => s.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>()).ToArray();
+        for (var key = 0; key < 200; key++)
+        {
+            var id = key;
+            using var together = new Barrier(tables.Length);
+            await AsyncAssert.Within(Task.WhenAll(tables.Select((table, i) => Task.Run(async () =>
+            {
+                together.SignalAndWait();
+                await table.Upsert(new Todo(id, $"from {i}"));
+            }))));
+        }
+
+        Assert.Equal(200, cache.Count);
     }
 
     [Fact]

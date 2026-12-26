@@ -82,6 +82,10 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
         }
     }, cancellationToken, beforePublish, transaction);
 
+    /// <summary>Puts <paramref name="row"/> in place of the row with its key, or adds it, whichever it is once this write has its turn.</summary>
+    public Task UpsertAsync(TRow row, CancellationToken cancellationToken, Action? beforePublish = null, LiveTransaction? transaction = null) =>
+        WriteAsync(rows => rows[_keySelector(row)] = row, cancellationToken, beforePublish, transaction);
+
     /// <summary>
     /// Applies <paramref name="change"/> to the stored row: only this update's intent is saved, not other pending changes
     /// to the key (which may still fail and roll back).
@@ -156,6 +160,10 @@ internal sealed class LocalLiveSource<TRow, TKey> : ILiveSourceFactory<TRow, TKe
                         throw new InvalidOperationException($"A {typeof(TRow).Name} with key '{insertKey}' already exists.");
                     }
 
+                    break;
+
+                case LiveMutationKind.Upsert:
+                    rows[mutation.Key] = mutation.Modified!;
                     break;
 
                 case LiveMutationKind.Update:
