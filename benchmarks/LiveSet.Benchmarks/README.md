@@ -26,7 +26,7 @@ dotnet run -c Release --project benchmarks/LiveSet.Benchmarks -- --worker-fanout
 
 ## What It Measures
 
-1. **Internal `LiveTable<TRow, Guid>` Collection Decomposition**:
+1. **Collection Decomposition** (what each structure costs; a table holds `_rows`, and `_items` only if its metadata is read. `Attachment.Rows` holds only the rows that differ from the ones shown):
    - Shared `PublicWorkItem` row payload (8-field record with `Guid` IDs, heap-allocated title/description strings, status enum, timestamp)
    - `Attachment.Rows` (`Dictionary<Guid, PublicWorkItem>`)
    - `LiveTable._rows` (`SourceCache<PublicWorkItem, Guid>`)
