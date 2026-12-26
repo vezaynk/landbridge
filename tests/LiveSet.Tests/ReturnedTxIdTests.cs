@@ -66,6 +66,27 @@ public sealed class ReturnedTxIdTests
             b.Insert(new Todo(3, "C"));
             b.Insert(new Todo(4, "D"));
         }), 4);
+        await Settles(scope.Todos.Batch(b => b.Insert(new Todo(5, "E")), persist: _ => TxId(5)), 5);
+        await Settles(scope.Todos.Batch(b => b.Insert(new Todo(6, "F")), async _ => await Task.FromResult(6UL)), 6);
+    }
+
+    [Fact]
+    public async Task BatchPersist_StillTakesOtherCallbacks()
+    {
+        using var host = Host.Create(t => t.OnBatch(_ => throw new InvalidOperationException("not this one")));
+        using var scope = host.CreateScope();
+        host.Todos.Default.Reset([new Todo(1, "A")]);
+        using var rows = new Recorder<Todo, int>(scope.Todos.Connect());
+
+        await AsyncAssert.Within(scope.Todos.Batch(b => b.Delete(1), persist: _ => SaveChangesAsync()).AsTask());
+        await AsyncAssert.Within(scope.Todos.Batch(b => b.Delete(1), persist: async _ => await SaveChangesAsync()).AsTask());
+        await AsyncAssert.Within(scope.Todos.Batch(b => b.Delete(1), persist: async _ => { await SaveChangesAsync(); }).AsTask());
+        await AsyncAssert.Within(scope.Todos.Batch(b => b.Delete(1), persist: _ => Task.FromResult<ulong?>(null)).AsTask());
+        await Assert.ThrowsAsync<NotSupportedException>(() => scope.Todos.Batch(b => b.Delete(1), persist: _ => throw new NotSupportedException()).AsTask());
+
+        // No callback: the table's own handler saves it.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scope.Todos.Batch(b => b.Delete(1), persist: null).AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scope.Todos.Batch(b => b.Delete(1)).AsTask());
     }
 
     [Fact]

@@ -240,8 +240,9 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
 - **Persistence handlers** are configured on the table (`OnInsert`, `OnUpdate`, `OnDelete`, `OnUpsert`), as in TanStack, which has no upsert. A handler
   receives a `MutationContext<TRow, TKey>` with the key, `Original` (the effective row the mutation was made against),
   `Modified` (the result at that moment) and the table's fence, performs the write and, when the source supports it,
-  awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. A handler that returns the id
-  as a `ulong` or `ulong?` gets the same wait (`null`: nothing to wait for); any other result is ignored, since it may be a
+  awaits the fence itself: `await ctx.WaitForTxAsync(result.TxId)`. A handler, or the `persist` of `Batch`, that returns the id
+  as a `ulong` or `ulong?` gets the same wait (`null`: nothing to wait for; not in callbacks that can span tables, where an id
+  doesn't say which table to wait on); any other result is ignored, since it may be a
   row count. Returning without either drops the optimistic row
   as soon as the handler completes (documented, same as TanStack).
 - **Missing handlers throw.** As in TanStack DB (`MissingInsertHandlerError` / `MissingUpdateHandlerError` /

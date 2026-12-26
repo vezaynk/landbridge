@@ -450,7 +450,7 @@ issues.Batch(
     });
 ```
 
-A handler on an Electric table can also return the transaction id (`ulong` or `ulong?`), and LiveSet waits for it:
+A table's handlers and the `persist` of `Batch` can also return an Electric transaction id (`ulong` or `ulong?`), and LiveSet waits for it:
 
 ```csharp
 .OnDelete(ctx => api.DeleteIssueAsync(ctx.Key, ctx.CancellationToken)) // Task<ulong>
@@ -458,6 +458,9 @@ A handler on an Electric table can also return the transaction id (`ulong` or `u
 
 Any other result is ignored, because an `int` or `long` may be a row count (`SaveChangesAsync`). If your API returns the id
 as one of those, call `WaitForTxAsync`. On a table that has no transaction ids, such as `Fetch`, returning one fails the change.
+
+Transactions, drafts, actions and paced changes can touch several tables, so an id alone doesn't say where to wait and is
+ignored there. Say which table: `await ctx.WaitForTxAsync(issues, txid)`.
 
 ### Upserts
 
