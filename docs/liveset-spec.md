@@ -123,7 +123,7 @@ partition (the source's `where` / the request) is the access control.
 `VisibleWhen((context, row) => bool)` is defence in depth, not access control. It only filters rows already on the
 client, including optimistic rows: rules a shape's `where` can't express, or a narrowing of a shared shape. It applies
 to every way of reaching a row, not only `Connect()`: `TryGet` returns `false` for an invisible row;
-`Update`/`Delete` throw `KeyNotFoundException` before any optimistic change or handler runs; `Insert` of a row the
+`Update`/`Delete` throw `KeyNotFoundException` (`TryDelete` returns `false`) before any optimistic change or handler runs; `Insert` of a row the
 context couldn't see is rejected the same way. Each scope filters its whole table: O(N) on connect and every write
 evaluated per scope.
 
