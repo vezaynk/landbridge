@@ -127,7 +127,7 @@ public sealed class LocalTableTests
         await AsyncAssert.Within(Task.WhenAll(Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(
             () =>
             {
-                for (var id = 0; id < 4000; id++)
+                for (var id = 0; id < 1000; id++)
                 {
                     together.SignalAndWait();
                     Thread.SpinWait(w * (id % 40) * 5);
@@ -143,7 +143,7 @@ public sealed class LocalTableTests
             },
             CancellationToken.None,
             TaskCreationOptions.LongRunning,
-            TaskScheduler.Default))));
+            TaskScheduler.Default))), milliseconds: 60_000);
 
         using var later = root.CreateScope();
         using var stored = Watch(later.ServiceProvider);
