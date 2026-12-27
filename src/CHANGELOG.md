@@ -7,6 +7,12 @@
 
 * **liveset:** Upsert on local tables ([#507](https://github.com/vezaynk/landbridge/issues/507)) ([e3d5760](https://github.com/vezaynk/landbridge/commit/e3d57608cc5de37cbfc8bf5c7ab6e1a88a76c56a))
 
+  ```csharp
+  .AddTable<Presence, Guid>(p => p.UserId, t => t.Local().Public())
+
+  await presence.Upsert(new Presence(userId, page)); // adds or replaces, without a lock
+  ```
+
 
 ### Bug Fixes
 
