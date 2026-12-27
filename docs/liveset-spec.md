@@ -251,7 +251,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   change would show and then silently revert. The check is per operation (a table with only `OnUpdate` accepts updates).
   `Batch` and `ILiveTransactions.Execute` without a `persist` callback (TanStack's transactions require a `mutationFn`)
   throw the same way when a staged mutation's table has no `OnBatch`, isn't a local table, and has no handler for that
-  mutation's kind. Local tables (§9.6) always provide their handlers, except for upserts, which throw on every path.
+  mutation's kind. Local tables (§9.6) always provide their handlers, for upserts too.
   An upsert never falls back to `OnInsert` or `OnUpdate`. Its overlay is an insert's: the whole row.
 - **Persist the intent, not the row.** Because updates stack (§6.3), `Modified` can include another pending
   transaction's change that later fails. Handlers write only the fields their own mutation changes (for example
@@ -781,12 +781,12 @@ network fetch.
 TanStack DB's `localOnlyCollectionOptions` and `localStorageCollectionOptions` are connectors like any other; so are
 LiveSet's.
 
-- **`.Local(initialData)`** (core): a scoped source over rows held in memory. It sets the table's insert, update and
+- **`.Local(initialData)`** (core): a scoped source over rows held in memory. It sets the table's insert, upsert, update and
   delete handlers (setting your own is an error, in any order: saved rows would be lost), which apply the change to the local rows and publish it as the synced batch, so the overlay hands off
   with no fence. An update applies its own `change` to the stored row (not `Modified`, which folds in other pending
   updates that may still roll back). The rows belong to the scope: a table releasing its source never ends them, only the
   scope's end does. An insert of an existing key or an update of a missing key fails the transaction; deleting a missing
-  key succeeds. A write costs O(changed rows): changes are staged over the committed rows (no copy) and committed after
+  key succeeds, and an upsert replaces the row or adds it, whichever it is when its turn to write comes. A write costs O(changed rows): changes are staged over the committed rows (no copy) and committed after
   the handler's save, in TanStack DB's order (save first, then the synced write). Once attached, a local table stays
   attached for the rest of its scope even when nothing observes it, so a write to an unobserved table doesn't reload
   every row.

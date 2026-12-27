@@ -33,7 +33,8 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     /// <summary>
     /// Optimistically puts <paramref name="row"/> in place of the row with its key, or adds it if there is none, and starts
     /// persisting it with the table's <c>OnUpsert</c> handler. Use it when the app can't tell whether the row exists. To
-    /// change a row that is there, use <see cref="Update"/>, which saves only what changed. Throws
+    /// change a row that is there, use <see cref="Update"/>, which saves only what changed. PostgREST, Supabase and local
+    /// tables save it themselves. Throws
     /// <see cref="LiveMissingHandlerException"/>, with nothing applied, if the table has no upsert handler: LiveSet never
     /// falls back to an insert or update.
     /// </summary>

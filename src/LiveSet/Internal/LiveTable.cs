@@ -1580,14 +1580,8 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
     /// The first staged mutation kind nothing would persist without a <c>persist</c> callback: no <c>OnBatch</c>, not a
     /// built-in local table, and no item handler for that kind. <see langword="null"/> when every mutation is covered.
     /// </summary>
-    /// <exception cref="LiveMissingHandlerException">An upsert on a built-in local table, which can't save one.</exception>
     public LiveMutationKind? FindUnpersistable(IReadOnlyList<StagedOp<TRow, TKey>> operations)
     {
-        if (_options.IsBuiltInLocalPersistence && operations.Any(static op => op.Kind == LiveMutationKind.Upsert))
-        {
-            throw LocalUpsert();
-        }
-
         if (_options.OnBatch is not null || _options.IsBuiltInLocalPersistence)
         {
             return null;
@@ -1617,10 +1611,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         Log = _scope.Log,
         Operation = operation,
     };
-
-    private static LiveMissingHandlerException LocalUpsert() => new(
-        LiveMutationKind.Upsert,
-        $"{Label} is a local table, and those don't save upserts. All its rows are here, so call Update if TryGet finds the key and Insert if not.");
 
     private static LiveMissingHandlerException MissingHandler(LiveMutationKind kind, bool viaBatch)
     {
@@ -1660,7 +1650,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                 ObjectDisposedException.ThrowIf(_life != TableLife.Live, this);
             }
 
-            throw _options.IsBuiltInLocalPersistence ? LocalUpsert() : MissingHandler(publicKind, viaBatch: false);
+            throw MissingHandler(publicKind, viaBatch: false);
         }
 
         using var hold = Hold();
