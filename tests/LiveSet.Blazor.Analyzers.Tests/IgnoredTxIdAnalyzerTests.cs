@@ -41,6 +41,21 @@ public sealed class IgnoredTxIdAnalyzerTests
     }
 
     [Theory]
+    [InlineData("_ = Todos.Batch(b => b.Delete(1), persist: async _ => { await Save(); });")]
+    [InlineData("Func<BatchMutationContext<Todo, int>, Task> save = _ => Save(); _ = Todos.Batch(b => b.Delete(1), save);")]
+    [InlineData("Table.OnInsert(async _ => { await Save(); });")]
+    [InlineData("Table.OnUpsert(async _ => { await Save(); });")]
+    [InlineData("Table.OnUpdate(async _ => { var id = await Save(); });")]
+    [InlineData("Table.OnDelete(async ctx => { _ = await Close(default); });")]
+    [InlineData("Table.OnBatch(async _ => { await Save(); });")]
+    public async Task IdACallbackOfOneTableDrops_IsReported(string statement)
+    {
+        var diagnostic = Assert.Single(await AnalyzeAsync(statement));
+        Assert.Equal(IgnoredTxIdAnalyzer.DiagnosticId, diagnostic.Id);
+        Assert.Contains("return it, or use 'await ctx.WaitForTxAsync(txid)'", diagnostic.GetMessage());
+    }
+
+    [Theory]
     [InlineData("_ = Transactions.Execute(Change, async ctx => await ctx.WaitForTxAsync(Todos, await Save()));")]
     [InlineData("_ = Transactions.Execute(Change, async ctx => { var id = await Save(); await ctx.WaitForTxAsync(Todos, id); });")]
     [InlineData("_ = Transactions.Execute(Change, async ctx => { Func<Task<ulong>> save = () => Save(); await ctx.WaitForTxAsync(Todos, await save()); });")]
@@ -49,7 +64,12 @@ public sealed class IgnoredTxIdAnalyzerTests
     [InlineData("_ = Transactions.CreatePacedMutations<int>((_, tx) => Change(tx), async ctx => { var id = await Save(); await Wait(ctx, id); }, LivePacingStrategy.Debounce(TimeSpan.FromSeconds(1)));")]
     [InlineData("Func<LiveTransactionContext, Task> save = _ => Save(); save = _ => Task.CompletedTask; _ = Transactions.Execute(Change, save);")]
     [InlineData("_ = Transactions.Execute(Change, async _ => { await SaveChangesAsync(); });")]
-    [InlineData("_ = Todos.Batch(b => b.Delete(1), persist: async _ => { await Save(); });")]
+    [InlineData("_ = Todos.Batch(b => b.Delete(1), async ctx => { await ctx.WaitForTxAsync(await Save()); });")]
+    [InlineData("Table.OnUpdate(_ => Save());")]
+    [InlineData("Table.OnUpdate(async _ => await SaveOrNull());")]
+    [InlineData("Table.OnUpdate(async ctx => { var id = await Save(); await ctx.WaitForTxAsync(id); });")]
+    [InlineData("Table.OnUpdate(async ctx => { var id = await Save(); await Wait(ctx, id); });")]
+    [InlineData("Table.OnUpdate(async _ => { await SaveChangesAsync(); });")]
     [InlineData("_ = Transactions.Execute(Change, _ => SaveChangesAsync());")]
     [InlineData("_ = Transactions.Execute(Change, async _ => await SaveChangesAsync());")]
     [InlineData("_ = Transactions.Execute(Change, _ => Task.CompletedTask);")]
@@ -77,6 +97,7 @@ public sealed class IgnoredTxIdAnalyzerTests
                 public ILiveTable<Todo, int> Todos { get; set; } = default!;
                 public ILiveTransactions Transactions { get; set; } = default!;
                 public LiveSetBuilder Builder { get; set; } = default!;
+                public LiveTableBuilder<Todo, int> Table { get; set; } = default!;
                 public bool Flag { get; set; }
                 private void Change(ILiveTransactionBuilder tx) => tx.Delete(Todos, 1);
                 private static Task<ulong> Save() => Task.FromResult(7UL);
@@ -84,6 +105,7 @@ public sealed class IgnoredTxIdAnalyzerTests
                 private static Task<ulong?> SaveOrNull() => Task.FromResult<ulong?>(null);
                 private static Task<Closed> Close(System.Threading.CancellationToken ct) => Task.FromResult(new Closed(7));
                 private static Task Wait(LiveTransactionContext context, ulong id) => Task.CompletedTask;
+                private static Task Wait(MutationContext<Todo, int> context, ulong id) => Task.CompletedTask;
                 private static Task Wait(LivePacedContext context, ulong id) => Task.CompletedTask;
                 private static Task<int> SaveChangesAsync() => Task.FromResult(1);
                 private static void Other(Func<int, Task> persist) { }

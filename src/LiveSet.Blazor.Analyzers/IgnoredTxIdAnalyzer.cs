@@ -6,9 +6,10 @@ using Microsoft.CodeAnalysis.Operations;
 namespace LiveSet.Blazor.Analyzers;
 
 /// <summary>
-/// Reports <c>LIVESET005</c> when a <c>persist</c> callback that can span tables gets a transaction id (a <c>ulong</c>,
-/// or a result with a <c>TxId</c>) and doesn't wait for it. A table's handlers wait for the id they return, but here it
-/// doesn't say which table to wait on, so it is lost and the change can disappear until the server's row arrives.
+/// Reports <c>LIVESET005</c> when a <c>persist</c> callback or a table's handler gets a transaction id (a <c>ulong</c>,
+/// or a result with a <c>TxId</c>) and it isn't waited for, so the change can disappear until the server's row arrives.
+/// A table's handlers and <c>Batch</c> wait for an id they return, but <c>async _ =&gt; { await SaveAsync(); }</c> returns
+/// none. Callbacks that can span tables have to wait themselves, as an id doesn't say which table to wait on.
 /// </summary>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class IgnoredTxIdAnalyzer : DiagnosticAnalyzer
@@ -26,8 +27,18 @@ public sealed class IgnoredTxIdAnalyzer : DiagnosticAnalyzer
         isEnabledByDefault: true,
         description: "The handlers of a table and the persist of Batch wait for a transaction id they return. Callbacks that can span tables can't, so the unsaved change is dropped before the server's rows arrive.");
 
+    /// <summary><c>LIVESET005</c> for a callback of one table, which could return the id.</summary>
+    public static readonly DiagnosticDescriptor OneTableRule = new(
+        id: DiagnosticId,
+        title: "Ignored transaction id",
+        messageFormat: "This callback of '{0}' drops the transaction id; return it, or use 'await ctx.WaitForTxAsync(txid)'",
+        category: "LiveSet.Blazor",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description: Rule.Description);
+
     /// <inheritdoc />
-    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(Rule);
+    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(Rule, OneTableRule);
 
     /// <inheritdoc />
     public override void Initialize(AnalysisContext context)
@@ -48,15 +59,17 @@ public sealed class IgnoredTxIdAnalyzer : DiagnosticAnalyzer
                 operation =>
                 {
                     var argument = (IArgumentOperation)operation.Operation;
-                    if (argument.Parameter is { Name: "persist", Type: INamedTypeSymbol callback, ContainingSymbol: IMethodSymbol method }
-                        && method.Name != "Batch" // Its other overloads wait for an id.
+                    if (argument.Parameter is { Type: INamedTypeSymbol callback, ContainingSymbol: IMethodSymbol method } parameter
+                        && (parameter.Name == "persist" || (parameter.Name == "handler" && method.ContainingType.Name == "LiveTableBuilder"))
                         && callback.DelegateInvokeMethod is { } invoke
                         && SymbolEqualityComparer.Default.Equals(invoke.ReturnType, task)
                         && method.ContainingNamespace is { Name: "LiveSet" or "Blazor" } space
                         && space.ToDisplayString() is "LiveSet" or "LiveSet.Blazor"
                         && FindTxId(argument.Value, taskOf) is { } found)
                     {
-                        operation.ReportDiagnostic(Diagnostic.Create(Rule, found.GetLocation(), method.Name));
+                        // These have overloads that wait for a returned id, but the callback didn't return it.
+                        var isOneTable = invoke.Parameters.Any(static p => p.Type.Name is "MutationContext" or "BatchMutationContext");
+                        operation.ReportDiagnostic(Diagnostic.Create(isOneTable ? OneTableRule : Rule, found.GetLocation(), method.Name));
                     }
                 },
                 OperationKind.Argument);
@@ -123,7 +136,7 @@ public sealed class IgnoredTxIdAnalyzer : DiagnosticAnalyzer
                 || (operation is IArgumentOperation argument
                     && Unwrap(argument.Value) is IParameterReferenceOperation reference
                     && lambda.Symbol.Parameters.Contains(reference.Parameter, SymbolEqualityComparer.Default)
-                    && reference.Parameter.Type.Name is "LiveTransactionContext" or "LivePacedContext"))
+                    && reference.Parameter.Type.Name is "LiveTransactionContext" or "LivePacedContext" or "MutationContext" or "BatchMutationContext"))
             {
                 return true;
             }
