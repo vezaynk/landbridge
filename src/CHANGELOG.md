@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.13](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.12...nuget-v0.1.13) (2026-12-27)
+
+
+### Features
+
+* **liveset:** Upsert on local tables ([#507](https://github.com/vezaynk/landbridge/issues/507)) ([e3d5760](https://github.com/vezaynk/landbridge/commit/e3d57608cc5de37cbfc8bf5c7ab6e1a88a76c56a))
+
+
+### Bug Fixes
+
+* **liveset:** keep the server's version of derived rows, and report txids dropped by handlers ([#506](https://github.com/vezaynk/landbridge/issues/506)) ([1aaa557](https://github.com/vezaynk/landbridge/commit/1aaa55728ce1f9a17079ad2df8ade07ec4d1e1df))
+
 ## [0.1.12](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.11...nuget-v0.1.12) (2026-12-26)
 
 
