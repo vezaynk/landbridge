@@ -318,13 +318,13 @@ var projects = LiveQuery(
 - Unsaved changes count, and stop counting if they are rolled back.
 - The result is a query like any other: `Where` keeps some groups, and joins work (`.LeftJoin(projects, p => p.ProjectId, ...)`). Make the item a record, so that a group whose totals stay the same doesn't render again.
 - On an `.OnDemand()` table it loads every row that the query before it asks for, since a total of the loaded rows only would be wrong: `issues.Where(i => i.ProjectId == id).GroupBy(...)` loads that project's issues. For totals over a very large table, let the server count.
-- For one number over all rows, no group is needed. `Count`, `Sum` and others in DynamicData's `DynamicData.Aggregation` namespace work on any query (`Connect()` for the whole table), stay live, and give 0 when nothing matches:
+- For one number over all rows, no group is needed. `Count`, `Sum` and others in DynamicData's `DynamicData.Aggregation` namespace work on any query (`Query()` for the whole table), stay live, and give 0 when nothing matches:
 
   ```csharp
   using DynamicData.Aggregation;
 
   var open = LiveValue(Issues, static issues => issues.Where(i => i.Status == "open").Count(), initial: 0);
-  var points = LiveValue(Issues, static issues => issues.Connect().Sum(i => i.Points), initial: 0);
+  var priorities = LiveValue(Issues, static issues => issues.Query().Sum(i => i.Priority), initial: 0);
   ```
 
   Then `@open.Value` in the markup. If the page shows the rows anyway, their `LiveQuery` already has a `Count`.
