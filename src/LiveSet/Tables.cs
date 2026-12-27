@@ -59,7 +59,9 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     /// <summary>
     /// Deletes the row as <see cref="Delete"/> does, or returns <see langword="false"/>, with nothing saved, if it is missing
     /// or not visible. Use it when someone else may delete the row too: a row found with <see cref="TryGet"/> can be gone
-    /// by the time <see cref="Delete"/> runs.
+    /// by the time <see cref="Delete"/> runs. <see langword="true"/> means that this scope showed the row, not that nobody else
+    /// deleted it: two users who delete it at the same moment can both get <see langword="true"/>, and both saves succeed on a local table.
+    /// Throws <see cref="LiveMissingHandlerException"/> as <see cref="Delete"/> does.
     /// </summary>
     /// <param name="key">The row's key.</param>
     /// <param name="transaction">The save, which can still fail. <see langword="null"/> if there was no such row.</param>

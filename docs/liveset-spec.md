@@ -232,6 +232,7 @@ public interface ILiveTable<TRow, TKey> where TKey : notnull
     LiveTransaction Upsert(TRow row);                            // replaces the whole row, or adds it
     LiveTransaction Update(TKey key, Func<TRow, TRow> change);   // must be pure (§6.3)
     LiveTransaction Delete(TKey key);
+    bool TryDelete(TKey key, [NotNullWhen(true)] out LiveTransaction? transaction); // false: no such row shows in this scope
 }
 
 public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
@@ -246,7 +247,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
   row count. Returning without either drops the optimistic row
   as soon as the handler completes (documented, same as TanStack).
 - **Missing handlers throw.** As in TanStack DB (`MissingInsertHandlerError` / `MissingUpdateHandlerError` /
-  `MissingDeleteHandlerError`), a direct `Insert`, `Update`, `Delete` or `Upsert` on a table without the matching handler throws
+  `MissingDeleteHandlerError`), a direct `Insert`, `Update`, `Delete`, `TryDelete` or `Upsert` on a table without the matching handler throws
   `LiveMissingHandlerException` synchronously, before any optimistic change and before the key is checked; otherwise the
   change would show and then silently revert. The check is per operation (a table with only `OnUpdate` accepts updates).
   `Batch` and `ILiveTransactions.Execute` without a `persist` callback (TanStack's transactions require a `mutationFn`)
@@ -271,7 +272,7 @@ public readonly record struct LiveItem<TRow>(TRow Value, bool IsOptimistic);
 - **`LiveTransaction`** has `State` (`Pending`, `Persisting`, `Completed`, `Failed`), `Error` (the handler's exception,
   or `LiveDraftRolledBackException` when a manual draft is rolled back) and an id. It can be awaited, which throws
   `Error`; `AsTask()` is the same wait as a `Task`. Standard
-  mutations auto-commit: `Insert`/`Update`/`Delete`, `Batch`, `ILiveTransactions.Execute`, and `LiveAction` apply their
+  mutations auto-commit: `Insert`/`Upsert`/`Update`/`Delete`/`TryDelete`, `Batch`, `ILiveTransactions.Execute`, and `LiveAction` apply their
   optimistic changes atomically and enter `Persisting` immediately.
 - **Manual draft transactions (`BeginDraft` / `LiveDraftTransaction`).** `ILiveTransactions.BeginDraft(persist = null)`
   mirrors TanStack DB's `createTransaction({ autoCommit: false })`. Each `draft.Mutate(Action<ILiveTransactionBuilder>)`
@@ -539,6 +540,7 @@ void ObserveStatus(params ReadOnlySpan<ILiveStatus> tables);
   `order` or `comparer`, read only when the query is built, that uses a value outside `input`.
 - **Ignored transactions analyzer (`LIVESET002`, info).** Reports a mutation call whose `LiveTransaction` is dropped as a
   statement; a discard (`_ =`) is silent. In `async` code the compiler reports the same (CS4014), so the analyzer doesn't.
+  A `TryDelete` whose `out` transaction is never read is reported everywhere; `out _` is silent.
 - **Ignored transaction ids analyzer (`LIVESET005`, warning).** Reports a `persist` that returns or awaits a
   transaction id (a `ulong`, or a result with a `ulong` `TxId` or `TransactionId`) without waiting for it, in a method whose
   callback can span tables (`Execute`, `BeginDraft`, `Commit`, `AddAction`, paced mutations). `Batch` and the `On...` handlers
@@ -986,7 +988,7 @@ Resolved by removing `ElectricSql.Blazor` and migrating `Landbridge.Dashboard` t
    - Handoff: `Connect()` emits 0 changes when synced equals optimistic; `ConnectWithMetadata()` flips `IsOptimistic`.
    - Stacked transactions on one key; failure rolls back only its own entry and replays the survivors (the §6.3
      example); fence timeout rolls back; an upstream change to an untouched column shows through a pending update.
-   - `VisibleWhen`: `TryGet`/`Update`/`Delete`/`Insert` against an invisible row behave as a missing key and never
+   - `VisibleWhen`: `TryGet`/`Update`/`Delete`/`TryDelete`/`Insert` against an invisible row behave as a missing key and never
      reach a handler.
    - Context: an equal source ref after a token refresh changes nothing; a different ref switches sources as one diff
      with no empty intermediate state and fails pending transactions with `LiveContextChangedException`. A value only

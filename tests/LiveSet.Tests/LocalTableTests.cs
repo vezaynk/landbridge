@@ -137,6 +137,26 @@ public sealed class LocalTableTests
         Assert.Empty(cache.Items);
     }
 
+    [Fact]
+    public async Task TryDelete_InTwoScopesThatBothShowTheRow_IsTrueInBoth()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "row")]).Public());
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        using var cacheA = Watch(a.ServiceProvider);
+        using var cacheB = Watch(b.ServiceProvider);
+        LiveTransaction? other = null;
+
+        // Runs when the row is gone in a, before that is saved.
+        using var subscription = cacheA.Connect().SkipInitial().Subscribe(
+            _ => b.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().TryDelete(1, out other));
+        Assert.True(a.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().TryDelete(1, out var transaction));
+        Assert.NotNull(other);
+        await AsyncAssert.Within(Task.WhenAll(transaction.AsTask(), other.AsTask()));
+        Assert.Empty(cacheA.Items);
+        Assert.Empty(cacheB.Items);
+    }
+
     /// <summary>The delete's write comes first and finds no row, so no removal follows. It must not go on hiding the key.</summary>
     [Theory]
     [InlineData(false, false)]

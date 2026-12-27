@@ -453,7 +453,7 @@ LiveTransaction tx3 = issues.Delete(issueId);
 await tx2; // optional: await server confirmation + fence handoff
 ```
 
-`Update` and `Delete` throw `KeyNotFoundException` if there is no such row. When someone else may delete it too, use `TryDelete`, which returns `false` then. Checking with `TryGet` first leaves a moment in which the row can go.
+`Update` and `Delete` throw `KeyNotFoundException` if there is no such row. When someone else may delete it too, use `TryDelete`, which returns `false` then. Checking with `TryGet` first leaves a moment in which the row can go. `true` means the row showed here: two users who delete it at the same moment can both get `true`.
 
 ```csharp
 if (issues.TryDelete(issueId, out var tx))
@@ -462,7 +462,7 @@ if (issues.TryDelete(issueId, out var tx))
 }
 ```
 
-If saving fails, the change is rolled back and `tx.Error` says why. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx` throws it. For a timeout or `Task.WhenAll`, use `tx.AsTask()`. The analyzer suggests this (`LIVESET002`) where a transaction is ignored, and in `async` code the compiler does (CS4014); `_ = issues.Delete(id)` says you mean it. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
+If saving fails, the change is rolled back and `tx.Error` says why. Nothing else tells the user, so use the transaction: `TrackMutation(tx)` in a component shows the failure in `MutationError`, and `await tx` throws it. For a timeout or `Task.WhenAll`, use `tx.AsTask()`. The analyzer suggests this (`LIVESET002`) where a transaction is ignored, and in `async` code the compiler does (CS4014); `_ = issues.Delete(id)` or `issues.TryDelete(id, out _)` says you mean it. For `TryDelete` only the analyzer checks. Failed saves are also logged as warnings (category `LiveSet`), as are tables that can't load.
 
 **Why `Update` takes `Func<TRow, TRow>` instead of a replacement row:**
 1. It tells LiveSet which fields you changed. While `tx2` is in flight, `Priority` keeps the value your lambda gave it, and every other field shows the server's: a real-time batch updating `issue.Title` appears at once.
