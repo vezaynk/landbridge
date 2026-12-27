@@ -296,7 +296,9 @@ a rollback in the middle of a stack is exact.
   - insert → its row (replacing whatever is there);
   - update → `current` with its patch; skipped if there is no current row (the row was deleted upstream or by an earlier
     tombstone);
-  - delete → no row.
+  - delete → no row. If it was made while an insert of the row was still being saved, it hides the row until the source
+    reports the removal, as the insert's row can arrive after the delete ends. On a local table it ends with its write: the
+    stored rows are there by then, and every scope shows the same ones.
 
   A key is recomputed whenever its synced row changes or a transaction on it is added, completes or fails, and the
   result is published only if it differs (row comparer).

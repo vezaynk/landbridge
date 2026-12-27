@@ -88,6 +88,78 @@ public sealed class LocalTableTests
         Assert.Equal(["replaced 3!", "replaced", "added"], cache.Items.OrderBy(t => t.Id).Select(t => t.Title));
     }
 
+    /// <summary>The delete's write comes first and finds no row, so no removal follows. It must not go on hiding the key.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PublicLocal_DeleteWrittenBeforeTheAdd_LeavesTheScopesAgreeing(bool upsert, bool batch)
+    {
+        using var root = Build(t => t.Local().Public());
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        using var cacheA = Watch(a.ServiceProvider);
+        using var cacheB = Watch(b.ServiceProvider);
+        var table = a.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        LiveTransaction? delete = null;
+
+        // Runs when the row shows, before the add is written.
+        using var subscription = cacheA.Connect().Subscribe(_ => delete ??= batch ? table.Batch(d => d.Delete(1)) : table.Delete(1));
+        var added = new Todo(1, "added");
+        await AsyncAssert.Within((upsert ? table.Upsert(added) : table.Insert(added)).AsTask());
+        await AsyncAssert.Within(delete!.AsTask());
+
+        Assert.Equal(added, Assert.Single(cacheB.Items));
+        Assert.Equal(cacheB.Items, cacheA.Items);
+        await AsyncAssert.Within(b.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().Update(1, t => t with { Title = "changed" }).AsTask());
+        Assert.Equal("changed", Assert.Single(cacheA.Items).Title);
+    }
+
+    [Fact]
+    public async Task PublicLocal_AddsAndDeletesOfOneKeyAtOnce_LeaveTheScopesAgreeing()
+    {
+        using var root = Build(t => t.Local().Public());
+        var scopes = Enumerable.Range(0, 2).Select(_ => root.CreateScope()).ToArray();
+        var tables = scopes.Select(s => s.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>()).ToArray();
+        var caches = scopes.Select(s => Watch(s.ServiceProvider)).ToArray();
+        using var together = new Barrier(4);
+        await AsyncAssert.Within(Task.WhenAll(Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(
+            () =>
+            {
+                for (var id = 0; id < 4000; id++)
+                {
+                    together.SignalAndWait();
+                    Thread.SpinWait(w * (id % 40) * 5);
+                    try
+                    {
+                        (w % 2 == 0 ? tables[w / 2].Upsert(new Todo(id, $"from {w}")) : tables[w / 2].Delete(id)).AsTask().Wait();
+                    }
+                    catch (KeyNotFoundException)
+                    {
+                        // The row doesn't show yet, so there is nothing to delete.
+                    }
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default))));
+
+        using var later = root.CreateScope();
+        using var stored = Watch(later.ServiceProvider);
+        foreach (var cache in caches)
+        {
+            Assert.Equal(stored.Items.OrderBy(t => t.Id), cache.Items.OrderBy(t => t.Id));
+            cache.Dispose();
+        }
+
+        Assert.All(tables, t => Assert.Equal(0, t.PendingCount));
+        foreach (var scope in scopes)
+        {
+            scope.Dispose();
+        }
+    }
+
     [Fact]
     public async Task PublicLocal_UpsertsOfOneNewKeyAtOnce_AllSave()
     {

@@ -1320,7 +1320,7 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                             throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{op.Key}'.");
                         }
 
-                        supersedesInsert = hasEarlierInsert;
+                        supersedesInsert = hasEarlierInsert && !_options.IsBuiltInLocalPersistence;
                         internalKind = MutationKind.Delete;
                         break;
                 }
@@ -1726,7 +1726,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             var transaction = NewTransaction(operation);
             transaction.SetState(LiveTransactionState.Persisting);
-            var supersedesInsert = kind == MutationKind.Delete && HasUncompletedInsertUnderGate(key);
+
+            // From a server the added row can arrive after the delete ends, so the delete hides it until its removal arrives
+            // too. A local table has a write's rows as soon as the write ends. If the row was gone already, no removal
+            // comes, and the key would stay hidden here while other scopes show it.
+            var supersedesInsert = kind == MutationKind.Delete && !_options.IsBuiltInLocalPersistence && HasUncompletedInsertUnderGate(key);
             entry = new TxEntry(transaction, key, kind, row, change)
             {
                 Patch = patch,
