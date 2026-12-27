@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.14](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.13...nuget-v0.1.14) (2026-12-27)
+
+
+### Features
+
+* **liveset:** TryDelete, for a row that may be gone ([#512](https://github.com/vezaynk/landbridge/issues/512)) ([1a5a9f7](https://github.com/vezaynk/landbridge/commit/1a5a9f7775637c1c0db3486cc95aaad5ffee6754))
+
+  ```csharp
+  // false, rather than an exception, when someone else deleted the row first
+  if (presence.TryDelete(userId, out var tx)) await tx;
+  ```
+
+
+### Bug Fixes
+
+* **liveset:** views of a shared local table no longer disagree after parallel adds and deletes ([#509](https://github.com/vezaynk/landbridge/issues/509)) ([a390087](https://github.com/vezaynk/landbridge/commit/a390087179531765e40ad9d52c8fa6e074ce8c82))
+* **nuget:** packages carry their release notes ([#510](https://github.com/vezaynk/landbridge/issues/510)) ([6c5a56e](https://github.com/vezaynk/landbridge/commit/6c5a56e7f6ba02cb3051a917afb46c672f213743))
+
 ## [0.1.13](https://github.com/vezaynk/landbridge/compare/nuget-v0.1.12...nuget-v0.1.13) (2026-12-27)
 
 

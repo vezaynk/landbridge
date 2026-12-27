@@ -21,7 +21,7 @@
     <NoWarn>$(NoWarn.Replace('CS1591', ''))</NoWarn>
     <!-- ShapeStream keeps the name used by every Electric client; LiveCollection is not a System.Collections type. -->
     <NoWarn>$(NoWarn);CA1711</NoWarn>
-    <Version Condition="'$(Version)' == ''">0.1.13</Version>
+    <Version Condition="'$(Version)' == ''">0.1.14</Version>
     <!-- This version's part of the changelog, examples included, for NuGet's Release Notes tab. -->
     <PackageReleaseNotes>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText(`$(MSBuildThisFileDirectory)CHANGELOG.md`)), `(?s)## \[$(Version)\].*?(?=\n## \[|\z)`).Value)</PackageReleaseNotes>
   </PropertyGroup>
