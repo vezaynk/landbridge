@@ -52,9 +52,20 @@ public interface ILiveTable<TRow, TKey> : ILiveStatus
     /// <summary>
     /// Optimistically deletes the row and starts persisting it with the table's <c>OnDelete</c> handler. Throws
     /// <see cref="LiveMissingHandlerException"/>, with nothing applied, if the table has no delete handler, and
-    /// <see cref="KeyNotFoundException"/> if the row is missing or not visible.
+    /// <see cref="KeyNotFoundException"/> if the row is missing or not visible: use <see cref="TryDelete"/> if it may be.
     /// </summary>
     LiveTransaction Delete(TKey key);
+
+    /// <summary>
+    /// Deletes the row as <see cref="Delete"/> does, or returns <see langword="false"/>, with nothing saved, if it is missing
+    /// or not visible. Use it when someone else may delete the row too: a row found with <see cref="TryGet"/> can be gone
+    /// by the time <see cref="Delete"/> runs. <see langword="true"/> means that this scope showed the row, not that nobody else
+    /// deleted it: two users who delete it at the same moment can both get <see langword="true"/>, and both saves succeed on a local table.
+    /// Throws <see cref="LiveMissingHandlerException"/> as <see cref="Delete"/> does.
+    /// </summary>
+    /// <param name="key">The row's key.</param>
+    /// <param name="transaction">The save, which can still fail. <see langword="null"/> if there was no such row.</param>
+    bool TryDelete(TKey key, [NotNullWhen(true)] out LiveTransaction? transaction);
 
     /// <summary>Keys with at least one active transaction; replays the current set on subscribe.</summary>
     IObservable<IReadOnlySet<TKey>> PendingKeys { get; }

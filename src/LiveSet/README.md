@@ -179,6 +179,7 @@ IReadOnlyList<Todo> open = await todos.Where(t => !t.Done).OrderBy(t => t.Title)
 
 // Point reads & single-key streams:
 if (todos.TryGet(todoId, out var current)) { /* ... */ }
+if (todos.TryDelete(todoId, out var tx)) { await tx; } // Delete throws if the row is gone
 IReadOnlyList<Todo> allVisible = todos.Snapshot();
 IObservable<Optional<Todo>> watched = todos.Watch(todoId);
 ```

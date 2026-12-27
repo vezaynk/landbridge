@@ -520,6 +520,12 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
     public LiveTransaction Delete(TKey key) => Mutate(LiveMutationKind.Delete, key, default, null);
 
+    public bool TryDelete(TKey key, [NotNullWhen(true)] out LiveTransaction? transaction)
+    {
+        transaction = MutateIfFound(LiveMutationKind.Delete, key, default, null);
+        return transaction is not null;
+    }
+
     Func<TRow, TKey> ILiveTableBatchTarget<TRow, TKey>.KeySelector => _options.KeySelector;
 
     public long ParticipantOrderId => _registration.Factory is LocalLiveSource<TRow, TKey> local ? local.LockOrder : _participantOrderId;
@@ -1632,7 +1638,11 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
         _ => "A delete",
     };
 
-    private LiveTransaction Mutate(LiveMutationKind publicKind, TKey key, TRow? row, Func<TRow, TRow>? change)
+    private LiveTransaction Mutate(LiveMutationKind publicKind, TKey key, TRow? row, Func<TRow, TRow>? change) =>
+        MutateIfFound(publicKind, key, row, change) ?? throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{key}'.");
+
+    /// <summary>Makes a change, or returns <see langword="null"/> with nothing applied if there is no visible row to update or delete.</summary>
+    private LiveTransaction? MutateIfFound(LiveMutationKind publicKind, TKey key, TRow? row, Func<TRow, TRow>? change)
     {
         var (kind, operation) = publicKind switch
         {
@@ -1682,14 +1692,19 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
             if (attachment is null)
             {
-                throw kind == MutationKind.Insert
-                    ? new InvalidOperationException(
+                return kind == MutationKind.Insert
+                    ? throw new InvalidOperationException(
                         $"The LiveSet table for {typeof(TRow).Name} has no source (the context is not known yet, or attaching failed: see Error).",
                         _contextError ?? _attachError)
-                    : new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{key}'.");
+                    : null;
             }
 
             var original = _rows.Lookup(key);
+            if (kind != MutationKind.Insert && !original.HasValue)
+            {
+                return null;
+            }
+
             RowPatch<TRow>? patch = null;
             switch (kind)
             {
@@ -1701,11 +1716,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
 
                     break;
                 case MutationKind.Update:
-                    if (!original.HasValue)
-                    {
-                        throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{key}'.");
-                    }
-
                     // Validate the lambda once up front; it must keep the key.
                     var probe = change!(original.Value);
                     if (!_keyComparer.Equals(_options.KeySelector(probe), key))
@@ -1714,13 +1724,6 @@ internal sealed class LiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveSubse
                     }
 
                     patch = RowPatch.TryCapture(_options, original.Value, probe);
-                    break;
-                default:
-                    if (!original.HasValue)
-                    {
-                        throw new KeyNotFoundException($"No visible {typeof(TRow).Name} with key '{key}'.");
-                    }
-
                     break;
             }
 

@@ -316,7 +316,7 @@ public sealed class MutationContext<TRow, TKey>
 /// <summary>
 /// Thrown synchronously, before any optimistic change, when a mutation has no way to be persisted: a direct
 /// <see cref="ILiveTable{TRow, TKey}.Insert"/>, <see cref="ILiveTable{TRow, TKey}.Update"/>,
-/// <see cref="ILiveTable{TRow, TKey}.Delete"/> or <see cref="ILiveTable{TRow, TKey}.Upsert"/> on a table without the matching
+/// <see cref="ILiveTable{TRow, TKey}.Delete"/>, <see cref="ILiveTable{TRow, TKey}.TryDelete"/> or <see cref="ILiveTable{TRow, TKey}.Upsert"/> on a table without the matching
 /// <c>OnInsert</c> / <c>OnUpdate</c> / <c>OnDelete</c> / <c>OnUpsert</c> handler, or a <c>Batch</c> / <see cref="ILiveTransactions.Execute"/> without a <c>persist</c> callback
 /// that stages such a mutation on a table without an <c>OnBatch</c> handler. Mirrors TanStack DB's
 /// <c>MissingInsertHandlerError</c> / <c>MissingUpdateHandlerError</c> / <c>MissingDeleteHandlerError</c>: without it the

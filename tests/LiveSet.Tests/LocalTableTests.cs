@@ -88,6 +88,75 @@ public sealed class LocalTableTests
         Assert.Equal(["replaced 3!", "replaced", "added"], cache.Items.OrderBy(t => t.Id).Select(t => t.Title));
     }
 
+    [Fact]
+    public async Task TryDelete_IsFalseWhenNoSuchRowShows()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "mine"), new Todo(2, "hidden")]).VisibleWhen((_, row) => row.Title != "hidden"));
+        using var scope = root.CreateScope();
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var cache = Watch(scope.ServiceProvider);
+
+        Assert.True(table.TryDelete(1, out var transaction));
+        Assert.Empty(cache.Items);
+        await AsyncAssert.Within(transaction.AsTask());
+
+        Assert.False(table.TryDelete(1, out transaction));
+        Assert.Null(transaction);
+        Assert.False(table.TryDelete(2, out _));
+        Assert.Equal(0, table.PendingCount);
+        Assert.Throws<KeyNotFoundException>(() => table.Delete(1));
+        Assert.Throws<KeyNotFoundException>(() => table.Update(1, t => t));
+    }
+
+    [Fact]
+    public async Task TryDelete_OfOneRowAtOnce_IsTrueOnce()
+    {
+        using var root = Build(t => t.Local(Enumerable.Range(0, 500).Select(i => new Todo(i, "row"))));
+        using var scope = root.CreateScope();
+        using var cache = Watch(scope.ServiceProvider);
+        var table = scope.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>();
+        using var together = new Barrier(2);
+        var deleted = 0;
+        await AsyncAssert.Within(Task.WhenAll(Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(
+            () =>
+            {
+                for (var id = 0; id < 500; id++)
+                {
+                    together.SignalAndWait();
+                    if (table.TryDelete(id, out var transaction))
+                    {
+                        Interlocked.Increment(ref deleted);
+                        transaction.AsTask().Wait();
+                    }
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default))), milliseconds: 60_000);
+        Assert.Equal(500, deleted);
+        Assert.Empty(cache.Items);
+    }
+
+    [Fact]
+    public async Task TryDelete_InTwoScopesThatBothShowTheRow_IsTrueInBoth()
+    {
+        using var root = Build(t => t.Local([new Todo(1, "row")]).Public());
+        using var a = root.CreateScope();
+        using var b = root.CreateScope();
+        using var cacheA = Watch(a.ServiceProvider);
+        using var cacheB = Watch(b.ServiceProvider);
+        LiveTransaction? other = null;
+
+        // Runs when the row is gone in a, before that is saved.
+        using var subscription = cacheA.Connect().SkipInitial().Subscribe(
+            _ => b.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().TryDelete(1, out other));
+        Assert.True(a.ServiceProvider.GetRequiredService<ILiveTable<Todo, int>>().TryDelete(1, out var transaction));
+        Assert.NotNull(other);
+        await AsyncAssert.Within(Task.WhenAll(transaction.AsTask(), other.AsTask()));
+        Assert.Empty(cacheA.Items);
+        Assert.Empty(cacheB.Items);
+    }
+
     /// <summary>The delete's write comes first and finds no row, so no removal follows. It must not go on hiding the key.</summary>
     [Theory]
     [InlineData(false, false)]

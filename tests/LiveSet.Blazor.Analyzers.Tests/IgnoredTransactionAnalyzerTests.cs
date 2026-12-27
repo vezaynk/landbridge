@@ -44,6 +44,26 @@ public sealed class IgnoredTransactionAnalyzerTests
     }
 
     [Theory]
+    [InlineData("Todos.TryDelete(1, out var tx);")]
+    [InlineData("if (Todos.TryDelete(1, out var tx)) { System.Console.WriteLine(); }")]
+    [InlineData("LiveTransaction? tx; Todos.TryDelete(1, out tx); tx = null;")]
+    [InlineData("Maybe?.TryDelete(1, out var tx);")]
+    [InlineData("System.Action save = () => Todos.TryDelete(1, out var tx);")]
+    public async Task IgnoredTransactionOfTryDelete_IsReported(string statement)
+    {
+        foreach (var isAsync in new[] { false, true })
+        {
+            var (reported, _) = await AnalyzeAsync(statement, isAsync);
+            Assert.Contains("'TryDelete'", Assert.Single(reported).GetMessage());
+        }
+    }
+
+    [Theory]
+    [InlineData("Todos.TryDelete(1, out _);")]
+    [InlineData("if (Todos.TryDelete(1, out var tx)) { await tx; }")]
+    [InlineData("if (Todos.TryDelete(1, out var tx)) { TrackMutation(tx); }")]
+    [InlineData("LiveTransaction? tx; if (Todos.TryDelete(1, out tx)) { await tx; }")]
+    [InlineData("Todos.TryDelete(1, out var tx); System.Action log = () => System.Console.WriteLine(tx?.State);")]
     [InlineData("_ = Todos.Delete(1);")]
     [InlineData("TrackMutation(Todos.Delete(1));")]
     [InlineData("var tx = Todos.Delete(1); System.Console.WriteLine(tx.State);")]

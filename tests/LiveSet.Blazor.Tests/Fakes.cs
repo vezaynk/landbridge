@@ -175,6 +175,8 @@ public sealed class FakeLiveTable<TRow, TKey> : ILiveTable<TRow, TKey>, ILiveTab
 
     public LiveTransaction Delete(TKey key) => throw new NotSupportedException("Use Remove in tests.");
 
+    public bool TryDelete(TKey key, [NotNullWhen(true)] out LiveTransaction? transaction) => throw new NotSupportedException("Use Remove in tests.");
+
     public void Upsert(params TRow[] rows) => _cache.AddOrUpdate(rows);
 
     public void Remove(params TKey[] keys) => _cache.RemoveKeys(keys);

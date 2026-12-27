@@ -8,7 +8,7 @@ namespace LiveSet.Blazor.Analyzers;
 /// <summary>
 /// Reports <c>LIVESET002</c> when the <c>LiveTransaction</c> a mutation returns is ignored: if the save fails, the change
 /// disappears from the screen and the component can't say why. Assigning it to a discard (<c>_ = table.Update(...)</c>)
-/// says that is intended.
+/// says that is intended. The same goes for the one <c>TryDelete</c> gives (<c>out _</c>).
 /// </summary>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
@@ -20,7 +20,7 @@ public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
     public static readonly DiagnosticDescriptor Rule = new(
         id: DiagnosticId,
         title: "Ignored LiveSet transaction",
-        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await it, or discard it with '_ ='",
+        messageFormat: "If '{0}' can't be saved, the change disappears without the user seeing why; pass the transaction to TrackMutation(...), await it, or discard it with '_'",
         category: "LiveSet.Blazor",
         defaultSeverity: DiagnosticSeverity.Info,
         isEnabledByDefault: true,
@@ -60,7 +60,46 @@ public sealed class IgnoredTransactionAnalyzer : DiagnosticAnalyzer
                     }
                 },
                 OperationKind.ExpressionStatement);
+
+            // TryDelete returns whether there was a row, so the compiler never warns about its transaction.
+            start.RegisterOperationAction(
+                operation =>
+                {
+                    var argument = (IArgumentOperation)operation.Operation;
+                    if (argument is { Parameter: { RefKind: RefKind.Out } parameter, Parent: IInvocationOperation call }
+                        && SymbolEqualityComparer.Default.Equals(parameter.Type, transaction)
+                        && SymbolEqualityComparer.Default.Equals(parameter.ContainingAssembly, transaction.ContainingAssembly)
+                        && (argument.Value is IDeclarationExpressionOperation declaration ? declaration.Expression : argument.Value) is ILocalReferenceOperation variable
+                        && !IsRead(variable))
+                    {
+                        operation.ReportDiagnostic(Diagnostic.Create(Rule, call.Syntax.GetLocation(), call.TargetMethod.Name));
+                    }
+                },
+                OperationKind.Argument);
         });
+    }
+
+    /// <summary>Whether something uses a local variable, rather than only sets it.</summary>
+    private static bool IsRead(ILocalReferenceOperation variable)
+    {
+        IOperation root = variable;
+        while (root.Parent is { } parent)
+        {
+            root = parent;
+        }
+
+        foreach (var operation in root.Descendants())
+        {
+            if (operation is ILocalReferenceOperation { IsDeclaration: false } reference
+                && SymbolEqualityComparer.Default.Equals(reference.Local, variable.Local)
+                && reference.Parent is not IArgumentOperation { Parameter.RefKind: RefKind.Out }
+                && !(reference.Parent is ISimpleAssignmentOperation assignment && assignment.Target == reference))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>There the compiler warns already, because a transaction can be awaited (CS4014). It overlooks <c>a?.B()</c>.</summary>
