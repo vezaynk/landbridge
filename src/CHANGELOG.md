@@ -7,6 +7,11 @@
 
 * **liveset:** TryDelete, for a row that may be gone ([#512](https://github.com/vezaynk/landbridge/issues/512)) ([1a5a9f7](https://github.com/vezaynk/landbridge/commit/1a5a9f7775637c1c0db3486cc95aaad5ffee6754))
 
+  ```csharp
+  // false, rather than an exception, when someone else deleted the row first
+  if (presence.TryDelete(userId, out var tx)) await tx;
+  ```
+
 
 ### Bug Fixes
 
